@@ -461,3 +461,56 @@ fn joined_walls_draw_as_one_outline() {
         }
     }
 }
+
+#[test]
+fn a_scene_places_doors_in_joined_walls() {
+    // Proposal 0004 in a scene: a door in a wall that runs towards +y is cut out of the
+    // joined walls and drawn turned to its wall.
+    let spec = spec_dir().join("conformance/fixtures");
+    let resolver = DirResolver {
+        prefix: "opo-format.org/".into(),
+        root: spec.clone(),
+    };
+    let wall = load_type(&spec.join("library/templates/IfcWall")).unwrap();
+    let evs: Vec<_> = [
+        serde_json::json!([[0, 0], [4, 0]]),
+        serde_json::json!([[4, 0], [4, 3]]),
+    ]
+    .iter()
+    .map(|p| {
+        let mut i = Input::default();
+        i.inputs.insert("path".into(), p.clone());
+        run(&wall, &i, &opo_recipe::NoNesting).unwrap()
+    })
+    .collect();
+    let host = opo_recipe::host::provides(&wall, &evs[1]).unwrap();
+    let door = load_type(&spec.join("examples/door/single-swing-door")).unwrap();
+    let din = Input {
+        context: opo_recipe::host::hosted_context(&host),
+        ..Input::default()
+    };
+    let dev = run(&door, &din, &resolver).unwrap();
+    let walls: Vec<_> = evs.iter().map(|e| (&wall, e)).collect();
+    let bare = walls_plan_svg(&walls, opo_model::Lod::Medium, 50.0).unwrap();
+    let placed = [opo_render::PlacedObject {
+        def: &door,
+        ev: &dev,
+        wall: 1,
+        at: 1.5,
+    }];
+    let svg = opo_render::scene_plan_svg(&walls, &placed, opo_model::Lod::Medium, 50.0).unwrap();
+    if let Some(dir) = std::env::var_os("OPO_RENDER_OUT") {
+        std::fs::write(PathBuf::from(dir).join("scene.svg"), &svg).unwrap();
+    }
+    assert!(balanced(&svg));
+    assert!(
+        svg.contains("rotate(-90)"),
+        "the door is turned to its wall"
+    );
+    assert!(svg.len() > bare.len(), "the door is drawn");
+    let missing = opo_render::PlacedObject {
+        wall: 7,
+        ..placed[0]
+    };
+    assert!(opo_render::scene_plan_svg(&walls, &[missing], opo_model::Lod::Low, 50.0).is_err());
+}

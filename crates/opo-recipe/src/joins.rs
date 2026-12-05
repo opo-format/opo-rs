@@ -166,6 +166,27 @@ fn half_plane(
     )])
 }
 
+/// The point at a distance along a path, and the path's direction there (a unit vector). A
+/// distance past either end is clamped to that end.
+pub fn point_at(path: &[[f64; 2]], distance: f64) -> ([f64; 2], [f64; 2]) {
+    let mut left = distance.max(0.0);
+    let mut last = ([0.0, 0.0], [1.0, 0.0]);
+    for w in path.windows(2) {
+        let d = sub(w[1], w[0]);
+        let len = (d[0] * d[0] + d[1] * d[1]).sqrt();
+        if len < 1e-12 {
+            continue;
+        }
+        let u = [d[0] / len, d[1] / len];
+        if left <= len {
+            return ([w[0][0] + u[0] * left, w[0][1] + u[1] * left], u);
+        }
+        left -= len;
+        last = (w[1], u);
+    }
+    last
+}
+
 /// Tolerance for a path end to meet another wall's path (1 mm).
 pub const MEET: f64 = 1e-3;
 
@@ -362,6 +383,14 @@ mod tests {
             (j[1].shape.unsigned_area() - 0.1 * 2.85).abs() < 1e-6,
             "stem from the face"
         );
+    }
+
+    #[test]
+    fn a_point_along_a_path_has_the_direction_of_its_segment() {
+        let path = [[0.0, 0.0], [2.0, 0.0], [2.0, 3.0]];
+        assert_eq!(point_at(&path, 1.0), ([1.0, 0.0], [1.0, 0.0]));
+        assert_eq!(point_at(&path, 3.0), ([2.0, 1.0], [0.0, 1.0]));
+        assert_eq!(point_at(&path, 9.0), ([2.0, 3.0], [0.0, 1.0]));
     }
 
     #[test]

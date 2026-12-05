@@ -478,13 +478,64 @@ pub fn walls_plan_svg(
     lod: opo_model::Lod,
     scale: f64,
 ) -> Result<String, Error> {
+    scene_plan_svg(walls, &[], lod, scale)
+}
+
+/// A hosted object placed in a wall of a scene (see [`scene_plan_svg`]).
+#[derive(Debug, Clone, Copy)]
+pub struct PlacedObject<'a> {
+    /// The object's definition.
+    pub def: &'a TypeDefinition,
+    /// Its evaluation, run with the wall's values as `host` (see
+    /// [`opo_recipe::host::hosted_context`]).
+    pub ev: &'a Evaluation,
+    /// Index of its wall in the scene's walls.
+    pub wall: usize,
+    /// Distance of its insertion point along the wall's path.
+    pub at: f64,
+}
+
+/// A plan of a scene: walls joined (decision 0026, proposal 0006) with hosted objects placed
+/// in them (proposal 0004). Each object's void is cut square out of the walls (decision
+/// 0028), and its own plan at this level of detail (`plan.low`, `plan.medium` or `plan.high`)
+/// is drawn on its seat, turned to its wall.
+pub fn scene_plan_svg(
+    walls: &[(&TypeDefinition, &Evaluation)],
+    objects: &[PlacedObject<'_>],
+    lod: opo_model::Lod,
+    scale: f64,
+) -> Result<String, Error> {
     use opo_recipe::BooleanOps;
     let plans = walls
         .iter()
         .map(|(_, ev)| opo_recipe::joins::WallPlan::from_evaluation(ev))
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| Error::Recipe(e.to_string()))?;
-    let joined = opo_recipe::joins::join(&plans);
+    let mut joined = opo_recipe::joins::join(&plans);
+    // Where each object sits: a point on its wall, the wall's direction there, and its seat.
+    let rec = |e: opo_recipe::Error| Error::Recipe(e.to_string());
+    let mut seats = Vec::new();
+    for o in objects {
+        let (wdef, wev) = walls.get(o.wall).ok_or_else(|| {
+            Error::Recipe(format!(
+                "an object names wall {}, which is not in the scene",
+                o.wall
+            ))
+        })?;
+        let host = opo_recipe::host::provides(wdef, wev).map_err(rec)?;
+        let seat = opo_recipe::host::seat_y(o.def, o.ev, &host);
+        let (origin, dir) = opo_recipe::joins::point_at(&plans[o.wall].path, o.at);
+        let h = opo_recipe::derive::cut_height(wev);
+        let void =
+            opo_recipe::host::void_footprint(o.def, o.ev, origin, dir, seat, h).map_err(rec)?;
+        for j in &mut joined {
+            j.shape = j.shape.difference(&void);
+            for l in &mut j.layers {
+                l.0 = l.0.difference(&void);
+            }
+        }
+        seats.push((origin, dir, seat));
+    }
     let (mut defs, mut body, mut bounds) = (String::new(), String::new(), Bounds::new());
     let p = pen(Some(LineClass::Cut), None);
     let thin = pen(Some(LineClass::Projected), None);
@@ -554,6 +605,61 @@ pub fn walls_plan_svg(
             &mut clip,
             &mut bounds,
         );
+    }
+    // Each object's own plan, on its seat and turned to its wall.
+    let rep_id = match lod {
+        opo_model::Lod::Low => "plan.low",
+        opo_model::Lod::Medium => "plan.medium",
+        _ => "plan.high",
+    };
+    for (o, (origin, dir, seat)) in objects.iter().zip(&seats) {
+        let rep = representation(o.def, rep_id)?;
+        let (mut d2, mut b2, mut bb) = (String::new(), String::new(), Bounds::new());
+        if let Some(d) = &rep.derive {
+            derived_plan(
+                o.def,
+                o.ev,
+                d,
+                lod == opo_model::Lod::Low,
+                scale,
+                &mut d2,
+                &mut b2,
+                &mut bb,
+            )?;
+        }
+        let (d3, b3, b3b) = draw_2d(o.def, o.ev, rep, scale, false)?;
+        d2.push_str(&d3);
+        b2.push_str(&b3);
+        if !b3b.empty() {
+            bb.add(b3b.min);
+            bb.add(b3b.max);
+        }
+        if !bb.empty() {
+            for (x, y) in [
+                (bb.min[0], bb.min[1]),
+                (bb.max[0], bb.min[1]),
+                (bb.max[0], bb.max[1]),
+                (bb.min[0], bb.max[1]),
+            ] {
+                let y = y + seat;
+                bounds.add([
+                    origin[0] + x * dir[0] - y * dir[1],
+                    origin[1] + x * dir[1] + y * dir[0],
+                ]);
+            }
+        }
+        defs.push_str(&d2);
+        // The drawing is y-down, so a turn of the wall is drawn the other way round.
+        let turn = -dir[1].atan2(dir[0]).to_degrees();
+        writeln!(
+            body,
+            "<g transform=\"translate({} {}) rotate({}) translate(0 {})\">\n{b2}</g>",
+            n(origin[0]),
+            n(-origin[1]),
+            n(turn),
+            n(-seat)
+        )
+        .unwrap();
     }
     let mut out = String::new();
     if !defs.is_empty() {

@@ -86,6 +86,53 @@ pub fn translated(s: &Solid, d: [f64; 3]) -> Solid {
     }
 }
 
+/// Place a hosted object's solid in the world: its local x runs along the host's path from
+/// `origin` in direction `dir` (a unit vector), its local y towards the host's front (left of
+/// the path) shifted by the seat, z unchanged.
+pub fn placed(s: &Solid, origin: [f64; 2], dir: [f64; 2], seat: f64) -> Solid {
+    Solid {
+        points: s
+            .points
+            .iter()
+            .map(|p| {
+                let y = p[1] + seat;
+                [
+                    origin[0] + p[0] * dir[0] - y * dir[1],
+                    origin[1] + p[0] * dir[1] + y * dir[0],
+                    p[2],
+                ]
+            })
+            .collect(),
+        faces: s.faces.clone(),
+    }
+}
+
+/// The plan footprint of a hosted object's void at height `h`, placed in the world (see
+/// [`placed`]).
+pub fn void_footprint(
+    hosted_def: &TypeDefinition,
+    hosted_ev: &Evaluation,
+    origin: [f64; 2],
+    dir: [f64; 2],
+    seat: f64,
+    h: f64,
+) -> Result<MultiPolygon<f64>, Error> {
+    let step = hosted_def
+        .host
+        .as_ref()
+        .and_then(|hh| hh.void.as_ref())
+        .and_then(|v| v.get("geometry"))
+        .and_then(Json::as_str)
+        .unwrap_or("void");
+    let mut out = MultiPolygon::<f64>(Vec::new());
+    for g in hosted_ev.items(step)? {
+        if let Some(s) = g.solid() {
+            out = out.union(&section(&placed(s, origin, dir, seat), h));
+        }
+    }
+    Ok(out)
+}
+
 /// One cut region of a host's plan, with its material key and layer function.
 #[derive(Debug, Clone)]
 pub struct HostRegion {
@@ -413,6 +460,17 @@ mod tests {
         let c = hosted_context(&wall());
         assert_eq!(c["host"]["face_front"], json!(0.15));
         assert_eq!(default_host()["exterior"], json!("none"));
+    }
+
+    #[test]
+    fn a_placed_solid_follows_the_wall() {
+        let s = Solid {
+            points: vec![[1.0, 0.5, 2.0]],
+            faces: vec![],
+        };
+        // A wall running towards +y: local x is world y, local y (front) is world −x.
+        let t = placed(&s, [10.0, 0.0], [0.0, 1.0], 0.25);
+        assert_eq!(t.points[0], [9.25, 1.0, 2.0]);
     }
 
     #[test]
