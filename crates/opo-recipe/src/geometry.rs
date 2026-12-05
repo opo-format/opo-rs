@@ -137,6 +137,9 @@ pub struct Geometry {
     pub material: Option<Value>,
     /// Id of the nested object it comes from.
     pub nested: Option<String>,
+    /// What the value means exactly, as NURBS curves and solids built from them (decision
+    /// 0029); `None` where the operation that made it has no exact form yet.
+    pub exact: Option<crate::exact::Exact>,
 }
 
 impl Geometry {
@@ -148,7 +151,14 @@ impl Geometry {
             index: None,
             material: None,
             nested: None,
+            exact: None,
         }
+    }
+
+    /// The same value with its exact form.
+    pub fn with_exact(mut self, exact: Option<crate::exact::Exact>) -> Self {
+        self.exact = exact;
+        self
     }
 
     /// Wrap as a FEEL value.

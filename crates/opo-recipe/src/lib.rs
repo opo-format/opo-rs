@@ -11,6 +11,7 @@
 //! 48-gon.
 
 pub mod derive;
+pub mod exact;
 mod geometry;
 mod grid;
 pub mod host;

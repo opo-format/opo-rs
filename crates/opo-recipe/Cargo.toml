@@ -11,6 +11,7 @@ authors.workspace = true
 [dependencies]
 opo-feel = { path = "../opo-feel" }
 opo-model = { path = "../opo-model" }
+serde.workspace = true
 serde_json.workspace = true
 geo = "0.33"
 earcutr = "0.5"

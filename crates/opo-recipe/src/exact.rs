@@ -1,0 +1,511 @@
+//! Exact geometry (decision 0022, decision 0029): what recipe operations mean, as NURBS
+//! curves and solids built from them, for applications that build shapes with their own
+//! geometry engine. No meshes.
+//!
+//! - A curve is a clamped NURBS curve: a line is degree 1 with two control points; an arc is
+//!   rational degree 2 in spans of at most a quarter turn, its parameter the angle turned, as
+//!   Rhino and Curva make them.
+//! - A region is a [`Profile`]: areas bounded by loops of curves, and unions and differences
+//!   of them, in its plane's (u, v) coordinates.
+//! - A solid is a [`Body`]: extrusions of a loop (with hole loops) along a vector, and unions
+//!   and differences of bodies. This maps one to one onto IFC's extruded area solids and
+//!   boolean results, and onto any B-rep modeller.
+
+use geo::{MultiPolygon, Polygon};
+use serde::Serialize;
+
+use crate::geometry::Plane;
+
+/// A clamped NURBS curve in 3D (2D curves have z = 0 in their plane's coordinates).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct NurbsCurve {
+    /// Degree.
+    pub degree: usize,
+    /// Knots: `points.len() + degree + 1` of them, the ends repeated `degree + 1` times.
+    pub knots: Vec<f64>,
+    /// Control points.
+    pub points: Vec<[f64; 3]>,
+    /// One weight per control point (all 1 for lines).
+    pub weights: Vec<f64>,
+}
+
+impl NurbsCurve {
+    /// A straight line from `a` to `b`, its parameter the distance along it.
+    pub fn line(a: [f64; 3], b: [f64; 3]) -> NurbsCurve {
+        let len = dist(a, b);
+        NurbsCurve {
+            degree: 1,
+            knots: vec![0.0, 0.0, len, len],
+            points: vec![a, b],
+            weights: vec![1.0, 1.0],
+        }
+    }
+
+    /// An arc in the plane z = `z`, centre `c`, radius `r`, from angle `start` turning by
+    /// `sweep` (radians, positive counter-clockwise).
+    pub fn arc(c: [f64; 2], r: f64, start: f64, sweep: f64, z: f64) -> NurbsCurve {
+        let quarter = std::f64::consts::FRAC_PI_2;
+        let spans = ((sweep.abs() / quarter) - 1e-9).ceil().max(1.0) as usize;
+        let step = sweep / spans as f64;
+        let w = (step / 2.0).cos();
+        let at = |t: f64, k: f64| [c[0] + k * t.cos(), c[1] + k * t.sin(), z];
+        let mut points = vec![at(start, r)];
+        let mut weights = vec![1.0];
+        let mut knots = vec![0.0; 3];
+        for i in 0..spans {
+            let a = start + step * i as f64;
+            points.push(at(a + step / 2.0, r / w));
+            weights.push(w);
+            points.push(at(a + step, r));
+            weights.push(1.0);
+            let t = step.abs() * (i + 1) as f64;
+            if i + 1 < spans {
+                knots.extend([t, t]);
+            } else {
+                knots.extend([t, t, t]);
+            }
+        }
+        NurbsCurve {
+            degree: 2,
+            knots,
+            points,
+            weights,
+        }
+    }
+
+    /// The curve with every control point mapped by an affine map (exact for NURBS).
+    pub fn mapped(&self, f: &impl Fn([f64; 3]) -> [f64; 3]) -> NurbsCurve {
+        NurbsCurve {
+            points: self.points.iter().map(|p| f(*p)).collect(),
+            ..self.clone()
+        }
+    }
+
+    /// The same curve run the other way.
+    pub fn reversed(&self) -> NurbsCurve {
+        let end = *self.knots.last().unwrap_or(&0.0);
+        let start = *self.knots.first().unwrap_or(&0.0);
+        NurbsCurve {
+            degree: self.degree,
+            knots: self.knots.iter().rev().map(|k| start + end - k).collect(),
+            points: self.points.iter().rev().copied().collect(),
+            weights: self.weights.iter().rev().copied().collect(),
+        }
+    }
+
+    /// The point at parameter `t` (de Boor on homogeneous points).
+    pub fn point_at(&self, t: f64) -> [f64; 3] {
+        let p = self.degree;
+        let n = self.points.len();
+        let t = t.clamp(self.knots[p], self.knots[n]);
+        let mut k = p;
+        while k + 1 < n && self.knots[k + 1] <= t {
+            k += 1;
+        }
+        let mut d: Vec<[f64; 4]> = (0..=p)
+            .map(|j| {
+                let q = self.points[k - p + j];
+                let w = self.weights[k - p + j];
+                [q[0] * w, q[1] * w, q[2] * w, w]
+            })
+            .collect();
+        for r in 1..=p {
+            for j in (r..=p).rev() {
+                let i = k - p + j;
+                let den = self.knots[i + p - r + 1] - self.knots[i];
+                let a = if den.abs() < 1e-15 {
+                    0.0
+                } else {
+                    (t - self.knots[i]) / den
+                };
+                let prev = d[j - 1];
+                for (x, q) in d[j].iter_mut().zip(prev) {
+                    *x = (1.0 - a) * q + a * *x;
+                }
+            }
+        }
+        let h = d[p];
+        [h[0] / h[3], h[1] / h[3], h[2] / h[3]]
+    }
+
+    /// First and last point.
+    pub fn ends(&self) -> ([f64; 3], [f64; 3]) {
+        (
+            self.point_at(self.knots[self.degree]),
+            self.point_at(self.knots[self.points.len()]),
+        )
+    }
+}
+
+fn dist(a: [f64; 3], b: [f64; 3]) -> f64 {
+    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+}
+
+/// A closed loop of curves, each starting where the one before ends.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Loop(pub Vec<NurbsCurve>);
+
+impl Loop {
+    /// The loop through polygon corners (a closing corner equal to the first is ignored).
+    pub fn polygon(points: &[[f64; 3]]) -> Loop {
+        let mut pts = points.to_vec();
+        if pts.len() > 1 && dist(pts[0], pts[pts.len() - 1]) < 1e-12 {
+            pts.pop();
+        }
+        let n = pts.len();
+        Loop(
+            (0..n)
+                .map(|i| NurbsCurve::line(pts[i], pts[(i + 1) % n]))
+                .filter(|c| c.knots[3] > 1e-12)
+                .collect(),
+        )
+    }
+
+    /// A full circle in the plane z = `z`, counter-clockwise from angle 0 (four quarter spans
+    /// as one curve, nine control points).
+    pub fn circle(c: [f64; 2], r: f64, z: f64) -> Loop {
+        Loop(vec![NurbsCurve::arc(c, r, 0.0, std::f64::consts::TAU, z)])
+    }
+
+    /// The loop with every control point mapped.
+    pub fn mapped(&self, f: &impl Fn([f64; 3]) -> [f64; 3]) -> Loop {
+        Loop(self.0.iter().map(|c| c.mapped(f)).collect())
+    }
+
+    /// The loop run the other way.
+    pub fn reversed(&self) -> Loop {
+        Loop(self.0.iter().rev().map(NurbsCurve::reversed).collect())
+    }
+}
+
+/// A region in its plane's (u, v) coordinates (z = 0).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Profile {
+    /// The area inside `outer` (counter-clockwise) and outside every hole (clockwise).
+    Area {
+        /// Outer boundary.
+        outer: Loop,
+        /// Holes.
+        holes: Vec<Loop>,
+    },
+    /// The union of profiles.
+    Union {
+        /// The profiles.
+        of: Vec<Profile>,
+    },
+    /// `from` minus every profile in `minus`.
+    Difference {
+        /// The profile cut from.
+        from: Box<Profile>,
+        /// The profiles cut away.
+        minus: Vec<Profile>,
+    },
+}
+
+impl Profile {
+    /// The exact profile of polygons (whose edges are straight, so exact as they are).
+    pub fn polygons(shape: &MultiPolygon<f64>) -> Profile {
+        let ring = |ls: &geo::LineString<f64>| -> Vec<[f64; 3]> {
+            ls.coords().map(|c| [c.x, c.y, 0.0]).collect()
+        };
+        let area = |p: &Polygon<f64>| {
+            use geo::orient::{Direction, Orient};
+            let p = p.orient(Direction::Default);
+            Profile::Area {
+                outer: Loop::polygon(&ring(p.exterior())),
+                holes: p
+                    .interiors()
+                    .iter()
+                    .map(|r| Loop::polygon(&ring(r)))
+                    .collect(),
+            }
+        };
+        match shape.0.as_slice() {
+            [one] => area(one),
+            many => Profile::Union {
+                of: many.iter().map(area).collect(),
+            },
+        }
+    }
+
+    /// The profile with every control point mapped by an affine map of the plane; a map that
+    /// mirrors reverses the loops so outer boundaries stay counter-clockwise.
+    pub fn mapped(&self, f: &impl Fn([f64; 3]) -> [f64; 3]) -> Profile {
+        let o = f([0.0, 0.0, 0.0]);
+        let (x, y) = (f([1.0, 0.0, 0.0]), f([0.0, 1.0, 0.0]));
+        let mirrored = (x[0] - o[0]) * (y[1] - o[1]) - (x[1] - o[1]) * (y[0] - o[0]) < 0.0;
+        let lp = |l: &Loop| {
+            let m = l.mapped(f);
+            if mirrored { m.reversed() } else { m }
+        };
+        match self {
+            Profile::Area { outer, holes } => Profile::Area {
+                outer: lp(outer),
+                holes: holes.iter().map(lp).collect(),
+            },
+            Profile::Union { of } => Profile::Union {
+                of: of.iter().map(|p| p.mapped(f)).collect(),
+            },
+            Profile::Difference { from, minus } => Profile::Difference {
+                from: Box::new(from.mapped(f)),
+                minus: minus.iter().map(|p| p.mapped(f)).collect(),
+            },
+        }
+    }
+
+    /// The solid made by placing this profile in `plane` at distance `lo` along its normal
+    /// and pulling it to `hi`.
+    pub fn extruded(&self, plane: Plane, lo: f64, hi: f64) -> Option<Body> {
+        let place = |p: [f64; 3]| plane.to_3d(p[0], p[1], lo).ok();
+        // Check the plane can place points (a profile-plane region cannot).
+        place([0.0, 0.0, 0.0])?;
+        let f = |p: [f64; 3]| place(p).unwrap_or([0.0; 3]);
+        let o = f([0.0, 0.0, 0.0]);
+        let n = plane.to_3d(0.0, 0.0, hi).ok()?;
+        let direction = [n[0] - o[0], n[1] - o[1], n[2] - o[2]];
+        Some(match self {
+            Profile::Area { outer, holes } => Body::Extrusion {
+                outer: outer.mapped(&f),
+                holes: holes.iter().map(|h| h.mapped(&f)).collect(),
+                direction,
+            },
+            Profile::Union { of } => Body::Union {
+                of: of
+                    .iter()
+                    .map(|p| p.extruded(plane, lo, hi))
+                    .collect::<Option<_>>()?,
+            },
+            Profile::Difference { from, minus } => Body::Difference {
+                from: Box::new(from.extruded(plane, lo, hi)?),
+                minus: minus
+                    .iter()
+                    .map(|p| p.extruded(plane, lo, hi))
+                    .collect::<Option<_>>()?,
+            },
+        })
+    }
+}
+
+/// A solid.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Body {
+    /// The flat area inside `outer` and outside the holes, pulled along `direction` (its
+    /// length is the distance).
+    Extrusion {
+        /// Outer boundary (flat).
+        outer: Loop,
+        /// Holes, in the same plane.
+        holes: Vec<Loop>,
+        /// The extrusion vector.
+        direction: [f64; 3],
+    },
+    /// The union of bodies.
+    Union {
+        /// The bodies.
+        of: Vec<Body>,
+    },
+    /// `from` minus every body in `minus`.
+    Difference {
+        /// The body cut from.
+        from: Box<Body>,
+        /// The bodies cut away.
+        minus: Vec<Body>,
+    },
+}
+
+impl Body {
+    /// The body with every control point mapped by an affine map of space.
+    pub fn mapped(&self, f: &impl Fn([f64; 3]) -> [f64; 3]) -> Body {
+        match self {
+            Body::Extrusion {
+                outer,
+                holes,
+                direction,
+            } => {
+                let o = f([0.0; 3]);
+                let d = f(*direction);
+                Body::Extrusion {
+                    outer: outer.mapped(f),
+                    holes: holes.iter().map(|h| h.mapped(f)).collect(),
+                    direction: [d[0] - o[0], d[1] - o[1], d[2] - o[2]],
+                }
+            }
+            Body::Union { of } => Body::Union {
+                of: of.iter().map(|b| b.mapped(f)).collect(),
+            },
+            Body::Difference { from, minus } => Body::Difference {
+                from: Box::new(from.mapped(f)),
+                minus: minus.iter().map(|b| b.mapped(f)).collect(),
+            },
+        }
+    }
+
+    /// A box between two corners.
+    pub fn cuboid(lo: [f64; 3], hi: [f64; 3]) -> Body {
+        Body::Extrusion {
+            outer: Loop::polygon(&[
+                [lo[0], lo[1], lo[2]],
+                [hi[0], lo[1], lo[2]],
+                [hi[0], hi[1], lo[2]],
+                [lo[0], hi[1], lo[2]],
+            ]),
+            holes: Vec::new(),
+            direction: [0.0, 0.0, hi[2] - lo[2]],
+        }
+    }
+
+    /// A round bar from `s` to `e` of radius `r`: a circle square to the axis at `s`, pulled
+    /// to `e`.
+    pub fn cylinder(s: [f64; 3], e: [f64; 3], r: f64) -> Option<Body> {
+        let d = [e[0] - s[0], e[1] - s[1], e[2] - s[2]];
+        let len = dist(s, e);
+        if len < 1e-12 {
+            return None;
+        }
+        let k = [d[0] / len, d[1] / len, d[2] / len];
+        let helper = if k[2].abs() < 0.9 {
+            [0.0, 0.0, 1.0]
+        } else {
+            [1.0, 0.0, 0.0]
+        };
+        let cross = |a: [f64; 3], b: [f64; 3]| {
+            [
+                a[1] * b[2] - a[2] * b[1],
+                a[2] * b[0] - a[0] * b[2],
+                a[0] * b[1] - a[1] * b[0],
+            ]
+        };
+        let u = cross(helper, k);
+        let ul = (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt();
+        let u = [u[0] / ul, u[1] / ul, u[2] / ul];
+        let v = cross(k, u);
+        let f = |p: [f64; 3]| {
+            [
+                s[0] + p[0] * u[0] + p[1] * v[0],
+                s[1] + p[0] * u[1] + p[1] * v[1],
+                s[2] + p[0] * u[2] + p[1] * v[2],
+            ]
+        };
+        Some(Body::Extrusion {
+            outer: Loop::circle([0.0, 0.0], r, 0.0).mapped(&f),
+            holes: Vec::new(),
+            direction: d,
+        })
+    }
+}
+
+/// The exact meaning of a geometry value.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Exact {
+    /// A region in a plane.
+    Profile {
+        /// Plane.
+        #[serde(serialize_with = "plane_name")]
+        plane: Plane,
+        /// The region.
+        profile: Profile,
+    },
+    /// Open curves in a plane (z = 0 in plane coordinates).
+    Curves {
+        /// Plane.
+        #[serde(serialize_with = "plane_name")]
+        plane: Plane,
+        /// The curves.
+        curves: Vec<NurbsCurve>,
+    },
+    /// A solid.
+    Body {
+        /// The solid.
+        body: Body,
+    },
+}
+
+fn plane_name<S: serde::Serializer>(p: &Plane, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(match p {
+        Plane::Xy => "xy",
+        Plane::Xz => "xz",
+        Plane::Yz => "yz",
+        Plane::Profile => "profile",
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_arc_lies_on_its_circle() {
+        for sweep in [
+            0.3,
+            std::f64::consts::FRAC_PI_2,
+            2.0,
+            -2.5,
+            std::f64::consts::TAU,
+        ] {
+            let a = NurbsCurve::arc([1.0, 2.0], 0.5, 0.4, sweep, 0.0);
+            assert_eq!(a.knots.len(), a.points.len() + 3);
+            let end = *a.knots.last().unwrap();
+            assert!((end - sweep.abs()).abs() < 1e-12);
+            for k in 0..=20 {
+                let p = a.point_at(end * k as f64 / 20.0);
+                let r = ((p[0] - 1.0).powi(2) + (p[1] - 2.0).powi(2)).sqrt();
+                assert!((r - 0.5).abs() < 1e-12, "sweep {sweep}: r {r}");
+            }
+            let (_, e) = a.ends();
+            let t = 0.4 + sweep;
+            assert!((e[0] - (1.0 + 0.5 * t.cos())).abs() < 1e-12);
+        }
+        assert_eq!(Loop::circle([0.0, 0.0], 1.0, 0.0).0[0].points.len(), 9);
+    }
+
+    #[test]
+    fn a_reversed_curve_runs_back() {
+        let a = NurbsCurve::arc([0.0, 0.0], 1.0, 0.0, 1.0, 0.0);
+        let (s, e) = a.ends();
+        let (rs, re) = a.reversed().ends();
+        assert!(dist(s, re) < 1e-12 && dist(e, rs) < 1e-12);
+    }
+
+    #[test]
+    fn a_mirrored_profile_keeps_its_outer_loop_counter_clockwise() {
+        let p = Profile::Area {
+            outer: Loop::polygon(&[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0]]),
+            holes: vec![],
+        };
+        let Profile::Area { outer, .. } = p.mapped(&|q| [-q[0], q[1], q[2]]) else {
+            panic!()
+        };
+        let pts: Vec<_> = outer.0.iter().map(|c| c.points[0]).collect();
+        let area: f64 = (0..pts.len())
+            .map(|i| {
+                let (a, b) = (pts[i], pts[(i + 1) % pts.len()]);
+                a[0] * b[1] - b[0] * a[1]
+            })
+            .sum();
+        assert!(area > 0.0);
+    }
+
+    #[test]
+    fn a_profile_extruded_in_the_xz_plane_goes_along_y() {
+        let p = Profile::polygons(&MultiPolygon(vec![Polygon::new(
+            vec![(0.0, 0.0), (1.0, 0.0), (1.0, 2.0), (0.0, 2.0)].into(),
+            vec![],
+        )]));
+        let Some(Body::Extrusion {
+            outer, direction, ..
+        }) = p.extruded(Plane::Xz, 0.1, 0.3)
+        else {
+            panic!()
+        };
+        assert!((direction[1] - 0.2).abs() < 1e-12 && direction[0] == 0.0);
+        assert!(outer.0.iter().all(|c| (c.points[0][1] - 0.1).abs() < 1e-12));
+        let c = Body::cylinder([0.0; 3], [0.0, 0.0, 2.0], 0.1).unwrap();
+        let Body::Extrusion { outer, .. } = c else {
+            panic!()
+        };
+        assert!(outer.0[0].points.iter().all(|p| p[2].abs() < 1e-12));
+    }
+}
