@@ -24,7 +24,7 @@ Usage:
   opo render FOLDER [--root DIR] [--view plan|model|elevation] [--representation ID]
              [--scale N] [--values JSON] [--inputs JSON] [-o FILE.svg]
              [--in HOST_FOLDER [--at X] [--host-values JSON] [--host-inputs JSON]]
-  opo walls SPEC.json [-o FILE.svg]
+  opo scene SPEC.json [-o FILE.svg]
 
 Commands:
   check   Validate unpacked object folders (object.ifcx + layers/): schema, names,
@@ -60,9 +60,12 @@ Commands:
           parts, layer nodes); exit 1 on any difference.
   render  Draw an object as SVG: a hatched plan (default plan.medium at 1:50) or a
           shaded 3D view (model.medium). Values and inputs are JSON objects.
-  walls   Draw several walls joined in plan (decision 0026). SPEC.json:
-          {\"root\": DIR, \"lod\": \"low|medium|high\", \"scale\": N, \"walls\":
-           [{\"folder\": DIR, \"values\": {...}, \"inputs\": {\"path\": [...]}}, ...]}
+  scene   Draw the plan of a test scene: walls joined (decision 0026) with doors and
+          windows placed in them (proposal 0004). SPEC.json:
+          {\"root\": DIR, \"lod\": \"low|medium|high\", \"scale\": N,
+           \"walls\": [{\"folder\": DIR, \"values\": {...}, \"inputs\": {\"path\": [...]}}, ...],
+           \"objects\": [{\"folder\": DIR, \"values\": {...}, \"wall\": INDEX, \"at\": METRES}, ...]}
+          ('opo walls' is the same command.)
 
 Options:
   --root DIR   Folder that object ids 'opo-format.org/<path>' resolve under (default: .)
@@ -452,8 +455,47 @@ fn walls(args: &[String]) -> Result<bool, String> {
         let ev = opo_recipe::run(&def, &input, &resolver).map_err(|e| e.to_string())?;
         loaded.push((def, ev));
     }
+    // Hosted objects: each runs with its wall's values as host (proposal 0004).
+    let mut hosted = Vec::new();
+    for o in j
+        .get("objects")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+    {
+        let folder = o
+            .get("folder")
+            .and_then(|v| v.as_str())
+            .ok_or("each object needs a folder")?;
+        let wall = o
+            .get("wall")
+            .and_then(|v| v.as_u64())
+            .ok_or("each object needs a wall (its index in walls)")? as usize;
+        let (wdef, wev) = loaded
+            .get(wall)
+            .ok_or_else(|| format!("an object names wall {wall}, which is not in the scene"))?;
+        let provided = opo_recipe::host::provides(wdef, wev).map_err(|e| e.to_string())?;
+        let def = opo_check::load_type(&root.join(folder))?;
+        let input = opo_recipe::Input {
+            values: obj(o.get("values")),
+            inputs: obj(o.get("inputs")),
+            context: opo_recipe::host::hosted_context(&provided),
+        };
+        let ev = opo_recipe::run(&def, &input, &resolver).map_err(|e| e.to_string())?;
+        let at = o.get("at").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        hosted.push((def, ev, wall, at));
+    }
     let refs: Vec<_> = loaded.iter().map(|(d, e)| (d, e)).collect();
-    let svg = opo_render::walls_plan_svg(&refs, lod, scale).map_err(|e| e.to_string())?;
+    let placed: Vec<_> = hosted
+        .iter()
+        .map(|(def, ev, wall, at)| opo_render::PlacedObject {
+            def,
+            ev,
+            wall: *wall,
+            at: *at,
+        })
+        .collect();
+    let svg = opo_render::scene_plan_svg(&refs, &placed, lod, scale).map_err(|e| e.to_string())?;
     match out {
         Some(f) => std::fs::write(&f, svg).map_err(|e| format!("{}: {e}", f.display()))?,
         None => print!("{svg}"),
@@ -847,7 +889,7 @@ fn main() -> ExitCode {
         Some("pack") => pack(&args[1..]),
         Some("unpack") => unpack(&args[1..]),
         Some("render") => render(&args[1..]),
-        Some("walls") => walls(&args[1..]),
+        Some("walls" | "scene") => walls(&args[1..]),
         Some("build") => build(&args[1..]),
         Some("export") => export(&args[1..]),
         Some("generate") => generate(&args[1..]),
