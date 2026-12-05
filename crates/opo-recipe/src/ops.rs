@@ -6,6 +6,7 @@ use opo_feel::Value;
 use opo_model::Op;
 
 use crate::Error;
+use crate::exact::{Body, Exact, Loop, NurbsCurve, Profile};
 use crate::geometry::{Geometry, Plane, Shape, Solid, flatten, list_value};
 use crate::mesh::{polygon, prism_faces, triangulate};
 
@@ -143,12 +144,41 @@ fn kind(s: &Shape) -> &'static str {
     }
 }
 
-fn region(plane: Plane, shape: MultiPolygon<f64>) -> Value {
-    Geometry::new(Shape::Region { plane, shape }).into_value()
+/// A region whose edges are all straight: its polygons are its exact form.
+fn flat_region(plane: Plane, shape: MultiPolygon<f64>) -> Value {
+    let exact = Exact::Profile {
+        plane,
+        profile: Profile::polygons(&shape),
+    };
+    Geometry::new(Shape::Region { plane, shape })
+        .with_exact(Some(exact))
+        .into_value()
 }
 
-fn curve(plane: Plane, points: Vec<[f64; 2]>) -> Value {
-    Geometry::new(Shape::Curve { plane, points }).into_value()
+/// The exact profiles of region values, `None` if any has none.
+fn exact_profiles(v: &Value) -> Result<Option<Vec<Profile>>, Error> {
+    Ok(flatten(v)?
+        .into_iter()
+        .map(|g| match g.exact {
+            Some(Exact::Profile { profile, .. }) => Some(profile),
+            _ => None,
+        })
+        .collect())
+}
+
+/// Whether every curve of a profile is straight.
+fn polygonal(p: &Profile) -> bool {
+    match p {
+        Profile::Area { outer, holes } => std::iter::once(outer)
+            .chain(holes)
+            .all(|l| l.0.iter().all(|c| c.degree == 1)),
+        Profile::Union { of } => of.iter().all(polygonal),
+        Profile::Difference { from, minus } => polygonal(from) && minus.iter().all(polygonal),
+    }
+}
+
+fn exact_curves(plane: Plane, curves: Vec<NurbsCurve>) -> Option<Exact> {
+    Some(Exact::Curves { plane, curves })
 }
 
 /// Union of polygons; also repairs self-intersections (as a zero buffer does). A single
@@ -189,12 +219,12 @@ pub(crate) fn apply(op: Op, plane: Plane, a: &[Value]) -> Result<Value, Error> {
     Ok(match op {
         Op::Rectangle => {
             let ([x0, y0], [x1, y1]) = (p2(op, "min", arg(0))?, p2(op, "max", arg(1))?);
-            region(
+            flat_region(
                 plane,
                 MultiPolygon(vec![polygon(&[[x0, y0], [x1, y0], [x1, y1], [x0, y1]])]),
             )
         }
-        Op::Polygon => region(
+        Op::Polygon => flat_region(
             plane,
             normalise(&[polygon(&points2(op, "points", arg(0))?)]),
         ),
@@ -209,13 +239,35 @@ pub(crate) fn apply(op: Op, plane: Plane, a: &[Value]) -> Result<Value, Error> {
                     [c[0] + r * t.cos(), c[1] + r * t.sin()]
                 })
                 .collect();
-            region(plane, MultiPolygon(vec![polygon(&pts)]))
+            let exact = Exact::Profile {
+                plane,
+                profile: Profile::Area {
+                    outer: Loop::circle(c, r, 0.0),
+                    holes: Vec::new(),
+                },
+            };
+            Geometry::new(Shape::Region {
+                plane,
+                shape: MultiPolygon(vec![polygon(&pts)]),
+            })
+            .with_exact(Some(exact))
+            .into_value()
         }
-        Op::Polyline => curve(plane, points2(op, "points", arg(0))?),
-        Op::Line => curve(
-            plane,
-            vec![p2(op, "start", arg(0))?, p2(op, "end", arg(1))?],
-        ),
+        Op::Polyline | Op::Line => {
+            let pts = if op == Op::Line {
+                vec![p2(op, "start", arg(0))?, p2(op, "end", arg(1))?]
+            } else {
+                points2(op, "points", arg(0))?
+            };
+            let lines = pts
+                .windows(2)
+                .map(|w| NurbsCurve::line([w[0][0], w[0][1], 0.0], [w[1][0], w[1][1], 0.0]))
+                .filter(|c| c.knots[3] > 1e-12)
+                .collect();
+            Geometry::new(Shape::Curve { plane, points: pts })
+                .with_exact(exact_curves(plane, lines))
+                .into_value()
+        }
         Op::Arc => {
             let (c, r) = (p2(op, "center", arg(0))?, num(op, "radius", arg(1))?);
             let (a0, a1) = (
@@ -230,14 +282,17 @@ pub(crate) fn apply(op: Op, plane: Plane, a: &[Value]) -> Result<Value, Error> {
                     [c[0] + r * t.cos(), c[1] + r * t.sin()]
                 })
                 .collect();
-            curve(plane, pts)
+            let arc = NurbsCurve::arc(c, r, a0.to_radians(), (a1 - a0).to_radians(), 0.0);
+            Geometry::new(Shape::Curve { plane, points: pts })
+                .with_exact(exact_curves(plane, vec![arc]))
+                .into_value()
         }
         Op::Band => {
             let path = points2(op, "path", arg(0))?;
             let (l, r) = (num(op, "left", arg(1))?, num(op, "right", arg(2))?);
             let mut ring = offset(&path, l);
             ring.extend(offset(&path, r).into_iter().rev());
-            region(plane, normalise(&[polygon(&ring)]))
+            flat_region(plane, normalise(&[polygon(&ring)]))
         }
         Op::Difference => {
             let a_regions = regions(arg(0))?;
@@ -251,7 +306,23 @@ pub(crate) fn apply(op: Op, plane: Plane, a: &[Value]) -> Result<Value, Error> {
             } else {
                 sa.difference(&union_all(b_regions.iter().map(|(_, s)| s)))
             };
-            region(p, shape)
+            let exact = match (exact_profiles(arg(0))?, exact_profiles(arg(1))?) {
+                (Some(a), Some(b)) if a.iter().chain(&b).all(polygonal) => {
+                    Some(Profile::polygons(&shape))
+                }
+                (Some(mut a), Some(b)) => Some(Profile::Difference {
+                    from: Box::new(if a.len() == 1 {
+                        a.remove(0)
+                    } else {
+                        Profile::Union { of: a }
+                    }),
+                    minus: b,
+                }),
+                _ => None,
+            };
+            Geometry::new(Shape::Region { plane: p, shape })
+                .with_exact(exact.map(|profile| Exact::Profile { plane: p, profile }))
+                .into_value()
         }
         Op::Union => {
             let items = flatten(arg(0))?;
@@ -264,18 +335,74 @@ pub(crate) fn apply(op: Op, plane: Plane, a: &[Value]) -> Result<Value, Error> {
                 });
             if !items.is_empty() && same_plane {
                 let rs = regions(arg(0))?;
-                region(rs[0].0, union_all(rs.iter().map(|(_, s)| s)))
+                let shape = union_all(rs.iter().map(|(_, s)| s));
+                let exact = exact_profiles(arg(0))?.map(|of| {
+                    if of.iter().all(polygonal) {
+                        Profile::polygons(&shape)
+                    } else {
+                        Profile::Union { of }
+                    }
+                });
+                Geometry::new(Shape::Region {
+                    plane: rs[0].0,
+                    shape,
+                })
+                .with_exact(exact.map(|profile| Exact::Profile {
+                    plane: rs[0].0,
+                    profile,
+                }))
+                .into_value()
             } else {
                 list_value(items)
             }
         }
         Op::BoundaryCurves => {
             let mut out = Vec::new();
-            for (p, shape) in regions(arg(0))? {
-                for poly in &shape {
-                    for ring in std::iter::once(poly.exterior()).chain(poly.interiors()) {
-                        out.push(curve(p, ring.coords().map(|c| [c.x, c.y]).collect()));
-                    }
+            for g in flatten(arg(0))? {
+                let Shape::Region { plane: p, shape } = &g.shape else {
+                    return Err(Error::Op(format!(
+                        "expected a region, got {}",
+                        kind(&g.shape)
+                    )));
+                };
+                let areas = match &g.exact {
+                    Some(Exact::Profile {
+                        profile: Profile::Area { outer, holes },
+                        ..
+                    }) => Some(
+                        std::iter::once(outer.clone())
+                            .chain(holes.clone())
+                            .collect::<Vec<_>>(),
+                    ),
+                    _ => None,
+                };
+                let straight = g.exact.as_ref().is_some_and(
+                    |e| matches!(e, Exact::Profile { profile, .. } if polygonal(profile)),
+                );
+                let rings: Vec<_> = shape
+                    .0
+                    .iter()
+                    .flat_map(|poly| std::iter::once(poly.exterior()).chain(poly.interiors()))
+                    .collect();
+                for (i, ring) in rings.iter().enumerate() {
+                    let pts: Vec<[f64; 2]> = ring.coords().map(|c| [c.x, c.y]).collect();
+                    let exact = if straight {
+                        let p3: Vec<[f64; 3]> = pts.iter().map(|q| [q[0], q[1], 0.0]).collect();
+                        Some(Loop::polygon(&p3).0)
+                    } else {
+                        areas
+                            .as_ref()
+                            .filter(|a| a.len() == rings.len())
+                            .map(|a| a[i].0.clone())
+                    };
+                    out.push(
+                        Geometry::new(Shape::Curve {
+                            plane: *p,
+                            points: pts,
+                        })
+                        .with_exact(exact.and_then(|c| exact_curves(*p, c)))
+                        .into_value(),
+                    );
                 }
             }
             Value::List(out)
@@ -338,7 +465,22 @@ pub(crate) fn apply(op: Op, plane: Plane, a: &[Value]) -> Result<Value, Error> {
                     Value::Number(segments),
                 ],
             )?;
-            sweep(&disc, &[s, e], 0.0)?
+            let swept = flatten(&sweep(&disc, &[s, e], 0.0)?)?;
+            let body = Body::cylinder(s, e, r);
+            list_value(
+                swept
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, g)| {
+                        let b = if i == 0 {
+                            body.clone()
+                        } else {
+                            Some(Body::Union { of: Vec::new() })
+                        };
+                        g.with_exact(b.map(|body| Exact::Body { body }))
+                    })
+                    .collect(),
+            )
         }
         Op::Path3 => Geometry::new(Shape::Curve3 {
             points: points3(op, "points", arg(0))?,
@@ -498,6 +640,21 @@ fn transform_2d(
     Ok(items
         .into_iter()
         .map(|mut g| {
+            let f3 = |p: [f64; 3]| {
+                let [u, v] = f([p[0], p[1]]);
+                [u, v, p[2]]
+            };
+            g.exact = match g.exact.take() {
+                Some(Exact::Profile { plane, profile }) => Some(Exact::Profile {
+                    plane,
+                    profile: profile.mapped(&f3),
+                }),
+                Some(Exact::Curves { plane, curves }) => Some(Exact::Curves {
+                    plane,
+                    curves: curves.iter().map(|c| c.mapped(&f3)).collect(),
+                }),
+                other => other,
+            };
             g.shape = match g.shape {
                 Shape::Region { plane, shape } => Shape::Region {
                     plane,
@@ -546,6 +703,12 @@ fn transform_3d(
     items
         .into_iter()
         .map(|mut g| {
+            g.exact = match g.exact.take() {
+                Some(Exact::Body { body }) => Some(Exact::Body {
+                    body: body.mapped(&f),
+                }),
+                other => other,
+            };
             g.shape = match g.shape {
                 Shape::Solid(s) => {
                     let mut faces = s.faces;
@@ -571,7 +734,14 @@ fn transform_3d(
 
 pub(crate) fn extrude(profile: &Value, lo: f64, hi: f64) -> Result<Value, Error> {
     let mut out = Vec::new();
-    for (plane, shape) in regions(profile)? {
+    for g in flatten(profile)? {
+        let Shape::Region { plane, shape } = g.shape else {
+            return Err(Error::Op(format!(
+                "expected a region, got {}",
+                kind(&g.shape)
+            )));
+        };
+        let first = out.len();
         for poly in &shape {
             let t = triangulate(poly)?;
             let mut pts = Vec::with_capacity(2 * t.verts.len());
@@ -584,6 +754,25 @@ pub(crate) fn extrude(profile: &Value, lo: f64, hi: f64) -> Result<Value, Error>
                 pts,
                 prism_faces(&t),
             ))));
+        }
+        // The exact solid: per polygon when the region's edges are straight, else the whole
+        // body on the first solid and empty bodies on the rest.
+        let profile = match g.exact {
+            Some(Exact::Profile { profile, .. }) => Some(profile),
+            _ => None,
+        };
+        let straight = profile.as_ref().is_some_and(polygonal);
+        for (k, (item, poly)) in out[first..].iter_mut().zip(&shape.0).enumerate() {
+            let body = if straight {
+                Profile::polygons(&MultiPolygon(vec![poly.clone()])).extruded(plane, lo, hi)
+            } else if k == 0 {
+                profile.as_ref().and_then(|p| p.extruded(plane, lo, hi))
+            } else if profile.is_some() {
+                Some(Body::Union { of: Vec::new() })
+            } else {
+                None
+            };
+            item.exact = body.map(|body| Exact::Body { body });
         }
     }
     Ok(list_value(out))
