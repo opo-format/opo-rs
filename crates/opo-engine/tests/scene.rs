@@ -1,0 +1,99 @@
+//! The engine on the conformance fixtures: a wall and the example door, exact geometry only.
+
+use std::path::PathBuf;
+
+use opo_engine::{Body, Library, Placement, build_scene};
+use opo_model::Lod;
+use serde_json::{Map, json};
+
+fn fixtures() -> PathBuf {
+    std::env::var_os("OPO_SPEC_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../opo-spec"))
+        .join("conformance/fixtures")
+}
+
+fn path(p: serde_json::Value) -> Map<String, serde_json::Value> {
+    let mut m = Map::new();
+    m.insert("path".into(), p);
+    m
+}
+
+/// Corners of every curve of every extrusion in a body, and the extrusion vectors.
+fn extrusions(b: &Body, out: &mut Vec<([f64; 3], f64)>) {
+    match b {
+        Body::Extrusion {
+            outer, direction, ..
+        } => {
+            let p = outer.0[0].points[0];
+            let len = direction.iter().map(|d| d * d).sum::<f64>().sqrt();
+            out.push((p, len));
+        }
+        Body::Union { of } => of.iter().for_each(|x| extrusions(x, out)),
+        Body::Difference { from, minus } => {
+            extrusions(from, out);
+            minus.iter().for_each(|x| extrusions(x, out));
+        }
+    }
+}
+
+#[test]
+fn a_door_in_joined_walls_is_exact() {
+    let lib = Library::new(&fixtures());
+    let wall = lib
+        .load(&fixtures().join("library/templates/IfcWall"))
+        .unwrap();
+    assert!(
+        wall.parameters()
+            .iter()
+            .any(|p| p.name == "layers" && p.kind == "layers")
+    );
+    assert!(
+        wall.slots()
+            .iter()
+            .any(|s| s.name == "path" && s.kind == "polyline")
+    );
+    let none = Map::new();
+    let a = wall
+        .evaluate(&lib, &none, &path(json!([[0, 0], [4, 0]])), None)
+        .unwrap();
+    let b = wall
+        .evaluate(&lib, &none, &path(json!([[4, 0], [4, 3]])), None)
+        .unwrap();
+    let door = lib
+        .load(&fixtures().join("examples/door/single-swing-door"))
+        .unwrap();
+    let d = door
+        .evaluate(&lib, &none, &none, Some(&b.provides().unwrap()))
+        .unwrap();
+    for lod in [Lod::Low, Lod::Medium, Lod::High] {
+        let parts = d.model(lod).unwrap();
+        assert!(!parts.is_empty(), "{lod:?}: the door has exact parts");
+    }
+    assert!(d.void().unwrap().is_some());
+    let scene = build_scene(
+        &[&a, &b],
+        &[Placement {
+            object: &d,
+            wall: 1,
+            at: 1.5,
+        }],
+        Lod::Medium,
+    )
+    .unwrap();
+    assert_eq!(scene.walls.len(), 2);
+    assert!(
+        matches!(scene.walls[1].body, Body::Difference { .. }),
+        "the door's opening is cut from its wall"
+    );
+    assert!(matches!(scene.walls[0].body, Body::Extrusion { .. }));
+    // The door stands in the second wall, which runs along x = 4.
+    let mut ex = Vec::new();
+    for p in &scene.objects[0].parts {
+        extrusions(&p.body, &mut ex);
+    }
+    assert!(ex.iter().all(|(p, _)| (p[0] - 4.0).abs() < 0.3), "{ex:?}");
+    assert!(!scene.objects[0].symbols.is_empty(), "the swing is drawn");
+    let text = serde_json::to_string(&scene).unwrap();
+    assert!(text.contains("\"kind\":\"extrusion\"") && !text.contains("faces"));
+}

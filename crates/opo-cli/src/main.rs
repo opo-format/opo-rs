@@ -25,6 +25,7 @@ Usage:
              [--scale N] [--values JSON] [--inputs JSON] [-o FILE.svg]
              [--in HOST_FOLDER [--at X] [--host-values JSON] [--host-inputs JSON]]
   opo scene SPEC.json [-o FILE.svg]
+  opo exact SPEC.json [-o FILE.json]
 
 Commands:
   check   Validate unpacked object folders (object.ifcx + layers/): schema, names,
@@ -66,6 +67,9 @@ Commands:
            \"walls\": [{\"folder\": DIR, \"values\": {...}, \"inputs\": {\"path\": [...]}}, ...],
            \"objects\": [{\"folder\": DIR, \"values\": {...}, \"wall\": INDEX, \"at\": METRES}, ...]}
           ('opo walls' is the same command.)
+  exact   Build the same scene with the engine for applications and write its exact
+          geometry as JSON: walls as one solid each with openings cut, layer areas, and
+          each object's parts and plan symbols, all as NURBS curves and extrusions.
 
 Options:
   --root DIR   Folder that object ids 'opo-format.org/<path>' resolve under (default: .)
@@ -503,6 +507,105 @@ fn walls(args: &[String]) -> Result<bool, String> {
     Ok(true)
 }
 
+/// `opo exact SPEC.json [-o FILE]`: a scene's exact geometry as JSON.
+fn exact(args: &[String]) -> Result<bool, String> {
+    let (mut spec, mut out) = (None::<PathBuf>, None::<PathBuf>);
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "-o" => out = Some(it.next().ok_or("-o needs a file")?.into()),
+            s if s.starts_with('-') => return Err(format!("unknown option {s}")),
+            s if spec.is_none() => spec = Some(s.into()),
+            s => return Err(format!("unexpected argument {s}")),
+        }
+    }
+    let spec = spec.ok_or("exact needs a SPEC.json")?;
+    let text = std::fs::read_to_string(&spec).map_err(|e| format!("{}: {e}", spec.display()))?;
+    let j: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("{}: {e}", spec.display()))?;
+    let root = PathBuf::from(j.get("root").and_then(|v| v.as_str()).unwrap_or("."));
+    let lib = opo_engine::Library::new(&root);
+    let lod = match j.get("lod").and_then(|v| v.as_str()).unwrap_or("medium") {
+        "low" => opo_model::Lod::Low,
+        "high" => opo_model::Lod::High,
+        _ => opo_model::Lod::Medium,
+    };
+    let obj = |v: Option<&serde_json::Value>| match v {
+        Some(serde_json::Value::Object(m)) => m.clone(),
+        _ => Default::default(),
+    };
+    let list = |k: &str| {
+        j.get(k)
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default()
+    };
+    let folder = |w: &serde_json::Value| -> Result<PathBuf, String> {
+        Ok(root.join(
+            w.get("folder")
+                .and_then(|v| v.as_str())
+                .ok_or("each entry needs a folder")?,
+        ))
+    };
+    let wall_types = list("walls")
+        .iter()
+        .map(|w| lib.load(&folder(w)?).map_err(|e| e.to_string()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let walls = list("walls")
+        .iter()
+        .zip(&wall_types)
+        .map(|(w, t)| {
+            t.evaluate(&lib, &obj(w.get("values")), &obj(w.get("inputs")), None)
+                .map_err(|e| e.to_string())
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let objects = list("objects");
+    let object_types = objects
+        .iter()
+        .map(|o| lib.load(&folder(o)?).map_err(|e| e.to_string()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut evaluated = Vec::new();
+    let mut at = Vec::new();
+    for (o, t) in objects.iter().zip(&object_types) {
+        let wall = o
+            .get("wall")
+            .and_then(|v| v.as_u64())
+            .ok_or("each object needs a wall")? as usize;
+        let host = walls
+            .get(wall)
+            .ok_or_else(|| format!("an object names wall {wall}, which is not in the scene"))?
+            .provides()
+            .map_err(|e| e.to_string())?;
+        evaluated.push(
+            t.evaluate(
+                &lib,
+                &obj(o.get("values")),
+                &obj(o.get("inputs")),
+                Some(&host),
+            )
+            .map_err(|e| e.to_string())?,
+        );
+        at.push((wall, o.get("at").and_then(|v| v.as_f64()).unwrap_or(0.0)));
+    }
+    let placements: Vec<_> = evaluated
+        .iter()
+        .zip(&at)
+        .map(|(e, (wall, at))| opo_engine::Placement {
+            object: e,
+            wall: *wall,
+            at: *at,
+        })
+        .collect();
+    let wall_refs: Vec<_> = walls.iter().collect();
+    let scene = opo_engine::build_scene(&wall_refs, &placements, lod).map_err(|e| e.to_string())?;
+    let text = serde_json::to_string_pretty(&scene).map_err(|e| e.to_string())?;
+    match out {
+        Some(f) => std::fs::write(&f, text).map_err(|e| format!("{}: {e}", f.display()))?,
+        None => println!("{text}"),
+    }
+    Ok(true)
+}
+
 /// Today's date (UTC) as YYYY-MM-DD.
 fn today() -> String {
     let days = std::time::SystemTime::now()
@@ -890,6 +993,7 @@ fn main() -> ExitCode {
         Some("unpack") => unpack(&args[1..]),
         Some("render") => render(&args[1..]),
         Some("walls" | "scene") => walls(&args[1..]),
+        Some("exact") => exact(&args[1..]),
         Some("build") => build(&args[1..]),
         Some("export") => export(&args[1..]),
         Some("generate") => generate(&args[1..]),
