@@ -1,0 +1,492 @@
+//! The OPO engine for applications (Curva, a Rhino plug-in): one small, stable entry point to
+//! the reference implementation.
+//!
+//! An application loads an [`Object`], shows its [`Parameter`]s and [`SlotInfo`]s, evaluates it
+//! with the user's values ([`Object::evaluate`]), and gets back exact geometry only (decision
+//! 0029): solids as [`Body`] trees of NURBS-bounded extrusions, drawing symbols as NURBS curves.
+//! It builds the shapes with its own geometry engine. Walls are joined and openings cut by
+//! [`build_scene`] (decisions 0026 and 0028, proposals 0004 and 0006), so every application
+//! gets the same corners.
+//!
+//! Coordinates are metres; an object's own coordinates have x along its host's path, y towards
+//! the host's front (left of the path) and z up.
+
+use std::path::Path;
+
+use opo_model::{Lod, PartCategory, TypeDefinition};
+use opo_recipe::exact::Exact;
+pub use opo_recipe::exact::{Body, Loop, NurbsCurve, Profile};
+use serde::Serialize;
+use serde_json::{Map, Value as Json};
+
+/// An engine error, in words for the user.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Error(pub String);
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Error {}
+
+fn err(e: impl std::fmt::Display) -> Error {
+    Error(e.to_string())
+}
+
+/// Where nested objects are found: object ids `opo-format.org/<path>` resolve to
+/// `<root>/<path>`.
+pub struct Library {
+    resolver: opo_check::DirResolver,
+}
+
+impl Library {
+    /// A library rooted at a folder.
+    pub fn new(root: &Path) -> Library {
+        Library {
+            resolver: opo_check::DirResolver {
+                prefix: "opo-format.org/".into(),
+                root: root.to_path_buf(),
+            },
+        }
+    }
+
+    /// Load the object in a folder (an unpacked `.opo`: `object.ifcx` and `layers/`).
+    pub fn load(&self, folder: &Path) -> Result<Object, Error> {
+        Ok(Object {
+            def: opo_check::load_type(folder).map_err(err)?,
+        })
+    }
+}
+
+/// An object type: its parameters, slots and recipe.
+#[derive(Debug, Clone)]
+pub struct Object {
+    def: TypeDefinition,
+}
+
+/// A parameter, for the application's settings panel.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Parameter {
+    /// Name used in values.
+    pub name: String,
+    /// Label for the user.
+    pub label: String,
+    /// Group in the panel.
+    pub group: String,
+    /// Kind: `length`, `angle`, `number`, `integer`, `boolean`, `choice`, `text`, `material`,
+    /// `colour`, `layers`, `property_set` or `component`.
+    pub kind: String,
+    /// Default value.
+    pub default: Json,
+    /// Choices of a `choice` parameter.
+    pub options: Vec<String>,
+}
+
+/// A slot: geometry the user draws (a wall's path).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SlotInfo {
+    /// Name used in inputs.
+    pub name: String,
+    /// Kind: `polyline`, `points`, …
+    pub kind: String,
+    /// Default geometry.
+    pub default: Option<Json>,
+}
+
+fn kind_name<T: Serialize>(k: &T) -> String {
+    serde_json::to_value(k)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+impl Object {
+    /// The object's type definition.
+    pub fn definition(&self) -> &TypeDefinition {
+        &self.def
+    }
+
+    /// Its parameters, in order.
+    pub fn parameters(&self) -> Vec<Parameter> {
+        self.def
+            .parameters
+            .iter()
+            .map(|p| Parameter {
+                name: p.name.clone(),
+                label: p.label.clone(),
+                group: p.group.clone(),
+                kind: kind_name(&p.kind),
+                default: p.default.clone(),
+                options: match &p.options {
+                    Some(opo_model::Options::List(l)) => l.clone(),
+                    _ => Vec::new(),
+                },
+            })
+            .collect()
+    }
+
+    /// Its slots.
+    pub fn slots(&self) -> Vec<SlotInfo> {
+        self.def
+            .slots
+            .iter()
+            .flatten()
+            .map(|s| SlotInfo {
+                name: s.name.clone(),
+                kind: kind_name(&s.kind),
+                default: s.default.clone(),
+            })
+            .collect()
+    }
+
+    /// Evaluate with the user's parameter `values` and slot `inputs` (missing ones take their
+    /// defaults), and, for a hosted object, the values its host provides
+    /// ([`Evaluated::provides`] of the host).
+    pub fn evaluate(
+        &self,
+        library: &Library,
+        values: &Map<String, Json>,
+        inputs: &Map<String, Json>,
+        host: Option<&Map<String, Json>>,
+    ) -> Result<Evaluated<'_>, Error> {
+        let input = opo_recipe::Input {
+            values: values.clone(),
+            inputs: inputs.clone(),
+            context: host
+                .map(opo_recipe::host::hosted_context)
+                .unwrap_or_default(),
+        };
+        let ev = opo_recipe::run(&self.def, &input, &library.resolver).map_err(err)?;
+        Ok(Evaluated { object: self, ev })
+    }
+}
+
+/// One solid of an object's model.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Part {
+    /// The exact solid.
+    pub body: Body,
+    /// Material key in the object's materials.
+    pub material: Option<String>,
+    /// Part name (`Frame`, `Leaf`…).
+    pub part: Option<String>,
+    /// Part category, for levels of detail (proposal 0005).
+    pub category: Option<PartCategory>,
+}
+
+/// One drawing item of a plan: curves to draw or an area to hatch, in plan coordinates.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct DrawingItem {
+    /// Curves (z = 0).
+    pub curves: Vec<NurbsCurve>,
+    /// An area (for hatched regions).
+    pub area: Option<Profile>,
+    /// Line class (`cut`, `projected`, `hidden`, `symbol`…).
+    pub class: Option<String>,
+    /// Role (`swing`, `opening`, `layer`…).
+    pub role: Option<String>,
+}
+
+/// An evaluated object.
+#[derive(Debug, Clone)]
+pub struct Evaluated<'a> {
+    object: &'a Object,
+    ev: opo_recipe::Evaluation,
+}
+
+fn lod_suffix(lod: Lod) -> &'static str {
+    match lod {
+        Lod::Low => "low",
+        Lod::Medium => "medium",
+        _ => "high",
+    }
+}
+
+fn material_key(
+    item: &opo_model::RepresentationItem,
+    ev: &opo_recipe::Evaluation,
+    g: &opo_recipe::Geometry,
+) -> Result<Option<String>, Error> {
+    Ok(
+        match opo_recipe::resolve_material(item, &ev.env, g).map_err(err)? {
+            Some(opo_feel::Value::String(k)) if !k.is_empty() => Some(k),
+            _ => None,
+        },
+    )
+}
+
+/// An empty union: a solid already covered by a sibling (see `opo_recipe::exact`).
+fn is_nothing(b: &Body) -> bool {
+    matches!(b, Body::Union { of } if of.is_empty())
+}
+
+impl Evaluated<'_> {
+    /// The object.
+    pub fn object(&self) -> &Object {
+        self.object
+    }
+
+    /// Evaluate a FEEL expression in the object's environment (a derived value, a parameter).
+    pub fn value(&self, expr: &str) -> Result<Json, Error> {
+        Ok(self.ev.eval(expr).map_err(err)?.to_json())
+    }
+
+    /// The 3D model at a level of detail (`model.low`, `model.medium` or `model.high`), as
+    /// exact solids. 3D views show high detail by default (proposal 0005). An item whose
+    /// operation has no exact form yet is an error naming its recipe step, so no mesh ever
+    /// stands in.
+    pub fn model(&self, lod: Lod) -> Result<Vec<Part>, Error> {
+        let id = format!("model.{}", lod_suffix(lod));
+        let rep = self
+            .object
+            .def
+            .representation(&id)
+            .ok_or_else(|| Error(format!("the object has no {id}")))?;
+        let mut out = Vec::new();
+        for item in rep.items.iter().flatten() {
+            if item.role.as_deref() == Some("void") {
+                continue;
+            }
+            for g in self.ev.items(&item.geometry).map_err(err)? {
+                if g.solid().is_none() {
+                    continue;
+                }
+                let body = match &g.exact {
+                    Some(Exact::Body { body }) => body.clone(),
+                    _ => {
+                        return Err(Error(format!(
+                            "{id}: step {} has no exact geometry yet",
+                            item.geometry
+                        )));
+                    }
+                };
+                if is_nothing(&body) {
+                    continue;
+                }
+                out.push(Part {
+                    body,
+                    material: material_key(item, &self.ev, &g)?,
+                    part: item.part.clone(),
+                    category: item.category,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// The opening this object cuts in its host, as one exact solid, or `None` if it cuts
+    /// none.
+    pub fn void(&self) -> Result<Option<Body>, Error> {
+        let step = self
+            .object
+            .def
+            .host
+            .as_ref()
+            .and_then(|h| h.void.as_ref())
+            .and_then(|v| v.get("geometry"))
+            .and_then(Json::as_str);
+        let Some(step) = step else { return Ok(None) };
+        let mut bodies = Vec::new();
+        for g in self.ev.items(step).map_err(err)? {
+            match g.exact {
+                Some(Exact::Body { body }) if !is_nothing(&body) => bodies.push(body),
+                Some(Exact::Body { .. }) => {}
+                _ => return Err(Error(format!("void step {step} has no exact geometry yet"))),
+            }
+        }
+        Ok(match bodies.len() {
+            0 => None,
+            1 => bodies.pop(),
+            _ => Some(Body::Union { of: bodies }),
+        })
+    }
+
+    /// The symbols and areas of the plan at a level of detail that are not cut from the 3D:
+    /// the object's own 2D items, and the overlay items the level-of-detail table draws (a
+    /// door's swing, opening lines). Where the plan is derived from the 3D, the application
+    /// cuts its own exact model for the rest (its live plans).
+    pub fn plan_symbols(&self, lod: Lod) -> Result<Vec<DrawingItem>, Error> {
+        let id = format!("plan.{}", lod_suffix(lod));
+        let Some(rep) = self.object.def.representation(&id) else {
+            return Ok(Vec::new());
+        };
+        let table = opo_model::LodTable::default();
+        let mut out = Vec::new();
+        for item in opo_recipe::derive::drawn_items(rep, &table) {
+            for g in self.ev.items(&item.geometry).map_err(err)? {
+                let (curves, area) = match g.exact {
+                    Some(Exact::Curves { curves, .. }) => (curves, None),
+                    Some(Exact::Profile { profile, .. }) => (Vec::new(), Some(profile)),
+                    Some(Exact::Body { .. }) => continue,
+                    None => {
+                        if matches!(g.shape, opo_recipe::Shape::Text { .. }) {
+                            continue;
+                        }
+                        return Err(Error(format!(
+                            "{id}: step {} has no exact geometry yet",
+                            item.geometry
+                        )));
+                    }
+                };
+                out.push(DrawingItem {
+                    curves,
+                    area,
+                    class: item.class.as_ref().map(kind_name),
+                    role: item.role.clone(),
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// The values a host (a wall) provides to the objects placed in it (proposal 0004).
+    pub fn provides(&self) -> Result<Map<String, Json>, Error> {
+        opo_recipe::host::provides(&self.object.def, &self.ev).map_err(err)
+    }
+}
+
+/// A wall of a scene after joining, with the openings of its hosted objects cut out.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SceneWall {
+    /// The wall as one closed solid (decision 0028).
+    pub body: Body,
+    /// Its layers in plan, for hatching where it is cut, with material keys.
+    pub layers: Vec<(Profile, Option<String>)>,
+}
+
+/// A hosted object of a scene, placed in the world.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SceneObject {
+    /// Its solids.
+    pub parts: Vec<Part>,
+    /// Its plan symbols.
+    pub symbols: Vec<DrawingItem>,
+}
+
+/// A scene built: walls and the objects in them, in world coordinates.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Scene {
+    /// The walls, in the order given.
+    pub walls: Vec<SceneWall>,
+    /// The hosted objects, in the order given.
+    pub objects: Vec<SceneObject>,
+}
+
+/// An object placed in a wall of a scene.
+#[derive(Debug, Clone, Copy)]
+pub struct Placement<'a, 'b> {
+    /// The evaluated object (evaluated with its wall's [`Evaluated::provides`]).
+    pub object: &'b Evaluated<'a>,
+    /// Index of its wall.
+    pub wall: usize,
+    /// Distance of its insertion point along the wall's path.
+    pub at: f64,
+}
+
+/// Join walls and place objects in them: walls are joined in plan (proposal 0006), each made
+/// one solid from its base to its top, each object's opening is cut out of its wall, and each
+/// object's parts and plan symbols (at `lod`) are placed in the world.
+pub fn build_scene(
+    walls: &[&Evaluated<'_>],
+    objects: &[Placement<'_, '_>],
+    lod: Lod,
+) -> Result<Scene, Error> {
+    let plans = walls
+        .iter()
+        .map(|w| opo_recipe::joins::WallPlan::from_evaluation(&w.ev))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(err)?;
+    let joined = opo_recipe::joins::join(&plans);
+    let num = |w: &Evaluated<'_>, k: &str| -> Result<f64, Error> {
+        w.value(k)?
+            .as_f64()
+            .ok_or_else(|| Error(format!("the wall's {k} is not a number")))
+    };
+    let mut scene_walls = Vec::new();
+    for (w, j) in walls.iter().zip(&joined) {
+        let (bottom, top) = (num(w, "bottom")?, num(w, "top")?);
+        let body = Profile::polygons(&j.shape)
+            .extruded(opo_recipe::Plane::Xy, bottom, top)
+            .ok_or_else(|| Error("a wall could not be extruded".into()))?;
+        scene_walls.push(SceneWall {
+            body,
+            layers: j
+                .layers
+                .iter()
+                .filter(|(s, _, _)| !s.0.is_empty())
+                .map(|(s, m, _)| (Profile::polygons(s), m.clone()))
+                .collect(),
+        });
+    }
+    let mut scene_objects = Vec::new();
+    for p in objects {
+        let wall = walls.get(p.wall).ok_or_else(|| {
+            Error(format!(
+                "an object names wall {}, which is not in the scene",
+                p.wall
+            ))
+        })?;
+        let host = wall.provides()?;
+        let seat = opo_recipe::host::seat_y(&p.object.object.def, &p.object.ev, &host);
+        let (o, d) = opo_recipe::joins::point_at(&plans[p.wall].path, p.at);
+        let place = move |q: [f64; 3]| {
+            let y = q[1] + seat;
+            [
+                o[0] + q[0] * d[0] - y * d[1],
+                o[1] + q[0] * d[1] + y * d[0],
+                q[2],
+            ]
+        };
+        if let Some(void) = p.object.void()? {
+            let void = void.mapped(&place);
+            let w = &mut scene_walls[p.wall];
+            w.body = match std::mem::replace(&mut w.body, Body::Union { of: Vec::new() }) {
+                Body::Difference { from, mut minus } => {
+                    minus.push(void);
+                    Body::Difference { from, minus }
+                }
+                b => Body::Difference {
+                    from: Box::new(b),
+                    minus: vec![void],
+                },
+            };
+            // The opening in the layer areas too, from its footprint at the wall's cut height.
+            let h = opo_recipe::derive::cut_height(&wall.ev);
+            let foot =
+                opo_recipe::host::void_footprint(&p.object.object.def, &p.object.ev, o, d, seat, h)
+                    .map_err(err)?;
+            for (area, _) in &mut w.layers {
+                *area = Profile::Difference {
+                    from: Box::new(std::mem::replace(area, Profile::Union { of: Vec::new() })),
+                    minus: vec![Profile::polygons(&foot)],
+                };
+            }
+        }
+        let parts = p
+            .object
+            .model(lod)?
+            .into_iter()
+            .map(|mut part| {
+                part.body = part.body.mapped(&place);
+                part
+            })
+            .collect();
+        let symbols = p
+            .object
+            .plan_symbols(lod)?
+            .into_iter()
+            .map(|mut s| {
+                s.curves = s.curves.iter().map(|c| c.mapped(&place)).collect();
+                s.area = s.area.map(|a| a.mapped(&place));
+                s
+            })
+            .collect();
+        scene_objects.push(SceneObject { parts, symbols });
+    }
+    Ok(Scene {
+        walls: scene_walls,
+        objects: scene_objects,
+    })
+}
