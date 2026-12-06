@@ -341,6 +341,16 @@ impl Evaluated<'_> {
         Ok(out)
     }
 
+    /// Where a picked point lies on this wall: the distance along its path of the nearest
+    /// point (the `at` of a [`Placement`]), and how far the picked point is from the path in
+    /// plan. Works for a click in a plan and for a point picked on a wall face in 3D (its
+    /// height is ignored). A point further from the path than half the wall's thickness plus
+    /// a little is not on the wall: the application decides how much to allow.
+    pub fn locate(&self, point: [f64; 3]) -> Result<(f64, f64), Error> {
+        let plan = opo_recipe::joins::WallPlan::from_evaluation(&self.ev).map_err(err)?;
+        Ok(opo_recipe::joins::locate(&plan.path, [point[0], point[1]]))
+    }
+
     /// The values a host (a wall) provides to the objects placed in it (proposal 0004).
     pub fn provides(&self) -> Result<Map<String, Json>, Error> {
         opo_recipe::host::provides(&self.object.def, &self.ev).map_err(err)

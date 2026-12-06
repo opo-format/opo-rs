@@ -71,6 +71,9 @@ fn a_door_in_joined_walls_is_exact() {
         assert!(!parts.is_empty(), "{lod:?}: the door has exact parts");
     }
     assert!(d.void().unwrap().is_some());
+    // A point picked on the wall's face in 3D, 1.5 m along it and 1 m up.
+    let (at, off) = b.locate([4.1, 1.5, 1.0]).unwrap();
+    assert!((at - 1.5).abs() < 1e-9 && (off - 0.1).abs() < 1e-9);
     let scene = build_scene(
         &[&a, &b],
         &[Placement {

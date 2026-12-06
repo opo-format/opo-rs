@@ -187,6 +187,24 @@ pub fn point_at(path: &[[f64; 2]], distance: f64) -> ([f64; 2], [f64; 2]) {
     last
 }
 
+/// The distance along a path of the point on it nearest to `p`, and how far `p` is from the
+/// path: what an application needs to place a door where the user clicked on a wall, in plan
+/// or on a wall face in 3D (give the picked point's x and y).
+pub fn locate(path: &[[f64; 2]], p: [f64; 2]) -> (f64, f64) {
+    let (dist, t) = nearest(p, path);
+    let seg = (t.floor() as usize).min(path.len().saturating_sub(2));
+    let mut along = 0.0;
+    for w in path.windows(2).take(seg) {
+        let d = sub(w[1], w[0]);
+        along += (d[0] * d[0] + d[1] * d[1]).sqrt();
+    }
+    if path.len() >= 2 {
+        let d = sub(path[seg + 1], path[seg]);
+        along += (t - seg as f64) * (d[0] * d[0] + d[1] * d[1]).sqrt();
+    }
+    (along, dist)
+}
+
 /// Tolerance for a path end to meet another wall's path (1 mm).
 pub const MEET: f64 = 1e-3;
 
@@ -391,6 +409,15 @@ mod tests {
         assert_eq!(point_at(&path, 1.0), ([1.0, 0.0], [1.0, 0.0]));
         assert_eq!(point_at(&path, 3.0), ([2.0, 1.0], [0.0, 1.0]));
         assert_eq!(point_at(&path, 9.0), ([2.0, 3.0], [0.0, 1.0]));
+    }
+
+    #[test]
+    fn a_picked_point_is_located_along_the_path() {
+        let path = [[0.0, 0.0], [2.0, 0.0], [2.0, 3.0]];
+        let (along, off) = locate(&path, [1.5, 0.1]);
+        assert!((along - 1.5).abs() < 1e-12 && (off - 0.1).abs() < 1e-12);
+        let (along, off) = locate(&path, [2.1, 2.0]);
+        assert!((along - 4.0).abs() < 1e-12 && (off - 0.1).abs() < 1e-12);
     }
 
     #[test]
