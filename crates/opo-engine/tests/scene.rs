@@ -258,3 +258,34 @@ fn flips_mirror_the_door() {
     assert!(scene(&back).iter().all(|p| p[1] <= 1e-9));
     assert!(scene(&back).iter().any(|p| p[1] < -0.5));
 }
+
+#[test]
+fn a_taller_wall_is_not_cut_above_its_neighbour() {
+    let lib = Library::new(&fixtures());
+    let wall = lib
+        .load(&fixtures().join("library/templates/IfcWall"))
+        .unwrap();
+    let none = Map::new();
+    let mut tall = Map::new();
+    tall.insert("top_mode".into(), json!("unconnected"));
+    tall.insert("unconnected_height".into(), json!(6.0));
+    let a = wall
+        .evaluate(&lib, &none, &path(json!([[0, 0], [4, 0]])), None)
+        .unwrap();
+    let b = wall
+        .evaluate(&lib, &tall, &path(json!([[0, 0], [0, 3]])), None)
+        .unwrap();
+    let scene = build_scene(&[&a, &b], &[], Lod::Medium).unwrap();
+    assert!(matches!(scene.walls[0].body, Body::Extrusion { .. }));
+    let Body::Union { of } = &scene.walls[1].body else {
+        panic!("two pieces: {:?}", scene.walls[1].body)
+    };
+    let mut ex = Vec::new();
+    for b in of {
+        extrusions(b, &mut ex);
+    }
+    let mut heights: Vec<f64> = ex.iter().map(|(_, h)| *h).collect();
+    heights.sort_by(f64::total_cmp);
+    assert_eq!(heights.len(), 2);
+    assert!((heights[0] - 3.0).abs() < 1e-9 && (heights[1] - 3.0).abs() < 1e-9);
+}
