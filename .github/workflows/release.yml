@@ -1,29 +1,49 @@
 name: Release
 
-# Publishes every crate to crates.io when a tag `vX.Y.Z` is pushed.
+# Publishes every crate to crates.io when `main` holds a workspace version that is not on
+# crates.io yet, then tags it `vX.Y.Z` and makes the GitHub release.
 # Needs the repository secret CARGO_REGISTRY_TOKEN (set by the maintainer; agents never see it).
+# Releasing = merging a pull request that raises the version (see RELEASING.md).
 
 on:
   push:
-    tags: ["v*"]
+    branches: [main]
+  workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
+
+concurrency: release
 
 jobs:
   publish:
-    name: "cargo publish"
+    name: "publish if new"
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
         with:
           submodules: true
-      - uses: dtolnay/rust-toolchain@stable
-      - name: "The tag must match the workspace version"
+      - name: "Is this version already on crates.io?"
+        id: check
         run: |
           v=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
-          test "v$v" = "${GITHUB_REF_NAME}" || { echo "tag ${GITHUB_REF_NAME} is not v$v"; exit 1; }
+          code=$(curl -s -o /dev/null -w '%{http_code}' -A "opo-rs release workflow" \
+            "https://crates.io/api/v1/crates/opo-feel/$v")
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          if [ "$code" = 200 ]; then echo "publish=no" >> "$GITHUB_OUTPUT"; else echo "publish=yes" >> "$GITHUB_OUTPUT"; fi
+          echo "version $v, crates.io answered $code"
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.check.outputs.publish == 'yes'
       - name: "Publish"
+        if: steps.check.outputs.publish == 'yes'
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
         run: cargo publish --workspace
+      - name: "Tag and release"
+        if: steps.check.outputs.publish == 'yes'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          v="v${{ steps.check.outputs.version }}"
+          gh release create "$v" --target "$GITHUB_SHA" --title "opo-rs $v" \
+            --notes "Published to crates.io as ${v#v}."
