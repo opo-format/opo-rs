@@ -74,16 +74,7 @@ fn a_door_in_joined_walls_is_exact() {
     // A point picked on the wall's face in 3D, 1.5 m along it and 1 m up.
     let (at, off) = b.locate([4.1, 1.5, 1.0]).unwrap();
     assert!((at - 1.5).abs() < 1e-9 && (off - 0.1).abs() < 1e-9);
-    let scene = build_scene(
-        &[&a, &b],
-        &[Placement {
-            object: &d,
-            wall: 1,
-            at: 1.5,
-        }],
-        Lod::Medium,
-    )
-    .unwrap();
+    let scene = build_scene(&[&a, &b], &[Placement::new(&d, 1, 1.5)], Lod::Medium).unwrap();
     assert_eq!(scene.walls.len(), 2);
     assert!(
         matches!(scene.walls[1].body, Body::Difference { .. }),
@@ -242,19 +233,54 @@ fn flips_mirror_the_door() {
 
     // In a scene the swing of a door flipped to the back lies behind the wall's path.
     let scene = |d: &opo_engine::Evaluated<'_>| {
-        let s = build_scene(
-            &[&w],
-            &[Placement {
-                object: d,
-                wall: 0,
-                at: 2.0,
-            }],
-            Lod::High,
-        )
-        .unwrap();
+        let s = build_scene(&[&w], &[Placement::new(d, 0, 2.0)], Lod::High).unwrap();
         swing_points(&s.objects[0].symbols)
     };
     assert!(scene(&plain).iter().all(|p| p[1] >= -1e-9));
     assert!(scene(&back).iter().all(|p| p[1] <= 1e-9));
     assert!(scene(&back).iter().any(|p| p[1] < -0.5));
+}
+
+#[test]
+fn a_placement_lifts_and_moves_its_object_across_the_wall() {
+    let lib = Library::new(&fixtures());
+    let wall = lib
+        .load(&fixtures().join("library/templates/IfcWall"))
+        .unwrap();
+    let door = lib
+        .load(&fixtures().join("examples/door/single-swing-door"))
+        .unwrap();
+    let none = Map::new();
+    let w = wall
+        .evaluate(&lib, &none, &path(json!([[0, 0], [4, 0]])), None)
+        .unwrap();
+    let d = door
+        .evaluate(&lib, &none, &none, Some(&w.provides().unwrap()))
+        .unwrap();
+    // Lowest point and mean y of every extrusion's first corner, in the world.
+    let spot = |p: Placement<'_, '_>| {
+        let s = build_scene(&[&w], &[p], Lod::High).unwrap();
+        let mut ex = Vec::new();
+        for part in &s.objects[0].parts {
+            extrusions(&part.body, &mut ex);
+        }
+        let low = ex.iter().map(|(q, _)| q[2]).fold(f64::INFINITY, f64::min);
+        let y = ex.iter().map(|(q, _)| q[1]).sum::<f64>() / ex.len() as f64;
+        let sym_z = s.objects[0]
+            .symbols
+            .iter()
+            .flat_map(|i| i.curves.iter().flat_map(|c| c.points.clone()))
+            .map(|q| q[2].abs())
+            .fold(0.0, f64::max);
+        (low, y, sym_z)
+    };
+    let (z0, y0, _) = spot(Placement::new(&d, 0, 2.0));
+    let (z1, y1, sym) = spot(Placement {
+        height: 0.3,
+        offset: 0.05,
+        ..Placement::new(&d, 0, 2.0)
+    });
+    assert!((z1 - z0 - 0.3).abs() < 1e-9, "lifted 0.3 m: {z0} -> {z1}");
+    assert!((y1 - y0 - 0.05).abs() < 1e-9, "moved 50 mm to the front");
+    assert!(sym < 1e-12, "plan symbols stay at z = 0");
 }
