@@ -9,7 +9,6 @@ repository.workspace = true
 authors.workspace = true
 
 [dependencies]
-opo-check = { path = "../opo-check" }
 opo-feel = { path = "../opo-feel" }
 opo-model = { path = "../opo-model" }
 opo-recipe = { path = "../opo-recipe" }

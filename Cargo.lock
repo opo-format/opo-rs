@@ -475,7 +475,6 @@ dependencies = [
 name = "opo-engine"
 version = "0.1.0"
 dependencies = [
- "opo-check",
  "opo-feel",
  "opo-model",
  "opo-recipe",

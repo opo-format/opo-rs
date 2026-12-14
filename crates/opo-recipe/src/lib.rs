@@ -16,6 +16,7 @@ mod geometry;
 mod grid;
 pub mod host;
 pub mod joins;
+pub mod load;
 mod mesh;
 mod ops;
 mod run;

@@ -38,14 +38,14 @@ fn err(e: impl std::fmt::Display) -> Error {
 /// Where nested objects are found: object ids `opo-format.org/<path>` resolve to
 /// `<root>/<path>`.
 pub struct Library {
-    resolver: opo_check::DirResolver,
+    resolver: opo_recipe::load::DirResolver,
 }
 
 impl Library {
     /// A library rooted at a folder.
     pub fn new(root: &Path) -> Library {
         Library {
-            resolver: opo_check::DirResolver {
+            resolver: opo_recipe::load::DirResolver {
                 prefix: "opo-format.org/".into(),
                 root: root.to_path_buf(),
             },
@@ -55,7 +55,7 @@ impl Library {
     /// Load the object in a folder (an unpacked `.opo`: `object.ifcx` and `layers/`).
     pub fn load(&self, folder: &Path) -> Result<Object, Error> {
         Ok(Object {
-            def: opo_check::load_type(folder).map_err(err)?,
+            def: opo_recipe::load::load_type(folder).map_err(err)?,
         })
     }
 
@@ -77,7 +77,7 @@ impl Library {
             String::from_utf8(bytes.to_vec()).map_err(|e| Error(format!("{name}: {e}")))?
         };
         Ok(Object {
-            def: opo_check::load_type_json(&text, name).map_err(err)?,
+            def: opo_recipe::load::load_type_json(&text, name).map_err(err)?,
         })
     }
 }
