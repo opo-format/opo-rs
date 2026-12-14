@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use crate::Error;
@@ -72,6 +73,42 @@ impl Env for Bound<'_> {
 
 /// Evaluate a parsed expression.
 ///
+/// A name, or an item of a list by index, borrowed from the environment where it can be: a
+/// formula that walks a long list (`boundary[i]` in a loop) no longer copies the whole list
+/// at each step. Anything else is evaluated.
+fn eval_ref<'a>(expr: &Expr, env: &'a dyn Env) -> Result<Cow<'a, Value>, Error> {
+    Ok(match expr {
+        Expr::Name(n) => match env.get(n) {
+            Some(v) => Cow::Borrowed(v),
+            None => return Err(Error::UnknownName(n.clone())),
+        },
+        Expr::Index(list, index) => {
+            let index = eval(index, env)?;
+            let item = |l: &[Value]| -> Option<usize> {
+                let i = index.as_number()?.trunc() as i64;
+                let n = l.len() as i64;
+                if i == 0 || i.abs() > n {
+                    None
+                } else {
+                    Some((if i > 0 { i - 1 } else { n + i }) as usize)
+                }
+            };
+            match eval_ref(list, env)? {
+                Cow::Borrowed(Value::List(l)) => match item(l) {
+                    Some(k) => Cow::Borrowed(&l[k]),
+                    None => Cow::Owned(Value::Null),
+                },
+                Cow::Owned(Value::List(mut l)) => match item(&l) {
+                    Some(k) => Cow::Owned(l.swap_remove(k)),
+                    None => Cow::Owned(Value::Null),
+                },
+                _ => Cow::Owned(Value::Null),
+            }
+        }
+        _ => Cow::Owned(eval(expr, env)?),
+    })
+}
+
 /// Semantics (spec §4.4): `null` propagates through arithmetic and comparisons; `and` and
 /// `or` use three-valued logic; numbers within [`EPSILON`] compare equal, for ordering as well
 /// as for `=`; type mismatches give `null`.
@@ -95,6 +132,14 @@ pub fn eval(expr: &Expr, env: &dyn Env) -> Result<Value, Error> {
                 .collect::<Result<_, Error>>()?,
         ),
         Expr::Path(base, key) => path(eval(base, env)?, key),
+        // `count` of a name or an item of one reads its length without copying the list, so
+        // a loop over a long list stays linear (opo-rs#86).
+        Expr::Call(name, args) if name == "count" && args.len() == 1 => {
+            match eval_ref(&args[0], env)?.as_ref() {
+                Value::List(l) => Value::Number(l.len() as f64),
+                other => builtins::call(name, std::slice::from_ref(other))?,
+            }
+        }
         Expr::Call(name, args) => {
             let args: Vec<Value> = args
                 .iter()
@@ -109,22 +154,7 @@ pub fn eval(expr: &Expr, env: &dyn Env) -> Result<Value, Error> {
                 }
             }
         }
-        Expr::Index(list, index) => {
-            let (list, index) = (eval(list, env)?, eval(index, env)?);
-            match (list, index.as_number()) {
-                (Value::List(l), Some(i)) => {
-                    let i = i.trunc() as i64;
-                    let n = l.len() as i64;
-                    if i == 0 || i.abs() > n {
-                        Value::Null
-                    } else {
-                        let k = if i > 0 { i - 1 } else { n + i };
-                        l[k as usize].clone()
-                    }
-                }
-                _ => Value::Null,
-            }
-        }
+        Expr::Index(..) => eval_ref(expr, env)?.into_owned(),
         Expr::Negate(x) => match eval(x, env)? {
             Value::Number(n) => Value::Number(-n),
             _ => Value::Null,
@@ -286,6 +316,40 @@ mod tests {
 
     fn ev(src: &str) -> Value {
         eval_str(src, &Scope::new()).unwrap()
+    }
+
+    #[test]
+    fn index_and_count_read_names_and_temporaries_alike() {
+        let mut scope = Scope::new();
+        let list = |xs: &[f64]| Value::List(xs.iter().map(|&x| Value::Number(x)).collect());
+        scope.set("xs", list(&[1.0, 2.0, 3.0]));
+        scope.set(
+            "m",
+            Value::List(vec![list(&[1.0, 2.0]), list(&[3.0, 4.0, 5.0])]),
+        );
+        let e = |src: &str| eval_str(src, &scope).unwrap();
+        assert_eq!(e("xs[1]"), Value::Number(1.0));
+        assert_eq!(e("xs[-1]"), Value::Number(3.0));
+        assert_eq!(e("xs[4]"), Value::Null);
+        assert_eq!(e("xs[0]"), Value::Null);
+        assert_eq!(e("m[2][3]"), Value::Number(5.0));
+        assert_eq!(e("[7, 8, 9][2]"), Value::Number(8.0));
+        assert_eq!(e("[[7], [8, 9]][2][1]"), Value::Number(8.0));
+        assert_eq!(e("count(xs)"), Value::Number(3.0));
+        assert_eq!(e("count(m[2])"), Value::Number(3.0));
+        assert_eq!(e("count([1, 2])"), Value::Number(2.0));
+        assert_eq!(
+            e("count(xs[1])"),
+            eval_str("count(1)", &Scope::new()).unwrap()
+        );
+        assert_eq!(
+            eval_str("count(y)", &scope),
+            Err(Error::UnknownName("y".into()))
+        );
+        assert_eq!(
+            e("sum(for i in 1..count(xs) return xs[i] * xs[i])"),
+            Value::Number(14.0)
+        );
     }
 
     #[test]
