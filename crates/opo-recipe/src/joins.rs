@@ -302,8 +302,62 @@ impl Lines {
 /// Tolerance for a path end to meet another wall's path (1 mm).
 pub const MEET: f64 = 1e-3;
 
+/// The walls with path ends that meet (within [`MEET`] of each other) moved to one point,
+/// their average, so walls meeting at a corner are all cut through the same point
+/// (opo-rs#75).
+fn shared_corners(walls: &[WallPlan]) -> Vec<WallPlan> {
+    let mut out = walls.to_vec();
+    // Every path end: (wall, index in its path).
+    let ends: Vec<(usize, usize)> = walls
+        .iter()
+        .enumerate()
+        .filter(|(_, w)| w.path.len() >= 2)
+        .flat_map(|(i, w)| [(i, 0), (i, w.path.len() - 1)])
+        .collect();
+    let at = |&(i, k): &(usize, usize)| walls[i].path[k];
+    // Group ends that meet, directly or through others.
+    let mut group: Vec<usize> = (0..ends.len()).collect();
+    fn root(g: &mut [usize], mut x: usize) -> usize {
+        while g[x] != x {
+            g[x] = g[g[x]];
+            x = g[x];
+        }
+        x
+    }
+    for a in 0..ends.len() {
+        for b in a + 1..ends.len() {
+            let (p, q) = (at(&ends[a]), at(&ends[b]));
+            if ends[a].0 != ends[b].0
+                && ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2)).sqrt() <= MEET
+            {
+                let (ra, rb) = (root(&mut group, a), root(&mut group, b));
+                group[ra] = rb;
+            }
+        }
+    }
+    for r in 0..ends.len() {
+        let members: Vec<usize> = (0..ends.len())
+            .filter(|&e| root(&mut group, e) == r)
+            .collect();
+        if members.len() < 2 {
+            continue;
+        }
+        let k = members.len() as f64;
+        let c = members.iter().fold([0.0, 0.0], |c, &e| {
+            let p = at(&ends[e]);
+            [c[0] + p[0] / k, c[1] + p[1] / k]
+        });
+        for &e in &members {
+            let (i, j) = ends[e];
+            out[i].path[j] = c;
+        }
+    }
+    out
+}
+
 /// Join walls in plan (see the module documentation).
 pub fn join(walls: &[WallPlan]) -> Vec<JoinedWall> {
+    let walls = &shared_corners(walls);
     let n = walls.len();
     // Extend each wall's path at ends that meet another wall, so the walls overlap there.
     let mut paths: Vec<Vec<[f64; 2]>> = walls.iter().map(|w| w.path.clone()).collect();
@@ -578,6 +632,29 @@ mod tests {
             wall(vec![[2.0, 0.0], [6.0, 0.0]], 0.3),
         ]);
         assert!((j[1].shape.unsigned_area() - 0.6).abs() < 1e-6);
+    }
+
+    #[test]
+    fn ends_that_nearly_meet_share_one_corner() {
+        // Three walls whose ends lie within 1 mm (opo-rs#75): no two overlap.
+        let w = [
+            wall(vec![[8.0, 4.0], [6.0585, 0.0195]], 0.3),
+            wall(vec![[0.0, 2.0], [6.0585, 0.0195]], 0.3),
+            wall(vec![[2.0, 2.0635], [6.0582, 0.0188]], 0.3),
+        ];
+        let j = join(&w);
+        for a in 0..3 {
+            for b in 0..a {
+                let o = j[a].shape.intersection(&j[b].shape).unsigned_area();
+                assert!(o < 1e-7, "walls {a} and {b} share {o}");
+            }
+        }
+        // Two walls at an L whose ends are 0.5 mm apart join without overlap.
+        let j = join(&[
+            wall(vec![[0.0, 0.0], [4.0, 0.0]], 0.2),
+            wall(vec![[4.0005, 0.0], [4.0005, 3.0]], 0.2),
+        ]);
+        assert!(j[0].shape.intersection(&j[1].shape).unsigned_area() < 1e-9);
     }
 
     #[test]
