@@ -205,11 +205,159 @@ pub fn locate(path: &[[f64; 2]], p: [f64; 2]) -> (f64, f64) {
     (along, dist)
 }
 
+/// The lines the joined shapes are built from (a point and a unit direction): faces, layer
+/// boundaries, end caps and mitres. The polygon library rounds coordinates to its grid, so
+/// every vertex is put back on these lines at the end ([`snap`]): a corner at 0.115 m comes out
+/// at 0.115, not 0.11499999.
+#[derive(Default)]
+struct Lines(Vec<([f64; 2], [f64; 2])>);
+
+impl Lines {
+    fn add(&mut self, p: [f64; 2], d: [f64; 2]) {
+        let d = unit(d);
+        if d != [0.0, 0.0] {
+            self.0.push((p, d));
+        }
+    }
+
+    /// The lines at offsets (positive to the left) of each segment of a path, and its end
+    /// caps.
+    fn offsets(&mut self, path: &[[f64; 2]], offsets: &[f64]) {
+        for w in path.windows(2) {
+            let d = unit(sub(w[1], w[0]));
+            let n = [-d[1], d[0]];
+            for o in offsets {
+                self.add([w[0][0] + n[0] * o, w[0][1] + n[1] * o], d);
+            }
+        }
+        if path.len() >= 2 {
+            for (e, f) in [(0, 1), (path.len() - 1, path.len() - 2)] {
+                let d = unit(sub(path[f], path[e]));
+                self.add(path[e], [-d[1], d[0]]);
+            }
+        }
+    }
+
+    /// The point on these lines nearest to `v` within `tol`: where two of them cross, or the
+    /// foot on the only one; `v` itself if none is that close.
+    fn snap(&self, v: [f64; 2], tol: f64) -> [f64; 2] {
+        let near: Vec<_> = self
+            .0
+            .iter()
+            .filter(|(p, d)| ((v[0] - p[0]) * d[1] - (v[1] - p[1]) * d[0]).abs() < tol)
+            .collect();
+        let mut best: Option<([f64; 2], f64)> = None;
+        for (i, (p, d)) in near.iter().enumerate() {
+            for (q, e) in &near[i + 1..] {
+                let cross = d[0] * e[1] - d[1] * e[0];
+                if cross.abs() < 1e-9 {
+                    continue;
+                }
+                let t = ((q[0] - p[0]) * e[1] - (q[1] - p[1]) * e[0]) / cross;
+                let x = [p[0] + d[0] * t, p[1] + d[1] * t];
+                let dist = ((x[0] - v[0]).powi(2) + (x[1] - v[1]).powi(2)).sqrt();
+                if dist < tol && best.is_none_or(|b| dist < b.1) {
+                    best = Some((x, dist));
+                }
+            }
+        }
+        if let Some((x, _)) = best {
+            return x;
+        }
+        near.iter()
+            .map(|(p, d)| {
+                let t = (v[0] - p[0]) * d[0] + (v[1] - p[1]) * d[1];
+                [p[0] + d[0] * t, p[1] + d[1] * t]
+            })
+            .min_by(|a, b| {
+                let da = (a[0] - v[0]).powi(2) + (a[1] - v[1]).powi(2);
+                let db = (b[0] - v[0]).powi(2) + (b[1] - v[1]).powi(2);
+                da.total_cmp(&db)
+            })
+            .unwrap_or(v)
+    }
+
+    /// A shape with every vertex snapped (see [`Lines::snap`]), repeated vertices dropped.
+    fn snapped(&self, shape: &MultiPolygon<f64>, tol: f64) -> MultiPolygon<f64> {
+        let ring = |ls: &LineString<f64>| {
+            let mut pts: Vec<(f64, f64)> = Vec::new();
+            for c in ls.coords() {
+                let q = self.snap([c.x, c.y], tol);
+                if pts.last() != Some(&(q[0], q[1])) {
+                    pts.push((q[0], q[1]));
+                }
+            }
+            LineString::from(pts)
+        };
+        MultiPolygon(
+            shape
+                .0
+                .iter()
+                .map(|p| Polygon::new(ring(p.exterior()), p.interiors().iter().map(ring).collect()))
+                .collect(),
+        )
+    }
+}
+
 /// Tolerance for a path end to meet another wall's path (1 mm).
 pub const MEET: f64 = 1e-3;
 
+/// The walls with path ends that meet (within [`MEET`] of each other) moved to one point,
+/// their average, so walls meeting at a corner are all cut through the same point
+/// (opo-rs#75).
+fn shared_corners(walls: &[WallPlan]) -> Vec<WallPlan> {
+    let mut out = walls.to_vec();
+    // Every path end: (wall, index in its path).
+    let ends: Vec<(usize, usize)> = walls
+        .iter()
+        .enumerate()
+        .filter(|(_, w)| w.path.len() >= 2)
+        .flat_map(|(i, w)| [(i, 0), (i, w.path.len() - 1)])
+        .collect();
+    let at = |&(i, k): &(usize, usize)| walls[i].path[k];
+    // Group ends that meet, directly or through others.
+    let mut group: Vec<usize> = (0..ends.len()).collect();
+    fn root(g: &mut [usize], mut x: usize) -> usize {
+        while g[x] != x {
+            g[x] = g[g[x]];
+            x = g[x];
+        }
+        x
+    }
+    for a in 0..ends.len() {
+        for b in a + 1..ends.len() {
+            let (p, q) = (at(&ends[a]), at(&ends[b]));
+            if ends[a].0 != ends[b].0
+                && ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2)).sqrt() <= MEET
+            {
+                let (ra, rb) = (root(&mut group, a), root(&mut group, b));
+                group[ra] = rb;
+            }
+        }
+    }
+    for r in 0..ends.len() {
+        let members: Vec<usize> = (0..ends.len())
+            .filter(|&e| root(&mut group, e) == r)
+            .collect();
+        if members.len() < 2 {
+            continue;
+        }
+        let k = members.len() as f64;
+        let c = members.iter().fold([0.0, 0.0], |c, &e| {
+            let p = at(&ends[e]);
+            [c[0] + p[0] / k, c[1] + p[1] / k]
+        });
+        for &e in &members {
+            let (i, j) = ends[e];
+            out[i].path[j] = c;
+        }
+    }
+    out
+}
+
 /// Join walls in plan (see the module documentation).
 pub fn join(walls: &[WallPlan]) -> Vec<JoinedWall> {
+    let walls = &shared_corners(walls);
     let n = walls.len();
     // Extend each wall's path at ends that meet another wall, so the walls overlap there.
     let mut paths: Vec<Vec<[f64; 2]>> = walls.iter().map(|w| w.path.clone()).collect();
@@ -234,6 +382,25 @@ pub fn join(walls: &[WallPlan]) -> Vec<JoinedWall> {
                     continue;
                 }
                 let into = unit(sub(pa[inner], p));
+                // A wall running along the other from here (drawn over it, or a copy in
+                // place) does not join it: it overlaps it (opo-rs#74).
+                let (_, t) = nearest(p, pb);
+                let seg = (t.floor() as usize).min(pb.len() - 2);
+                let along = unit(sub(pb[seg + 1], pb[seg]));
+                let cross = into[0] * along[1] - into[1] * along[0];
+                let (t0, t1) = (t <= 1e-9, t >= (pb.len() - 1) as f64 - 1e-9);
+                let away = if t0 {
+                    Some(along)
+                } else if t1 {
+                    Some([-along[0], -along[1]])
+                } else {
+                    None
+                };
+                let overlaps = cross.abs() < 1e-9
+                    && away.is_none_or(|w| into[0] * w[0] + into[1] * w[1] > 0.0);
+                if overlaps {
+                    continue;
+                }
                 let ext = walls[b].thickness + walls[a].thickness;
                 let q = [p[0] - into[0] * ext, p[1] - into[1] * ext];
                 paths[a][end] = q;
@@ -255,6 +422,14 @@ pub fn join(walls: &[WallPlan]) -> Vec<JoinedWall> {
         * 2.0
         + 10.0;
     let band = |i: usize, l: f64, r: f64| crate::ops::band_region(&paths[i], l, r);
+    let mut lines = Lines::default();
+    for (i, w) in walls.iter().enumerate() {
+        let mut offs = vec![w.left, w.left - w.thickness];
+        for (st, t, _, _) in &w.layers {
+            offs.extend([w.left - st, w.left - st - t]);
+        }
+        lines.offsets(&paths[i], &offs);
+    }
     let mut shapes: Vec<MultiPolygon<f64>> = (0..n)
         .map(|i| band(i, walls[i].left, walls[i].left - walls[i].thickness))
         .collect();
@@ -275,6 +450,10 @@ pub fn join(walls: &[WallPlan]) -> Vec<JoinedWall> {
             bis
         };
         let inside = [c[0] + into[0], c[1] + into[1]];
+        lines.add(c, line);
+        for g in [1e-5, -1e-5] {
+            lines.add([c[0] - line[1] * g, c[1] + line[0] * g], line);
+        }
         shapes[a] = shapes[a].intersection(&half_plane(c, line, inside, big, 0.0));
         layer_shares[a] = layer_shares[a].intersection(&half_plane(c, line, inside, big, 1e-5));
     }
@@ -290,6 +469,13 @@ pub fn join(walls: &[WallPlan]) -> Vec<JoinedWall> {
             walls[b].left - walls[b].thickness + 1e-5,
         );
         layer_shares[a] = layer_shares[a].difference(&core);
+        lines.offsets(
+            &paths[b],
+            &[
+                walls[b].left - 1e-5,
+                walls[b].left - walls[b].thickness + 1e-5,
+            ],
+        );
         // Drop pieces of the stem left beyond the through wall.
         let pa = &walls[a].path;
         let keep: Vec<Polygon<f64>> = shapes[a]
@@ -334,6 +520,8 @@ pub fn join(walls: &[WallPlan]) -> Vec<JoinedWall> {
             layer_shares[a] = layer_shares[a].difference(&shapes[b]);
         }
     }
+    // Rounding of the polygon library: far below a micrometre at building sizes.
+    let tol = (big * 2e-8).max(1e-7);
     (0..n)
         .map(|i| {
             let w = &walls[i];
@@ -343,14 +531,14 @@ pub fn join(walls: &[WallPlan]) -> Vec<JoinedWall> {
                 .map(|(s, t, m, f)| {
                     let l = w.left - s;
                     (
-                        band(i, l, l - t).intersection(&layer_shares[i]),
+                        lines.snapped(&band(i, l, l - t).intersection(&layer_shares[i]), tol),
                         m.clone(),
                         f.clone(),
                     )
                 })
                 .collect();
             JoinedWall {
-                shape: shapes[i].clone(),
+                shape: lines.snapped(&shapes[i], tol),
                 layers,
             }
         })
@@ -384,6 +572,89 @@ mod tests {
         assert!((total - expected).abs() < 1e-6, "{total} vs {expected}");
         let overlap = j[0].shape.intersection(&j[1].shape).unsigned_area();
         assert!(overlap < 1e-9);
+    }
+
+    #[test]
+    fn joined_corners_are_exact() {
+        // Two 230 mm walls of three layers meeting at a corner (opo-rs#69): every vertex lies
+        // on the faces and layer lines to double precision, not the polygon library's grid.
+        let w = |p: Vec<[f64; 2]>| WallPlan {
+            path: p,
+            left: 0.115,
+            thickness: 0.23,
+            layers: vec![
+                (0.0, 0.015, None, None),
+                (0.015, 0.2, None, None),
+                (0.215, 0.015, None, None),
+            ],
+        };
+        let j = join(&[
+            w(vec![[0.0, 0.0], [5.0, 0.0]]),
+            w(vec![[5.0, 0.0], [5.0, 4.0]]),
+        ]);
+        let on = |v: f64, xs: &[f64]| xs.iter().any(|x| (v - x).abs() < 1e-12);
+        for c in j[0].shape.0[0].exterior().coords() {
+            assert!(on(c.x, &[0.0, 4.885, 5.115]), "x {}", c.x);
+            assert!(on(c.y, &[0.115, -0.115]), "y {}", c.y);
+        }
+        for c in j[1].shape.0[0].exterior().coords() {
+            assert!(on(c.x, &[4.885, 5.115]), "x {}", c.x);
+            assert!(on(c.y, &[0.115, -0.115, 4.0]), "y {}", c.y);
+        }
+        for c in j[1].layers[1].0.0[0].exterior().coords() {
+            assert!(on(c.x, &[4.9, 5.1]), "core x {}", c.x);
+        }
+    }
+
+    #[test]
+    fn walls_on_the_same_path_let_the_first_run_through() {
+        // A wall copied in place, or drawn again over the same line (opo-rs#74), either way.
+        for back in [false, true] {
+            let mut p = vec![[0.0, 0.0], [4.0, 0.0]];
+            let a = wall(p.clone(), 0.3);
+            if back {
+                p.reverse();
+            }
+            let j = join(&[a, wall(p, 0.3)]);
+            assert!((j[0].shape.unsigned_area() - 1.2).abs() < 1e-6, "{back}");
+            assert!(j[1].shape.unsigned_area() < 1e-9, "{back}");
+        }
+        // Walls that continue each other in a line still meet square.
+        let j = join(&[
+            wall(vec![[0.0, 0.0], [4.0, 0.0]], 0.3),
+            wall(vec![[4.0, 0.0], [8.0, 0.0]], 0.3),
+        ]);
+        assert!((j[0].shape.unsigned_area() - 1.2).abs() < 1e-6);
+        assert!((j[1].shape.unsigned_area() - 1.2).abs() < 1e-6);
+        // A wall drawn along part of another, from its middle, is an overlap too.
+        let j = join(&[
+            wall(vec![[0.0, 0.0], [4.0, 0.0]], 0.3),
+            wall(vec![[2.0, 0.0], [6.0, 0.0]], 0.3),
+        ]);
+        assert!((j[1].shape.unsigned_area() - 0.6).abs() < 1e-6);
+    }
+
+    #[test]
+    fn ends_that_nearly_meet_share_one_corner() {
+        // Three walls whose ends lie within 1 mm (opo-rs#75): no two overlap.
+        let w = [
+            wall(vec![[8.0, 4.0], [6.0585, 0.0195]], 0.3),
+            wall(vec![[0.0, 2.0], [6.0585, 0.0195]], 0.3),
+            wall(vec![[2.0, 2.0635], [6.0582, 0.0188]], 0.3),
+        ];
+        let j = join(&w);
+        for a in 0..3 {
+            for b in 0..a {
+                let o = j[a].shape.intersection(&j[b].shape).unsigned_area();
+                assert!(o < 1e-7, "walls {a} and {b} share {o}");
+            }
+        }
+        // Two walls at an L whose ends are 0.5 mm apart join without overlap.
+        let j = join(&[
+            wall(vec![[0.0, 0.0], [4.0, 0.0]], 0.2),
+            wall(vec![[4.0005, 0.0], [4.0005, 3.0]], 0.2),
+        ]);
+        assert!(j[0].shape.intersection(&j[1].shape).unsigned_area() < 1e-9);
     }
 
     #[test]
