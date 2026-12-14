@@ -390,3 +390,57 @@ fn a_swept_beam_is_exact() {
     }
     assert!(ex.iter().all(|(_, len)| *len > 0.0));
 }
+
+#[test]
+fn a_hosted_object_gives_its_frame() {
+    // opo#50: where the door stands and the planes its flips mirror across, from the object.
+    let lib = Library::new(&fixtures());
+    let wall = lib
+        .load(&fixtures().join("library/templates/IfcWall"))
+        .unwrap();
+    let door = lib
+        .load(&fixtures().join("examples/door/single-swing-door"))
+        .unwrap();
+    let none = Map::new();
+    let w = wall
+        .evaluate(&lib, &none, &path(json!([[4, 0], [4, 3]])), None)
+        .unwrap();
+    let host = w.provides().unwrap();
+    let plain = door.evaluate(&lib, &none, &none, Some(&host)).unwrap();
+    let f = plain.frame(&host);
+    assert_eq!(f.flips, [false, false]);
+    assert_eq!(f.origin, [0.0; 3]);
+    assert_eq!(f.seat, plain.seat(&host));
+    // The wall runs up the page (+y), so the door's along is +y and its front is −x.
+    let at = f.placed([4.0, 1.5], [0.0, 1.0], 0.0);
+    assert!((at.origin[0] - (4.0 - f.seat)).abs() < 1e-12 && (at.origin[1] - 1.5).abs() < 1e-12);
+    assert_eq!(at.along, [0.0, 1.0, 0.0]);
+    assert_eq!(at.across, [-1.0, 0.0, 0.0]);
+    assert_eq!(at.up, [0.0, 0.0, 1.0]);
+    // The frame agrees with the geometry: a point of the door's own x = 0 plane is on the
+    // mirror plane of the `x` flip, and the scene's door stands where the frame says.
+    let scene = build_scene(&[&w], &[Placement::new(&plain, 0, 1.5)], Lod::High).unwrap();
+    let mut ex = Vec::new();
+    for p in &scene.objects[0].parts {
+        extrusions(&p.body, &mut ex);
+    }
+    assert!(ex.iter().all(|(p, _)| (p[0] - at.origin[0]).abs() < 0.3));
+    // A flipped door says so, and its seat is the one it was placed with.
+    let flip = map_of(json!({"flip": {"x": "right", "y": "back"}}));
+    let flipped = door.evaluate(&lib, &flip, &none, Some(&host)).unwrap();
+    let g = flipped.frame(&host);
+    assert_eq!(g.flips, [true, true]);
+    assert_eq!(g.seat, flipped.seat(&host));
+    assert_eq!(g.mirror_x.1, [1.0, 0.0, 0.0]);
+    let m = g.placed([4.0, 1.5], [0.0, 1.0], 0.0);
+    assert_eq!(
+        m.mirror_x.1,
+        [0.0, 1.0, 0.0],
+        "the x plane's normal follows the wall"
+    );
+    assert_eq!(m.mirror_y.1, [-1.0, 0.0, 0.0]);
+}
+
+fn map_of(v: serde_json::Value) -> Map<String, serde_json::Value> {
+    v.as_object().cloned().unwrap_or_default()
+}
