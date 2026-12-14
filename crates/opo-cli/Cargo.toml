@@ -19,6 +19,7 @@ opo-ifcx.workspace = true
 opo-recipe.workspace = true
 opo-model.workspace = true
 opo-engine.workspace = true
+opo-ifc.workspace = true
 opo-render.workspace = true
 opo-source.workspace = true
 serde_json.workspace = true
