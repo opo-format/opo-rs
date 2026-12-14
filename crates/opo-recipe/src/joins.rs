@@ -30,6 +30,17 @@ pub struct WallPlan {
     /// Layers front to back: offset of the layer's front face from the wall's front face,
     /// thickness, material key and function.
     pub layers: Vec<(f64, f64, Option<String>, Option<String>)>,
+    /// Height of the wall's bottom (its `bottom`), from the storey.
+    pub bottom: f64,
+    /// Height of its top (its `top`).
+    pub top: f64,
+}
+
+impl WallPlan {
+    /// Whether two walls share some height, so they can join.
+    pub fn meets_in_height(&self, other: &WallPlan) -> bool {
+        self.top.min(other.top) - self.bottom.max(other.bottom) > 1e-9
+    }
 }
 
 fn num(v: &Value) -> Option<f64> {
@@ -83,11 +94,17 @@ impl WallPlan {
                 (s, t, text("material"), text("function"))
             })
             .collect();
+        let height = |k: &str, d: f64| match ev.eval(k) {
+            Ok(Value::Number(x)) => x,
+            _ => d,
+        };
         Ok(WallPlan {
             path,
             left,
             thickness,
             layers,
+            bottom: height("bottom", f64::NEG_INFINITY),
+            top: height("top", f64::INFINITY),
         })
     }
 }
@@ -99,6 +116,10 @@ pub struct JoinedWall {
     pub shape: MultiPolygon<f64>,
     /// Each layer's band inside the shape, with material key and function.
     pub layers: Vec<(MultiPolygon<f64>, Option<String>, Option<String>)>,
+    /// The wall in 3D, bottom to top: its plan shape over each height range where the walls
+    /// it joins differ (a wall that rises above its neighbours is not cut by them up there).
+    /// One piece, the plan shape from bottom to top, when they are the same all the way.
+    pub pieces: Vec<(f64, f64, MultiPolygon<f64>)>,
 }
 
 fn sub(a: [f64; 2], b: [f64; 2]) -> [f64; 2] {
@@ -328,6 +349,7 @@ fn shared_corners(walls: &[WallPlan]) -> Vec<WallPlan> {
         for b in a + 1..ends.len() {
             let (p, q) = (at(&ends[a]), at(&ends[b]));
             if ends[a].0 != ends[b].0
+                && walls[ends[a].0].meets_in_height(&walls[ends[b].0])
                 && ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2)).sqrt() <= MEET
             {
                 let (ra, rb) = (root(&mut group, a), root(&mut group, b));
@@ -355,9 +377,69 @@ fn shared_corners(walls: &[WallPlan]) -> Vec<WallPlan> {
     out
 }
 
-/// Join walls in plan (see the module documentation).
+/// Join walls (see the module documentation). Walls join only where they share height:
+/// walls of different storeys that cross in plan are not cut from each other, and a wall
+/// taller than its neighbour keeps its full shape above it ([`JoinedWall::pieces`]).
 pub fn join(walls: &[WallPlan]) -> Vec<JoinedWall> {
-    let walls = &shared_corners(walls);
+    let walls = shared_corners(walls);
+    let n = walls.len();
+    let mut out = join_active(&walls, &vec![true; n]);
+    // Heights where the set of walls present changes.
+    let mut zs: Vec<f64> = walls
+        .iter()
+        .flat_map(|w| [w.bottom, w.top])
+        .filter(|z| z.is_finite())
+        .collect();
+    zs.sort_by(f64::total_cmp);
+    zs.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
+    let mut cache: Vec<(Vec<bool>, Vec<JoinedWall>)> = Vec::new();
+    for (i, w) in walls.iter().enumerate() {
+        let mut cuts: Vec<f64> = std::iter::once(w.bottom)
+            .chain(
+                zs.iter()
+                    .copied()
+                    .filter(|z| *z > w.bottom + 1e-9 && *z < w.top - 1e-9),
+            )
+            .chain(std::iter::once(w.top))
+            .collect();
+        cuts.dedup();
+        let mut pieces: Vec<(f64, f64, MultiPolygon<f64>)> = Vec::new();
+        for z in cuts.windows(2) {
+            let mid = match (z[0].is_finite(), z[1].is_finite()) {
+                (true, true) => (z[0] + z[1]) / 2.0,
+                (true, false) => z[0] + 1.0,
+                (false, true) => z[1] - 1.0,
+                (false, false) => 0.0,
+            };
+            let active: Vec<bool> = walls
+                .iter()
+                .map(|o| o.bottom < mid && mid < o.top)
+                .collect();
+            let shape = if active.iter().all(|a| *a) {
+                out[i].shape.clone()
+            } else {
+                let k = match cache.iter().position(|(a, _)| *a == active) {
+                    Some(k) => k,
+                    None => {
+                        cache.push((active.clone(), join_active(&walls, &active)));
+                        cache.len() - 1
+                    }
+                };
+                cache[k].1[i].shape.clone()
+            };
+            match pieces.last_mut() {
+                Some(last) if last.2 == shape => last.1 = z[1],
+                _ => pieces.push((z[0], z[1], shape)),
+            }
+        }
+        out[i].pieces = pieces;
+    }
+    out
+}
+
+/// Join the walls marked active, where they share height; the others are left empty.
+fn join_active(walls: &[WallPlan], active: &[bool]) -> Vec<JoinedWall> {
+    let meet = |a: usize, b: usize| active[a] && active[b] && walls[a].meets_in_height(&walls[b]);
     let n = walls.len();
     // Extend each wall's path at ends that meet another wall, so the walls overlap there.
     let mut paths: Vec<Vec<[f64; 2]>> = walls.iter().map(|w| w.path.clone()).collect();
@@ -373,7 +455,7 @@ pub fn join(walls: &[WallPlan]) -> Vec<JoinedWall> {
         for (end, inner) in [(0usize, 1usize), (pa.len() - 1, pa.len() - 2)] {
             let p = pa[end];
             for b in 0..n {
-                if a == b || walls[b].path.len() < 2 {
+                if a == b || walls[b].path.len() < 2 || !meet(a, b) {
                     continue;
                 }
                 let pb = &walls[b].path;
@@ -510,7 +592,8 @@ pub fn join(walls: &[WallPlan]) -> Vec<JoinedWall> {
     // Any other overlap: the wall listed first runs through.
     for a in 0..n {
         for b in 0..a {
-            if tees.contains(&(a, b))
+            if !meet(a, b)
+                || tees.contains(&(a, b))
                 || tees.contains(&(b, a))
                 || corners.iter().any(|c| c.0 == a && c.1 == b)
             {
@@ -537,9 +620,17 @@ pub fn join(walls: &[WallPlan]) -> Vec<JoinedWall> {
                     )
                 })
                 .collect();
+            if !active[i] {
+                return JoinedWall {
+                    shape: MultiPolygon(Vec::new()),
+                    layers: Vec::new(),
+                    pieces: Vec::new(),
+                };
+            }
             JoinedWall {
                 shape: lines.snapped(&shapes[i], tol),
                 layers,
+                pieces: Vec::new(),
             }
         })
         .collect()
@@ -556,6 +647,8 @@ mod tests {
             left: t / 2.0,
             thickness: t,
             layers: vec![(0.0, t, Some("m".into()), Some("structure".into()))],
+            bottom: 0.0,
+            top: 3.0,
         }
     }
 
@@ -587,6 +680,8 @@ mod tests {
                 (0.015, 0.2, None, None),
                 (0.215, 0.015, None, None),
             ],
+            bottom: 0.0,
+            top: 3.0,
         };
         let j = join(&[
             w(vec![[0.0, 0.0], [5.0, 0.0]]),
@@ -655,6 +750,46 @@ mod tests {
             wall(vec![[4.0005, 0.0], [4.0005, 3.0]], 0.2),
         ]);
         assert!(j[0].shape.intersection(&j[1].shape).unsigned_area() < 1e-9);
+    }
+
+    #[test]
+    fn walls_join_only_where_they_share_height() {
+        let at = |path: Vec<[f64; 2]>, bottom: f64, top: f64| WallPlan {
+            bottom,
+            top,
+            ..wall(path, 0.2)
+        };
+        // Walls of two storeys that cross in plan leave each other whole.
+        let j = join(&[
+            at(vec![[-2.0, 0.0], [2.0, 0.0]], 0.0, 3.0),
+            at(vec![[0.0, -2.0], [0.0, 2.0]], 3.0, 6.0),
+        ]);
+        assert!((j[1].shape.unsigned_area() - 0.8).abs() < 1e-6);
+        assert_eq!(j[1].pieces.len(), 1);
+        // At an L corner of a 3 m and a 6 m wall, the tall one is mitred up to 3 m and is its
+        // own band above.
+        let j = join(&[
+            at(vec![[0.0, 0.0], [4.0, 0.0]], 0.0, 3.0),
+            at(vec![[0.0, 0.0], [0.0, 3.0]], 0.0, 6.0),
+        ]);
+        assert_eq!(j[0].pieces.len(), 1, "the low wall is one piece");
+        let p = &j[1].pieces;
+        assert_eq!(p.len(), 2, "{p:?}");
+        assert_eq!((p[0].0, p[0].1, p[1].0, p[1].1), (0.0, 3.0, 3.0, 6.0));
+        assert!((p[0].2.unsigned_area() - j[1].shape.unsigned_area()).abs() < 1e-12);
+        assert!(
+            (p[1].2.unsigned_area() - 0.2 * 3.0).abs() < 1e-6,
+            "alone above 3 m"
+        );
+        // Walls of the same height are one piece each.
+        let j = join(&[
+            at(vec![[0.0, 0.0], [4.0, 0.0]], 0.0, 3.0),
+            at(vec![[0.0, 0.0], [0.0, 3.0]], 0.0, 3.0),
+        ]);
+        assert!(
+            j.iter()
+                .all(|w| w.pieces.len() == 1 && w.pieces[0].2 == w.shape)
+        );
     }
 
     #[test]
