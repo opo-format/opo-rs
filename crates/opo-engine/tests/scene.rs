@@ -100,3 +100,34 @@ fn a_door_in_joined_walls_is_exact() {
     let text = serde_json::to_string(&scene).unwrap();
     assert!(text.contains("\"kind\":\"extrusion\"") && !text.contains("faces"));
 }
+
+#[test]
+fn the_plan_is_the_cut_and_the_symbols() {
+    let lib = Library::new(&fixtures());
+    let door = lib
+        .load(&fixtures().join("examples/door/single-swing-door"))
+        .unwrap();
+    let none = Map::new();
+    let d = door.evaluate(&lib, &none, &none, None).unwrap();
+    // The high plan is cut from model.high without the leaf, which is drawn open instead.
+    let cut = d.plan_cut(Lod::High).unwrap();
+    assert!(cut.iter().any(|p| p.part.as_deref() == Some("Frame")));
+    assert!(cut.iter().all(|p| p.part.as_deref() != Some("Leaf")));
+    assert!(
+        d.model(Lod::High)
+            .unwrap()
+            .iter()
+            .any(|p| p.part.as_deref() == Some("Leaf"))
+    );
+    // The open leaf comes as an area hatched with the leaf's material, the swing as a curve.
+    let symbols = d.plan_symbols(Lod::High).unwrap();
+    let leaf = symbols.iter().find(|s| s.area.is_some()).unwrap();
+    assert_eq!(leaf.material.as_deref(), Some("painted_timber"));
+    let swing = symbols
+        .iter()
+        .find(|s| s.role.as_deref() == Some("swing"))
+        .unwrap();
+    assert!(swing.material.is_none() && !swing.curves.is_empty());
+    // An authored plan has nothing to cut.
+    assert!(d.plan_cut(Lod::Low).unwrap().is_empty());
+}
