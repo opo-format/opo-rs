@@ -165,6 +165,22 @@ fn environment(
     for i in def.interface.iter().flat_map(|i| i.inputs.iter()) {
         env.entry(i.clone()).or_insert(Json::Null);
     }
+    // A value given for a `choice` parameter must be one of its options (opo#56).
+    for p in &def.parameters {
+        if let (opo_model::ParameterType::Choice, Some(opo_model::Options::List(options))) =
+            (&p.kind, &p.options)
+        {
+            if let Some(Json::String(v)) = values.get(&p.name) {
+                if !options.contains(v) {
+                    return Err(Error::Op(format!(
+                        "parameter {}: \"{v}\" is not one of {}",
+                        p.name,
+                        options.join(", ")
+                    )));
+                }
+            }
+        }
+    }
     env.extend(values.iter().map(|(k, v)| (k.clone(), v.clone())));
     env.extend(inputs.iter().map(|(k, v)| (k.clone(), v.clone())));
     for s in def.slots.iter().flatten() {
