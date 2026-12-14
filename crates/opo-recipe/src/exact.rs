@@ -263,27 +263,26 @@ impl Profile {
         let f = |p: [f64; 3]| place(p).unwrap_or([0.0; 3]);
         let o = f([0.0, 0.0, 0.0]);
         let n = plane.to_3d(0.0, 0.0, hi).ok()?;
-        let direction = [n[0] - o[0], n[1] - o[1], n[2] - o[2]];
-        Some(match self {
+        Some(self.pulled(&f, [n[0] - o[0], n[1] - o[1], n[2] - o[2]]))
+    }
+
+    /// The solid made by placing this profile with `place` (its u and v axes and `direction`
+    /// right-handed) and pulling it along `direction`.
+    pub fn pulled(&self, place: &impl Fn([f64; 3]) -> [f64; 3], direction: [f64; 3]) -> Body {
+        match self {
             Profile::Area { outer, holes } => Body::Extrusion {
-                outer: outer.mapped(&f),
-                holes: holes.iter().map(|h| h.mapped(&f)).collect(),
+                outer: outer.mapped(place),
+                holes: holes.iter().map(|h| h.mapped(place)).collect(),
                 direction,
             },
             Profile::Union { of } => Body::Union {
-                of: of
-                    .iter()
-                    .map(|p| p.extruded(plane, lo, hi))
-                    .collect::<Option<_>>()?,
+                of: of.iter().map(|p| p.pulled(place, direction)).collect(),
             },
             Profile::Difference { from, minus } => Body::Difference {
-                from: Box::new(from.extruded(plane, lo, hi)?),
-                minus: minus
-                    .iter()
-                    .map(|p| p.extruded(plane, lo, hi))
-                    .collect::<Option<_>>()?,
+                from: Box::new(from.pulled(place, direction)),
+                minus: minus.iter().map(|p| p.pulled(place, direction)).collect(),
             },
-        })
+        }
     }
 }
 
@@ -317,25 +316,48 @@ pub enum Body {
 
 impl Body {
     /// The body with every control point mapped by an affine map of space. A map that mirrors
-    /// reverses the loops, so they keep their turn about the extrusion direction.
+    /// reverses the loops, so they keep their turn about the extrusion direction. Directions
+    /// are mapped as `f(d) − f(0)`, which can round; use [`Body::transformed`] when the map is
+    /// known as a matrix.
     pub fn mapped(&self, f: &impl Fn([f64; 3]) -> [f64; 3]) -> Body {
+        let o = f([0.0; 3]);
+        let v = |d: [f64; 3]| {
+            let q = f(d);
+            [q[0] - o[0], q[1] - o[1], q[2] - o[2]]
+        };
+        self.mapped_with(f, &v)
+    }
+
+    /// The body moved by an affine map given as a matrix of three rows `[a, b, c, t]`: a point
+    /// `p` goes to `a·p + t` (one row per coordinate). Extrusion directions are mapped by the
+    /// linear part alone, so a move adds no rounding to them (opo-rs#73). A map that mirrors
+    /// reverses the loops, as in [`Body::mapped`].
+    pub fn transformed(&self, m: &[[f64; 4]; 3]) -> Body {
+        let lin = |r: &[f64; 4], p: [f64; 3]| r[0] * p[0] + r[1] * p[1] + r[2] * p[2];
+        let f = |p: [f64; 3]| {
+            [
+                lin(&m[0], p) + m[0][3],
+                lin(&m[1], p) + m[1][3],
+                lin(&m[2], p) + m[2][3],
+            ]
+        };
+        let v = |d: [f64; 3]| [lin(&m[0], d), lin(&m[1], d), lin(&m[2], d)];
+        self.mapped_with(&f, &v)
+    }
+
+    /// The body with points mapped by `f` and directions by `v`, the linear part of `f`.
+    fn mapped_with(
+        &self,
+        f: &impl Fn([f64; 3]) -> [f64; 3],
+        v: &impl Fn([f64; 3]) -> [f64; 3],
+    ) -> Body {
         match self {
             Body::Extrusion {
                 outer,
                 holes,
                 direction,
             } => {
-                let o = f([0.0; 3]);
-                let d = f(*direction);
-                let col = |e: [f64; 3]| {
-                    let q = f(e);
-                    [q[0] - o[0], q[1] - o[1], q[2] - o[2]]
-                };
-                let (a, b, c) = (
-                    col([1.0, 0.0, 0.0]),
-                    col([0.0, 1.0, 0.0]),
-                    col([0.0, 0.0, 1.0]),
-                );
+                let (a, b, c) = (v([1.0, 0.0, 0.0]), v([0.0, 1.0, 0.0]), v([0.0, 0.0, 1.0]));
                 let det = a[0] * (b[1] * c[2] - b[2] * c[1]) - b[0] * (a[1] * c[2] - a[2] * c[1])
                     + c[0] * (a[1] * b[2] - a[2] * b[1]);
                 let lp = |l: &Loop| {
@@ -345,15 +367,15 @@ impl Body {
                 Body::Extrusion {
                     outer: lp(outer),
                     holes: holes.iter().map(lp).collect(),
-                    direction: [d[0] - o[0], d[1] - o[1], d[2] - o[2]],
+                    direction: v(*direction),
                 }
             }
             Body::Union { of } => Body::Union {
-                of: of.iter().map(|b| b.mapped(f)).collect(),
+                of: of.iter().map(|b| b.mapped_with(f, v)).collect(),
             },
             Body::Difference { from, minus } => Body::Difference {
-                from: Box::new(from.mapped(f)),
-                minus: minus.iter().map(|b| b.mapped(f)).collect(),
+                from: Box::new(from.mapped_with(f, v)),
+                minus: minus.iter().map(|b| b.mapped_with(f, v)).collect(),
             },
         }
     }
@@ -451,6 +473,43 @@ fn plane_name<S: serde::Serializer>(p: &Plane, s: S) -> Result<S::Ok, S::Error> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_transformed_body_keeps_its_direction_exact() {
+        // opo-rs#73: a rotation about z plus a far move leaves (0, 0, h) untouched.
+        let b = Body::cuboid([0.0, 0.0, 0.0], [1.0, 0.2, 2.1]);
+        let (s, c) = 0.7_f64.sin_cos();
+        let m = [
+            [c, -s, 0.0, 1234.567],
+            [s, c, 0.0, -89.01],
+            [0.0, 0.0, 1.0, 3.3],
+        ];
+        let Body::Extrusion { direction, .. } = b.transformed(&m) else {
+            panic!("an extrusion")
+        };
+        assert_eq!(direction, [0.0, 0.0, 2.1]);
+        // The same map as a closure gives the same points.
+        let f = |p: [f64; 3]| {
+            [
+                c * p[0] - s * p[1] + 1234.567,
+                s * p[0] + c * p[1] - 89.01,
+                p[2] + 3.3,
+            ]
+        };
+        let (Body::Extrusion { outer: a, .. }, Body::Extrusion { outer: b2, .. }) =
+            (b.transformed(&m), b.mapped(&f))
+        else {
+            panic!("extrusions")
+        };
+        assert_eq!(a, b2);
+        // A mirror reverses the loop, as mapped does.
+        let mirror = [
+            [-1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ];
+        assert!(turn(&b) > 0.0 && turn(&b.transformed(&mirror)) > 0.0);
+    }
 
     /// Twice the signed area of an extrusion's outer loop in plan, from its corners.
     fn turn(b: &Body) -> f64 {

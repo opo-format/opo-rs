@@ -58,6 +58,28 @@ impl Library {
             def: opo_check::load_type(folder).map_err(err)?,
         })
     }
+
+    /// Load an object held in memory: the bytes of a `.opo` package (a zip holding
+    /// `object.ifcx`) or of an `object.ifcx` alone. `name` says where the bytes came from, in
+    /// errors. Objects it nests still resolve from the library's folder.
+    pub fn load_bytes(&self, name: &str, bytes: &[u8]) -> Result<Object, Error> {
+        let text = if bytes.starts_with(b"PK\x03\x04") {
+            let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes))
+                .map_err(|e| Error(format!("{name}: {e}")))?;
+            let mut entry = zip
+                .by_name("object.ifcx")
+                .map_err(|_| Error(format!("{name}: no object.ifcx")))?;
+            let mut text = String::new();
+            std::io::Read::read_to_string(&mut entry, &mut text)
+                .map_err(|e| Error(format!("{name}: {e}")))?;
+            text
+        } else {
+            String::from_utf8(bytes.to_vec()).map_err(|e| Error(format!("{name}: {e}")))?
+        };
+        Ok(Object {
+            def: opo_check::load_type_json(&text, name).map_err(err)?,
+        })
+    }
 }
 
 /// Where an object is evaluated: its storey and the plan view (spec §4.7; the `level` and

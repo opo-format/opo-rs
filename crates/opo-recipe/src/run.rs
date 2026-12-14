@@ -80,6 +80,66 @@ pub fn run(
     .run(def, &input.values, &input.inputs)
 }
 
+/// The plan coordinates of a slot's points, if they are all lists of numbers.
+fn plan_points(p: &[Json]) -> Option<Vec<[f64; 2]>> {
+    p.iter()
+        .map(|q| {
+            let c = q.as_array()?;
+            Some([c.first()?.as_f64()?, c.get(1)?.as_f64()?])
+        })
+        .collect()
+}
+
+/// Whether a polyline (closed: back to its first point) crosses or touches itself away from
+/// the corners its segments share (spec §4.5, slot rule `non_self_intersecting`).
+fn crosses_itself(p: &[[f64; 2]], closed: bool) -> bool {
+    let n = p.len();
+    let segs: Vec<([f64; 2], [f64; 2])> = (0..n)
+        .filter(|&i| closed || i + 1 < n)
+        .map(|i| (p[i], p[(i + 1) % n]))
+        .collect();
+    let m = segs.len();
+    let orient = |a: [f64; 2], b: [f64; 2], c: [f64; 2]| {
+        (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+    };
+    let on = |a: [f64; 2], b: [f64; 2], c: [f64; 2]| {
+        orient(a, b, c).abs() < 1e-12
+            && c[0] >= a[0].min(b[0]) - 1e-12
+            && c[0] <= a[0].max(b[0]) + 1e-12
+            && c[1] >= a[1].min(b[1]) - 1e-12
+            && c[1] <= a[1].max(b[1]) + 1e-12
+    };
+    for i in 0..m {
+        for j in i + 1..m {
+            // Neighbouring segments share a corner; that is not a crossing.
+            let neighbours = j == i + 1 || (closed && i == 0 && j == m - 1);
+            let ((a, b), (c, d)) = (segs[i], segs[j]);
+            if neighbours {
+                // ...unless one folds back over the other.
+                let shared = if j == i + 1 { b } else { a };
+                let (other_i, other_j) = if j == i + 1 { (a, d) } else { (b, c) };
+                if orient(other_i, shared, other_j).abs() < 1e-12
+                    && (other_i[0] - shared[0]) * (other_j[0] - shared[0])
+                        + (other_i[1] - shared[1]) * (other_j[1] - shared[1])
+                        > 0.0
+                {
+                    return true;
+                }
+                continue;
+            }
+            let (o1, o2) = (orient(a, b, c), orient(a, b, d));
+            let (o3, o4) = (orient(c, d, a), orient(c, d, b));
+            if o1 * o2 < 0.0 && o3 * o4 < 0.0 {
+                return true;
+            }
+            if on(a, b, c) || on(a, b, d) || on(c, d, a) || on(c, d, b) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// The default context: a 0.2 m host of one structure layer from −0.1 to 0.1 m and 3 m high
 /// (the proposal 0004 names, plus the older y_min, y_max, bottom and top), a 3 m storey, a 1.2 m
 /// plan cut, no rule sets, each flip axis at its first declared value (conformance/README.md).
@@ -108,6 +168,18 @@ fn environment(
     env.extend(values.iter().map(|(k, v)| (k.clone(), v.clone())));
     env.extend(inputs.iter().map(|(k, v)| (k.clone(), v.clone())));
     for s in def.slots.iter().flatten() {
+        let crossing_banned = s.rules.as_ref().and_then(|r| r.non_self_intersecting) == Some(true);
+        if crossing_banned {
+            if let Some(Json::Array(p)) = env.get(&s.name) {
+                let closed = matches!(s.kind, opo_model::SlotType::Polygon)
+                    || s.rules.as_ref().and_then(|r| r.closed) == Some(true);
+                if let Some(pts) = plan_points(p) {
+                    if crosses_itself(&pts, closed) {
+                        return Err(Error::Op(format!("slot {} crosses itself", s.name)));
+                    }
+                }
+            }
+        }
         if let (Some(n), Some(Json::Array(p))) = (s.count, env.get(&s.name)) {
             if p.len() != n as usize {
                 return Err(Error::Op(format!(
@@ -585,6 +657,26 @@ pub fn resolve_material(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_boundary_that_crosses_itself_is_found() {
+        let bow = [[0.0, 0.0], [4.0, 4.0], [4.0, 0.0], [0.0, 4.0]];
+        assert!(crosses_itself(&bow, true));
+        let square = [[0.0, 0.0], [4.0, 0.0], [4.0, 4.0], [0.0, 4.0]];
+        assert!(!crosses_itself(&square, true));
+        // A corner touching another edge, and a segment folding back on the one before.
+        assert!(crosses_itself(
+            &[[0.0, 0.0], [4.0, 0.0], [2.0, 2.0], [2.0, 0.0], [0.0, 2.0]],
+            true
+        ));
+        assert!(crosses_itself(&[[0.0, 0.0], [4.0, 0.0], [2.0, 0.0]], false));
+        // An open L does not cross itself; closed, its last edge is fine too.
+        assert!(!crosses_itself(
+            &[[0.0, 0.0], [4.0, 0.0], [4.0, 3.0]],
+            false
+        ));
+        assert!(!crosses_itself(&[[0.0, 0.0], [4.0, 0.0], [4.0, 3.0]], true));
+    }
     use serde_json::json;
 
     fn def(recipe: Json) -> TypeDefinition {
