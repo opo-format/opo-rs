@@ -10,6 +10,7 @@ authors.workspace = true
 
 [dependencies]
 opo-feel = { path = "../opo-feel" }
+opo-ifcx = { path = "../opo-ifcx" }
 opo-model = { path = "../opo-model" }
 serde.workspace = true
 serde_json.workspace = true
