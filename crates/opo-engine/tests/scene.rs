@@ -447,17 +447,17 @@ fn map_of(v: serde_json::Value) -> Map<String, serde_json::Value> {
 
 #[test]
 fn a_value_that_is_not_an_option_is_refused() {
-    // opo#56: `reference: "centre"` is not one of the slab's choices, so it is an error and
+    // opo#56: `reference: "middle"` is not one of the slab's choices, so it is an error and
     // not a quiet `bottom`.
     let lib = Library::new(&fixtures());
     let slab = lib
         .load(&fixtures().join("library/templates/IfcSlab"))
         .unwrap();
     let none = Map::new();
-    let bad = map_of(json!({"reference": "centre"}));
+    let bad = map_of(json!({"reference": "middle"}));
     let e = slab.evaluate(&lib, &bad, &none, None).unwrap_err();
     assert!(
-        e.0.contains("parameter reference") && e.0.contains("\"centre\" is not one of"),
+        e.0.contains("parameter reference") && e.0.contains("\"middle\" is not one of"),
         "{e}"
     );
     let good = map_of(json!({"reference": "bottom"}));
