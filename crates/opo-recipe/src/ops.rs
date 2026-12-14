@@ -732,6 +732,25 @@ fn transform_3d(
 
 // ------------------------------------------------------------------ 3D helpers
 
+/// The polygons of a region, each with its exact profile: per polygon when the region's edges
+/// are straight, else the whole profile on the first polygon and empty ones on the rest.
+fn exact_parts(
+    shape: MultiPolygon<f64>,
+    whole: Option<Profile>,
+) -> Vec<(Polygon<f64>, Option<Profile>)> {
+    let straight = whole.as_ref().is_some_and(polygonal);
+    let part = |(k, poly): (usize, Polygon<f64>)| {
+        let exact = match &whole {
+            Some(_) if straight => Some(Profile::polygons(&MultiPolygon(vec![poly.clone()]))),
+            Some(p) if k == 0 => Some(p.clone()),
+            Some(_) => Some(Profile::Union { of: Vec::new() }),
+            None => None,
+        };
+        (poly, exact)
+    };
+    shape.0.into_iter().enumerate().map(part).collect()
+}
+
 pub(crate) fn extrude(profile: &Value, lo: f64, hi: f64) -> Result<Value, Error> {
     let mut out = Vec::new();
     for g in flatten(profile)? {
@@ -741,38 +760,21 @@ pub(crate) fn extrude(profile: &Value, lo: f64, hi: f64) -> Result<Value, Error>
                 kind(&g.shape)
             )));
         };
-        let first = out.len();
-        for poly in &shape {
-            let t = triangulate(poly)?;
+        let whole = match g.exact {
+            Some(Exact::Profile { profile, .. }) => Some(profile),
+            _ => None,
+        };
+        for (poly, exact) in exact_parts(shape, whole) {
+            let t = triangulate(&poly)?;
             let mut pts = Vec::with_capacity(2 * t.verts.len());
             for w in [lo, hi] {
                 for [u, v] in &t.verts {
                     pts.push(plane.to_3d(*u, *v, w)?);
                 }
             }
-            out.push(Geometry::new(Shape::Solid(Solid::new(
-                pts,
-                prism_faces(&t),
-            ))));
-        }
-        // The exact solid: per polygon when the region's edges are straight, else the whole
-        // body on the first solid and empty bodies on the rest.
-        let profile = match g.exact {
-            Some(Exact::Profile { profile, .. }) => Some(profile),
-            _ => None,
-        };
-        let straight = profile.as_ref().is_some_and(polygonal);
-        for (k, (item, poly)) in out[first..].iter_mut().zip(&shape.0).enumerate() {
-            let body = if straight {
-                Profile::polygons(&MultiPolygon(vec![poly.clone()])).extruded(plane, lo, hi)
-            } else if k == 0 {
-                profile.as_ref().and_then(|p| p.extruded(plane, lo, hi))
-            } else if profile.is_some() {
-                Some(Body::Union { of: Vec::new() })
-            } else {
-                None
-            };
-            item.exact = body.map(|body| Exact::Body { body });
+            let body = exact.and_then(|p| p.extruded(plane, lo, hi));
+            let solid = Shape::Solid(Solid::new(pts, prism_faces(&t)));
+            out.push(Geometry::new(solid).with_exact(body.map(|body| Exact::Body { body })));
         }
     }
     Ok(list_value(out))
@@ -793,10 +795,20 @@ fn frame(d: V3) -> (V3, V3, V3) {
 
 fn sweep(profile: &Value, path: &[V3], roll: f64) -> Result<Value, Error> {
     let mut out = Vec::new();
-    let polys: Vec<Polygon<f64>> = regions(profile)?
-        .into_iter()
-        .flat_map(|(_, s)| s.0)
-        .collect();
+    let mut polys: Vec<(Polygon<f64>, Option<Profile>)> = Vec::new();
+    for g in flatten(profile)? {
+        let Shape::Region { shape, .. } = g.shape else {
+            return Err(Error::Op(format!(
+                "expected a region, got {}",
+                kind(&g.shape)
+            )));
+        };
+        let whole = match g.exact {
+            Some(Exact::Profile { profile, .. }) => Some(profile),
+            _ => None,
+        };
+        polys.extend(exact_parts(shape, whole));
+    }
     let (cr, sr) = (roll.to_radians().cos(), roll.to_radians().sin());
     for w in path.windows(2) {
         let seg = sub(w[1], w[0]);
@@ -809,18 +821,16 @@ fn sweep(profile: &Value, path: &[V3], roll: f64) -> Result<Value, Error> {
             add(scale(across, cr), scale(vert, sr)),
             add(scale(across, -sr), scale(vert, cr)),
         );
-        for poly in &polys {
+        let place = |p: V3| add(w[0], add(scale(a2, p[0]), scale(v2, p[1])));
+        for (poly, exact) in &polys {
             let t = triangulate(poly)?;
-            let base: Vec<V3> = t
-                .verts
-                .iter()
-                .map(|[u, v]| add(w[0], add(scale(a2, *u), scale(v2, *v))))
-                .collect();
+            let base: Vec<V3> = t.verts.iter().map(|[u, v]| place([*u, *v, 0.0])).collect();
             let top: Vec<V3> = base.iter().map(|b| add(*b, scale(d, l))).collect();
-            out.push(Geometry::new(Shape::Solid(Solid::new(
-                [base, top].concat(),
-                prism_faces(&t),
-            ))));
+            let solid = Solid::new([base, top].concat(), prism_faces(&t));
+            let exact = exact.as_ref().map(|p| Exact::Body {
+                body: p.pulled(&place, seg),
+            });
+            out.push(Geometry::new(Shape::Solid(solid)).with_exact(exact));
         }
     }
     Ok(list_value(out))
@@ -1137,6 +1147,38 @@ mod tests {
         let path = V::List(vec![pt(&[0.0, 0.0, 0.0]), pt(&[3.0, 0.0, 4.0])]);
         let s = apply(Op::Sweep, Plane::Xy, &[sq, path]).unwrap();
         assert!((volume(&s) - 0.01 * 5.0).abs() < 1e-12);
+        // The exact solid is the same square, pulled along the path.
+        let g = &flatten(&s).unwrap()[0];
+        let Some(Exact::Body {
+            body:
+                Body::Extrusion {
+                    outer,
+                    holes,
+                    direction,
+                },
+        }) = &g.exact
+        else {
+            panic!("a sweep of one area is one extrusion")
+        };
+        assert_eq!((outer.0.len(), holes.len()), (4, 0));
+        assert_eq!(*direction, [3.0, 0.0, 4.0]);
+        // The outer loop turns counter-clockwise seen against the direction, as in extrude.
+        let corners: Vec<V3> = outer.0.iter().map(|c| c.ends().0).collect();
+        let turn = (0..corners.len()).fold([0.0; 3], |acc, i| {
+            add(acc, cross(corners[i], corners[(i + 1) % corners.len()]))
+        });
+        assert!(dot(turn, *direction) > 0.0, "{turn:?}");
+        for c in &outer.0 {
+            let (p, _) = c.ends();
+            assert!((p[0] * 3.0 + p[2] * 4.0).abs() < 1e-12);
+            assert!(
+                g.solid()
+                    .unwrap()
+                    .points
+                    .iter()
+                    .any(|q| norm(sub(p, *q)) < 1e-12)
+            );
+        }
         let c = apply(
             Op::Cylinder,
             Plane::Xy,

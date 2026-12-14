@@ -357,3 +357,21 @@ fn layer_areas_come_finished_one_per_layer() {
         assert_eq!(of.len(), 2);
     }
 }
+
+#[test]
+fn a_swept_beam_is_exact() {
+    // opo-rs#84: a sweep along straight pieces is the profile pulled along each.
+    let lib = Library::new(&fixtures());
+    let beam = lib
+        .load(&fixtures().join("library/templates/IfcBeam"))
+        .unwrap();
+    let none = Map::new();
+    let b = beam.evaluate(&lib, &none, &none, None).unwrap();
+    let parts = b.model(Lod::High).unwrap();
+    assert!(!parts.is_empty());
+    let mut ex = Vec::new();
+    for p in &parts {
+        extrusions(&p.body, &mut ex);
+    }
+    assert!(ex.iter().all(|(_, len)| *len > 0.0));
+}
