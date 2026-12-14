@@ -1,0 +1,29 @@
+name: Release
+
+# Publishes every crate to crates.io when a tag `vX.Y.Z` is pushed.
+# Needs the repository secret CARGO_REGISTRY_TOKEN (set by the maintainer; agents never see it).
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    name: "cargo publish"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: true
+      - uses: dtolnay/rust-toolchain@stable
+      - name: "The tag must match the workspace version"
+        run: |
+          v=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          test "v$v" = "${GITHUB_REF_NAME}" || { echo "tag ${GITHUB_REF_NAME} is not v$v"; exit 1; }
+      - name: "Publish"
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: cargo publish --workspace
