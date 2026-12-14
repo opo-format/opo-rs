@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use opo_engine::{Body, Library, Placement, build_scene};
+use opo_engine::{Body, Context, Library, Placement, build_scene};
 use opo_model::Lod;
 use serde_json::{Map, json};
 
@@ -130,4 +130,131 @@ fn the_plan_is_the_cut_and_the_symbols() {
     assert!(swing.material.is_none() && !swing.curves.is_empty());
     // An authored plan has nothing to cut.
     assert!(d.plan_cut(Lod::Low).unwrap().is_empty());
+}
+
+#[test]
+fn a_wall_follows_its_storey_and_the_plan_its_cut_height() {
+    let lib = Library::new(&fixtures());
+    let wall = lib
+        .load(&fixtures().join("library/templates/IfcWall"))
+        .unwrap();
+    let none = Map::new();
+    let mut storey = Map::new();
+    storey.insert("top_mode".into(), json!("storey"));
+    let p = path(json!([[0, 0], [4, 0]]));
+    let height = |c: &Context| {
+        let w = wall.evaluate_in(&lib, &storey, &p, None, c).unwrap();
+        w.value("top").unwrap().as_f64().unwrap() - w.value("bottom").unwrap().as_f64().unwrap()
+    };
+    assert!((height(&Context::default()) - 3.0).abs() < 1e-9);
+    let c = Context {
+        level_elevation: 6.0,
+        level_height: 2.75,
+        cut_height: 1.0,
+    };
+    assert!(
+        (height(&c) - 2.75).abs() < 1e-9,
+        "the wall reaches the next storey"
+    );
+    let w = wall.evaluate_in(&lib, &none, &p, None, &c).unwrap();
+    assert_eq!(w.value("view.cut_height").unwrap(), json!(1.0));
+    assert_eq!(w.value("level.elevation").unwrap(), json!(6.0));
+    // An unconnected wall keeps its own height whatever the storey.
+    let mut own = Map::new();
+    own.insert("top_mode".into(), json!("unconnected"));
+    own.insert("unconnected_height".into(), json!(2.4));
+    let w = wall.evaluate_in(&lib, &own, &p, None, &c).unwrap();
+    assert_eq!(
+        w.value("top - bottom")
+            .unwrap()
+            .as_f64()
+            .map(|h| (h * 1e6).round()),
+        Some(2.4e6)
+    );
+}
+
+/// Every control point of the swing curves of a door's plan symbols.
+fn swing_points(symbols: &[opo_engine::DrawingItem]) -> Vec<[f64; 3]> {
+    symbols
+        .iter()
+        .filter(|s| s.role.as_deref() == Some("swing"))
+        .flat_map(|s| s.curves.iter().flat_map(|c| c.points.clone()))
+        .collect()
+}
+
+#[test]
+fn flips_mirror_the_door() {
+    let lib = Library::new(&fixtures());
+    let door = lib
+        .load(&fixtures().join("examples/door/single-swing-door"))
+        .unwrap();
+    let wall = lib
+        .load(&fixtures().join("library/templates/IfcWall"))
+        .unwrap();
+    let none = Map::new();
+    let w = wall
+        .evaluate(&lib, &none, &path(json!([[0, 0], [4, 0]])), None)
+        .unwrap();
+    let host = w.provides().unwrap();
+    let flip = |f: serde_json::Value| {
+        let mut v = Map::new();
+        v.insert("flip".into(), f);
+        door.evaluate(&lib, &v, &none, Some(&host)).unwrap()
+    };
+    let plain = flip(json!({}));
+    let first = flip(json!({"x": "left", "y": "front"}));
+    let right = flip(json!({"x": "right"}));
+    let back = flip(json!({"y": "back"}));
+    let both = flip(json!({"x": "right", "y": "back"}));
+    assert_eq!(plain.flips(), [false, false]);
+    assert_eq!(
+        first.flips(),
+        [false, false],
+        "the first values are as drawn"
+    );
+    assert_eq!(right.flips(), [true, false]);
+    assert_eq!(back.flips(), [false, true]);
+    assert_eq!(both.flips(), [true, true]);
+    assert_eq!(right.value("flip.x").unwrap(), json!("right"));
+
+    let s0 = swing_points(&plain.plan_symbols(Lod::High).unwrap());
+    assert!(!s0.is_empty());
+    let mirrored = |d: &opo_engine::Evaluated<'_>, m: [f64; 2]| {
+        let s = swing_points(&d.plan_symbols(Lod::High).unwrap());
+        assert_eq!(s.len(), s0.len());
+        s.iter()
+            .zip(&s0)
+            .all(|(p, q)| (p[0] - m[0] * q[0]).abs() < 1e-9 && (p[1] - m[1] * q[1]).abs() < 1e-9)
+    };
+    assert!(mirrored(&right, [-1.0, 1.0]), "hinged on the other side");
+    assert!(mirrored(&back, [1.0, -1.0]), "swinging to the back");
+    assert!(mirrored(&both, [-1.0, -1.0]));
+    // The 3D model and the opening are mirrored too.
+    let corners = |d: &opo_engine::Evaluated<'_>| {
+        let mut ex = Vec::new();
+        for p in d.model(Lod::High).unwrap() {
+            extrusions(&p.body, &mut ex);
+        }
+        ex.iter().map(|(p, _)| p[0]).sum::<f64>()
+    };
+    assert!((corners(&right) + corners(&plain)).abs() < 1e-9);
+    assert!(right.void().unwrap().is_some());
+
+    // In a scene the swing of a door flipped to the back lies behind the wall's path.
+    let scene = |d: &opo_engine::Evaluated<'_>| {
+        let s = build_scene(
+            &[&w],
+            &[Placement {
+                object: d,
+                wall: 0,
+                at: 2.0,
+            }],
+            Lod::High,
+        )
+        .unwrap();
+        swing_points(&s.objects[0].symbols)
+    };
+    assert!(scene(&plain).iter().all(|p| p[1] >= -1e-9));
+    assert!(scene(&back).iter().all(|p| p[1] <= 1e-9));
+    assert!(scene(&back).iter().any(|p| p[1] < -0.5));
 }

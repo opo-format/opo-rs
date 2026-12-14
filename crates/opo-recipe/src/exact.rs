@@ -316,7 +316,8 @@ pub enum Body {
 }
 
 impl Body {
-    /// The body with every control point mapped by an affine map of space.
+    /// The body with every control point mapped by an affine map of space. A map that mirrors
+    /// reverses the loops, so they keep their turn about the extrusion direction.
     pub fn mapped(&self, f: &impl Fn([f64; 3]) -> [f64; 3]) -> Body {
         match self {
             Body::Extrusion {
@@ -326,9 +327,24 @@ impl Body {
             } => {
                 let o = f([0.0; 3]);
                 let d = f(*direction);
+                let col = |e: [f64; 3]| {
+                    let q = f(e);
+                    [q[0] - o[0], q[1] - o[1], q[2] - o[2]]
+                };
+                let (a, b, c) = (
+                    col([1.0, 0.0, 0.0]),
+                    col([0.0, 1.0, 0.0]),
+                    col([0.0, 0.0, 1.0]),
+                );
+                let det = a[0] * (b[1] * c[2] - b[2] * c[1]) - b[0] * (a[1] * c[2] - a[2] * c[1])
+                    + c[0] * (a[1] * b[2] - a[2] * b[1]);
+                let lp = |l: &Loop| {
+                    let m = l.mapped(f);
+                    if det < 0.0 { m.reversed() } else { m }
+                };
                 Body::Extrusion {
-                    outer: outer.mapped(f),
-                    holes: holes.iter().map(|h| h.mapped(f)).collect(),
+                    outer: lp(outer),
+                    holes: holes.iter().map(lp).collect(),
                     direction: [d[0] - o[0], d[1] - o[1], d[2] - o[2]],
                 }
             }
@@ -435,6 +451,30 @@ fn plane_name<S: serde::Serializer>(p: &Plane, s: S) -> Result<S::Ok, S::Error> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Twice the signed area of an extrusion's outer loop in plan, from its corners.
+    fn turn(b: &Body) -> f64 {
+        let Body::Extrusion { outer, .. } = b else {
+            panic!("an extrusion")
+        };
+        let p: Vec<_> = outer.0.iter().map(|c| c.points[0]).collect();
+        (0..p.len())
+            .map(|i| {
+                let (a, b) = (p[i], p[(i + 1) % p.len()]);
+                a[0] * b[1] - b[0] * a[1]
+            })
+            .sum()
+    }
+
+    #[test]
+    fn a_mirrored_body_keeps_its_loops_turning_the_same_way() {
+        let b = Body::cuboid([0.0, 0.0, 0.0], [1.0, 2.0, 3.0]);
+        assert!(turn(&b) > 0.0);
+        let m = b.mapped(&|p| [-p[0], p[1], p[2]]);
+        assert!(turn(&m) > 0.0, "mirrored, the loop is reversed");
+        let r = b.mapped(&|p| [-p[0], -p[1], p[2]]);
+        assert!(turn(&r) > 0.0, "a half turn is not a mirror");
+    }
 
     #[test]
     fn an_arc_lies_on_its_circle() {

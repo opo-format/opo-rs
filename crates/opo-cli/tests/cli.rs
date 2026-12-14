@@ -407,3 +407,33 @@ fn coverage_table() {
     assert_eq!(r.status.code(), Some(1));
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+#[test]
+fn exact_scene_on_a_storey() {
+    let spec = spec_dir().join("conformance/fixtures");
+    let file = std::env::temp_dir().join(format!("opo-exact-{}.json", std::process::id()));
+    let scene = serde_json::json!({
+        "root": spec,
+        "context": {"level_height": 2.5},
+        "walls": [{
+            "folder": "library/templates/IfcWall",
+            "values": {"top_mode": "storey"},
+            "inputs": {"path": [[0, 0], [4, 0]]}
+        }]
+    });
+    std::fs::write(&file, scene.to_string()).unwrap();
+    let out = opo().arg("exact").arg(&file).output().unwrap();
+    std::fs::remove_file(&file).ok();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let j: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let dir = &j["walls"][0]["body"]["direction"];
+    assert_eq!(
+        dir[2].as_f64().map(|h| (h * 1e6).round()),
+        Some(2.5e6),
+        "{dir}"
+    );
+}

@@ -66,10 +66,15 @@ Commands:
           {\"root\": DIR, \"lod\": \"low|medium|high\", \"scale\": N,
            \"walls\": [{\"folder\": DIR, \"values\": {...}, \"inputs\": {\"path\": [...]}}, ...],
            \"objects\": [{\"folder\": DIR, \"values\": {...}, \"wall\": INDEX, \"at\": METRES}, ...]}
+          An object's \"values\" may flip it: {\"flip\": {\"x\": \"right\", \"y\": \"back\"}}
+          mirrors a door to hinge on the other side and swing to the back.
           ('opo walls' is the same command.)
   exact   Build the same scene with the engine for applications and write its exact
           geometry as JSON: walls as one solid each with openings cut, layer areas, and
           each object's parts and plan symbols, all as NURBS curves and extrusions.
+          SPEC.json as for 'scene', plus an optional storey and plan cut:
+          {\"context\": {\"level_elevation\": M, \"level_height\": M, \"cut_height\": M}}
+          (default: a 3 m storey at 0, cut at 1.2 m).
 
 Options:
   --root DIR   Folder that object ids 'opo-format.org/<path>' resolve under (default: .)
@@ -480,10 +485,11 @@ fn walls(args: &[String]) -> Result<bool, String> {
             .ok_or_else(|| format!("an object names wall {wall}, which is not in the scene"))?;
         let provided = opo_recipe::host::provides(wdef, wev).map_err(|e| e.to_string())?;
         let def = opo_check::load_type(&root.join(folder))?;
+        let values = obj(o.get("values"));
         let input = opo_recipe::Input {
-            values: obj(o.get("values")),
+            context: opo_recipe::host::hosted_context_for(&def, &values, &provided),
+            values,
             inputs: obj(o.get("inputs")),
-            context: opo_recipe::host::hosted_context(&provided),
         };
         let ev = opo_recipe::run(&def, &input, &resolver).map_err(|e| e.to_string())?;
         let at = o.get("at").and_then(|v| v.as_f64()).unwrap_or(0.0);
@@ -547,6 +553,10 @@ fn exact(args: &[String]) -> Result<bool, String> {
                 .ok_or("each entry needs a folder")?,
         ))
     };
+    let context: opo_engine::Context = match j.get("context") {
+        Some(c) => serde_json::from_value(c.clone()).map_err(|e| format!("context: {e}"))?,
+        None => Default::default(),
+    };
     let wall_types = list("walls")
         .iter()
         .map(|w| lib.load(&folder(w)?).map_err(|e| e.to_string()))
@@ -555,8 +565,14 @@ fn exact(args: &[String]) -> Result<bool, String> {
         .iter()
         .zip(&wall_types)
         .map(|(w, t)| {
-            t.evaluate(&lib, &obj(w.get("values")), &obj(w.get("inputs")), None)
-                .map_err(|e| e.to_string())
+            t.evaluate_in(
+                &lib,
+                &obj(w.get("values")),
+                &obj(w.get("inputs")),
+                None,
+                &context,
+            )
+            .map_err(|e| e.to_string())
         })
         .collect::<Result<Vec<_>, _>>()?;
     let objects = list("objects");
@@ -577,11 +593,12 @@ fn exact(args: &[String]) -> Result<bool, String> {
             .provides()
             .map_err(|e| e.to_string())?;
         evaluated.push(
-            t.evaluate(
+            t.evaluate_in(
                 &lib,
                 &obj(o.get("values")),
                 &obj(o.get("inputs")),
                 Some(&host),
+                &context,
             )
             .map_err(|e| e.to_string())?,
         );
