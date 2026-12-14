@@ -581,9 +581,23 @@ pub fn build_scene(
     let mut layer_areas = Vec::new();
     for (w, j) in walls.iter().zip(&joined) {
         let (bottom, top) = (num(w, "bottom")?, num(w, "top")?);
-        let body = Profile::polygons(&j.shape)
-            .extruded(opo_recipe::Plane::Xy, bottom, top)
-            .ok_or_else(|| Error("a wall could not be extruded".into()))?;
+        // One extrusion per height range where its joins differ (opo-rs#76).
+        let extrude = |shape: &opo_recipe::MultiPolygon<f64>, lo: f64, hi: f64| {
+            Profile::polygons(shape)
+                .extruded(opo_recipe::Plane::Xy, lo, hi)
+                .ok_or_else(|| Error("a wall could not be extruded".into()))
+        };
+        let mut bodies = j
+            .pieces
+            .iter()
+            .filter(|(_, _, shape)| !shape.0.is_empty())
+            .map(|(lo, hi, shape)| extrude(shape, *lo, *hi))
+            .collect::<Result<Vec<_>, _>>()?;
+        let body = match bodies.len() {
+            0 => extrude(&j.shape, bottom, top)?,
+            1 => bodies.pop().expect("one"),
+            _ => Body::Union { of: bodies },
+        };
         scene_walls.push(SceneWall {
             body,
             layers: Vec::new(),
