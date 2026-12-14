@@ -25,7 +25,7 @@ Usage:
              [--scale N] [--values JSON] [--inputs JSON] [-o FILE.svg]
              [--in HOST_FOLDER [--at X] [--host-values JSON] [--host-inputs JSON]]
   opo scene SPEC.json [-o FILE.svg]
-  opo exact SPEC.json [-o FILE.json]
+  opo exact SPEC.json [-o FILE.json|FILE.ifc]
 
 Commands:
   check   Validate unpacked object folders (object.ifcx + layers/): schema, names,
@@ -75,7 +75,8 @@ Commands:
           SPEC.json as for 'scene' (each object may also give \"height\" above its wall's
           bottom and \"offset\" across it, in metres), plus an optional storey and plan cut:
           {\"context\": {\"level_elevation\": M, \"level_height\": M, \"cut_height\": M}}
-          (default: a 3 m storey at 0, cut at 1.2 m).
+          (default: a 3 m storey at 0, cut at 1.2 m). With -o FILE.ifc, write the scene as
+          an IFC 4.3 file instead (walls, openings and objects, exact solids, property sets).
 
 Options:
   --root DIR   Folder that object ids 'opo-format.org/<path>' resolve under (default: .)
@@ -616,8 +617,21 @@ fn exact(args: &[String]) -> Result<bool, String> {
         })
         .collect();
     let wall_refs: Vec<_> = walls.iter().collect();
-    let scene = opo_engine::build_scene(&wall_refs, &placements, lod).map_err(|e| e.to_string())?;
-    let text = serde_json::to_string_pretty(&scene).map_err(|e| e.to_string())?;
+    let text = if out
+        .as_ref()
+        .is_some_and(|f| f.extension().is_some_and(|x| x.eq_ignore_ascii_case("ifc")))
+    {
+        let options = opo_ifc::Options {
+            context,
+            lod,
+            ..Default::default()
+        };
+        opo_ifc::write(&wall_refs, &placements, &options).map_err(|e| e.to_string())?
+    } else {
+        let scene =
+            opo_engine::build_scene(&wall_refs, &placements, lod).map_err(|e| e.to_string())?;
+        serde_json::to_string_pretty(&scene).map_err(|e| e.to_string())?
+    };
     match out {
         Some(f) => std::fs::write(&f, text).map_err(|e| format!("{}: {e}", f.display()))?,
         None => println!("{text}"),

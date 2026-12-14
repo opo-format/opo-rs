@@ -463,6 +463,7 @@ dependencies = [
  "opo-build",
  "opo-check",
  "opo-engine",
+ "opo-ifc",
  "opo-ifcx",
  "opo-model",
  "opo-recipe",
@@ -488,6 +489,16 @@ name = "opo-feel"
 version = "0.1.0"
 dependencies = [
  "serde_json",
+]
+
+[[package]]
+name = "opo-ifc"
+version = "0.1.0"
+dependencies = [
+ "opo-engine",
+ "opo-model",
+ "serde_json",
+ "uuid",
 ]
 
 [[package]]

@@ -1,0 +1,21 @@
+[package]
+name = "opo-ifc"
+description = "Write OPO scenes as IFC 4.3 (STEP) files: walls, openings and the objects in them, with exact solids"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+opo-engine.workspace = true
+opo-model.workspace = true
+serde_json.workspace = true
+uuid = { version = "1", default-features = false, features = ["v5"] }
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

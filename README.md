@@ -15,6 +15,7 @@ Planned crates:
 | `opo-build` | Compile YAML object sources to `.opo` packages; generate class templates |
 | `opo-check` | Validate objects |
 | `opo-render` | Previews, plans and sections with hatches |
+| `opo-ifc` | Write scenes as IFC 4.3 (STEP) files |
 | `opo-cli` | The `opo` command |
 
 Every crate must pass the conformance suite of the spec version it supports.

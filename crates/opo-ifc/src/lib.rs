@@ -1,0 +1,908 @@
+//! Write a scene as an IFC 4.3 file (STEP, schema `IFC4X3_ADD2`), following the export
+//! mapping of spec §7 (opo-rs#70).
+//!
+//! What is written:
+//! - a project with SI units (metre, square and cubic metre, radian), one site, one building
+//!   and one storey at the context's elevation;
+//! - each wall as an element of its type's IFC class (`IfcWall`), its solid uncut;
+//! - each hosted object as an element of its type's IFC class (`IfcDoor`, `IfcWindow`…),
+//!   with an `IfcOpeningElement` that voids its wall and that it fills;
+//! - every solid exactly: extrusions become `IfcExtrudedAreaSolid` over arbitrary profiles
+//!   (lines as polylines, arcs as rational B-splines), unions and differences become
+//!   `IfcBooleanResult`;
+//! - parameters in the type's parameter property set (`opo::ifc.parameter_pset`), and the
+//!   properties of `opo::ifc.property_sets` and `opo::ifc.properties`.
+//!
+//! Not yet written: type objects, plan representations, materials and quantities.
+//!
+//! The same scene, options and seed always give the same file: GlobalIds are derived from
+//! the seed and each entity's place in the scene.
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+
+use opo_engine::{Body, Context, Evaluated, Loop, NurbsCurve, Placement, build_scene};
+use opo_model::Lod;
+use serde_json::Value as Json;
+
+/// An error writing a scene.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Error(pub String);
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<opo_engine::Error> for Error {
+    fn from(e: opo_engine::Error) -> Error {
+        Error(e.0)
+    }
+}
+
+/// How a scene is written.
+#[derive(Debug, Clone)]
+pub struct Options {
+    /// Name of the project.
+    pub project: String,
+    /// Name of the storey the walls stand on.
+    pub storey: String,
+    /// The storey (its elevation places it; the scene's heights are measured from it).
+    pub context: Context,
+    /// Level of detail of the objects' solids.
+    pub lod: Lod,
+    /// Seed of the GlobalIds: the same seed gives the same ids, so a scene written again
+    /// keeps them. Use one seed per project.
+    pub seed: String,
+    /// Time stamp for the file header (ISO 8601), empty for none.
+    pub timestamp: String,
+}
+
+impl Default for Options {
+    fn default() -> Options {
+        Options {
+            project: "Project".into(),
+            storey: "Storey".into(),
+            context: Context::default(),
+            lod: Lod::High,
+            seed: "opo".into(),
+            timestamp: String::new(),
+        }
+    }
+}
+
+/// Write walls and the objects placed in them as an IFC 4.3 STEP file.
+pub fn write(
+    walls: &[&Evaluated<'_>],
+    objects: &[Placement<'_, '_>],
+    options: &Options,
+) -> Result<String, Error> {
+    let scene = build_scene(walls, objects, options.lod)?;
+    let mut w = Writer::new(&options.seed);
+
+    // Project, units and contexts.
+    let origin = w.add("IFCCARTESIANPOINT((0.,0.,0.))");
+    let wcs = w.add(format!("IFCAXIS2PLACEMENT3D({origin},$,$)"));
+    let model = w.add(format!(
+        "IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-05,{wcs},$)"
+    ));
+    let body_ctx = w.add(format!(
+        "IFCGEOMETRICREPRESENTATIONSUBCONTEXT('Body','Model',*,*,*,*,{model},$,.MODEL_VIEW.,$)"
+    ));
+    let units = [
+        ".LENGTHUNIT.,$,.METRE.",
+        ".AREAUNIT.,$,.SQUARE_METRE.",
+        ".VOLUMEUNIT.,$,.CUBIC_METRE.",
+        ".PLANEANGLEUNIT.,$,.RADIAN.",
+    ]
+    .map(|u| w.add(format!("IFCSIUNIT(*,{u})")));
+    let units = w.add(format!("IFCUNITASSIGNMENT(({}))", units.join(",")));
+    let gid = w.gid("project");
+    let project = w.add(format!(
+        "IFCPROJECT({gid},$,{},$,$,$,$,({model}),{units})",
+        text(&options.project)
+    ));
+
+    // Site, building and storey.
+    let site_pl = w.add(format!("IFCLOCALPLACEMENT($,{wcs})"));
+    let gid = w.gid("site");
+    let site = w.add(format!(
+        "IFCSITE({gid},$,'Site',$,$,{site_pl},$,$,.ELEMENT.,$,$,$,$,$)"
+    ));
+    let building_pl = w.add(format!("IFCLOCALPLACEMENT({site_pl},{wcs})"));
+    let gid = w.gid("building");
+    let building = w.add(format!(
+        "IFCBUILDING({gid},$,'Building',$,$,{building_pl},$,$,.ELEMENT.,$,$,$)"
+    ));
+    let elevation = options.context.level_elevation;
+    let storey_at = w.add(format!("IFCCARTESIANPOINT((0.,0.,{}))", real(elevation)));
+    let storey_axes = w.add(format!("IFCAXIS2PLACEMENT3D({storey_at},$,$)"));
+    let storey_pl = w.add(format!("IFCLOCALPLACEMENT({building_pl},{storey_axes})"));
+    let gid = w.gid("storey");
+    let storey = w.add(format!(
+        "IFCBUILDINGSTOREY({gid},$,{},$,$,{storey_pl},$,$,.ELEMENT.,{})",
+        text(&options.storey),
+        real(elevation)
+    ));
+    w.relate(
+        "aggregates/project",
+        "IFCRELAGGREGATES",
+        &project,
+        std::slice::from_ref(&site),
+    );
+    w.relate(
+        "aggregates/site",
+        "IFCRELAGGREGATES",
+        &site,
+        std::slice::from_ref(&building),
+    );
+    w.relate(
+        "aggregates/building",
+        "IFCRELAGGREGATES",
+        &building,
+        std::slice::from_ref(&storey),
+    );
+
+    let mut contained = Vec::new();
+
+    // Walls, their own solids before openings are cut (the openings are their own elements).
+    let mut wall_ids = Vec::new();
+    for (i, (wall, sw)) in walls.iter().zip(&scene.walls).enumerate() {
+        let solid = match &sw.body {
+            Body::Difference { from, .. } => from.as_ref(),
+            b => b,
+        };
+        let shape = w.shape(&body_ctx, std::slice::from_ref(solid))?;
+        let pl = w.add(format!("IFCLOCALPLACEMENT({storey_pl},{wcs})"));
+        let id = w.element(&format!("wall/{i}"), wall, i, &pl, shape.as_deref())?;
+        w.psets(&format!("wall/{i}"), wall, &id)?;
+        contained.push(id.clone());
+        wall_ids.push((id, pl));
+    }
+
+    // Hosted objects, with the openings they cut and fill.
+    for (i, (p, so)) in objects.iter().zip(&scene.objects).enumerate() {
+        let bodies: Vec<Body> = so.parts.iter().map(|part| part.body.clone()).collect();
+        let shape = w.shape(&body_ctx, &bodies)?;
+        let (wall_id, wall_pl) = wall_ids[p.wall].clone();
+        let pl = w.add(format!("IFCLOCALPLACEMENT({storey_pl},{wcs})"));
+        let id = w.element(&format!("object/{i}"), p.object, i, &pl, shape.as_deref())?;
+        w.psets(&format!("object/{i}"), p.object, &id)?;
+        contained.push(id.clone());
+        if let Some(void) = &so.void {
+            let shape = w.shape(&body_ctx, std::slice::from_ref(void))?;
+            let opening_pl = w.add(format!("IFCLOCALPLACEMENT({wall_pl},{wcs})"));
+            let gid = w.gid(&format!("object/{i}/opening"));
+            let opening = w.add(format!(
+                "IFCOPENINGELEMENT({gid},$,'Opening',$,$,{opening_pl},{},$,.OPENING.)",
+                shape.as_deref().unwrap_or("$")
+            ));
+            let gid = w.gid(&format!("object/{i}/voids"));
+            w.add(format!(
+                "IFCRELVOIDSELEMENT({gid},$,$,$,{wall_id},{opening})"
+            ));
+            let gid = w.gid(&format!("object/{i}/fills"));
+            w.add(format!("IFCRELFILLSELEMENT({gid},$,$,$,{opening},{id})"));
+        }
+    }
+
+    if !contained.is_empty() {
+        let gid = w.gid("storey/contains");
+        w.add(format!(
+            "IFCRELCONTAINEDINSPATIALSTRUCTURE({gid},$,$,$,({}),{storey})",
+            contained.join(",")
+        ));
+    }
+    Ok(w.finish(options))
+}
+
+/// The entities of a file, numbered from 1.
+struct Writer {
+    lines: Vec<String>,
+    seed: String,
+}
+
+impl Writer {
+    fn new(seed: &str) -> Writer {
+        Writer {
+            lines: Vec::new(),
+            seed: seed.into(),
+        }
+    }
+
+    /// Add an entity; its reference (`#n`).
+    fn add(&mut self, entity: impl Into<String>) -> String {
+        self.lines.push(entity.into());
+        format!("#{}", self.lines.len())
+    }
+
+    /// A quoted GlobalId for a path in the scene.
+    fn gid(&self, path: &str) -> String {
+        format!("'{}'", global_id(&self.seed, path))
+    }
+
+    /// A relation from one object to others (`IFCRELAGGREGATES`, …).
+    fn relate(&mut self, path: &str, class: &str, from: &str, to: &[String]) {
+        let gid = self.gid(path);
+        self.add(format!("{class}({gid},$,$,$,{from},({}))", to.join(",")));
+    }
+
+    /// The product shape of solids, or `None` for no solid.
+    fn shape(&mut self, ctx: &str, bodies: &[Body]) -> Result<Option<String>, Error> {
+        let mut items = Vec::new();
+        let mut swept = true;
+        for b in bodies {
+            if let Some((item, is_swept)) = self.solid(b)? {
+                items.push((item, is_swept));
+                swept &= is_swept;
+            }
+        }
+        if items.is_empty() {
+            return Ok(None);
+        }
+        // Booleans are wrapped as CSG solids when they stand beside extrusions, so every
+        // item is a solid model.
+        let (kind, refs): (&str, Vec<String>) = if swept {
+            ("SweptSolid", items.into_iter().map(|(r, _)| r).collect())
+        } else if items.len() == 1 {
+            ("CSG", items.into_iter().map(|(r, _)| r).collect())
+        } else {
+            let refs = items
+                .into_iter()
+                .map(|(r, s)| {
+                    if s {
+                        r
+                    } else {
+                        self.add(format!("IFCCSGSOLID({r})"))
+                    }
+                })
+                .collect();
+            ("SolidModel", refs)
+        };
+        let rep = self.add(format!(
+            "IFCSHAPEREPRESENTATION({ctx},'Body','{kind}',({}))",
+            refs.join(",")
+        ));
+        Ok(Some(
+            self.add(format!("IFCPRODUCTDEFINITIONSHAPE($,$,({rep}))")),
+        ))
+    }
+
+    /// A solid: its reference and whether it is a plain extrusion; `None` for an empty union.
+    fn solid(&mut self, b: &Body) -> Result<Option<(String, bool)>, Error> {
+        Ok(match b {
+            Body::Extrusion {
+                outer,
+                holes,
+                direction,
+            } => Some((self.extrusion(outer, holes, *direction)?, true)),
+            Body::Union { of } => {
+                let mut acc: Option<String> = None;
+                let mut swept = true;
+                for x in of {
+                    if let Some((r, s)) = self.solid(x)? {
+                        acc = Some(match acc {
+                            None => {
+                                swept = s;
+                                r
+                            }
+                            Some(a) => {
+                                swept = false;
+                                self.add(format!("IFCBOOLEANRESULT(.UNION.,{a},{r})"))
+                            }
+                        });
+                    }
+                }
+                acc.map(|a| (a, swept))
+            }
+            Body::Difference { from, minus } => {
+                let Some((mut acc, mut swept)) = self.solid(from)? else {
+                    return Ok(None);
+                };
+                for x in minus {
+                    if let Some((r, _)) = self.solid(x)? {
+                        acc = self.add(format!("IFCBOOLEANRESULT(.DIFFERENCE.,{acc},{r})"));
+                        swept = false;
+                    }
+                }
+                Some((acc, swept))
+            }
+        })
+    }
+
+    /// An extruded area solid: the loops placed in their own plane, pulled along `direction`.
+    fn extrusion(
+        &mut self,
+        outer: &Loop,
+        holes: &[Loop],
+        direction: [f64; 3],
+    ) -> Result<String, Error> {
+        let pts: Vec<[f64; 3]> = outer.0.iter().flat_map(|c| c.points.clone()).collect();
+        let Some(&o) = pts.first() else {
+            return Err(Error("an extrusion has an empty loop".into()));
+        };
+        // The loop's plane, from Newell's normal, turned towards the extrusion.
+        let mut n = [0.0; 3];
+        for k in 0..pts.len() {
+            let (a, b) = (pts[k], pts[(k + 1) % pts.len()]);
+            n[0] += (a[1] - b[1]) * (a[2] + b[2]);
+            n[1] += (a[2] - b[2]) * (a[0] + b[0]);
+            n[2] += (a[0] - b[0]) * (a[1] + b[1]);
+        }
+        let mut z = unit(n).ok_or_else(|| Error("an extrusion's loop has no plane".into()))?;
+        if dot(z, direction) < 0.0 {
+            z = [-z[0], -z[1], -z[2]];
+        }
+        let depth = dot(direction, direction).sqrt();
+        if dot(z, direction) <= 1e-9 * depth.max(1.0) {
+            return Err(Error("an extrusion runs along its own plane".into()));
+        }
+        // x along the first edge that is not a point, in the plane.
+        let x = pts
+            .iter()
+            .find_map(|p| {
+                let e = sub(*p, o);
+                unit(sub(e, scale(z, dot(e, z))))
+            })
+            .ok_or_else(|| Error("an extrusion's loop is a point".into()))?;
+        let y = cross(z, x);
+        let local = |p: [f64; 3]| {
+            let e = sub(p, o);
+            [dot(e, x), dot(e, y)]
+        };
+        let outer_curve = self.loop_curve(outer, &local);
+        let profile = if holes.is_empty() {
+            self.add(format!(
+                "IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,$,{outer_curve})"
+            ))
+        } else {
+            let inner: Vec<String> = holes.iter().map(|h| self.loop_curve(h, &local)).collect();
+            self.add(format!(
+                "IFCARBITRARYPROFILEDEFWITHVOIDS(.AREA.,$,{outer_curve},({}))",
+                inner.join(",")
+            ))
+        };
+        let at = self.point3(o);
+        let zd = self.direction(z);
+        let xd = self.direction(x);
+        let axes = self.add(format!("IFCAXIS2PLACEMENT3D({at},{zd},{xd})"));
+        let along = self.direction([
+            dot(direction, x) / depth,
+            dot(direction, y) / depth,
+            dot(direction, z) / depth,
+        ]);
+        Ok(self.add(format!(
+            "IFCEXTRUDEDAREASOLID({profile},{axes},{along},{})",
+            real(depth)
+        )))
+    }
+
+    /// A closed curve in profile coordinates. Lines and circular arcs (every curve the
+    /// engine makes) become one indexed poly curve, exact; any other NURBS curve makes the
+    /// loop a composite curve of B-splines.
+    fn loop_curve(&mut self, l: &Loop, local: &impl Fn([f64; 3]) -> [f64; 2]) -> String {
+        if let Some((points, segments)) = indexed(l, local) {
+            let list: Vec<String> = points
+                .iter()
+                .map(|p| format!("({},{})", real(p[0]), real(p[1])))
+                .collect();
+            let list = self.add(format!("IFCCARTESIANPOINTLIST2D(({}),$)", list.join(",")));
+            let segments: Vec<String> = segments
+                .iter()
+                .map(|s| {
+                    let i: Vec<String> = s.iter().map(|i| (i + 1).to_string()).collect();
+                    match s.len() {
+                        2 => format!("IFCLINEINDEX(({}))", i.join(",")),
+                        _ => format!("IFCARCINDEX(({}))", i.join(",")),
+                    }
+                })
+                .collect();
+            return self.add(format!(
+                "IFCINDEXEDPOLYCURVE({list},({}),.F.)",
+                segments.join(",")
+            ));
+        }
+        let segments: Vec<String> =
+            l.0.iter()
+                .map(|c| {
+                    let curve = self.curve(c, local);
+                    self.add(format!(
+                        "IFCCOMPOSITECURVESEGMENT(.CONTINUOUS.,.T.,{curve})"
+                    ))
+                })
+                .collect();
+        self.add(format!("IFCCOMPOSITECURVE(({}),.F.)", segments.join(",")))
+    }
+
+    /// One NURBS curve in profile coordinates.
+    fn curve(&mut self, c: &NurbsCurve, local: &impl Fn([f64; 3]) -> [f64; 2]) -> String {
+        let pts: Vec<String> = c.points.iter().map(|p| self.point2(local(*p))).collect();
+        if c.degree == 1 {
+            return self.add(format!("IFCPOLYLINE(({}))", pts.join(",")));
+        }
+        let (mults, knots) = knot_runs(&c.knots);
+        let mults: Vec<String> = mults.iter().map(|m| m.to_string()).collect();
+        let knots: Vec<String> = knots.iter().map(|k| real(*k)).collect();
+        let head = format!(
+            "{},({}),.UNSPECIFIED.,.F.,.F.,({}),({}),.UNSPECIFIED.",
+            c.degree,
+            pts.join(","),
+            mults.join(","),
+            knots.join(",")
+        );
+        if c.weights.iter().all(|w| (w - 1.0).abs() < 1e-15) {
+            self.add(format!("IFCBSPLINECURVEWITHKNOTS({head})"))
+        } else {
+            let weights: Vec<String> = c.weights.iter().map(|w| real(*w)).collect();
+            self.add(format!(
+                "IFCRATIONALBSPLINECURVEWITHKNOTS({head},({}))",
+                weights.join(",")
+            ))
+        }
+    }
+
+    fn point2(&mut self, p: [f64; 2]) -> String {
+        self.add(format!(
+            "IFCCARTESIANPOINT(({},{}))",
+            real(p[0]),
+            real(p[1])
+        ))
+    }
+
+    fn point3(&mut self, p: [f64; 3]) -> String {
+        self.add(format!(
+            "IFCCARTESIANPOINT(({},{},{}))",
+            real(p[0]),
+            real(p[1]),
+            real(p[2])
+        ))
+    }
+
+    fn direction(&mut self, d: [f64; 3]) -> String {
+        self.add(format!(
+            "IFCDIRECTION(({},{},{}))",
+            real(d[0]),
+            real(d[1]),
+            real(d[2])
+        ))
+    }
+
+    /// An element of the object's IFC class.
+    fn element(
+        &mut self,
+        path: &str,
+        ev: &Evaluated<'_>,
+        index: usize,
+        placement: &str,
+        shape: Option<&str>,
+    ) -> Result<String, Error> {
+        let def = ev.object().definition();
+        let class = def.ifc.class.to_uppercase();
+        let name = text(&format!("{} {}", def.object.name, index + 1));
+        let predefined = def
+            .ifc
+            .predefined_type
+            .as_ref()
+            .and_then(|e| enum_value(ev, e));
+        let object_type = def
+            .ifc
+            .object_type
+            .as_ref()
+            .and_then(|e| match feel(ev, e) {
+                Some(Json::String(s)) if !s.is_empty() => Some(text(&s)),
+                _ => None,
+            })
+            .unwrap_or_else(|| "$".into());
+        let predefined = predefined.unwrap_or_else(|| "$".into());
+        let gid = self.gid(path);
+        let shape = shape.unwrap_or("$");
+        let head = format!("{gid},$,{name},$,{object_type},{placement},{shape},$");
+        Ok(self.add(match class.as_str() {
+            // Overall height and width, predefined type, operation type, user-defined one.
+            "IFCDOOR" | "IFCWINDOW" => format!("{class}({head},$,$,{predefined},$,$)"),
+            // Assembly place, predefined type.
+            "IFCELEMENTASSEMBLY" => format!("{class}({head},$,{predefined})"),
+            _ => format!("{class}({head},{predefined})"),
+        }))
+    }
+
+    /// The object's property sets: its parameters and `opo::ifc` properties.
+    fn psets(&mut self, path: &str, ev: &Evaluated<'_>, element: &str) -> Result<(), Error> {
+        let object = ev.object();
+        let def = object.definition();
+        let kinds: BTreeMap<String, String> = object
+            .parameters()
+            .into_iter()
+            .map(|p| (p.name, p.kind))
+            .collect();
+        let mut sets: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+        let by_kind = |ev: &Evaluated<'_>, name: &str, kind: &str| -> Option<String> {
+            measure(kind, &ev.value(name).ok()?)
+        };
+        if let Some(set) = &def.ifc.parameter_pset {
+            for (name, kind) in &kinds {
+                if let Some(v) = by_kind(ev, name, kind) {
+                    sets.entry(set.clone()).or_default().insert(name.clone(), v);
+                }
+            }
+        }
+        if let Some(Json::Object(map)) = &def.ifc.property_sets {
+            for (set, props) in map {
+                for prop in props
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Json::as_str)
+                {
+                    let kind = kinds.get(prop).map(String::as_str).unwrap_or("");
+                    if let Some(v) = by_kind(ev, prop, kind) {
+                        sets.entry(set.clone()).or_default().insert(prop.into(), v);
+                    }
+                }
+            }
+        }
+        for (key, expr) in def.ifc.properties.iter().flatten() {
+            // `Pset.Prop`; attribute-level names (`bsi::ifc::prop::…`) are not written yet.
+            let Some((set, prop)) = key.split_once('.') else {
+                continue;
+            };
+            if key.contains("::") {
+                continue;
+            }
+            if let Some(v) = feel(ev, expr).and_then(|v| measure("", &v)) {
+                sets.entry(set.into()).or_default().insert(prop.into(), v);
+            }
+        }
+        for (set, props) in sets {
+            let values: Vec<String> = props
+                .iter()
+                .map(|(name, v)| {
+                    self.add(format!("IFCPROPERTYSINGLEVALUE({},$,{v},$)", text(name)))
+                })
+                .collect();
+            let gid = self.gid(&format!("{path}/pset/{set}"));
+            let pset = self.add(format!(
+                "IFCPROPERTYSET({gid},$,{},$,({}))",
+                text(&set),
+                values.join(",")
+            ));
+            let gid = self.gid(&format!("{path}/pset/{set}/rel"));
+            self.add(format!(
+                "IFCRELDEFINESBYPROPERTIES({gid},$,$,$,({element}),{pset})"
+            ));
+        }
+        Ok(())
+    }
+
+    fn finish(self, options: &Options) -> String {
+        let mut s = String::new();
+        s.push_str("ISO-10303-21;\nHEADER;\n");
+        s.push_str("FILE_DESCRIPTION(('ViewDefinition [ReferenceView]'),'2;1');\n");
+        let _ = writeln!(
+            s,
+            "FILE_NAME({},{},(''),(''),'opo-ifc {v}','opo-ifc {v}','');",
+            text(&format!("{}.ifc", options.project)),
+            text(&options.timestamp),
+            v = env!("CARGO_PKG_VERSION"),
+        );
+        s.push_str("FILE_SCHEMA(('IFC4X3_ADD2'));\nENDSEC;\nDATA;\n");
+        for (i, line) in self.lines.iter().enumerate() {
+            let _ = writeln!(s, "#{}={line};", i + 1);
+        }
+        s.push_str("ENDSEC;\nEND-ISO-10303-21;\n");
+        s
+    }
+}
+
+/// Points of a loop, and its segments as indices into them.
+type Indexed = (Vec<[f64; 2]>, Vec<Vec<usize>>);
+
+/// A loop of lines and circular arcs as points and segments (two indices for a line,
+/// three for an arc: start, a point on it, end), closed on the first point; `None` if a
+/// curve is neither.
+fn indexed(l: &Loop, local: &impl Fn([f64; 3]) -> [f64; 2]) -> Option<Indexed> {
+    let mut points: Vec<[f64; 2]> = Vec::new();
+    let mut segments = Vec::new();
+    let close = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]) < 1e-9;
+    let at = |p: [f64; 2], points: &mut Vec<[f64; 2]>| -> usize {
+        match points.last() {
+            Some(&q) if close(p, q) => points.len() - 1,
+            _ => {
+                points.push(p);
+                points.len() - 1
+            }
+        }
+    };
+    for c in &l.0 {
+        let start = at(local(*c.points.first()?), &mut points);
+        match c.degree {
+            1 if c.points.len() == 2 => {
+                let end = at(local(c.points[1]), &mut points);
+                segments.push(vec![start, end]);
+            }
+            2 if c.points.len() % 2 == 1 => {
+                let mut from = start;
+                for k in (0..c.points.len() - 1).step_by(2) {
+                    let (p0, p1, p2) = (c.points[k], c.points[k + 1], c.points[k + 2]);
+                    let w = c.weights[k + 1];
+                    let ok = (c.weights[k] - 1.0).abs() < 1e-12
+                        && (c.weights[k + 2] - 1.0).abs() < 1e-12
+                        && circular(p0, p1, p2, w);
+                    if !ok {
+                        return None;
+                    }
+                    let m = std::array::from_fn(|i| {
+                        (p0[i] + 2.0 * w * p1[i] + p2[i]) / (2.0 + 2.0 * w)
+                    });
+                    let mid = at(local(m), &mut points);
+                    let to = at(local(p2), &mut points);
+                    segments.push(vec![from, mid, to]);
+                    from = to;
+                }
+            }
+            _ => return None,
+        }
+    }
+    // Close on the first point.
+    if points.len() > 1 && close(points[0], *points.last()?) {
+        let last = points.len() - 1;
+        points.pop();
+        for s in &mut segments {
+            for i in s.iter_mut() {
+                if *i == last {
+                    *i = 0;
+                }
+            }
+        }
+    }
+    (!segments.is_empty()).then_some((points, segments))
+}
+
+/// Whether a rational quadratic span is a circular arc: its control triangle is isosceles
+/// and the middle weight is the cosine of the angle between chord and tangent.
+fn circular(p0: [f64; 3], p1: [f64; 3], p2: [f64; 3], w: f64) -> bool {
+    let (a, b, chord) = (sub(p1, p0), sub(p1, p2), sub(p2, p0));
+    let (la, lb, lc) = (dot(a, a).sqrt(), dot(b, b).sqrt(), dot(chord, chord).sqrt());
+    if la < 1e-12 || lc < 1e-12 {
+        return false;
+    }
+    (la - lb).abs() < 1e-9 * la.max(1.0) && (dot(a, chord) / (la * lc) - w).abs() < 1e-9
+}
+
+/// A FEEL expression of `opo::ifc` evaluated (a non-string is a literal).
+fn feel(ev: &Evaluated<'_>, e: &Json) -> Option<Json> {
+    match e {
+        Json::String(s) => ev.value(s).ok(),
+        other => Some(other.clone()),
+    }
+}
+
+/// An IFC enumeration value (`.DOOR.`) from `opo::ifc.predefinedType`. A bare name in
+/// capitals that is not a formula's name (`DOOR`) is taken as the value itself.
+fn enum_value(ev: &Evaluated<'_>, e: &Json) -> Option<String> {
+    let is_enum = |s: &str| {
+        !s.is_empty()
+            && s.chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+    };
+    let v = match feel(ev, e) {
+        Some(v) => v,
+        None => match e {
+            Json::String(s) if is_enum(s) => Json::String(s.clone()),
+            _ => return None,
+        },
+    };
+    match v {
+        Json::String(s) if is_enum(&s) => Some(format!(".{s}.")),
+        _ => None,
+    }
+}
+
+/// A property value as a typed IFC measure, by parameter kind (or by its JSON type).
+fn measure(kind: &str, v: &Json) -> Option<String> {
+    Some(match (kind, v) {
+        (_, Json::Null) => return None,
+        ("length", Json::Number(n)) => format!("IFCLENGTHMEASURE({})", real(n.as_f64()?)),
+        // Angles are stored in degrees (decision 0005); the file's unit is the radian.
+        ("angle", Json::Number(n)) => {
+            format!("IFCPLANEANGLEMEASURE({})", real(n.as_f64()?.to_radians()))
+        }
+        ("integer", Json::Number(n)) => format!("IFCINTEGER({})", n.as_f64()?.round() as i64),
+        (_, Json::Number(n)) => format!("IFCREAL({})", real(n.as_f64()?)),
+        (_, Json::Bool(b)) => format!("IFCBOOLEAN({})", if *b { ".T." } else { ".F." }),
+        ("choice" | "text" | "material" | "colour" | "", Json::String(s)) => {
+            format!("IFCLABEL({})", text(s))
+        }
+        _ => return None,
+    })
+}
+
+/// The distinct knots of a knot vector and how often each is repeated.
+fn knot_runs(knots: &[f64]) -> (Vec<usize>, Vec<f64>) {
+    let mut mults: Vec<usize> = Vec::new();
+    let mut values: Vec<f64> = Vec::new();
+    for &k in knots {
+        match values.last() {
+            Some(&last) if (k - last).abs() <= 1e-12 * last.abs().max(1.0) => {
+                *mults.last_mut().expect("a run") += 1;
+            }
+            _ => {
+                values.push(k);
+                mults.push(1);
+            }
+        }
+    }
+    (mults, values)
+}
+
+/// A STEP real: always with a decimal point, exponent in capitals.
+fn real(x: f64) -> String {
+    let x = if x.abs() < 1e-12 { 0.0 } else { x };
+    let s = format!("{x:?}");
+    match s.split_once('e') {
+        Some((m, e)) => {
+            let m = if m.contains('.') {
+                m.to_string()
+            } else {
+                format!("{m}.")
+            };
+            format!("{m}E{e}")
+        }
+        None => s,
+    }
+}
+
+/// A STEP string: quotes and backslashes doubled, other than printable ASCII as `\X2\`.
+fn text(s: &str) -> String {
+    let mut out = String::from("'");
+    for c in s.chars() {
+        match c {
+            '\'' => out.push_str("''"),
+            '\\' => out.push_str("\\\\"),
+            ' '..='~' => out.push(c),
+            _ => {
+                out.push_str("\\X2\\");
+                let mut buf = [0u16; 2];
+                for u in c.encode_utf16(&mut buf) {
+                    let _ = write!(out, "{u:04X}");
+                }
+                out.push_str("\\X0\\");
+            }
+        }
+    }
+    out.push('\'');
+    out
+}
+
+/// The IFC GlobalId (22 characters) of a path under a seed: a name-based UUID in IFC's
+/// base 64.
+pub fn global_id(seed: &str, path: &str) -> String {
+    const CHARS: &[u8; 64] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_$";
+    // The namespace is the UUID of `opo-format.org/ifc`, itself name-based (URL namespace).
+    let ns = uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_URL, b"https://opo-format.org/ifc");
+    let id = uuid::Uuid::new_v5(&ns, format!("{seed}/{path}").as_bytes()).as_u128();
+    let mut out = String::with_capacity(22);
+    out.push(CHARS[(id >> 126) as usize] as char);
+    for i in (0..21).rev() {
+        out.push(CHARS[((id >> (6 * i)) & 63) as usize] as char);
+    }
+    out
+}
+
+fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn scale(a: [f64; 3], k: f64) -> [f64; 3] {
+    [a[0] * k, a[1] * k, a[2] * k]
+}
+
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn unit(a: [f64; 3]) -> Option<[f64; 3]> {
+    let l = dot(a, a).sqrt();
+    (l > 1e-12).then(|| scale(a, 1.0 / l))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A file with one proxy element made of the given solids.
+    fn file_of(bodies: &[Body]) -> String {
+        let mut w = Writer::new("test");
+        let o = w.point3([0.0; 3]);
+        let wcs = w.add(format!("IFCAXIS2PLACEMENT3D({o},$,$)"));
+        let ctx = w.add(format!(
+            "IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-05,{wcs},$)"
+        ));
+        let shape = w.shape(&ctx, bodies).unwrap().unwrap();
+        let pl = w.add(format!("IFCLOCALPLACEMENT($,{wcs})"));
+        let gid = w.gid("proxy");
+        w.add(format!(
+            "IFCBUILDINGELEMENTPROXY({gid},$,'Proxy',$,$,{pl},{shape},$,$)"
+        ));
+        w.finish(&Options::default())
+    }
+
+    #[test]
+    fn arcs_are_rational_b_splines_and_holes_are_voids() {
+        let outer = Loop::circle([1.0, 2.0], 0.5, 0.0);
+        let hole = Loop::circle([1.0, 2.0], 0.2, 0.0).reversed();
+        let tube = Body::Extrusion {
+            outer,
+            holes: vec![hole],
+            direction: [0.0, 0.0, 3.0],
+        };
+        let f = file_of(std::slice::from_ref(&tube));
+        assert!(f.contains("IFCARCINDEX(("), "{f}");
+        assert!(f.contains("IFCARBITRARYPROFILEDEFWITHVOIDS(.AREA.,$,"));
+        assert!(f.contains("'SweptSolid'"));
+        assert!(f.contains(",3.0);\n") || f.contains(",3.0);"));
+        // A union beside an extrusion: the union is wrapped as a CSG solid.
+        let block = Body::cuboid([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]);
+        let both = Body::Union {
+            of: vec![
+                block.clone(),
+                Body::cuboid([1.0, 0.0, 0.0], [2.0, 1.0, 1.0]),
+            ],
+        };
+        let f = file_of(&[block, both]);
+        assert!(f.contains("IFCBOOLEANRESULT(.UNION.,"));
+        assert!(f.contains("IFCCSGSOLID("));
+        assert!(f.contains("'SolidModel'"));
+        if let Some(dir) = std::env::var_os("OPO_IFC_OUT") {
+            let dir = std::path::PathBuf::from(dir);
+            std::fs::write(dir.join("tube.ifc"), file_of(&[tube])).unwrap();
+        }
+    }
+
+    #[test]
+    fn reals_are_step_reals() {
+        assert_eq!(real(1.0), "1.0");
+        assert_eq!(real(0.5), "0.5");
+        assert_eq!(real(1e-7), "1.E-7");
+        assert_eq!(real(1e-13), "0.0");
+        assert_eq!(real(1.5e20), "1.5E20");
+        assert_eq!(real(1e20), "1.E20");
+        assert_eq!(real(-2.25), "-2.25");
+    }
+
+    #[test]
+    fn strings_are_escaped() {
+        assert_eq!(text("it's"), "'it''s'");
+        assert_eq!(text("a\\b"), "'a\\\\b'");
+        assert_eq!(text("Tür"), "'T\\X2\\00FC\\X0\\r'");
+    }
+
+    #[test]
+    fn global_ids_are_22_characters_and_stable() {
+        let a = global_id("seed", "wall/0");
+        assert_eq!(a.len(), 22);
+        assert!(matches!(a.as_bytes()[0], b'0'..=b'3'));
+        assert_eq!(a, global_id("seed", "wall/0"));
+        assert_ne!(a, global_id("seed", "wall/1"));
+        assert_ne!(a, global_id("other", "wall/0"));
+    }
+
+    #[test]
+    fn knots_become_runs() {
+        assert_eq!(
+            knot_runs(&[0.0, 0.0, 0.0, 1.5, 1.5, 3.0, 3.0, 3.0]),
+            (vec![3, 2, 3], vec![0.0, 1.5, 3.0])
+        );
+    }
+}

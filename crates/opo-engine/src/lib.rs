@@ -536,6 +536,8 @@ pub struct SceneObject {
     pub symbols: Vec<DrawingItem>,
     /// The solids its plan is cut from ([`Evaluated::plan_cut`]).
     pub plan_cut: Vec<Part>,
+    /// The opening it cuts in its wall, placed (already cut from the wall's body).
+    pub void: Option<Body>,
 }
 
 /// A scene built: walls and the objects in them, in world coordinates.
@@ -651,8 +653,8 @@ pub fn build_scene(
                 q[2] + lift,
             ]
         };
-        if let Some(void) = p.object.void()? {
-            let void = void.mapped(&place);
+        let placed_void = p.object.void()?.map(|v| v.mapped(&place));
+        if let Some(void) = placed_void.clone() {
             let w = &mut scene_walls[p.wall];
             w.body = match std::mem::replace(&mut w.body, Body::Union { of: Vec::new() }) {
                 Body::Difference { from, mut minus } => {
@@ -710,6 +712,7 @@ pub fn build_scene(
             parts,
             symbols,
             plan_cut,
+            void: placed_void,
         });
     }
     for (w, areas) in scene_walls.iter_mut().zip(layer_areas) {
