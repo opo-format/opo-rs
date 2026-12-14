@@ -738,17 +738,22 @@ fn join_active(walls: &[WallPlan], active: &[bool]) -> Vec<JoinedWall> {
         let (_, t) = nearest(pa[end], &walls[b].path);
         let seg = (t.floor() as usize).min(walls[b].path.len() - 2);
         let (_, d) = boundary(b, seg, 0);
-        let near_front = -d[1] * into[0] + d[0] * into[1] > 0.0;
+        // How steeply the stem leaves the through wall: the sine of the angle, positive to its front.
+        let d = unit(d);
+        let sine = d[0] * into[1] - d[1] * into[0];
+        let near_front = sine > 0.0;
         let (face, core) = if near_front { (0, 1) } else { (3, 2) };
-        let inside = [
-            pa[end][0] + into[0] * big / 4.0,
-            pa[end][1] + into[1] * big / 4.0,
-        ];
+        // Square to the through wall: along a stem that leaves it at a sharp angle, a point can
+        // still lie inside it.
+        let off = big / 4.0 * sine.signum();
+        let inside = [pa[end][0] - d[1] * off, pa[end][1] + d[0] * off];
         let (fp, fd) = boundary(b, seg, face);
         let (cp, cd) = boundary(b, seg, core);
         let at_face = half_plane(fp, fd, inside, big, 0.0);
         let at_core = half_plane(cp, cd, inside, big, 0.0);
-        let reach = 3.0 * (walls[a].thickness + walls[b].thickness);
+        // Far enough for the stem to come clear of the through wall, however sharp the angle.
+        let both = walls[a].thickness + walls[b].thickness;
+        let reach = (3.0 * both).max(both / sine.abs()).min(big);
         let here = pa[end];
         for z in [0, 2] {
             zones[a][z] = clip_near(&zones[a][z], here, reach, &at_face);
@@ -1205,6 +1210,29 @@ mod tests {
             (total - (1.06 * 1.06 - 0.94 * 0.94)).abs() < 1e-9,
             "{total}"
         );
+    }
+
+    #[test]
+    fn a_tee_at_a_sharp_angle_does_not_overlap() {
+        let layered = |path| WallPlan {
+            layers: vec![
+                (0.0, 0.05, None, Some("finish".into())),
+                (0.05, 0.2, None, Some("structure".into())),
+                (0.25, 0.05, None, Some("finish".into())),
+            ],
+            ..wall(path, 0.3)
+        };
+        for angle in [0.2f64, 1.0, 2.0, 3.0, 5.0, 8.0, 10.0, 30.0, 90.0] {
+            for side in [1.0, -1.0] {
+                let (s, c) = angle.to_radians().sin_cos();
+                let through = vec![[0.0, 0.0], [6.0, 0.0]];
+                let stem = vec![[3.0, 0.0], [3.0 + 4.0 * c, 4.0 * s * side]];
+                let j = join(&[layered(through), layered(stem)]);
+                let o = j[0].shape.intersection(&j[1].shape).unsigned_area();
+                // Walls this long keep a little of the polygon library's rounding.
+                assert!(o < 1e-6, "{angle} degrees: overlap {o}");
+            }
+        }
     }
 
     #[test]
