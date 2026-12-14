@@ -170,7 +170,10 @@ impl Object {
 
     /// Evaluate with the user's parameter `values` and slot `inputs` (missing ones take their
     /// defaults), and, for a hosted object, the values its host provides
-    /// ([`Evaluated::provides`] of the host), in the default [`Context`] (a 3 m storey, cut at
+    /// ([`Evaluated::provides`] of the host). A hosted object's flips are values too:
+    /// `{"flip": {"x": "right", "y": "back"}}` hinges a door on the right and swings it to the
+    /// back; the engine mirrors its geometry for every axis not at its first declared value
+    /// (see [`Evaluated::flips`]). Evaluated in the default [`Context`] (a 3 m storey, cut at
     /// 1.2 m).
     pub fn evaluate(
         &self,
@@ -195,7 +198,7 @@ impl Object {
         context: &Context,
     ) -> Result<Evaluated<'_>, Error> {
         let mut ctx = host
-            .map(opo_recipe::host::hosted_context)
+            .map(|h| opo_recipe::host::hosted_context_for(&self.def, values, h))
             .unwrap_or_default();
         ctx.insert(
             "level".into(),
@@ -289,6 +292,29 @@ impl Evaluated<'_> {
         self.object
     }
 
+    /// Whether the object is mirrored across x = 0 (flip `x`, a door's hinge side) and across
+    /// y = 0 (flip `y`, its swing side): an axis given a value other than its first declared
+    /// one. Everything the engine returns for the object is already mirrored.
+    pub fn flips(&self) -> [bool; 2] {
+        opo_recipe::host::flips(&self.object.def, &self.ev)
+    }
+
+    /// A body mirrored for the object's flips.
+    fn mirrored(&self, b: &Body) -> Body {
+        match self.flips() {
+            [false, false] => b.clone(),
+            m => b.mapped(&|p| opo_recipe::host::mirror_point(p, m)),
+        }
+    }
+
+    /// How far across its host this object's y = 0 lies from the host's location line
+    /// (towards the front), for a host providing `host` (its [`Evaluated::provides`]): the
+    /// object's seat (proposal 0004). An object flipped on `y` seats on the host's back the
+    /// way it would on its front. [`build_scene`] places objects with it.
+    pub fn seat(&self, host: &Map<String, Json>) -> f64 {
+        opo_recipe::host::flipped_seat_y(&self.object.def, &self.ev, host)
+    }
+
     /// Evaluate a FEEL expression in the object's environment (a derived value, a parameter).
     pub fn value(&self, expr: &str) -> Result<Json, Error> {
         Ok(self.ev.eval(expr).map_err(err)?.to_json())
@@ -337,7 +363,7 @@ impl Evaluated<'_> {
                     continue;
                 }
                 out.push(Part {
-                    body,
+                    body: self.mirrored(&body),
                     material: material_key(item, &self.ev, &g)?,
                     part: item.part.clone(),
                     category: item.category,
@@ -392,6 +418,7 @@ impl Evaluated<'_> {
                 _ => return Err(Error(format!("void step {step} has no exact geometry yet"))),
             }
         }
+        let mut bodies: Vec<Body> = bodies.iter().map(|b| self.mirrored(b)).collect();
         Ok(match bodies.len() {
             0 => None,
             1 => bodies.pop(),
@@ -436,9 +463,11 @@ impl Evaluated<'_> {
                     }
                     _ => None,
                 };
+                let m = self.flips();
+                let f = |p: [f64; 3]| opo_recipe::host::mirror_point(p, m);
                 out.push(DrawingItem {
-                    curves,
-                    area,
+                    curves: curves.iter().map(|c| c.mapped(&f)).collect(),
+                    area: area.map(|a| a.mapped(&f)),
                     class: item.class.as_ref().map(kind_name),
                     role: item.role.clone(),
                     material,
@@ -550,7 +579,7 @@ pub fn build_scene(
             ))
         })?;
         let host = wall.provides()?;
-        let seat = opo_recipe::host::seat_y(&p.object.object.def, &p.object.ev, &host);
+        let seat = p.object.seat(&host);
         let (o, d) = opo_recipe::joins::point_at(&plans[p.wall].path, p.at);
         let place = move |q: [f64; 3]| {
             let y = q[1] + seat;

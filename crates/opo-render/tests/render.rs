@@ -508,6 +508,25 @@ fn a_scene_places_doors_in_joined_walls() {
         "the door is turned to its wall"
     );
     assert!(svg.len() > bare.len(), "the door is drawn");
+    assert!(svg.contains("scale(1 1)"), "drawn as it is");
+    // Hinged on the right and swinging to the back: the door's plan is mirrored both ways.
+    let mut values = serde_json::Map::new();
+    values.insert(
+        "flip".into(),
+        serde_json::json!({"x": "right", "y": "back"}),
+    );
+    let fin = Input {
+        context: opo_recipe::host::hosted_context_for(&door, &values, &host),
+        values,
+        ..Input::default()
+    };
+    let fev = run(&door, &fin, &resolver).unwrap();
+    let flipped = [opo_render::PlacedObject {
+        ev: &fev,
+        ..placed[0]
+    }];
+    let svg = opo_render::scene_plan_svg(&walls, &flipped, opo_model::Lod::Medium, 50.0).unwrap();
+    assert!(svg.contains("scale(-1 -1)"), "mirrored for its flips");
     let missing = opo_render::PlacedObject {
         wall: 7,
         ..placed[0]

@@ -66,6 +66,8 @@ Commands:
           {\"root\": DIR, \"lod\": \"low|medium|high\", \"scale\": N,
            \"walls\": [{\"folder\": DIR, \"values\": {...}, \"inputs\": {\"path\": [...]}}, ...],
            \"objects\": [{\"folder\": DIR, \"values\": {...}, \"wall\": INDEX, \"at\": METRES}, ...]}
+          An object's \"values\" may flip it: {\"flip\": {\"x\": \"right\", \"y\": \"back\"}}
+          mirrors a door to hinge on the other side and swing to the back.
           ('opo walls' is the same command.)
   exact   Build the same scene with the engine for applications and write its exact
           geometry as JSON: walls as one solid each with openings cut, layer areas, and
@@ -483,10 +485,11 @@ fn walls(args: &[String]) -> Result<bool, String> {
             .ok_or_else(|| format!("an object names wall {wall}, which is not in the scene"))?;
         let provided = opo_recipe::host::provides(wdef, wev).map_err(|e| e.to_string())?;
         let def = opo_check::load_type(&root.join(folder))?;
+        let values = obj(o.get("values"));
         let input = opo_recipe::Input {
-            values: obj(o.get("values")),
+            context: opo_recipe::host::hosted_context_for(&def, &values, &provided),
+            values,
             inputs: obj(o.get("inputs")),
-            context: opo_recipe::host::hosted_context(&provided),
         };
         let ev = opo_recipe::run(&def, &input, &resolver).map_err(|e| e.to_string())?;
         let at = o.get("at").and_then(|v| v.as_f64()).unwrap_or(0.0);

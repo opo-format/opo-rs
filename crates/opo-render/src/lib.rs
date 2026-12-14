@@ -498,7 +498,7 @@ pub struct PlacedObject<'a> {
 /// A plan of a scene: walls joined (decision 0026, proposal 0006) with hosted objects placed
 /// in them (proposal 0004). Each object's void is cut square out of the walls (decision
 /// 0028), and its own plan at this level of detail (`plan.low`, `plan.medium` or `plan.high`)
-/// is drawn on its seat, turned to its wall.
+/// is drawn on its seat, turned to its wall, and mirrored for its flips (spec §4.7).
 pub fn scene_plan_svg(
     walls: &[(&TypeDefinition, &Evaluation)],
     objects: &[PlacedObject<'_>],
@@ -523,7 +523,7 @@ pub fn scene_plan_svg(
             ))
         })?;
         let host = opo_recipe::host::provides(wdef, wev).map_err(rec)?;
-        let seat = opo_recipe::host::seat_y(o.def, o.ev, &host);
+        let seat = opo_recipe::host::flipped_seat_y(o.def, o.ev, &host);
         let (origin, dir) = opo_recipe::joins::point_at(&plans[o.wall].path, o.at);
         let h = opo_recipe::derive::cut_height(wev);
         let void =
@@ -628,6 +628,7 @@ pub fn scene_plan_svg(
             )?;
         }
         let (d3, b3, b3b) = draw_2d(o.def, o.ev, rep, scale, false)?;
+        let m = opo_recipe::host::flips(o.def, o.ev);
         d2.push_str(&d3);
         b2.push_str(&b3);
         if !b3b.empty() {
@@ -641,6 +642,7 @@ pub fn scene_plan_svg(
                 (bb.max[0], bb.max[1]),
                 (bb.min[0], bb.max[1]),
             ] {
+                let [x, y, _] = opo_recipe::host::mirror_point([x, y, 0.0], m);
                 let y = y + seat;
                 bounds.add([
                     origin[0] + x * dir[0] - y * dir[1],
@@ -651,13 +653,16 @@ pub fn scene_plan_svg(
         defs.push_str(&d2);
         // The drawing is y-down, so a turn of the wall is drawn the other way round.
         let turn = -dir[1].atan2(dir[0]).to_degrees();
+        let sign = |f: bool| if f { -1.0 } else { 1.0 };
         writeln!(
             body,
-            "<g transform=\"translate({} {}) rotate({}) translate(0 {})\">\n{b2}</g>",
+            "<g transform=\"translate({} {}) rotate({}) translate(0 {}) scale({} {})\">\n{b2}</g>",
             n(origin[0]),
             n(-origin[1]),
             n(turn),
-            n(-seat)
+            n(-seat),
+            n(sign(m[0])),
+            n(sign(m[1]))
         )
         .unwrap();
     }

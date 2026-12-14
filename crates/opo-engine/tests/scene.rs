@@ -172,3 +172,89 @@ fn a_wall_follows_its_storey_and_the_plan_its_cut_height() {
         Some(2.4e6)
     );
 }
+
+/// Every control point of the swing curves of a door's plan symbols.
+fn swing_points(symbols: &[opo_engine::DrawingItem]) -> Vec<[f64; 3]> {
+    symbols
+        .iter()
+        .filter(|s| s.role.as_deref() == Some("swing"))
+        .flat_map(|s| s.curves.iter().flat_map(|c| c.points.clone()))
+        .collect()
+}
+
+#[test]
+fn flips_mirror_the_door() {
+    let lib = Library::new(&fixtures());
+    let door = lib
+        .load(&fixtures().join("examples/door/single-swing-door"))
+        .unwrap();
+    let wall = lib
+        .load(&fixtures().join("library/templates/IfcWall"))
+        .unwrap();
+    let none = Map::new();
+    let w = wall
+        .evaluate(&lib, &none, &path(json!([[0, 0], [4, 0]])), None)
+        .unwrap();
+    let host = w.provides().unwrap();
+    let flip = |f: serde_json::Value| {
+        let mut v = Map::new();
+        v.insert("flip".into(), f);
+        door.evaluate(&lib, &v, &none, Some(&host)).unwrap()
+    };
+    let plain = flip(json!({}));
+    let first = flip(json!({"x": "left", "y": "front"}));
+    let right = flip(json!({"x": "right"}));
+    let back = flip(json!({"y": "back"}));
+    let both = flip(json!({"x": "right", "y": "back"}));
+    assert_eq!(plain.flips(), [false, false]);
+    assert_eq!(
+        first.flips(),
+        [false, false],
+        "the first values are as drawn"
+    );
+    assert_eq!(right.flips(), [true, false]);
+    assert_eq!(back.flips(), [false, true]);
+    assert_eq!(both.flips(), [true, true]);
+    assert_eq!(right.value("flip.x").unwrap(), json!("right"));
+
+    let s0 = swing_points(&plain.plan_symbols(Lod::High).unwrap());
+    assert!(!s0.is_empty());
+    let mirrored = |d: &opo_engine::Evaluated<'_>, m: [f64; 2]| {
+        let s = swing_points(&d.plan_symbols(Lod::High).unwrap());
+        assert_eq!(s.len(), s0.len());
+        s.iter()
+            .zip(&s0)
+            .all(|(p, q)| (p[0] - m[0] * q[0]).abs() < 1e-9 && (p[1] - m[1] * q[1]).abs() < 1e-9)
+    };
+    assert!(mirrored(&right, [-1.0, 1.0]), "hinged on the other side");
+    assert!(mirrored(&back, [1.0, -1.0]), "swinging to the back");
+    assert!(mirrored(&both, [-1.0, -1.0]));
+    // The 3D model and the opening are mirrored too.
+    let corners = |d: &opo_engine::Evaluated<'_>| {
+        let mut ex = Vec::new();
+        for p in d.model(Lod::High).unwrap() {
+            extrusions(&p.body, &mut ex);
+        }
+        ex.iter().map(|(p, _)| p[0]).sum::<f64>()
+    };
+    assert!((corners(&right) + corners(&plain)).abs() < 1e-9);
+    assert!(right.void().unwrap().is_some());
+
+    // In a scene the swing of a door flipped to the back lies behind the wall's path.
+    let scene = |d: &opo_engine::Evaluated<'_>| {
+        let s = build_scene(
+            &[&w],
+            &[Placement {
+                object: d,
+                wall: 0,
+                at: 2.0,
+            }],
+            Lod::High,
+        )
+        .unwrap();
+        swing_points(&s.objects[0].symbols)
+    };
+    assert!(scene(&plain).iter().all(|p| p[1] >= -1e-9));
+    assert!(scene(&back).iter().all(|p| p[1] <= 1e-9));
+    assert!(scene(&back).iter().any(|p| p[1] < -0.5));
+}

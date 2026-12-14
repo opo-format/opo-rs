@@ -74,6 +74,125 @@ pub fn hosted_context(host: &Map<String, Json>) -> Map<String, Json> {
     c
 }
 
+/// The first declared value of a flip axis of a hosted object (`opo::host.flip`): the way the
+/// object is drawn.
+fn first_flip_value(def: &TypeDefinition, axis: &str) -> Option<Json> {
+    def.host
+        .as_ref()?
+        .flip
+        .as_ref()?
+        .get(axis)?
+        .get("values")?
+        .as_array()?
+        .first()
+        .cloned()
+}
+
+/// Whether the flip axes `x` and `y` of a hosted object are turned from their first declared
+/// value, in a map of flip values (`{x: "right", y: "back"}`). An object is drawn with each
+/// axis at its first value; the engine mirrors it for the others (spec §4.7).
+pub fn flips_in(def: &TypeDefinition, flip: Option<&Json>) -> [bool; 2] {
+    ["x", "y"].map(|axis| {
+        let given = flip.and_then(|f| f.get(axis));
+        match (first_flip_value(def, axis), given) {
+            (Some(first), Some(v)) => *v != first,
+            _ => false,
+        }
+    })
+}
+
+/// [`flips_in`] for an evaluated object (its `flip` context).
+pub fn flips(def: &TypeDefinition, ev: &Evaluation) -> [bool; 2] {
+    let flip = ev.eval("flip").ok().map(|v| v.to_json());
+    flips_in(def, flip.as_ref())
+}
+
+/// The host seen from its back: front and back faces, cores, exterior side and layer order
+/// swapped. An object flipped on `y` is evaluated in it, then mirrored across the host's
+/// location line, so it seats on the other side the way it would on the front.
+pub fn swapped(host: &Map<String, Json>) -> Map<String, Json> {
+    let mut h = host.clone();
+    let mut swap = |a: &str, b: &str| {
+        let (va, vb) = (host.get(a).cloned(), host.get(b).cloned());
+        for (k, v) in [(a, vb), (b, va)] {
+            match v {
+                Some(v) => h.insert(k.into(), v),
+                None => h.remove(k),
+            };
+        }
+    };
+    swap("face_front", "face_back");
+    swap("core_front", "core_back");
+    let neg = |k: &str| host.get(k).and_then(Json::as_f64).map(|v| json!(-v));
+    for (k, v) in [("y_min", neg("y_max")), ("y_max", neg("y_min"))] {
+        if let Some(v) = v {
+            h.insert(k.into(), v);
+        }
+    }
+    if let Some(e) = host.get("exterior").and_then(Json::as_str) {
+        let e = match e {
+            "front" => "back",
+            "back" => "front",
+            other => other,
+        };
+        h.insert("exterior".into(), json!(e));
+    }
+    if let Some(Json::Array(ls)) = host.get("layers") {
+        h.insert(
+            "layers".into(),
+            Json::Array(ls.iter().rev().cloned().collect()),
+        );
+    }
+    h
+}
+
+/// The context to run a hosted object with, given its parameter values: the host's values
+/// under `host`, seen from the back ([`swapped`]) when the values flip the object on `y`.
+pub fn hosted_context_for(
+    def: &TypeDefinition,
+    values: &Map<String, Json>,
+    host: &Map<String, Json>,
+) -> Map<String, Json> {
+    if flips_in(def, values.get("flip"))[1] {
+        hosted_context(&swapped(host))
+    } else {
+        hosted_context(host)
+    }
+}
+
+/// A point of a hosted object mirrored for its flips: across x = 0 for `x` (the hinge side
+/// of a door) and across y = 0 for `y` (its swing side).
+pub fn mirror_point(p: [f64; 3], m: [bool; 2]) -> [f64; 3] {
+    [
+        if m[0] { -p[0] } else { p[0] },
+        if m[1] { -p[1] } else { p[1] },
+        p[2],
+    ]
+}
+
+/// A solid mirrored for flips (see [`mirror_point`]), its faces kept outward.
+pub fn mirrored(s: &Solid, m: [bool; 2]) -> Solid {
+    let mut faces = s.faces.clone();
+    if m[0] != m[1] {
+        faces.iter_mut().for_each(|t| t.swap(1, 2));
+    }
+    Solid {
+        points: s.points.iter().map(|p| mirror_point(*p, m)).collect(),
+        faces,
+    }
+}
+
+/// Where a hosted object's y = 0 sits in the host, as [`seat_y`], for an object whose
+/// geometry is mirrored for its flips: flipped on `y`, it seats in the host seen from the
+/// back, mirrored across the location line. `host` is the host's own values.
+pub fn flipped_seat_y(def: &TypeDefinition, ev: &Evaluation, host: &Map<String, Json>) -> f64 {
+    if flips(def, ev)[1] {
+        -seat_y(def, ev, &swapped(host))
+    } else {
+        seat_y(def, ev, host)
+    }
+}
+
 /// Move a solid.
 pub fn translated(s: &Solid, d: [f64; 3]) -> Solid {
     Solid {
@@ -107,8 +226,8 @@ pub fn placed(s: &Solid, origin: [f64; 2], dir: [f64; 2], seat: f64) -> Solid {
     }
 }
 
-/// The plan footprint of a hosted object's void at height `h`, placed in the world (see
-/// [`placed`]).
+/// The plan footprint of a hosted object's void at height `h`, mirrored for its flips
+/// ([`flips`]) and placed in the world (see [`placed`]; `seat` is [`flipped_seat_y`]).
 pub fn void_footprint(
     hosted_def: &TypeDefinition,
     hosted_ev: &Evaluation,
@@ -124,10 +243,11 @@ pub fn void_footprint(
         .and_then(|v| v.get("geometry"))
         .and_then(Json::as_str)
         .unwrap_or("void");
+    let m = flips(hosted_def, hosted_ev);
     let mut out = MultiPolygon::<f64>(Vec::new());
     for g in hosted_ev.items(step)? {
         if let Some(s) = g.solid() {
-            out = out.union(&section(&placed(s, origin, dir, seat), h));
+            out = out.union(&section(&placed(&mirrored(s, m), origin, dir, seat), h));
         }
     }
     Ok(out)
@@ -453,6 +573,48 @@ mod tests {
         assert_eq!(plane_y("core_front", &h), 0.12);
         assert_eq!(plane_y("core_back", &h), -0.03);
         assert!((plane_y("core_centre", &h) - 0.045).abs() < 1e-12);
+    }
+
+    #[test]
+    fn a_host_seen_from_its_back() {
+        let mut h = wall();
+        h.insert("exterior".into(), json!("front"));
+        h.insert("y_min".into(), json!(-0.1));
+        h.insert("y_max".into(), json!(0.15));
+        h.insert(
+            "layers".into(),
+            json!([{"material": "a"}, {"material": "b"}]),
+        );
+        let s = swapped(&h);
+        assert_eq!(s["face_front"], json!(0.1));
+        assert_eq!(s["face_back"], json!(0.15));
+        assert_eq!(s["core_front"], json!(0.03));
+        assert_eq!(s["core_back"], json!(0.12));
+        assert_eq!(s["y_min"], json!(-0.15));
+        assert_eq!(s["y_max"], json!(0.1));
+        assert_eq!(s["exterior"], json!("back"));
+        assert_eq!(s["layers"][0]["material"], json!("b"));
+        assert_eq!(swapped(&s), h, "twice is the host again");
+        // A seat on the front face, seen from the back, is the back face mirrored.
+        assert_eq!(-plane_y("face_front", &s), plane_y("face_back", &h));
+    }
+
+    #[test]
+    fn mirrored_points_and_solids() {
+        assert_eq!(
+            mirror_point([1.0, 2.0, 3.0], [true, false]),
+            [-1.0, 2.0, 3.0]
+        );
+        assert_eq!(
+            mirror_point([1.0, 2.0, 3.0], [true, true]),
+            [-1.0, -2.0, 3.0]
+        );
+        let s = Solid {
+            points: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            faces: vec![[0, 1, 2]],
+        };
+        assert_eq!(mirrored(&s, [false, true]).faces, vec![[0, 2, 1]]);
+        assert_eq!(mirrored(&s, [true, true]).faces, s.faces, "a half turn");
     }
 
     #[test]
