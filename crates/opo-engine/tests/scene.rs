@@ -315,3 +315,45 @@ fn a_placement_lifts_and_moves_its_object_across_the_wall() {
     assert!((y1 - y0 - 0.05).abs() < 1e-9, "moved 50 mm to the front");
     assert!(sym < 1e-12, "plan symbols stay at z = 0");
 }
+
+/// Whether a profile is finished: areas and unions of areas only.
+fn finished(p: &opo_engine::Profile) -> bool {
+    match p {
+        opo_engine::Profile::Area { .. } => true,
+        opo_engine::Profile::Union { of } => of.iter().all(finished),
+        opo_engine::Profile::Difference { .. } => false,
+    }
+}
+
+#[test]
+fn layer_areas_come_finished_one_per_layer() {
+    let lib = Library::new(&fixtures());
+    let wall = lib
+        .load(&fixtures().join("library/templates/IfcWall"))
+        .unwrap();
+    let door = lib
+        .load(&fixtures().join("examples/door/single-swing-door"))
+        .unwrap();
+    let none = Map::new();
+    let w = wall
+        .evaluate(&lib, &none, &path(json!([[0, 0], [4, 0]])), None)
+        .unwrap();
+    let d = door
+        .evaluate(&lib, &none, &none, Some(&w.provides().unwrap()))
+        .unwrap();
+    let count = w.value("count(layers)").unwrap().as_f64().unwrap() as usize;
+    let scene = build_scene(&[&w], &[Placement::new(&d, 0, 2.0)], Lod::Medium).unwrap();
+    let layers = &scene.walls[0].layers;
+    assert_eq!(layers.len(), count, "one area per layer of the wall type");
+    assert!(
+        layers.iter().all(|(a, _)| finished(a)),
+        "openings already cut"
+    );
+    // The opening splits each layer in two.
+    for (a, _) in layers {
+        let opo_engine::Profile::Union { of } = a else {
+            panic!("two pieces: {a:?}")
+        };
+        assert_eq!(of.len(), 2);
+    }
+}
