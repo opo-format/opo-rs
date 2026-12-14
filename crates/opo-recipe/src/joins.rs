@@ -1251,4 +1251,104 @@ mod tests {
         assert!((j[0].shape.unsigned_area() - 0.8).abs() < 1e-6);
         assert!((j[1].shape.unsigned_area() - (0.8 - 0.04)).abs() < 1e-6);
     }
+
+    fn layered(path: Vec<[f64; 2]>, t: f64) -> WallPlan {
+        let f = t / 6.0;
+        WallPlan {
+            path,
+            left: t / 2.0,
+            thickness: t,
+            layers: vec![
+                (0.0, f, Some("a".into()), Some("finish".into())),
+                (f, t - 2.0 * f, Some("m".into()), Some("structure".into())),
+                (t - f, f, Some("a".into()), Some("finish".into())),
+            ],
+            bottom: 0.0,
+            top: 3.0,
+        }
+    }
+
+    fn overlap(j: &[JoinedWall]) -> f64 {
+        let mut over = 0.0;
+        for a in 0..j.len() {
+            for b in a + 1..j.len() {
+                over += j[a].shape.intersection(&j[b].shape).unsigned_area();
+            }
+        }
+        over
+    }
+
+    /// opo-rs#100: three walls at one corner overlapped for some positions. The numbers are
+    /// the issue's, as given.
+    #[test]
+    #[allow(clippy::approx_constant)]
+    fn the_plans_of_opo_rs_100_do_not_overlap() {
+        let cases: [[([f64; 2], [f64; 2]); 3]; 3] = [
+            [
+                ([0.0, 0.0], [4.0, -6.0]),
+                ([0.0, 0.0], [4.0, 0.0]),
+                ([4.0, 0.0], [-2.0, 0.0]),
+            ],
+            [
+                ([6.0, 4.0], [0.0, 0.0]),
+                ([6.0, 4.0], [6.0, 0.0]),
+                ([6.0, 0.0], [6.0, 6.0]),
+            ],
+            [
+                ([1.414213562, 1.414213562], [7.071067812, -1.414213562]),
+                ([5.656854249, 0.0], [8.485281374, 0.0]),
+                ([0.0, 0.0], [11.313708499, 0.0]),
+            ],
+        ];
+        for (k, c) in cases.iter().enumerate() {
+            for t in [0.2, 0.3] {
+                let w: Vec<_> = c.iter().map(|(a, b)| layered(vec![*a, *b], t)).collect();
+                let w1: Vec<_> = c.iter().map(|(a, b)| wall(vec![*a, *b], t)).collect();
+                let o = overlap(&join(&w));
+                assert!(o < 1e-6, "case {k}, layered, {t}: {o:e}");
+                let o1 = overlap(&join(&w1));
+                assert!(o1 < 1e-6, "case {k}, one layer, {t}: {o1:e}");
+            }
+        }
+    }
+
+    /// Three walls of three layers meeting at a corner, in random positions and directions.
+    #[test]
+    fn random_corners_of_three_walls_do_not_overlap() {
+        let mut seed = 12345u64;
+        let mut rnd = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((seed >> 33) as f64 / (1u64 << 31) as f64) * 12.0 - 6.0
+        };
+        let mut bad: Vec<String> = Vec::new();
+        let n = 1500;
+        for k in 0..n {
+            let c = [rnd().round(), rnd().round()];
+            let e = [
+                [rnd().round(), rnd().round()],
+                [rnd().round(), rnd().round()],
+                [rnd().round(), rnd().round()],
+            ];
+            if e.iter().any(|p| p == &c) {
+                continue;
+            }
+            // Three walls meeting at c (ends in either direction).
+            let mk = |p: [f64; 2], flip: bool| if flip { vec![p, c] } else { vec![c, p] };
+            let w: Vec<_> = e
+                .iter()
+                .enumerate()
+                .map(|(i, p)| layered(mk(*p, (k >> i) & 1 == 1), 0.3))
+                .collect();
+            let o = overlap(&join(&w));
+            if o > 1e-6 {
+                bad.push(format!(
+                    "overlap {o:.4}: corner {c:?}, ends {e:?}, flips {}",
+                    k & 7
+                ));
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
 }
