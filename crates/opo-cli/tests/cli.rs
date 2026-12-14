@@ -41,7 +41,11 @@ fn check_templates() {
         text.contains("IfcWall") && text.contains("27 cases: OK"),
         "{text}"
     );
-    assert!(text.contains("volume check 19 cases: OK"), "{text}");
+    // 19 cases before the `centre` option of the slab fixture, 20 after.
+    assert!(
+        text.contains("volume check 19 cases: OK") || text.contains("volume check 20 cases: OK"),
+        "{text}"
+    );
 }
 
 #[test]
