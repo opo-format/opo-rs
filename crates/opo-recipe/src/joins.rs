@@ -328,6 +328,25 @@ pub fn join(walls: &[WallPlan]) -> Vec<JoinedWall> {
                     continue;
                 }
                 let into = unit(sub(pa[inner], p));
+                // A wall running along the other from here (drawn over it, or a copy in
+                // place) does not join it: it overlaps it (opo-rs#74).
+                let (_, t) = nearest(p, pb);
+                let seg = (t.floor() as usize).min(pb.len() - 2);
+                let along = unit(sub(pb[seg + 1], pb[seg]));
+                let cross = into[0] * along[1] - into[1] * along[0];
+                let (t0, t1) = (t <= 1e-9, t >= (pb.len() - 1) as f64 - 1e-9);
+                let away = if t0 {
+                    Some(along)
+                } else if t1 {
+                    Some([-along[0], -along[1]])
+                } else {
+                    None
+                };
+                let overlaps = cross.abs() < 1e-9
+                    && away.is_none_or(|w| into[0] * w[0] + into[1] * w[1] > 0.0);
+                if overlaps {
+                    continue;
+                }
                 let ext = walls[b].thickness + walls[a].thickness;
                 let q = [p[0] - into[0] * ext, p[1] - into[1] * ext];
                 paths[a][end] = q;
@@ -531,6 +550,34 @@ mod tests {
         for c in j[1].layers[1].0.0[0].exterior().coords() {
             assert!(on(c.x, &[4.9, 5.1]), "core x {}", c.x);
         }
+    }
+
+    #[test]
+    fn walls_on_the_same_path_let_the_first_run_through() {
+        // A wall copied in place, or drawn again over the same line (opo-rs#74), either way.
+        for back in [false, true] {
+            let mut p = vec![[0.0, 0.0], [4.0, 0.0]];
+            let a = wall(p.clone(), 0.3);
+            if back {
+                p.reverse();
+            }
+            let j = join(&[a, wall(p, 0.3)]);
+            assert!((j[0].shape.unsigned_area() - 1.2).abs() < 1e-6, "{back}");
+            assert!(j[1].shape.unsigned_area() < 1e-9, "{back}");
+        }
+        // Walls that continue each other in a line still meet square.
+        let j = join(&[
+            wall(vec![[0.0, 0.0], [4.0, 0.0]], 0.3),
+            wall(vec![[4.0, 0.0], [8.0, 0.0]], 0.3),
+        ]);
+        assert!((j[0].shape.unsigned_area() - 1.2).abs() < 1e-6);
+        assert!((j[1].shape.unsigned_area() - 1.2).abs() < 1e-6);
+        // A wall drawn along part of another, from its middle, is an overlap too.
+        let j = join(&[
+            wall(vec![[0.0, 0.0], [4.0, 0.0]], 0.3),
+            wall(vec![[2.0, 0.0], [6.0, 0.0]], 0.3),
+        ]);
+        assert!((j[1].shape.unsigned_area() - 0.6).abs() < 1e-6);
     }
 
     #[test]
