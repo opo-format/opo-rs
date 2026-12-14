@@ -1,15 +1,21 @@
-//! Wall joins (decision 0026): the application says which walls are in the project; this
-//! module finds where their paths meet and trims their plan shapes so they join cleanly. A
-//! wall is one solid (decision 0028), so a join only shares out the overlap:
+//! Wall joins (decision 0026, proposals 0006 and 0007): the application says which walls are
+//! in the project; this module finds where their paths meet and trims their plan shapes so
+//! they join cleanly. A wall is one solid (decision 0028), and its plan shape is the union of
+//! its joined layers, so the 3D corner and the plan agree. Each wall has three zones: its
+//! front finish, its core (the run of `structure` layers) and its back finish.
 //!
-//! - **L** (two path ends meet): both walls are extended past the corner and split along the
-//!   line through the corner that halves the angle between them (a mitre);
-//! - **T** (a path end meets another wall's path away from its ends): the meeting wall runs
-//!   into the other and stops at its far face; the other runs through;
-//! - **any other overlap** (walls crossing): the wall listed first runs through.
+//! - **L** (two path ends meet): zone by zone, outer finish to outer finish, core to core,
+//!   inner finish to inner finish, the two walls are split on the line through the points
+//!   where the zones' boundaries cross. Outer faces meet outer faces, also for walls of two
+//!   thicknesses;
+//! - **T** (a path end meets another wall's path away from its ends): the meeting wall's
+//!   core runs on to the other's core and interrupts its finish on that side; its finishes
+//!   stop at the other's face;
+//! - **crossing**: the wall listed first keeps its core whole; the other's core runs to it,
+//!   cutting the first's finishes, and the finishes of the two meet in each corner;
+//! - **any other overlap**: the wall listed first runs through.
 //!
-//! Each wall's layers are the bands of its build-up along its extended path, kept inside the
-//! wall's share, so hatching follows each wall to the join.
+//! Walls join only where they share height.
 
 use geo::{BooleanOps, LineString, MultiPolygon, Polygon};
 use opo_feel::Value;
@@ -37,6 +43,22 @@ pub struct WallPlan {
 }
 
 impl WallPlan {
+    /// The offsets from the path (positive to the left) of the wall's front face, the front
+    /// and back of its core, and its back face (proposal 0007). The core is the run of
+    /// `structure` layers; a wall without one is all core.
+    pub fn zone_offsets(&self) -> [f64; 4] {
+        let (front, back) = (self.left, self.left - self.thickness);
+        let core: Vec<_> = self
+            .layers
+            .iter()
+            .filter(|l| l.3.as_deref() == Some("structure"))
+            .collect();
+        match (core.first(), core.last()) {
+            (Some(f), Some(l)) => [front, self.left - f.0, self.left - l.0 - l.1, back],
+            _ => [front, front, back, back],
+        }
+    }
+
     /// Whether two walls share some height, so they can join.
     pub fn meets_in_height(&self, other: &WallPlan) -> bool {
         self.top.min(other.top) - self.bottom.max(other.bottom) > 1e-9
@@ -356,6 +378,65 @@ pub fn difference_exact(a: &MultiPolygon<f64>, b: &MultiPolygon<f64>) -> MultiPo
     lines.snapped(&a.difference(b), tol)
 }
 
+fn dist(a: [f64; 2], b: [f64; 2]) -> f64 {
+    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt()
+}
+
+/// Where two lines (a point and a direction each) cross; `None` if they are parallel.
+fn crossing(p: [f64; 2], d: [f64; 2], q: [f64; 2], e: [f64; 2]) -> Option<[f64; 2]> {
+    let cross = d[0] * e[1] - d[1] * e[0];
+    if cross.abs() < 1e-9 {
+        return None;
+    }
+    let t = ((q[0] - p[0]) * e[1] - (q[1] - p[1]) * e[0]) / cross;
+    Some([p[0] + d[0] * t, p[1] + d[1] * t])
+}
+
+/// The segments of two paths that cross each other inside both (not at an end), if any.
+fn path_crossing(a: &[[f64; 2]], b: &[[f64; 2]]) -> Option<(usize, usize)> {
+    for (i, s) in a.windows(2).enumerate() {
+        for (j, t) in b.windows(2).enumerate() {
+            let (d, e) = (sub(s[1], s[0]), sub(t[1], t[0]));
+            let cross = d[0] * e[1] - d[1] * e[0];
+            if cross.abs() < 1e-12 {
+                continue;
+            }
+            let w = sub(t[0], s[0]);
+            let u = (w[0] * e[1] - w[1] * e[0]) / cross;
+            let v = (w[0] * d[1] - w[1] * d[0]) / cross;
+            if u > 1e-9 && u < 1.0 - 1e-9 && v > 1e-9 && v < 1.0 - 1e-9 {
+                return Some((i, j));
+            }
+        }
+    }
+    None
+}
+
+/// A square of half-size `r` round a point.
+fn square(c: [f64; 2], r: f64) -> MultiPolygon<f64> {
+    MultiPolygon(vec![Polygon::new(
+        LineString::from(vec![
+            (c[0] - r, c[1] - r),
+            (c[0] + r, c[1] - r),
+            (c[0] + r, c[1] + r),
+            (c[0] - r, c[1] + r),
+            (c[0] - r, c[1] - r),
+        ]),
+        vec![],
+    )])
+}
+
+/// A shape cut to a half-plane only near a join (within `r` of `c`), so the rest of a long
+/// or bent wall is untouched.
+fn clip_near(
+    shape: &MultiPolygon<f64>,
+    c: [f64; 2],
+    r: f64,
+    keep: &MultiPolygon<f64>,
+) -> MultiPolygon<f64> {
+    shape.difference(&square(c, r).difference(keep))
+}
+
 /// Tolerance for a path end to meet another wall's path (1 mm).
 pub const MEET: f64 = 1e-3;
 
@@ -548,84 +629,143 @@ fn join_active(walls: &[WallPlan], active: &[bool]) -> Vec<JoinedWall> {
         }
         lines.offsets(&paths[i], &offs);
     }
-    let mut shapes: Vec<MultiPolygon<f64>> = (0..n)
-        .map(|i| band(i, walls[i].left, walls[i].left - walls[i].thickness))
-        .collect();
-    // Layer shares overlap a hair (0.01 mm) across mitres, so layers of the same material
-    // merge across a corner without a seam.
-    let mut layer_shares = shapes.clone();
-    // L joins: keep the wall's side of the mitre line.
-    for &(a, b, c, into) in &corners {
-        let other = corners
-            .iter()
-            .find(|(x, y, _, _)| *x == b && *y == a)
-            .map(|t| t.3)
-            .unwrap_or(into);
-        let bis = unit([into[0] + other[0], into[1] + other[1]]);
-        let line = if bis == [0.0, 0.0] {
-            [-into[1], into[0]]
-        } else {
-            bis
-        };
-        let inside = [c[0] + into[0], c[1] + into[1]];
-        lines.add(c, line);
-        for g in [1e-5, -1e-5] {
-            lines.add([c[0] - line[1] * g, c[1] + line[0] * g], line);
-        }
-        shapes[a] = shapes[a].intersection(&half_plane(c, line, inside, big, 0.0));
-        layer_shares[a] = layer_shares[a].intersection(&half_plane(c, line, inside, big, 1e-5));
-    }
-    // T joins: the stem stops at the through wall's far face.
-    let originals = shapes.clone();
-    for &(a, b) in &tees {
-        shapes[a] = shapes[a].difference(&originals[b]);
-        // The stem's layers reach a hair into the through wall, so the outline closes over
-        // the join.
-        let core = band(
-            b,
-            walls[b].left - 1e-5,
-            walls[b].left - walls[b].thickness + 1e-5,
-        );
-        layer_shares[a] = layer_shares[a].difference(&core);
-        lines.offsets(
-            &paths[b],
-            &[
-                walls[b].left - 1e-5,
-                walls[b].left - walls[b].thickness + 1e-5,
-            ],
-        );
-        // Drop pieces of the stem left beyond the through wall.
-        let pa = &walls[a].path;
-        let keep: Vec<Polygon<f64>> = shapes[a]
-            .0
-            .iter()
-            .filter(|poly| {
-                use geo::Intersects;
-                pa.windows(2).any(|w| {
-                    let mid = geo::Point::new((w[0][0] + w[1][0]) / 2.0, (w[0][1] + w[1][1]) / 2.0);
-                    poly.intersects(&mid)
-                })
+    let empty = || MultiPolygon::<f64>(Vec::new());
+    let offs: Vec<[f64; 4]> = walls.iter().map(WallPlan::zone_offsets).collect();
+    // Each wall's three zones (front finish, core, back finish), each its band along the
+    // extended path; empty where a zone has no thickness.
+    let mut zones: Vec<[MultiPolygon<f64>; 3]> = (0..n)
+        .map(|i| {
+            let o = offs[i];
+            [0, 1, 2].map(|z| {
+                if o[z] - o[z + 1] > 1e-12 {
+                    band(i, o[z], o[z + 1])
+                } else {
+                    empty()
+                }
             })
-            .cloned()
-            .collect();
-        if !keep.is_empty() {
-            shapes[a] = MultiPolygon(keep);
+        })
+        .collect();
+    // The line of a wall's zone boundary `k` (0 front face, 1 core front, 2 core back,
+    // 3 back face) along its segment `seg`.
+    let boundary = |i: usize, seg: usize, k: usize| -> ([f64; 2], [f64; 2]) {
+        let path = &walls[i].path;
+        let seg = seg.min(path.len() - 2);
+        let d = unit(sub(path[seg + 1], path[seg]));
+        let o = offs[i][k];
+        ([path[seg][0] - d[1] * o, path[seg][1] + d[0] * o], d)
+    };
+    let end_seg = |i: usize, c: [f64; 2]| {
+        let path = &walls[i].path;
+        let first = path[0];
+        if (first[0] - c[0]).abs() + (first[1] - c[1]).abs() < 2.0 * MEET {
+            0
+        } else {
+            path.len() - 2
         }
-        // Only the layer pieces that touch the stem's share are kept.
-        let share = shapes[a].clone();
-        layer_shares[a] = MultiPolygon(
-            layer_shares[a]
-                .0
-                .iter()
-                .filter(|poly| {
-                    use geo::Intersects;
-                    share.intersects(*poly)
-                })
-                .cloned()
-                .collect(),
-        );
+    };
+    // L joins (proposal 0007): zone by zone, from the outside of the corner to the inside,
+    // each pair of zones is split on the line through the points where their outer
+    // boundaries cross and where their inner boundaries cross. Outer faces meet outer faces,
+    // cores meet cores, inner faces meet inner faces.
+    // The other wall's record of the same corner (two walls can meet at both ends).
+    let partner = |a: usize, b: usize, c: [f64; 2]| {
+        corners
+            .iter()
+            .find(|t| t.0 == b && t.1 == a && dist(t.2, c) <= 2.0 * MEET)
+            .copied()
+    };
+    for &(a, b, c, into_a) in &corners {
+        if a > b && partner(a, b, c).is_some() {
+            continue; // each corner once
+        }
+        let Some((_, _, _, into_b)) = partner(a, b, c) else {
+            continue;
+        };
+        let reach = 3.0 * (walls[a].thickness + walls[b].thickness);
+        let (sa, sb) = (end_seg(a, c), end_seg(b, c));
+        // Boundaries of each wall from the outside of the corner to the inside.
+        let order = |i: usize, seg: usize, other_into: [f64; 2]| -> [usize; 4] {
+            let (_, d) = boundary(i, seg, 0);
+            let left = [-d[1], d[0]];
+            if left[0] * other_into[0] + left[1] * other_into[1] > 0.0 {
+                [3, 2, 1, 0] // the other wall is on this one's front: the back is outside
+            } else {
+                [0, 1, 2, 3]
+            }
+        };
+        let (oa, ob) = (order(a, sa, into_b), order(b, sb, into_a));
+        let points: Vec<Option<[f64; 2]>> = (0..4)
+            .map(|k| {
+                let (p, d) = boundary(a, sa, oa[k]);
+                let (q, e) = boundary(b, sb, ob[k]);
+                crossing(p, d, q, e)
+            })
+            .collect();
+        // Far enough to take in the whole mitre, however sharp the corner.
+        let reach = points
+            .iter()
+            .flatten()
+            .map(|p| 1.5 * dist(*p, c))
+            .fold(reach, f64::max);
+        for k in 0..3 {
+            let (za, zb) = (oa[k].min(oa[k + 1]), ob[k].min(ob[k + 1]));
+            let (line_at, line) = match (points[k], points[k + 1]) {
+                (Some(p), Some(q)) if dist(p, q) > 1e-9 => (p, sub(q, p)),
+                // Walls in line, or a zone of no thickness on both: square across.
+                _ => (c, [-into_a[1], into_a[0]]),
+            };
+            lines.add(line_at, line);
+            let far = |into: [f64; 2], i: usize| {
+                let r = 4.0 * (walls[a].thickness + walls[b].thickness) + walls[i].thickness;
+                [c[0] + into[0] * r, c[1] + into[1] * r]
+            };
+            let keep_a = half_plane(line_at, line, far(into_a, a), big, 0.0);
+            let keep_b = half_plane(line_at, line, far(into_b, b), big, 0.0);
+            zones[a][za] = clip_near(&zones[a][za], c, reach, &keep_a);
+            zones[b][zb] = clip_near(&zones[b][zb], c, reach, &keep_b);
+        }
     }
-    // Any other overlap: the wall listed first runs through.
+    // T joins: the stem's core runs on to the through wall's core and interrupts its finish
+    // on that side; the stem's finishes stop at the through wall's face.
+    for &(a, b) in &tees {
+        let pa = &walls[a].path;
+        let (end, inner) = if nearest(pa[0], &walls[b].path).0 <= MEET {
+            (0, 1)
+        } else {
+            (pa.len() - 1, pa.len() - 2)
+        };
+        let into = unit(sub(pa[inner], pa[end]));
+        let (_, t) = nearest(pa[end], &walls[b].path);
+        let seg = (t.floor() as usize).min(walls[b].path.len() - 2);
+        let (_, d) = boundary(b, seg, 0);
+        let near_front = -d[1] * into[0] + d[0] * into[1] > 0.0;
+        let (face, core) = if near_front { (0, 1) } else { (3, 2) };
+        let inside = [
+            pa[end][0] + into[0] * big / 4.0,
+            pa[end][1] + into[1] * big / 4.0,
+        ];
+        let (fp, fd) = boundary(b, seg, face);
+        let (cp, cd) = boundary(b, seg, core);
+        let at_face = half_plane(fp, fd, inside, big, 0.0);
+        let at_core = half_plane(cp, cd, inside, big, 0.0);
+        let reach = 3.0 * (walls[a].thickness + walls[b].thickness);
+        let here = pa[end];
+        for z in [0, 2] {
+            zones[a][z] = clip_near(&zones[a][z], here, reach, &at_face);
+        }
+        zones[a][1] = clip_near(&zones[a][1], here, reach, &at_core);
+        let near = if near_front { 0 } else { 2 };
+        // Cut with the core reaching a hair past the through wall's core face, so the finish
+        // falls cleanly into two pieces.
+        let past = half_plane(cp, cd, inside, big, 1e-6);
+        let cut = band(a, offs[a][1], offs[a][2])
+            .intersection(&past)
+            .intersection(&square(here, reach));
+        zones[b][near] = zones[b][near].difference(&cut);
+    }
+    // Any other overlap: the wall listed first runs through. Where two walls cross, only its
+    // core runs through: the other's core runs to it, cutting its finishes, and the
+    // finishes of the two meet in each corner of the crossing.
     for a in 0..n {
         for b in 0..a {
             if !meet(a, b)
@@ -635,12 +775,93 @@ fn join_active(walls: &[WallPlan], active: &[bool]) -> Vec<JoinedWall> {
             {
                 continue;
             }
-            shapes[a] = shapes[a].difference(&shapes[b]);
-            layer_shares[a] = layer_shares[a].difference(&shapes[b]);
+            match path_crossing(&walls[a].path, &walls[b].path) {
+                Some((sa, sb)) => {
+                    let core_b = zones[b][1].clone();
+                    let whole_core_a = zones[a][1].clone();
+                    let core_a = whole_core_a.difference(&core_b);
+                    for z in [0, 2] {
+                        zones[b][z] = zones[b][z].difference(&whole_core_a);
+                        zones[a][z] = zones[a][z].difference(&core_b);
+                    }
+                    zones[a][1] = core_a;
+                    for (za, fa, ca) in [(0, 0, 1), (2, 3, 2)] {
+                        for (zb, fb, cb) in [(0, 0, 1), (2, 3, 2)] {
+                            let shared = zones[a][za].intersection(&zones[b][zb]);
+                            if shared.0.is_empty() {
+                                continue;
+                            }
+                            let (p, d) = boundary(a, sa, fa);
+                            let (q, e) = boundary(b, sb, fb);
+                            let (r, f) = boundary(a, sa, ca);
+                            let (u, g) = boundary(b, sb, cb);
+                            let (Some(outer), Some(inner)) =
+                                (crossing(p, d, q, e), crossing(r, f, u, g))
+                            else {
+                                continue;
+                            };
+                            // Each wall keeps the side of the corner line towards its own
+                            // run into this corner.
+                            let toward = |dir: [f64; 2], side_of: usize, zone: usize| {
+                                let (_, h) = if side_of == a {
+                                    boundary(a, sa, 0)
+                                } else {
+                                    boundary(b, sb, 0)
+                                };
+                                let left = [-h[1], h[0]];
+                                let s = left[0] * dir[0] + left[1] * dir[1];
+                                let want = if zone == 0 { 1.0 } else { -1.0 };
+                                if s * want >= 0.0 {
+                                    dir
+                                } else {
+                                    [-dir[0], -dir[1]]
+                                }
+                            };
+                            let da = toward(d, b, zb);
+                            let db = toward(e, a, za);
+                            let line = sub(outer, inner);
+                            lines.add(inner, line);
+                            let t = walls[a].thickness + walls[b].thickness;
+                            let side_a = half_plane(
+                                inner,
+                                line,
+                                [inner[0] + da[0] * t, inner[1] + da[1] * t],
+                                big,
+                                0.0,
+                            );
+                            let side_b = half_plane(
+                                inner,
+                                line,
+                                [inner[0] + db[0] * t, inner[1] + db[1] * t],
+                                big,
+                                0.0,
+                            );
+                            zones[a][za] = zones[a][za].difference(&shared.intersection(&side_b));
+                            zones[b][zb] = zones[b][zb].difference(&shared.intersection(&side_a));
+                        }
+                    }
+                }
+                None => {
+                    let whole_b = zones[b].iter().fold(empty(), |acc, z| acc.union(z));
+                    for zone in zones[a].iter_mut() {
+                        *zone = zone.difference(&whole_b);
+                    }
+                }
+            }
         }
     }
     // Rounding of the polygon library: far below a micrometre at building sizes.
     let tol = (big * 2e-8).max(1e-7);
+    // Zones are put back on their lines first, so neighbouring zones share their edges
+    // exactly and the wall's shape is one piece where they touch.
+    let zones: Vec<[MultiPolygon<f64>; 3]> = zones
+        .iter()
+        .map(|z| z.clone().map(|m| lines.snapped(&m, tol)))
+        .collect();
+    let shapes: Vec<MultiPolygon<f64>> = zones
+        .iter()
+        .map(|z| z[0].union(&z[1]).union(&z[2]))
+        .collect();
     (0..n)
         .map(|i| {
             let w = &walls[i];
@@ -649,8 +870,13 @@ fn join_active(walls: &[WallPlan], active: &[bool]) -> Vec<JoinedWall> {
                 .iter()
                 .map(|(s, t, m, f)| {
                     let l = w.left - s;
+                    // The zone the layer lies in.
+                    let mid = l - t / 2.0;
+                    let z = (0..3)
+                        .find(|&z| mid <= offs[i][z] + 1e-12 && mid >= offs[i][z + 1] - 1e-12)
+                        .unwrap_or(1);
                     (
-                        lines.snapped(&band(i, l, l - t).intersection(&layer_shares[i]), tol),
+                        lines.snapped(&band(i, l, l - t).intersection(&zones[i][z]), tol),
                         m.clone(),
                         f.clone(),
                     )
@@ -843,6 +1069,141 @@ mod tests {
         assert!(
             j.iter()
                 .all(|w| w.pieces.len() == 1 && w.pieces[0].2 == w.shape)
+        );
+    }
+
+    /// A wall of 10 mm finish, 100 mm core, 10 mm finish on its centre line.
+    fn fcf(path: Vec<[f64; 2]>) -> WallPlan {
+        WallPlan {
+            path,
+            left: 0.06,
+            thickness: 0.12,
+            layers: vec![
+                (0.0, 0.01, Some("plaster".into()), Some("finish".into())),
+                (0.01, 0.1, Some("block".into()), Some("structure".into())),
+                (0.11, 0.01, Some("plaster".into()), Some("finish".into())),
+            ],
+            bottom: 0.0,
+            top: 3.0,
+        }
+    }
+
+    /// The bounds of a shape: min x, min y, max x, max y.
+    fn bounds(m: &MultiPolygon<f64>) -> [f64; 4] {
+        m.0.iter()
+            .flat_map(|p| p.exterior().coords())
+            .fold([f64::MAX, f64::MAX, f64::MIN, f64::MIN], |b, c| {
+                [b[0].min(c.x), b[1].min(c.y), b[2].max(c.x), b[3].max(c.y)]
+            })
+    }
+
+    fn no_overlaps(j: &[JoinedWall]) {
+        for a in 0..j.len() {
+            for b in 0..a {
+                let o = j[a].shape.intersection(&j[b].shape).unsigned_area();
+                assert!(o < 1e-9, "walls {a} and {b} overlap by {o}");
+            }
+        }
+    }
+
+    #[test]
+    fn at_a_tee_the_core_runs_to_the_core() {
+        // Proposal 0007, opo-rs#79 row 1.
+        let j = join(&[
+            fcf(vec![[0.0, 0.0], [1.0, 0.0]]),
+            fcf(vec![[0.5, 0.0], [0.5, 1.0]]),
+        ]);
+        no_overlaps(&j);
+        assert!(
+            (bounds(&j[1].layers[1].0)[1] - 0.05).abs() < 1e-12,
+            "core to y = 0.05"
+        );
+        for f in [0, 2] {
+            assert!(
+                (bounds(&j[1].layers[f].0)[1] - 0.06).abs() < 1e-12,
+                "finish to the face"
+            );
+        }
+        // The through wall's front finish is cut where the core arrives: two pieces.
+        assert_eq!(j[0].layers[0].0.0.len(), 2);
+        assert!((j[0].layers[0].0.unsigned_area() - 0.01 * 0.9).abs() < 1e-9);
+        assert_eq!(j[0].layers[2].0.0.len(), 1, "the far finish runs on");
+        // Together the two walls cover the T with no gap.
+        let total: f64 = j.iter().map(|w| w.shape.unsigned_area()).sum();
+        assert!((total - (0.12 * 1.0 + 0.12 * 0.94)).abs() < 1e-9, "{total}");
+    }
+
+    #[test]
+    fn at_a_crossing_only_the_first_core_runs_through() {
+        // Proposal 0007, opo-rs#79 row 2.
+        let j = join(&[
+            fcf(vec![[0.0, 0.0], [1.0, 0.0]]),
+            fcf(vec![[0.5, -0.5], [0.5, 0.5]]),
+        ]);
+        no_overlaps(&j);
+        assert_eq!(j[0].layers[1].0.0.len(), 1, "the first core runs through");
+        assert_eq!(j[1].layers[1].0.0.len(), 2, "the second core stops at it");
+        assert_eq!(
+            j[0].layers[0].0.0.len(),
+            2,
+            "the first wall's finishes stop"
+        );
+        assert_eq!(j[1].layers[0].0.0.len(), 2, "and so do the second's");
+        let total: f64 = j.iter().map(|w| w.shape.unsigned_area()).sum();
+        assert!(
+            (total - (0.12 + 0.12 - 0.12 * 0.12)).abs() < 1e-9,
+            "{total}"
+        );
+    }
+
+    #[test]
+    fn walls_of_two_thicknesses_meet_at_their_faces() {
+        // Proposal 0007, opo-rs#79 row 3 and #67: outer faces meet, and the wall's shape
+        // is the union of its joined layers.
+        let j = join(&[
+            wall(vec![[0.0, 0.0], [1.0, 0.0]], 0.3),
+            wall(vec![[1.0, 0.0], [1.0, 1.0]], 0.1),
+        ]);
+        no_overlaps(&j);
+        assert!(
+            (bounds(&j[0].shape)[2] - 1.05).abs() < 1e-12,
+            "{:?}",
+            bounds(&j[0].shape)
+        );
+        let all = j[0].shape.union(&j[1].shape);
+        assert!((bounds(&all)[2] - 1.05).abs() < 1e-9 && (bounds(&all)[1] + 0.15).abs() < 1e-9);
+        // The corner is closed: outer 1.05 × 1.15 minus the inner 0.95 × 0.85.
+        let total: f64 = j.iter().map(|w| w.shape.unsigned_area()).sum();
+        assert!(
+            (total - (1.05 * 1.15 - 0.95 * 0.85)).abs() < 1e-9,
+            "{total}"
+        );
+        for w in &j {
+            let layers = w
+                .layers
+                .iter()
+                .fold(MultiPolygon(Vec::new()), |a, l| a.union(&l.0));
+            assert!((layers.unsigned_area() - w.shape.unsigned_area()).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn at_a_corner_finishes_wrap_and_cores_meet() {
+        let j = join(&[
+            fcf(vec![[0.0, 0.0], [1.0, 0.0]]),
+            fcf(vec![[1.0, 0.0], [1.0, 1.0]]),
+        ]);
+        no_overlaps(&j);
+        // The core of each reaches the other's core corner, the outer finish its face.
+        assert!((bounds(&j[0].layers[1].0)[2] - 1.05).abs() < 1e-12);
+        assert!(
+            (bounds(&j[0].layers[2].0)[2] - 1.06).abs() < 1e-12,
+            "outer finish wraps"
+        );
+        let total: f64 = j.iter().map(|w| w.shape.unsigned_area()).sum();
+        assert!(
+            (total - (1.06 * 1.06 - 0.94 * 0.94)).abs() < 1e-9,
+            "{total}"
         );
     }
 
