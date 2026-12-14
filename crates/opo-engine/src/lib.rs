@@ -532,6 +532,25 @@ pub struct Placement<'a, 'b> {
     pub wall: usize,
     /// Distance of its insertion point along the wall's path.
     pub at: f64,
+    /// Height of the object's z = 0 above the wall's bottom (0: a door on the floor the wall
+    /// stands on; a window's sill height for a window drawn from its sill).
+    pub height: f64,
+    /// Offset of the object across the wall, towards its front (left of the path), added to
+    /// its seat (proposal 0004): 0 keeps it where its seat puts it.
+    pub offset: f64,
+}
+
+impl<'a, 'b> Placement<'a, 'b> {
+    /// An object at a distance along its wall, on its seat, at the wall's bottom.
+    pub fn new(object: &'b Evaluated<'a>, wall: usize, at: f64) -> Placement<'a, 'b> {
+        Placement {
+            object,
+            wall,
+            at,
+            height: 0.0,
+            offset: 0.0,
+        }
+    }
 }
 
 /// Join walls and place objects in them: walls are joined in plan (proposal 0006), each made
@@ -593,14 +612,15 @@ pub fn build_scene(
             ))
         })?;
         let host = wall.provides()?;
-        let seat = p.object.seat(&host);
+        let seat = p.object.seat(&host) + p.offset;
+        let lift = num(wall, "bottom")? + p.height;
         let (o, d) = opo_recipe::joins::point_at(&plans[p.wall].path, p.at);
         let place = move |q: [f64; 3]| {
             let y = q[1] + seat;
             [
                 o[0] + q[0] * d[0] - y * d[1],
                 o[1] + q[0] * d[1] + y * d[0],
-                q[2],
+                q[2] + lift,
             ]
         };
         if let Some(void) = p.object.void()? {
@@ -617,7 +637,7 @@ pub fn build_scene(
                 },
             };
             // The opening in the layer areas too, from its footprint at the wall's cut height.
-            let h = opo_recipe::derive::cut_height(&wall.ev);
+            let h = opo_recipe::derive::cut_height(&wall.ev) - lift;
             let foot =
                 opo_recipe::host::void_footprint(&p.object.object.def, &p.object.ev, o, d, seat, h)
                     .map_err(err)?;
@@ -642,8 +662,13 @@ pub fn build_scene(
             .plan_symbols(lod)?
             .into_iter()
             .map(|mut s| {
-                s.curves = s.curves.iter().map(|c| c.mapped(&place)).collect();
-                s.area = s.area.map(|a| a.mapped(&place));
+                // Plan symbols stay in the plan (z = 0), whatever the object's height.
+                let flat = |q: [f64; 3]| {
+                    let [x, y, _] = place(q);
+                    [x, y, q[2]]
+                };
+                s.curves = s.curves.iter().map(|c| c.mapped(&flat)).collect();
+                s.area = s.area.map(|a| a.mapped(&flat));
                 s
             })
             .collect();

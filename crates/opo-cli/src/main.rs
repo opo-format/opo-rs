@@ -72,7 +72,8 @@ Commands:
   exact   Build the same scene with the engine for applications and write its exact
           geometry as JSON: walls as one solid each with openings cut, layer areas, and
           each object's parts and plan symbols, all as NURBS curves and extrusions.
-          SPEC.json as for 'scene', plus an optional storey and plan cut:
+          SPEC.json as for 'scene' (each object may also give \"height\" above its wall's
+          bottom and \"offset\" across it, in metres), plus an optional storey and plan cut:
           {\"context\": {\"level_elevation\": M, \"level_height\": M, \"cut_height\": M}}
           (default: a 3 m storey at 0, cut at 1.2 m).
 
@@ -602,15 +603,16 @@ fn exact(args: &[String]) -> Result<bool, String> {
             )
             .map_err(|e| e.to_string())?,
         );
-        at.push((wall, o.get("at").and_then(|v| v.as_f64()).unwrap_or(0.0)));
+        let f = |k: &str| o.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0);
+        at.push((wall, f("at"), f("height"), f("offset")));
     }
     let placements: Vec<_> = evaluated
         .iter()
         .zip(&at)
-        .map(|(e, (wall, at))| opo_engine::Placement {
-            object: e,
-            wall: *wall,
-            at: *at,
+        .map(|(e, (wall, at, height, offset))| opo_engine::Placement {
+            height: *height,
+            offset: *offset,
+            ..opo_engine::Placement::new(e, *wall, *at)
         })
         .collect();
     let wall_refs: Vec<_> = walls.iter().collect();
