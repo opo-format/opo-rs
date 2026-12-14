@@ -9,9 +9,9 @@ repository.workspace = true
 authors.workspace = true
 
 [dependencies]
-opo-feel = { path = "../opo-feel" }
-opo-model = { path = "../opo-model" }
-opo-recipe = { path = "../opo-recipe" }
+opo-feel.workspace = true
+opo-model.workspace = true
+opo-recipe.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 zip = { version = "9", default-features = false, features = ["deflate"] }

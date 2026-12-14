@@ -9,16 +9,16 @@ repository.workspace = true
 authors.workspace = true
 
 [dependencies]
-opo-feel = { path = "../opo-feel" }
-opo-ifcx = { path = "../opo-ifcx" }
-opo-model = { path = "../opo-model" }
+opo-feel.workspace = true
+opo-ifcx.workspace = true
+opo-model.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 geo = "0.33"
 earcutr = "0.5"
 
 [dev-dependencies]
-opo-ifcx = { path = "../opo-ifcx" }
+opo-ifcx.workspace = true
 
 [lints]
 workspace = true

@@ -31,4 +31,6 @@ just check        # format, clippy (warnings are errors), tests, conformance
 
 The standard repository is pinned as the submodule `opo-spec`; the conformance suite is read from it. To move to a newer spec version: `just pin-spec <commit>`, then `just check`, then commit `opo-spec`. Set `OPO_SPEC_DIR` to test against another checkout.
 
+How a version is published on crates.io: [RELEASING.md](RELEASING.md).
+
 Licence: MIT OR Apache-2.0, at your option.
