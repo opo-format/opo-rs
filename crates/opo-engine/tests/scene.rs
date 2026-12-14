@@ -372,3 +372,21 @@ fn a_slab_boundary_that_crosses_itself_is_refused() {
     assert!(e.0.contains("boundary crosses itself"), "{e}");
     assert!(slab.evaluate(&lib, &none, &none, None).is_ok());
 }
+
+#[test]
+fn a_swept_beam_is_exact() {
+    // opo-rs#84: a sweep along straight pieces is the profile pulled along each.
+    let lib = Library::new(&fixtures());
+    let beam = lib
+        .load(&fixtures().join("library/templates/IfcBeam"))
+        .unwrap();
+    let none = Map::new();
+    let b = beam.evaluate(&lib, &none, &none, None).unwrap();
+    let parts = b.model(Lod::High).unwrap();
+    assert!(!parts.is_empty());
+    let mut ex = Vec::new();
+    for p in &parts {
+        extrusions(&p.body, &mut ex);
+    }
+    assert!(ex.iter().all(|(_, len)| *len > 0.0));
+}

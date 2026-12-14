@@ -263,27 +263,26 @@ impl Profile {
         let f = |p: [f64; 3]| place(p).unwrap_or([0.0; 3]);
         let o = f([0.0, 0.0, 0.0]);
         let n = plane.to_3d(0.0, 0.0, hi).ok()?;
-        let direction = [n[0] - o[0], n[1] - o[1], n[2] - o[2]];
-        Some(match self {
+        Some(self.pulled(&f, [n[0] - o[0], n[1] - o[1], n[2] - o[2]]))
+    }
+
+    /// The solid made by placing this profile with `place` (its u and v axes and `direction`
+    /// right-handed) and pulling it along `direction`.
+    pub fn pulled(&self, place: &impl Fn([f64; 3]) -> [f64; 3], direction: [f64; 3]) -> Body {
+        match self {
             Profile::Area { outer, holes } => Body::Extrusion {
-                outer: outer.mapped(&f),
-                holes: holes.iter().map(|h| h.mapped(&f)).collect(),
+                outer: outer.mapped(place),
+                holes: holes.iter().map(|h| h.mapped(place)).collect(),
                 direction,
             },
             Profile::Union { of } => Body::Union {
-                of: of
-                    .iter()
-                    .map(|p| p.extruded(plane, lo, hi))
-                    .collect::<Option<_>>()?,
+                of: of.iter().map(|p| p.pulled(place, direction)).collect(),
             },
             Profile::Difference { from, minus } => Body::Difference {
-                from: Box::new(from.extruded(plane, lo, hi)?),
-                minus: minus
-                    .iter()
-                    .map(|p| p.extruded(plane, lo, hi))
-                    .collect::<Option<_>>()?,
+                from: Box::new(from.pulled(place, direction)),
+                minus: minus.iter().map(|p| p.pulled(place, direction)).collect(),
             },
-        })
+        }
     }
 }
 
