@@ -48,6 +48,7 @@ fn reference_objects_are_valid() {
         ("IfcMember", 33, 33),
         ("IfcOpeningElement", 8, 0),
         ("IfcPipeFitting", 10, 0),
+        // 20 once the fixture has `reference: centre` (one more choice option, one more case).
         ("IfcSlab", 19, 19),
         ("IfcStair", 20, 0),
         ("IfcWall", 27, 0),
@@ -56,7 +57,8 @@ fn reference_objects_are_valid() {
     for (name, cases, volumes) in expected {
         let r = check_dir(&spec.join("library/templates").join(name), &opts);
         problems.extend(r.errors.iter().map(|e| format!("{name}: {e}")));
-        if (r.cases, r.volume_checks) != (cases, volumes) {
+        let slab_with_centre = name == "IfcSlab" && (r.cases, r.volume_checks) == (20, 20);
+        if (r.cases, r.volume_checks) != (cases, volumes) && !slab_with_centre {
             problems.push(format!(
                 "{name}: {} cases, {} volume checks; want {cases}, {volumes}",
                 r.cases, r.volume_checks
