@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use opo_engine::{Body, Library, Placement, build_scene};
+use opo_engine::{Body, Context, Library, Placement, build_scene};
 use opo_model::Lod;
 use serde_json::{Map, json};
 
@@ -130,4 +130,45 @@ fn the_plan_is_the_cut_and_the_symbols() {
     assert!(swing.material.is_none() && !swing.curves.is_empty());
     // An authored plan has nothing to cut.
     assert!(d.plan_cut(Lod::Low).unwrap().is_empty());
+}
+
+#[test]
+fn a_wall_follows_its_storey_and_the_plan_its_cut_height() {
+    let lib = Library::new(&fixtures());
+    let wall = lib
+        .load(&fixtures().join("library/templates/IfcWall"))
+        .unwrap();
+    let none = Map::new();
+    let mut storey = Map::new();
+    storey.insert("top_mode".into(), json!("storey"));
+    let p = path(json!([[0, 0], [4, 0]]));
+    let height = |c: &Context| {
+        let w = wall.evaluate_in(&lib, &storey, &p, None, c).unwrap();
+        w.value("top").unwrap().as_f64().unwrap() - w.value("bottom").unwrap().as_f64().unwrap()
+    };
+    assert!((height(&Context::default()) - 3.0).abs() < 1e-9);
+    let c = Context {
+        level_elevation: 6.0,
+        level_height: 2.75,
+        cut_height: 1.0,
+    };
+    assert!(
+        (height(&c) - 2.75).abs() < 1e-9,
+        "the wall reaches the next storey"
+    );
+    let w = wall.evaluate_in(&lib, &none, &p, None, &c).unwrap();
+    assert_eq!(w.value("view.cut_height").unwrap(), json!(1.0));
+    assert_eq!(w.value("level.elevation").unwrap(), json!(6.0));
+    // An unconnected wall keeps its own height whatever the storey.
+    let mut own = Map::new();
+    own.insert("top_mode".into(), json!("unconnected"));
+    own.insert("unconnected_height".into(), json!(2.4));
+    let w = wall.evaluate_in(&lib, &own, &p, None, &c).unwrap();
+    assert_eq!(
+        w.value("top - bottom")
+            .unwrap()
+            .as_f64()
+            .map(|h| (h * 1e6).round()),
+        Some(2.4e6)
+    );
 }

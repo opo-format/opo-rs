@@ -16,7 +16,7 @@ use std::path::Path;
 use opo_model::{Lod, PartCategory, TypeDefinition};
 use opo_recipe::exact::Exact;
 pub use opo_recipe::exact::{Body, Loop, NurbsCurve, Profile};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as Json};
 
 /// An engine error, in words for the user.
@@ -57,6 +57,33 @@ impl Library {
         Ok(Object {
             def: opo_check::load_type(folder).map_err(err)?,
         })
+    }
+}
+
+/// Where an object is evaluated: its storey and the plan view (spec §4.7; the `level` and
+/// `view` names an object's formulas read). An object's z = 0 is its storey's elevation, so
+/// the application lifts what the engine returns by `level_elevation`; heights here are
+/// measured from the storey.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Context {
+    /// Elevation of the storey (`level.elevation`), in metres.
+    pub level_elevation: f64,
+    /// Height of the storey, floor to floor (`level.height`): a wall whose top follows the
+    /// storey reaches it.
+    pub level_height: f64,
+    /// Height of the plan cut above the storey (`view.cut_height`).
+    pub cut_height: f64,
+}
+
+impl Default for Context {
+    /// A 3 m storey at elevation 0, cut at 1.2 m (the conformance suite's default context).
+    fn default() -> Context {
+        Context {
+            level_elevation: 0.0,
+            level_height: 3.0,
+            cut_height: 1.2,
+        }
     }
 }
 
@@ -143,7 +170,8 @@ impl Object {
 
     /// Evaluate with the user's parameter `values` and slot `inputs` (missing ones take their
     /// defaults), and, for a hosted object, the values its host provides
-    /// ([`Evaluated::provides`] of the host).
+    /// ([`Evaluated::provides`] of the host), in the default [`Context`] (a 3 m storey, cut at
+    /// 1.2 m).
     pub fn evaluate(
         &self,
         library: &Library,
@@ -151,12 +179,39 @@ impl Object {
         inputs: &Map<String, Json>,
         host: Option<&Map<String, Json>>,
     ) -> Result<Evaluated<'_>, Error> {
+        self.evaluate_in(library, values, inputs, host, &Context::default())
+    }
+
+    /// [`Object::evaluate`] on a given storey and plan cut: a wall whose top follows the
+    /// storey is as high as `context.level_height`, and plans are cut at
+    /// `context.cut_height`. Evaluate every wall of a storey, and the objects placed in them,
+    /// with the same context.
+    pub fn evaluate_in(
+        &self,
+        library: &Library,
+        values: &Map<String, Json>,
+        inputs: &Map<String, Json>,
+        host: Option<&Map<String, Json>>,
+        context: &Context,
+    ) -> Result<Evaluated<'_>, Error> {
+        let mut ctx = host
+            .map(opo_recipe::host::hosted_context)
+            .unwrap_or_default();
+        ctx.insert(
+            "level".into(),
+            serde_json::json!({
+                "elevation": context.level_elevation,
+                "height": context.level_height,
+            }),
+        );
+        ctx.insert(
+            "view".into(),
+            serde_json::json!({ "cut_height": context.cut_height }),
+        );
         let input = opo_recipe::Input {
             values: values.clone(),
             inputs: inputs.clone(),
-            context: host
-                .map(opo_recipe::host::hosted_context)
-                .unwrap_or_default(),
+            context: ctx,
         };
         let ev = opo_recipe::run(&self.def, &input, &library.resolver).map_err(err)?;
         Ok(Evaluated { object: self, ev })
@@ -452,7 +507,8 @@ pub struct Placement<'a, 'b> {
 
 /// Join walls and place objects in them: walls are joined in plan (proposal 0006), each made
 /// one solid from its base to its top, each object's opening is cut out of its wall, and each
-/// object's parts, plan symbols and plan cut (at `lod`) are placed in the world.
+/// object's parts, plan symbols and plan cut (at `lod`) are placed in the world. Heights
+/// are measured from the storey the walls were evaluated on ([`Context`]).
 pub fn build_scene(
     walls: &[&Evaluated<'_>],
     objects: &[Placement<'_, '_>],

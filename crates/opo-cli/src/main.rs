@@ -70,6 +70,9 @@ Commands:
   exact   Build the same scene with the engine for applications and write its exact
           geometry as JSON: walls as one solid each with openings cut, layer areas, and
           each object's parts and plan symbols, all as NURBS curves and extrusions.
+          SPEC.json as for 'scene', plus an optional storey and plan cut:
+          {\"context\": {\"level_elevation\": M, \"level_height\": M, \"cut_height\": M}}
+          (default: a 3 m storey at 0, cut at 1.2 m).
 
 Options:
   --root DIR   Folder that object ids 'opo-format.org/<path>' resolve under (default: .)
@@ -547,6 +550,10 @@ fn exact(args: &[String]) -> Result<bool, String> {
                 .ok_or("each entry needs a folder")?,
         ))
     };
+    let context: opo_engine::Context = match j.get("context") {
+        Some(c) => serde_json::from_value(c.clone()).map_err(|e| format!("context: {e}"))?,
+        None => Default::default(),
+    };
     let wall_types = list("walls")
         .iter()
         .map(|w| lib.load(&folder(w)?).map_err(|e| e.to_string()))
@@ -555,8 +562,14 @@ fn exact(args: &[String]) -> Result<bool, String> {
         .iter()
         .zip(&wall_types)
         .map(|(w, t)| {
-            t.evaluate(&lib, &obj(w.get("values")), &obj(w.get("inputs")), None)
-                .map_err(|e| e.to_string())
+            t.evaluate_in(
+                &lib,
+                &obj(w.get("values")),
+                &obj(w.get("inputs")),
+                None,
+                &context,
+            )
+            .map_err(|e| e.to_string())
         })
         .collect::<Result<Vec<_>, _>>()?;
     let objects = list("objects");
@@ -577,11 +590,12 @@ fn exact(args: &[String]) -> Result<bool, String> {
             .provides()
             .map_err(|e| e.to_string())?;
         evaluated.push(
-            t.evaluate(
+            t.evaluate_in(
                 &lib,
                 &obj(o.get("values")),
                 &obj(o.get("inputs")),
                 Some(&host),
+                &context,
             )
             .map_err(|e| e.to_string())?,
         );
