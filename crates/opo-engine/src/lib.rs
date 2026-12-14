@@ -256,6 +256,60 @@ pub struct Part {
     pub category: Option<PartCategory>,
 }
 
+/// Where a hosted object stands and how it flips (opo#50): its insertion point, directions and
+/// the planes it is mirrored across, all in one coordinate system (the object's own, or the
+/// world's after [`Frame::placed`]).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Frame {
+    /// The insertion point: the type's `insertion.point`, `[0, 0, 0]` if it has none.
+    pub origin: [f64; 3],
+    /// Along the host (the object's x).
+    pub along: [f64; 3],
+    /// Across the host, towards its front (the object's y).
+    pub across: [f64; 3],
+    /// Up (the object's z).
+    pub up: [f64; 3],
+    /// How far across its host the object's y = 0 lies from the host's location line, with
+    /// its flips taken into account ([`Evaluated::seat`]).
+    pub seat: f64,
+    /// Whether the object is flipped on `x` (hinge side) and on `y` (swing side).
+    pub flips: [bool; 2],
+    /// The plane the `x` flip mirrors across: a point on it and its normal (the object's
+    /// x = 0, so the normal is `along`).
+    pub mirror_x: ([f64; 3], [f64; 3]),
+    /// The plane the `y` flip mirrors across: the object's y = 0, so the normal is `across`.
+    pub mirror_y: ([f64; 3], [f64; 3]),
+}
+
+impl Frame {
+    /// The frame in world coordinates for an object placed by [`Placement`]-style numbers: a
+    /// point `o` and unit direction `d` of the wall's path where the object stands, and the
+    /// `lift` of its z = 0 above the storey. This is the map [`build_scene`] uses, so the
+    /// frame agrees with the geometry it returns.
+    pub fn placed(&self, o: [f64; 2], d: [f64; 2], lift: f64) -> Frame {
+        let place = |q: [f64; 3]| {
+            let y = q[1] + self.seat;
+            [
+                o[0] + q[0] * d[0] - y * d[1],
+                o[1] + q[0] * d[1] + y * d[0],
+                q[2] + lift,
+            ]
+        };
+        let dir = |v: [f64; 3]| [v[0] * d[0] - v[1] * d[1], v[0] * d[1] + v[1] * d[0], v[2]];
+        let plane = |(p, n): ([f64; 3], [f64; 3])| (place(p), dir(n));
+        Frame {
+            origin: place(self.origin),
+            along: dir(self.along),
+            across: dir(self.across),
+            up: self.up,
+            seat: self.seat,
+            flips: self.flips,
+            mirror_x: plane(self.mirror_x),
+            mirror_y: plane(self.mirror_y),
+        }
+    }
+}
+
 /// One drawing item of a plan: curves to draw or an area to hatch, in plan coordinates.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct DrawingItem {
@@ -335,6 +389,40 @@ impl Evaluated<'_> {
     /// way it would on its front. [`build_scene`] places objects with it.
     pub fn seat(&self, host: &Map<String, Json>) -> f64 {
         opo_recipe::host::flipped_seat_y(&self.object.def, &self.ev, host)
+    }
+
+    /// The object's frame for a host providing `host`: its insertion point, directions, seat
+    /// and the planes its flips mirror across, in its own coordinates (opo#50). An application
+    /// that places the object itself reads this instead of working the middle of the object
+    /// out from its geometry; [`Frame::placed`] gives it in the world.
+    pub fn frame(&self, host: &Map<String, Json>) -> Frame {
+        let point = self
+            .object
+            .def
+            .host
+            .as_ref()
+            .and_then(|h| h.extra.get("insertion"))
+            .and_then(|i| i.get("point"))
+            .and_then(|p| match p {
+                Json::String(e) => self.ev.eval(e).ok().map(|v| v.to_json()),
+                other => Some(other.clone()),
+            })
+            .and_then(|p| {
+                let a = p.as_array()?;
+                let n = |i: usize| a.get(i).and_then(Json::as_f64);
+                Some([n(0)?, n(1)?, n(2).unwrap_or(0.0)])
+            })
+            .unwrap_or([0.0; 3]);
+        Frame {
+            origin: point,
+            along: [1.0, 0.0, 0.0],
+            across: [0.0, 1.0, 0.0],
+            up: [0.0, 0.0, 1.0],
+            seat: self.seat(host),
+            flips: self.flips(),
+            mirror_x: ([0.0; 3], [1.0, 0.0, 0.0]),
+            mirror_y: ([0.0; 3], [0.0, 1.0, 0.0]),
+        }
     }
 
     /// Evaluate a FEEL expression in the object's environment (a derived value, a parameter).
