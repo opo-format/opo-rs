@@ -499,7 +499,9 @@ impl Evaluated<'_> {
 pub struct SceneWall {
     /// The wall as one closed solid (decision 0028).
     pub body: Body,
-    /// Its layers in plan, for hatching where it is cut, with material keys.
+    /// Its layers in plan where it is cut, for hatching, with material keys: one entry per
+    /// layer of the wall type, front to back, as finished areas (the openings already cut
+    /// out; an empty union where nothing of a layer is left).
     pub layers: Vec<(Profile, Option<String>)>,
 }
 
@@ -574,6 +576,9 @@ pub fn build_scene(
             .ok_or_else(|| Error(format!("the wall's {k} is not a number")))
     };
     let mut scene_walls = Vec::new();
+    // Layer areas in plan, kept as polygons until every opening is cut, then handed over
+    // finished (opo-rs#68).
+    let mut layer_areas = Vec::new();
     for (w, j) in walls.iter().zip(&joined) {
         let (bottom, top) = (num(w, "bottom")?, num(w, "top")?);
         let body = Profile::polygons(&j.shape)
@@ -581,13 +586,14 @@ pub fn build_scene(
             .ok_or_else(|| Error("a wall could not be extruded".into()))?;
         scene_walls.push(SceneWall {
             body,
-            layers: j
-                .layers
-                .iter()
-                .filter(|(s, _, _)| !s.0.is_empty())
-                .map(|(s, m, _)| (Profile::polygons(s), m.clone()))
-                .collect(),
+            layers: Vec::new(),
         });
+        layer_areas.push(
+            j.layers
+                .iter()
+                .map(|(s, m, _)| (s.clone(), m.clone()))
+                .collect::<Vec<_>>(),
+        );
     }
     let mut scene_objects = Vec::new();
     for p in objects {
@@ -627,11 +633,8 @@ pub fn build_scene(
             let foot =
                 opo_recipe::host::void_footprint(&p.object.object.def, &p.object.ev, o, d, seat, h)
                     .map_err(err)?;
-            for (area, _) in &mut w.layers {
-                *area = Profile::Difference {
-                    from: Box::new(std::mem::replace(area, Profile::Union { of: Vec::new() })),
-                    minus: vec![Profile::polygons(&foot)],
-                };
+            for (area, _) in &mut layer_areas[p.wall] {
+                *area = opo_recipe::joins::difference_exact(area, &foot);
             }
         }
         let parts = p
@@ -672,6 +675,19 @@ pub fn build_scene(
             symbols,
             plan_cut,
         });
+    }
+    for (w, areas) in scene_walls.iter_mut().zip(layer_areas) {
+        w.layers = areas
+            .into_iter()
+            .map(|(a, m)| {
+                let area = if a.0.is_empty() {
+                    Profile::Union { of: Vec::new() }
+                } else {
+                    Profile::polygons(&a)
+                };
+                (area, m)
+            })
+            .collect();
     }
     Ok(Scene {
         walls: scene_walls,

@@ -254,7 +254,16 @@ impl Lines {
                     continue;
                 }
                 let t = ((q[0] - p[0]) * e[1] - (q[1] - p[1]) * e[0]) / cross;
-                let x = [p[0] + d[0] * t, p[1] + d[1] * t];
+                let mut x = [p[0] + d[0] * t, p[1] + d[1] * t];
+                // Lines along an axis give that coordinate exactly.
+                for (o, dir) in [(p, d), (q, e)] {
+                    if dir[0] == 0.0 {
+                        x[0] = o[0];
+                    }
+                    if dir[1] == 0.0 {
+                        x[1] = o[1];
+                    }
+                }
                 let dist = ((x[0] - v[0]).powi(2) + (x[1] - v[1]).powi(2)).sqrt();
                 if dist < tol && best.is_none_or(|b| dist < b.1) {
                     best = Some((x, dist));
@@ -267,7 +276,14 @@ impl Lines {
         near.iter()
             .map(|(p, d)| {
                 let t = (v[0] - p[0]) * d[0] + (v[1] - p[1]) * d[1];
-                [p[0] + d[0] * t, p[1] + d[1] * t]
+                let mut x = [p[0] + d[0] * t, p[1] + d[1] * t];
+                if d[0] == 0.0 {
+                    x[0] = p[0];
+                }
+                if d[1] == 0.0 {
+                    x[1] = p[1];
+                }
+                x
             })
             .min_by(|a, b| {
                 let da = (a[0] - v[0]).powi(2) + (a[1] - v[1]).powi(2);
@@ -297,6 +313,26 @@ impl Lines {
                 .collect(),
         )
     }
+}
+
+/// `a` minus `b`, with every vertex put back on the lines of the two shapes' edges, so the
+/// polygon library's rounding does not show (a layer area with an opening cut out keeps its
+/// corners at 0.115 m, not 0.11499999).
+pub fn difference_exact(a: &MultiPolygon<f64>, b: &MultiPolygon<f64>) -> MultiPolygon<f64> {
+    let mut lines = Lines::default();
+    let mut extent = 0.0f64;
+    for shape in [a, b] {
+        for poly in &shape.0 {
+            for ring in std::iter::once(poly.exterior()).chain(poly.interiors()) {
+                for w in ring.0.windows(2) {
+                    lines.add([w[0].x, w[0].y], [w[1].x - w[0].x, w[1].y - w[0].y]);
+                    extent = extent.max(w[0].x.abs()).max(w[0].y.abs());
+                }
+            }
+        }
+    }
+    let tol = ((extent * 2.0 + 10.0) * 2e-8).max(1e-7);
+    lines.snapped(&a.difference(b), tol)
 }
 
 /// Tolerance for a path end to meet another wall's path (1 mm).
@@ -655,6 +691,24 @@ mod tests {
             wall(vec![[4.0005, 0.0], [4.0005, 3.0]], 0.2),
         ]);
         assert!(j[0].shape.intersection(&j[1].shape).unsigned_area() < 1e-9);
+    }
+
+    #[test]
+    fn an_exact_difference_keeps_its_corners() {
+        let rect = |x0: f64, y0: f64, x1: f64, y1: f64| {
+            MultiPolygon(vec![Polygon::new(
+                LineString::from(vec![(x0, y0), (x1, y0), (x1, y1), (x0, y1), (x0, y0)]),
+                vec![],
+            )])
+        };
+        let d = difference_exact(&rect(0.0, -0.115, 5.0, 0.115), &rect(1.55, -0.3, 2.45, 0.3));
+        assert_eq!(d.0.len(), 2);
+        for c in d.0.iter().flat_map(|p| p.exterior().coords()) {
+            assert!(
+                [0.0, 1.55, 2.45, 5.0].contains(&c.x) && [-0.115, 0.115].contains(&c.y),
+                "{c:?}"
+            );
+        }
     }
 
     #[test]
