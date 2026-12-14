@@ -1,7 +1,7 @@
 # Run `just check` before every pull request.
 
 # Format, lint, test and run the conformance suite.
-check: fmt-check clippy test conformance
+check: fmt-check clippy test conformance package
 
 # Check formatting.
 fmt-check:
@@ -14,6 +14,10 @@ fmt:
 # Lint; warnings are errors.
 clippy:
     cargo clippy --workspace --all-targets -- -D warnings
+
+# Check every crate can be packaged for crates.io (see RELEASING.md).
+package:
+    cargo package --workspace --no-verify --allow-dirty
 
 # Unit and doc tests (integration tests, which read the spec, run in `conformance`).
 test:

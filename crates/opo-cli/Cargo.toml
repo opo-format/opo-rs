@@ -13,14 +13,14 @@ name = "opo"
 path = "src/main.rs"
 
 [dependencies]
-opo-check = { path = "../opo-check" }
-opo-build = { path = "../opo-build" }
-opo-ifcx = { path = "../opo-ifcx" }
-opo-recipe = { path = "../opo-recipe" }
-opo-model = { path = "../opo-model" }
-opo-engine = { path = "../opo-engine" }
-opo-render = { path = "../opo-render" }
-opo-source = { path = "../opo-source" }
+opo-check.workspace = true
+opo-build.workspace = true
+opo-ifcx.workspace = true
+opo-recipe.workspace = true
+opo-model.workspace = true
+opo-engine.workspace = true
+opo-render.workspace = true
+opo-source.workspace = true
 serde_json.workspace = true
 
 [lints]
