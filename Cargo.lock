@@ -481,6 +481,7 @@ dependencies = [
  "opo-recipe",
  "serde",
  "serde_json",
+ "zip",
 ]
 
 [[package]]
