@@ -861,17 +861,7 @@ fn loft(sections: &[Vec<V3>]) -> Result<Value, Error> {
             1.0 / r.len() as f64,
         )
     };
-    // Newell normal of the first section, turned towards the last one.
-    let newell = |r: &[V3]| {
-        let mut n = [0.0; 3];
-        for i in 0..r.len() {
-            let (a, b) = (r[i], r[(i + 1) % r.len()]);
-            n[0] += (a[1] - b[1]) * (a[2] + b[2]);
-            n[1] += (a[2] - b[2]) * (a[0] + b[0]);
-            n[2] += (a[0] - b[0]) * (a[1] + b[1]);
-        }
-        n
-    };
+    // The first section is turned towards the last one.
     let n0 = newell(&rings[0]);
     if norm(n0) < 1e-12 {
         return Err(Error::Op("loft: the first section has no area".into()));
@@ -936,10 +926,47 @@ fn loft(sections: &[Vec<V3>]) -> Result<Value, Error> {
             faces.push([a, b + m, a + m]);
         }
     }
+    let exact = prism(&rings).map(|body| Exact::Body { body });
     let points = rings.concat();
-    Ok(list_value(vec![Geometry::new(Shape::Solid(Solid::new(
-        points, faces,
-    )))]))
+    Ok(list_value(vec![
+        Geometry::new(Shape::Solid(Solid::new(points, faces))).with_exact(exact),
+    ]))
+}
+
+/// The Newell normal of a ring of points: square to it, its length twice the ring's area.
+fn newell(r: &[V3]) -> V3 {
+    let mut n = [0.0; 3];
+    for i in 0..r.len() {
+        let (a, b) = (r[i], r[(i + 1) % r.len()]);
+        n[0] += (a[1] - b[1]) * (a[2] + b[2]);
+        n[1] += (a[2] - b[2]) * (a[0] + b[0]);
+        n[2] += (a[0] - b[0]) * (a[1] + b[1]);
+    }
+    n
+}
+
+/// The exact solid of a loft between two equal flat sections: the first one pulled to the last.
+/// `None` for any other loft, whose sides may be twisted.
+fn prism(rings: &[Vec<V3>]) -> Option<Body> {
+    let [first, last] = rings else { return None };
+    let direction = sub(last[0], first[0]);
+    let equal = first
+        .iter()
+        .zip(last)
+        .all(|(a, b)| norm(sub(sub(*b, *a), direction)) < 1e-9);
+    let n = unit(newell(first));
+    let flat = first.iter().all(|p| dot(sub(*p, first[0]), n).abs() < 1e-9);
+    // A section that turns clockwise about the pull is reversed, so the loop is counter-clockwise.
+    let turn = dot(direction, n);
+    let mut outer = first.clone();
+    if turn < 0.0 {
+        outer.reverse();
+    }
+    (equal && flat && turn.abs() > 1e-12).then(|| Body::Extrusion {
+        outer: Loop::polygon(&outer),
+        holes: Vec::new(),
+        direction,
+    })
 }
 
 fn revolve(profile: &Value, c: V3, k: V3, angle: f64, segments: f64) -> Result<Value, Error> {
@@ -1113,6 +1140,34 @@ mod tests {
         )
         .unwrap();
         assert!((volume(&s) - 1.0).abs() < 1e-9, "{}", volume(&s));
+        // Its sections are equal, so it is one pulled along the line between them.
+        let g = flatten(&s).unwrap();
+        let Some(Exact::Body {
+            body: Body::Extrusion { direction, .. },
+        }) = &g[0].exact
+        else {
+            panic!("no extrusion")
+        };
+        assert_eq!(*direction, [0.5, 0.0, 1.0]);
+        // A clockwise first section gives the same solid, its loop turned counter-clockwise.
+        let back = |z: f64| {
+            let mut r = sq(z / 2.0, z).as_list().unwrap().to_vec();
+            r.reverse();
+            V::List(r)
+        };
+        let s = apply(Op::Loft, Plane::Xy, &[V::List(vec![back(0.0), back(1.0)])]).unwrap();
+        let g = flatten(&s).unwrap();
+        let Some(Exact::Body {
+            body: Body::Extrusion { outer, .. },
+        }) = &g[0].exact
+        else {
+            panic!("no extrusion")
+        };
+        let p: Vec<_> = outer.0.iter().map(|c| c.points[0]).collect();
+        let area2: f64 = (0..p.len())
+            .map(|i| p[i][0] * p[(i + 1) % p.len()][1] - p[(i + 1) % p.len()][0] * p[i][1])
+            .sum();
+        assert!(area2 > 0.0);
         // Three sections, the middle one shifted; clockwise rings and a closing point work too.
         let mut cw = sq(0.0, 2.0).as_list().unwrap().to_vec();
         cw.reverse();
@@ -1133,6 +1188,7 @@ mod tests {
         )
         .unwrap();
         assert!((volume(&s) - 2.0).abs() < 1e-9, "{}", volume(&s));
+        assert!(flatten(&s).unwrap()[0].exact.is_none());
         assert!(apply(Op::Loft, Plane::Xy, &[V::List(vec![sq(0.0, 0.0)])]).is_err());
     }
 
