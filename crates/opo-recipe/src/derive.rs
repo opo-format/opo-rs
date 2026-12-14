@@ -356,10 +356,40 @@ pub fn cut_height(ev: &Evaluation) -> f64 {
     }
 }
 
-/// The solids a derived representation is made from, with their material keys: every solid
-/// of the source representation except voids, excluded parts, and parts whose category the
-/// level-of-detail table hides or draws as a symbol in `view` (proposal 0005). The level is
-/// the source representation's.
+/// The items of the source representation a derived representation is made from: every item
+/// except voids, excluded parts, and parts whose category the level-of-detail table hides or
+/// draws as a symbol in `view` (proposal 0005). The level is the source representation's.
+pub fn source_items<'a>(
+    def: &'a TypeDefinition,
+    d: &'a Derive,
+    view: Option<DrawingView>,
+    table: &'a LodTable,
+) -> Result<Vec<&'a RepresentationItem>, Error> {
+    let from = def
+        .representation(&d.from)
+        .ok_or_else(|| Error::Op(format!("derived from a missing representation {}", d.from)))?;
+    Ok(from
+        .items
+        .iter()
+        .flatten()
+        .filter(|item| {
+            let hidden = view.is_some_and(|v| {
+                table.resolve(item.category, v, from.lod, d.lod_exceptions.as_ref())
+                    != Visibility::Show
+            });
+            !hidden
+                && item.role.as_deref() != Some("void")
+                && !d
+                    .exclude_parts
+                    .iter()
+                    .flatten()
+                    .any(|p| item.part.as_deref() == Some(p.as_str()))
+        })
+        .collect())
+}
+
+/// The solids a derived representation is made from, with their material keys: the solids of
+/// [`source_items`].
 pub fn source_solids(
     def: &TypeDefinition,
     ev: &Evaluation,
@@ -367,23 +397,8 @@ pub fn source_solids(
     view: Option<DrawingView>,
     table: &LodTable,
 ) -> Result<Vec<(Solid, Option<String>)>, Error> {
-    let from = def
-        .representation(&d.from)
-        .ok_or_else(|| Error::Op(format!("derived from a missing representation {}", d.from)))?;
     let mut out = Vec::new();
-    for item in from.items.iter().flatten() {
-        let hidden = view.is_some_and(|v| {
-            table.resolve(item.category, v, from.lod, d.lod_exceptions.as_ref()) != Visibility::Show
-        });
-        if hidden
-            || item.role.as_deref() == Some("void")
-            || d.exclude_parts
-                .iter()
-                .flatten()
-                .any(|p| item.part.as_deref() == Some(p.as_str()))
-        {
-            continue;
-        }
+    for item in source_items(def, d, view, table)? {
         for g in ev.items(&item.geometry)? {
             let Some(s) = g.solid() else { continue };
             let key = match resolve_material(item, &ev.env, &g)? {

@@ -187,6 +187,12 @@ pub struct DrawingItem {
     pub class: Option<String>,
     /// Role (`swing`, `opening`, `layer`…).
     pub role: Option<String>,
+    /// For an area: the key, in the object's materials, of the material whose cut hatch fills
+    /// it (a door's open leaf is hatched with the leaf's material), or `None` for no hatch.
+    pub material: Option<String>,
+    /// Part category of the item (proposal 0005): the overlay items of a category stand for
+    /// the parts of that category that [`Evaluated::plan_cut`] leaves out.
+    pub category: Option<PartCategory>,
 }
 
 /// An evaluated object.
@@ -244,8 +250,18 @@ impl Evaluated<'_> {
             .def
             .representation(&id)
             .ok_or_else(|| Error(format!("the object has no {id}")))?;
+        self.parts(&id, rep.items.iter().flatten())
+    }
+
+    /// The exact solids of representation items (voids left out), as parts. `id` names the
+    /// representation in errors.
+    fn parts<'r>(
+        &self,
+        id: &str,
+        items: impl IntoIterator<Item = &'r opo_model::RepresentationItem>,
+    ) -> Result<Vec<Part>, Error> {
         let mut out = Vec::new();
-        for item in rep.items.iter().flatten() {
+        for item in items {
             if item.role.as_deref() == Some("void") {
                 continue;
             }
@@ -274,6 +290,31 @@ impl Evaluated<'_> {
             }
         }
         Ok(out)
+    }
+
+    /// The solids a plan at a level of detail is cut from: the parts of the model the plan is
+    /// derived from that the level-of-detail table shows in plans (proposal 0005). Parts it
+    /// hides (a lintel) or draws as a symbol (a door's leaf, drawn open by
+    /// [`Evaluated::plan_symbols`]) are left out, and so are voids. The application cuts these
+    /// at the view's cut height and draws [`Evaluated::plan_symbols`] over them; together they
+    /// are OPO's plan. Empty when the plan is drawn, not derived from the 3D.
+    pub fn plan_cut(&self, lod: Lod) -> Result<Vec<Part>, Error> {
+        let id = format!("plan.{}", lod_suffix(lod));
+        let Some(rep) = self.object.def.representation(&id) else {
+            return Ok(Vec::new());
+        };
+        let Some(d) = &rep.derive else {
+            return Ok(Vec::new());
+        };
+        let table = opo_model::LodTable::default();
+        let items = opo_recipe::derive::source_items(
+            &self.object.def,
+            d,
+            opo_model::DrawingView::of(rep.context),
+            &table,
+        )
+        .map_err(err)?;
+        self.parts(&d.from, items)
     }
 
     /// The opening this object cuts in its host, as one exact solid, or `None` if it cuts
@@ -305,8 +346,8 @@ impl Evaluated<'_> {
 
     /// The symbols and areas of the plan at a level of detail that are not cut from the 3D:
     /// the object's own 2D items, and the overlay items the level-of-detail table draws (a
-    /// door's swing, opening lines). Where the plan is derived from the 3D, the application
-    /// cuts its own exact model for the rest (its live plans).
+    /// door's swing, opening lines, its open leaf as a hatched area). Where the plan is derived
+    /// from the 3D, the application cuts [`Evaluated::plan_cut`] for the rest (its live plans).
     pub fn plan_symbols(&self, lod: Lod) -> Result<Vec<DrawingItem>, Error> {
         let id = format!("plan.{}", lod_suffix(lod));
         let Some(rep) = self.object.def.representation(&id) else {
@@ -315,8 +356,8 @@ impl Evaluated<'_> {
         let table = opo_model::LodTable::default();
         let mut out = Vec::new();
         for item in opo_recipe::derive::drawn_items(rep, &table) {
-            for g in self.ev.items(&item.geometry).map_err(err)? {
-                let (curves, area) = match g.exact {
+            for mut g in self.ev.items(&item.geometry).map_err(err)? {
+                let (curves, area) = match g.exact.take() {
                     Some(Exact::Curves { curves, .. }) => (curves, None),
                     Some(Exact::Profile { profile, .. }) => (Vec::new(), Some(profile)),
                     Some(Exact::Body { .. }) => continue,
@@ -330,11 +371,23 @@ impl Evaluated<'_> {
                         )));
                     }
                 };
+                let material = match (&area, &item.hatch) {
+                    (Some(_), Some(h)) => {
+                        let probe = opo_model::RepresentationItem {
+                            material: Some(h.clone()),
+                            ..item.clone()
+                        };
+                        material_key(&probe, &self.ev, &g)?
+                    }
+                    _ => None,
+                };
                 out.push(DrawingItem {
                     curves,
                     area,
                     class: item.class.as_ref().map(kind_name),
                     role: item.role.clone(),
+                    material,
+                    category: item.category,
                 });
             }
         }
@@ -373,6 +426,8 @@ pub struct SceneObject {
     pub parts: Vec<Part>,
     /// Its plan symbols.
     pub symbols: Vec<DrawingItem>,
+    /// The solids its plan is cut from ([`Evaluated::plan_cut`]).
+    pub plan_cut: Vec<Part>,
 }
 
 /// A scene built: walls and the objects in them, in world coordinates.
@@ -397,7 +452,7 @@ pub struct Placement<'a, 'b> {
 
 /// Join walls and place objects in them: walls are joined in plan (proposal 0006), each made
 /// one solid from its base to its top, each object's opening is cut out of its wall, and each
-/// object's parts and plan symbols (at `lod`) are placed in the world.
+/// object's parts, plan symbols and plan cut (at `lod`) are placed in the world.
 pub fn build_scene(
     walls: &[&Evaluated<'_>],
     objects: &[Placement<'_, '_>],
@@ -493,7 +548,20 @@ pub fn build_scene(
                 s
             })
             .collect();
-        scene_objects.push(SceneObject { parts, symbols });
+        let plan_cut = p
+            .object
+            .plan_cut(lod)?
+            .into_iter()
+            .map(|mut part| {
+                part.body = part.body.mapped(&place);
+                part
+            })
+            .collect();
+        scene_objects.push(SceneObject {
+            parts,
+            symbols,
+            plan_cut,
+        });
     }
     Ok(Scene {
         walls: scene_walls,
