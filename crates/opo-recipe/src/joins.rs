@@ -17,7 +17,7 @@
 //!
 //! Walls join only where they share height.
 
-use geo::{BooleanOps, LineString, MultiPolygon, Polygon};
+use geo::{Area, BooleanOps, LineString, MultiPolygon, Polygon};
 use opo_feel::Value;
 
 use crate::Error;
@@ -855,6 +855,72 @@ fn join_active(walls: &[WallPlan], active: &[bool]) -> Vec<JoinedWall> {
             }
         }
     }
+    // The polygon library can panic on near-degenerate input; a missed gap is then left as it
+    // was, as before this repair existed.
+    if active.iter().filter(|a| **a).count() >= 3 {
+        let before = zones.clone();
+        let repaired = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut zones = zones.clone();
+            // Where three or more walls meet, the cuts of the different pairs need not pass through
+            // one point, and a piece can be cut from every wall and belong to none (opo-rs#113).
+            // Such a hole lies inside the joined plan: give each part of it to the wall zone whose
+            // own band covers it.
+            let mut whole = empty();
+            for z in &zones {
+                for m in z {
+                    whole = whole.union(m);
+                }
+            }
+            // What the walls cover by their own paths (not extended): anything of it that the
+            // joined zones do not cover is a gap.
+            let own = (0..n)
+                .filter(|&i| active[i])
+                .flat_map(|i| (0..3).map(move |z| (i, z)))
+                .filter(|&(i, z)| offs[i][z] - offs[i][z + 1] > 1e-12)
+                .fold(empty(), |acc, (i, z)| {
+                    acc.union(&crate::ops::band_region(
+                        &walls[i].path,
+                        offs[i][z],
+                        offs[i][z + 1],
+                    ))
+                });
+            let holes: Vec<Polygon<f64>> = own
+                .difference(&whole)
+                .0
+                .into_iter()
+                .filter(|p| p.unsigned_area() > 1e-6)
+                .collect();
+            if !holes.is_empty() && active.iter().filter(|a| **a).count() >= 3 {
+                let pristine: Vec<[MultiPolygon<f64>; 3]> = (0..n)
+                    .map(|i| {
+                        let o = offs[i];
+                        [0, 1, 2].map(|z| {
+                            if o[z] - o[z + 1] > 1e-12 && active[i] {
+                                band(i, o[z], o[z + 1])
+                            } else {
+                                empty()
+                            }
+                        })
+                    })
+                    .collect();
+                // Each gap goes whole to the wall zone whose own band covers most of it.
+                for hole in holes {
+                    let hole = MultiPolygon(vec![hole]);
+                    let best = (0..n)
+                        .flat_map(|i| (0..3).map(move |z| (i, z)))
+                        .map(|(i, z)| (hole.intersection(&pristine[i][z]).unsigned_area(), i, z))
+                        .max_by(|a, b| a.0.total_cmp(&b.0));
+                    if let Some((a, i, z)) = best
+                        && a > 0.0
+                    {
+                        zones[i][z] = zones[i][z].union(&hole);
+                    }
+                }
+            }
+            zones
+        }));
+        zones = repaired.unwrap_or(before);
+    }
     // Rounding of the polygon library: far below a micrometre at building sizes.
     let tol = (big * 2e-8).max(1e-7);
     // Zones are put back on their lines first, so neighbouring zones share their edges
@@ -1337,6 +1403,63 @@ mod tests {
                 let o1 = overlap(&join(&w1));
                 assert!(o1 < 1e-6, "case {k}, one layer, {t}: {o1:e}");
             }
+        }
+    }
+
+    /// opo-rs#113: three walls with uneven layers that end in one point left a hole.
+    #[test]
+    fn three_walls_with_uneven_layers_leave_no_hole() {
+        let uneven = |p: [[f64; 2]; 2]| WallPlan {
+            path: p.to_vec(),
+            left: 0.175,
+            thickness: 0.35,
+            layers: vec![
+                (0.0, 0.02, None, Some("finish".into())),
+                (0.02, 0.12, None, Some("finish".into())),
+                (0.14, 0.2, None, Some("structure".into())),
+                (0.34, 0.01, None, Some("finish".into())),
+            ],
+            bottom: 0.0,
+            top: 3.0,
+        };
+        let star = |a: f64| {
+            let a = a.to_radians();
+            [[3.0, 0.0], [3.0 + 3.0 * a.cos(), 3.0 * a.sin()]]
+        };
+        type Plan = (&'static str, Vec<[[f64; 2]; 2]>, f64);
+        let plans: [Plan; 3] = [
+            (
+                "T",
+                vec![
+                    [[0.0, 0.0], [3.0, 0.0]],
+                    [[3.0, 0.0], [6.0, 0.0]],
+                    [[3.0, 0.0], [3.0, 3.0]],
+                ],
+                3.088750,
+            ),
+            (
+                "cross",
+                vec![
+                    [[0.0, 0.0], [3.0, 0.0]],
+                    [[3.0, 0.0], [6.0, 0.0]],
+                    [[3.0, 0.0], [3.0, 3.0]],
+                    [[3.0, 0.0], [3.0, -3.0]],
+                ],
+                4.077500,
+            ),
+            ("star", vec![star(0.0), star(120.0), star(240.0)], 3.096956),
+        ];
+        for (name, p, expected) in plans {
+            let j = join(&p.iter().map(|q| uneven(*q)).collect::<Vec<_>>());
+            let total = j
+                .iter()
+                .fold(MultiPolygon::<f64>(vec![]), |u, x| u.union(&x.shape))
+                .unsigned_area();
+            assert!(
+                (total - expected).abs() < 1e-5,
+                "{name}: {total} not {expected}"
+            );
+            assert!(overlap(&j) < 1e-6, "{name}: overlap");
         }
     }
 
