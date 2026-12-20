@@ -76,6 +76,14 @@ fn p3(op: Op, name: &str, v: &Value) -> Result<V3, Error> {
 }
 
 fn points2(op: Op, name: &str, v: &Value) -> Result<Vec<[f64; 2]>, Error> {
+    if crate::curve_ops::is_curve_context(v) {
+        let pts = crate::curve_ops::points(
+            &format!("{}: '{name}'", op.name()),
+            v,
+            crate::curve_ops::PLAN_SAG,
+        )?;
+        return Ok(pts.into_iter().map(|p| [p[0], p[1]]).collect());
+    }
     if let Ok(g) = flatten(v) {
         if let [
             Geometry {
@@ -94,6 +102,13 @@ fn points2(op: Op, name: &str, v: &Value) -> Result<Vec<[f64; 2]>, Error> {
 }
 
 fn points3(op: Op, name: &str, v: &Value) -> Result<Vec<V3>, Error> {
+    if crate::curve_ops::is_curve_context(v) {
+        return crate::curve_ops::points(
+            &format!("{}: '{name}'", op.name()),
+            v,
+            crate::curve_ops::PATH_SAG,
+        );
+    }
     if let Ok(g) = flatten(v) {
         if let [
             Geometry {
@@ -177,6 +192,36 @@ fn polygonal(p: &Profile) -> bool {
     }
 }
 
+/// A region with curved edges, one area, minus areas that all lie inside it: the exact profile
+/// is the area with holes. It is that when the polygon result is one polygon with a ring for
+/// each area taken away (so none reached the edge or another).
+fn area_with_holes(
+    from: &[Profile],
+    minus: &[Profile],
+    shape: &MultiPolygon<f64>,
+) -> Option<Profile> {
+    let [Profile::Area { outer, holes }] = from else {
+        return None;
+    };
+    if !holes.is_empty() || shape.0.len() != 1 || shape.0[0].interiors().len() != minus.len() {
+        return None;
+    }
+    let mut new = Vec::with_capacity(minus.len());
+    for m in minus {
+        let Profile::Area { outer: o, holes: h } = m else {
+            return None;
+        };
+        if !h.is_empty() {
+            return None;
+        }
+        new.push(o.reversed());
+    }
+    Some(Profile::Area {
+        outer: outer.clone(),
+        holes: new,
+    })
+}
+
 fn exact_curves(plane: Plane, curves: Vec<NurbsCurve>) -> Option<Exact> {
     Some(Exact::Curves { plane, curves })
 }
@@ -184,7 +229,7 @@ fn exact_curves(plane: Plane, curves: Vec<NurbsCurve>) -> Option<Exact> {
 /// Union of polygons; also repairs self-intersections (as a zero buffer does). A single
 /// valid polygon is returned as it is: the polygon library snaps coordinates to a grid, so
 /// skipping it keeps simple shapes exact.
-fn normalise(polys: &[Polygon<f64>]) -> MultiPolygon<f64> {
+pub(crate) fn normalise(polys: &[Polygon<f64>]) -> MultiPolygon<f64> {
     use geo::Validation;
     match polys {
         [p] if p.is_valid() => MultiPolygon(vec![p.clone()]),
@@ -224,10 +269,14 @@ pub(crate) fn apply(op: Op, plane: Plane, a: &[Value]) -> Result<Value, Error> {
                 MultiPolygon(vec![polygon(&[[x0, y0], [x1, y0], [x1, y1], [x0, y1]])]),
             )
         }
+        Op::Polygon if crate::curve_ops::is_curve_context(arg(0)) => {
+            crate::curve_ops::region(plane, arg(0))?
+        }
         Op::Polygon => flat_region(
             plane,
             normalise(&[polygon(&points2(op, "points", arg(0))?)]),
         ),
+        Op::Region => crate::curve_ops::region(plane, arg(0))?,
         Op::Circle => {
             let (c, r) = (p2(op, "center", arg(0))?, num(op, "radius", arg(1))?);
             let segments = opt_num(op, "segments", a.get(2), 48.0)? as i64;
@@ -252,6 +301,14 @@ pub(crate) fn apply(op: Op, plane: Plane, a: &[Value]) -> Result<Value, Error> {
             })
             .with_exact(Some(exact))
             .into_value()
+        }
+        Op::Polyline if crate::curve_ops::is_curve_context(arg(0)) => {
+            let pts = points2(op, "points", arg(0))?;
+            let exact = crate::curve_ops::exact_plan_curves("polyline: 'points'", arg(0))?
+                .and_then(|c| exact_curves(plane, c));
+            Geometry::new(Shape::Curve { plane, points: pts })
+                .with_exact(exact)
+                .into_value()
         }
         Op::Polyline | Op::Line => {
             let pts = if op == Op::Line {
@@ -287,6 +344,17 @@ pub(crate) fn apply(op: Op, plane: Plane, a: &[Value]) -> Result<Value, Error> {
                 .with_exact(exact_curves(plane, vec![arc]))
                 .into_value()
         }
+        Op::Band
+            if crate::curve_ops::is_curve_context(arg(0))
+                && !crate::curve_ops::is_straight(arg(0)) =>
+        {
+            crate::curve_ops::band(
+                plane,
+                arg(0),
+                num(op, "left", arg(1))?,
+                num(op, "right", arg(2))?,
+            )?
+        }
         Op::Band => {
             let path = points2(op, "path", arg(0))?;
             let (l, r) = (num(op, "left", arg(1))?, num(op, "right", arg(2))?);
@@ -310,6 +378,9 @@ pub(crate) fn apply(op: Op, plane: Plane, a: &[Value]) -> Result<Value, Error> {
                 (Some(a), Some(b)) if a.iter().chain(&b).all(polygonal) => {
                     Some(Profile::polygons(&shape))
                 }
+                // Nothing taken away: the region as it is.
+                (Some(mut a), Some(b)) if b.is_empty() && a.len() == 1 => Some(a.remove(0)),
+                (Some(a), Some(b)) if let Some(p) = area_with_holes(&a, &b, &shape) => Some(p),
                 (Some(mut a), Some(b)) => Some(Profile::Difference {
                     from: Box::new(if a.len() == 1 {
                         a.remove(0)
@@ -419,6 +490,9 @@ pub(crate) fn apply(op: Op, plane: Plane, a: &[Value]) -> Result<Value, Error> {
             .into_value()
         }
         Op::Extrude => extrude(arg(0), num(op, "from", arg(1))?, num(op, "to", arg(2))?)?,
+        Op::Sweep if crate::curve_ops::is_curve_context(arg(1)) => {
+            crate::curve_ops::sweep(arg(0), arg(1), opt_num(op, "roll", a.get(2), 0.0)?)?
+        }
         Op::Sweep => sweep(
             arg(0),
             &points3(op, "path", arg(1))?,

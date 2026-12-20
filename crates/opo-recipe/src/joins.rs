@@ -40,6 +40,9 @@ pub struct WallPlan {
     pub bottom: f64,
     /// Height of its top (its `top`).
     pub top: f64,
+    /// The true path when it has arcs (proposal 0013); `path` is then its polyline, fine
+    /// enough to find where walls meet. `None` for a path of straight segments.
+    pub curve: Option<opo_feel::curve::Curve>,
 }
 
 impl WallPlan {
@@ -76,6 +79,7 @@ impl WallPlan {
     /// Read a wall from its evaluation.
     pub fn from_evaluation(ev: &Evaluation) -> Result<WallPlan, Error> {
         let bad = |what: &str| Error::Op(format!("wall join: the wall has no usable {what}"));
+        let mut curve = None;
         let path = match ev.eval("path")? {
             Value::List(ps) => ps
                 .iter()
@@ -87,6 +91,30 @@ impl WallPlan {
                 })
                 .collect::<Option<Vec<_>>>()
                 .ok_or_else(|| bad("path"))?,
+            // A path given as a curve value: lines are a polyline; arcs keep the true curve.
+            v @ Value::Context(_) => match opo_feel::curve::Curve::from_value(&v, false) {
+                Ok(c) if c.straight() => {
+                    let mut pts: Vec<[f64; 2]> = c
+                        .pieces
+                        .iter()
+                        .map(|p| {
+                            let a = p.start();
+                            [a[0], a[1]]
+                        })
+                        .collect();
+                    if let Some(last) = c.pieces.last() {
+                        let e = last.end();
+                        pts.push([e[0], e[1]]);
+                    }
+                    pts
+                }
+                Ok(c) => {
+                    let pts = c.polyline(1e-4).iter().map(|p| [p[0], p[1]]).collect();
+                    curve = Some(c);
+                    pts
+                }
+                Err(e) => return Err(Error::Op(format!("wall join: path: {e}"))),
+            },
             _ => return Err(bad("path")),
         };
         let left = num(&ev.eval("left_face")?).ok_or_else(|| bad("left_face"))?;
@@ -127,6 +155,7 @@ impl WallPlan {
             layers,
             bottom: height("bottom", f64::NEG_INFINITY),
             top: height("top", f64::INFINITY),
+            curve,
         })
     }
 }
@@ -303,10 +332,10 @@ pub fn locate(path: &[[f64; 2]], p: [f64; 2]) -> (f64, f64) {
 /// every vertex is put back on these lines at the end ([`snap`]): a corner at 0.115 m comes out
 /// at 0.115, not 0.11499999.
 #[derive(Default)]
-struct Lines(Vec<([f64; 2], [f64; 2])>);
+pub(crate) struct Lines(Vec<([f64; 2], [f64; 2])>);
 
 impl Lines {
-    fn add(&mut self, p: [f64; 2], d: [f64; 2]) {
+    pub(crate) fn add(&mut self, p: [f64; 2], d: [f64; 2]) {
         let d = unit(d);
         if d != [0.0, 0.0] {
             self.0.push((p, d));
@@ -387,7 +416,7 @@ impl Lines {
     }
 
     /// A shape with every vertex snapped (see [`Lines::snap`]), repeated vertices dropped.
-    fn snapped(&self, shape: &MultiPolygon<f64>, tol: f64) -> MultiPolygon<f64> {
+    pub(crate) fn snapped(&self, shape: &MultiPolygon<f64>, tol: f64) -> MultiPolygon<f64> {
         let ring = |ls: &LineString<f64>| {
             let mut pts: Vec<(f64, f64)> = Vec::new();
             for c in ls.coords() {
@@ -443,6 +472,13 @@ fn crossing(p: [f64; 2], d: [f64; 2], q: [f64; 2], e: [f64; 2]) -> Option<[f64; 
 }
 
 /// The segments of two paths that cross each other inside both (not at an end), if any.
+/// Whether two polylines come within `reach` of each other, or cross.
+pub fn polylines_within(a: &[[f64; 2]], b: &[[f64; 2]], reach: f64) -> bool {
+    path_crossing(a, b).is_some()
+        || a.iter().any(|p| nearest(*p, b).0 <= reach)
+        || b.iter().any(|p| nearest(*p, a).0 <= reach)
+}
+
 fn path_crossing(a: &[[f64; 2]], b: &[[f64; 2]]) -> Option<(usize, usize)> {
     for (i, s) in a.windows(2).enumerate() {
         for (j, t) in b.windows(2).enumerate() {
@@ -1116,6 +1152,7 @@ mod tests {
             layers: vec![(0.0, t, Some("m".into()), Some("structure".into()))],
             bottom: 0.0,
             top: 3.0,
+            curve: None,
         }
     }
 
@@ -1149,6 +1186,7 @@ mod tests {
             ],
             bottom: 0.0,
             top: 3.0,
+            curve: None,
         };
         let j = join(&[
             w(vec![[0.0, 0.0], [5.0, 0.0]]),
@@ -1290,6 +1328,7 @@ mod tests {
             ],
             bottom: 0.0,
             top: 3.0,
+            curve: None,
         }
     }
 
@@ -1493,6 +1532,7 @@ mod tests {
             ],
             bottom: 0.0,
             top: 3.0,
+            curve: None,
         }
     }
 
@@ -1555,6 +1595,7 @@ mod tests {
             ],
             bottom: 0.0,
             top: 3.0,
+            curve: None,
         };
         let star = |a: f64| {
             let a = a.to_radians();
@@ -1651,6 +1692,7 @@ mod tests {
             ],
             bottom: 0.0,
             top: 3.0,
+            curve: None,
         }
     }
     const A: [[f64; 2]; 2] = [[0.0, 0.0], [5.0, 0.0]];

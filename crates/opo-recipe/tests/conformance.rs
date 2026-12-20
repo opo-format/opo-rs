@@ -1,6 +1,9 @@
 //! Runs `conformance/objects/*.json` of the pinned spec: for every case, the derived values,
 //! checks, IFC properties, quantities, ports, and the solid count and volume of every item of
-//! `model.medium`, `model.high` and `void`, and expressions over data steps (`steps`).
+//! `model.medium`, `model.high` and `void`, and expressions over data steps (`steps`). A case may
+//! expect a refusal (`expected.error`), a geometry item may ask for the volume of the exact solid
+//! (`exact: true`), count the exact curves of a curve item (`exact_curves`) or give the exact areas
+//! of a region item (`areas`).
 
 use std::path::{Path, PathBuf};
 
@@ -137,24 +140,93 @@ fn check_case(def: &TypeDefinition, ev: &Evaluation, expected: &Json, out: &mut 
     for (rep, items) in obj(expected.get("geometry")) {
         for item in items.as_array().unwrap() {
             let step = item["geometry"].as_str().unwrap();
-            let solids: Vec<_> = match ev.items(step) {
-                Ok(g) => g.into_iter().filter_map(|g| g.solid().cloned()).collect(),
+            // `exact_curves`: the exact curves of a curve item, counted by kind (proposal 0012):
+            // `{"line": n, "arc": m}`, a line being degree 1 and an arc degree 2.
+            if let Some(want) = item.get("exact_curves") {
+                let curves: Vec<opo_recipe::exact::NurbsCurve> = match ev.items(step) {
+                    Ok(g) => g
+                        .into_iter()
+                        .flat_map(|g| match g.exact {
+                            Some(opo_recipe::exact::Exact::Curves { curves, .. }) => curves,
+                            _ => Vec::new(),
+                        })
+                        .collect(),
+                    Err(e) => {
+                        out.push(format!("{rep} {step}: {e}"));
+                        continue;
+                    }
+                };
+                // Only the kinds the case names are counted: the case lists every kind present.
+                let count = |d: usize| curves.iter().filter(|c| c.degree == d).count() as u64;
+                let got = serde_json::json!({"line": count(1), "arc": count(2)});
+                if &got != want {
+                    out.push(format!("{rep} {step}: exact curves {got}, want {want}"));
+                }
+                continue;
+            }
+            // `areas`: the exact area of each region of a region item, in order (proposal 0013).
+            if let Some(Json::Array(want)) = item.get("areas") {
+                let got: Vec<f64> = match ev.items(step) {
+                    Ok(g) => g
+                        .into_iter()
+                        .filter_map(|g| match g.exact {
+                            Some(opo_recipe::exact::Exact::Profile { profile, .. }) => {
+                                Some(profile.area())
+                            }
+                            _ => None,
+                        })
+                        .collect(),
+                    Err(e) => {
+                        out.push(format!("{rep} {step}: {e}"));
+                        continue;
+                    }
+                };
+                let ok = got.len() == want.len()
+                    && got.iter().zip(want).all(|(g, w)| {
+                        (g - w.as_f64().unwrap()).abs() <= 1e-9 * w.as_f64().unwrap().abs().max(1.0)
+                    });
+                if !ok {
+                    out.push(format!("{rep} {step}: areas {got:?}, want {want:?}"));
+                }
+                continue;
+            }
+            let exact = item.get("exact").and_then(Json::as_bool) == Some(true);
+            let found = match ev.items(step) {
+                Ok(g) => g,
                 Err(e) => {
                     out.push(format!("{rep} {step}: {e}"));
                     continue;
                 }
             };
+            // `exact: true`: the volume of the exact solids (proposal 0012), not of the mesh.
+            let exact_volume: f64 = found
+                .iter()
+                .filter_map(|g| match &g.exact {
+                    Some(opo_recipe::exact::Exact::Body { body }) => Some(body.volume()),
+                    _ => None,
+                })
+                .sum();
+            let exact_count = found
+                .iter()
+                .filter(|g| matches!(g.exact, Some(opo_recipe::exact::Exact::Body { .. })))
+                .count();
+            let solids: Vec<_> = found
+                .into_iter()
+                .filter_map(|g| g.solid().cloned())
+                .collect();
             let (want_n, want_v, tol) = (
                 item["solids"].as_u64().unwrap() as usize,
                 item["volume"].as_f64().unwrap(),
                 item["tolerance"].as_f64().unwrap(),
             );
-            let got_v: f64 = solids.iter().map(|s| s.volume()).sum();
-            if solids.len() != want_n {
-                out.push(format!(
-                    "{rep} {step}: {} solids, want {want_n}",
-                    solids.len()
-                ));
+            let got_v: f64 = if exact {
+                exact_volume
+            } else {
+                solids.iter().map(|s| s.volume()).sum()
+            };
+            let got_n = if exact { exact_count } else { solids.len() };
+            if got_n != want_n {
+                out.push(format!("{rep} {step}: {got_n} solids, want {want_n}"));
             }
             let ok = if want_v == 0.0 {
                 got_v.abs() < 1e-12
@@ -200,13 +272,19 @@ fn object_cases() {
                 context: obj(case.get("context")),
             };
             let mut problems = Vec::new();
-            // `expected.error: true`: the input is refused and the run fails.
-            let refused = case["expected"]["error"] == Json::Bool(true);
-            match run(&def, &input, &resolver) {
-                Ok(_) if refused => problems.push("the input should be refused".into()),
-                Ok(ev) => check_case(&def, &ev, &case["expected"], &mut problems),
-                Err(_) if refused => {}
-                Err(e) => problems.push(format!("run failed: {e}")),
+            // A case may say the input is refused: `error: true`, or `error` as a text the message
+            // contains.
+            match (run(&def, &input, &resolver), case["expected"].get("error")) {
+                (Err(e), Some(want)) => {
+                    if let Some(want) = want.as_str()
+                        && !e.to_string().contains(want)
+                    {
+                        problems.push(format!("refused with \"{e}\", want \"{want}\""));
+                    }
+                }
+                (Ok(_), Some(want)) => problems.push(format!("should be refused: {want}")),
+                (Ok(ev), None) => check_case(&def, &ev, &case["expected"], &mut problems),
+                (Err(e), None) => problems.push(format!("run failed: {e}")),
             }
             if !problems.is_empty() {
                 failed += 1;

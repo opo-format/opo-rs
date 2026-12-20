@@ -46,6 +46,7 @@ fn plan(w: &Value) -> WallPlan {
         layers,
         bottom: 0.0,
         top: 3.0,
+        curve: None,
     }
 }
 

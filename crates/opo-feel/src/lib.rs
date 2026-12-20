@@ -16,6 +16,7 @@
 //! implementing [`Env::call`].
 
 mod builtins;
+pub mod curve;
 mod error;
 mod eval;
 mod layout;

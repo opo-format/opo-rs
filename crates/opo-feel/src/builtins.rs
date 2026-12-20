@@ -4,7 +4,7 @@
 use crate::Error;
 use crate::value::{EPSILON, Value};
 
-const NAMES: [&str; 30] = [
+const NAMES: [&str; 36] = [
     "layout",
     "component_for",
     "mm",
@@ -35,6 +35,12 @@ const NAMES: [&str; 30] = [
     "index_of",
     "list_contains",
     "not",
+    "area",
+    "perimeter",
+    "length",
+    "point_at",
+    "divide",
+    "count_by_spacing",
 ];
 
 /// True if `name` is a built-in function.
@@ -265,6 +271,14 @@ pub(crate) fn call(name: &str, args: &[Value]) -> Result<Value, Error> {
                 _ => Value::Null,
             }
         }
+        "area" | "perimeter" | "length" => {
+            arity(name, args, |n| n == 1)?;
+            return Ok(crate::curve::call(name, args));
+        }
+        "point_at" | "divide" | "count_by_spacing" => {
+            arity(name, args, |n| n == 2)?;
+            return Ok(crate::curve::call(name, args));
+        }
         "not" => {
             arity(name, args, |n| n == 1)?;
             match &args[0] {
@@ -356,7 +370,7 @@ mod tests {
         for n in ["mm", "not", "list_contains", "atan2"] {
             assert!(is_builtin(n));
         }
-        assert!(!is_builtin("length"));
+        assert!(is_builtin("length"));
         assert!(!is_builtin("extrude"));
     }
 }

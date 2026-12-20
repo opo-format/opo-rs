@@ -51,7 +51,7 @@ fn a_door_in_joined_walls_is_exact() {
     assert!(
         wall.slots()
             .iter()
-            .any(|s| s.name == "path" && s.kind == "polyline")
+            .any(|s| s.name == "path" && s.kind == "path")
     );
     let none = Map::new();
     let a = wall
@@ -465,6 +465,45 @@ fn a_value_that_is_not_an_option_is_refused() {
 }
 
 #[test]
+fn a_round_slab_keeps_its_arcs_in_the_exact_solids() {
+    // Proposal 0012: a boundary and a hole drawn as circles give extrusions whose loops are true
+    // arcs, and the volumes of the exact solids are those of the true circles.
+    let lib = Library::new(&fixtures());
+    let slab = lib
+        .load(&fixtures().join("library/templates/IfcSlab"))
+        .unwrap();
+    assert!(
+        slab.slots()
+            .iter()
+            .any(|s| s.name == "boundary" && s.kind == "curve_loop")
+    );
+    let none = Map::new();
+    let mut inputs = Map::new();
+    inputs.insert(
+        "boundary".into(),
+        json!({"circle": {"centre": [0, 0], "radius": 3}}),
+    );
+    inputs.insert(
+        "holes".into(),
+        json!([{"circle": {"centre": [1, 0], "radius": 0.5}}]),
+    );
+    let ev = slab.evaluate(&lib, &none, &inputs, None).unwrap();
+    let parts = ev.model(Lod::Medium).unwrap();
+    assert_eq!(parts.len(), 3, "three layers");
+    let mut volume = 0.0;
+    for p in &parts {
+        let Body::Extrusion { outer, holes, .. } = &p.body else {
+            panic!("an extrusion with a hole: {:?}", p.body)
+        };
+        assert!(outer.0.iter().all(|c| c.degree == 2), "the outline is arcs");
+        assert_eq!(holes.len(), 1);
+        volume += p.body.volume();
+    }
+    let want = (std::f64::consts::PI * (9.0 - 0.25)) * 0.29;
+    assert!((volume - want).abs() < 1e-9, "{volume} vs {want}");
+}
+
+#[test]
 fn the_application_chooses_how_walls_meet() {
     use opo_engine::build_scene_with_joins;
     use opo_recipe::joins::{JoinKind, JoinOverride, WallEnd};
@@ -499,4 +538,431 @@ fn the_application_chooses_how_walls_meet() {
     );
     assert_ne!(automatic, scene(Some(JoinKind::Butt)));
     assert_ne!(automatic, scene(Some(JoinKind::None)));
+}
+
+/// Plan area of a profile made of straight edges.
+fn opo_recipe_bounds(b: &Body) -> ([f64; 3], [f64; 3]) {
+    let mut pts = Vec::new();
+    fn walk(b: &Body, out: &mut Vec<[f64; 3]>) {
+        match b {
+            Body::Extrusion { outer, .. } => {
+                out.extend(outer.0.iter().flat_map(|c| c.points.clone()))
+            }
+            Body::Union { of } => of.iter().for_each(|x| walk(x, out)),
+            Body::Difference { from, .. } => walk(from, out),
+        }
+    }
+    walk(b, &mut pts);
+    let f = |k: usize, m: fn(f64, f64) -> f64, i: f64| pts.iter().fold(i, |a, p| m(a, p[k]));
+    (
+        [0, 1, 2].map(|k| f(k, f64::min, f64::INFINITY)),
+        [0, 1, 2].map(|k| f(k, f64::max, f64::NEG_INFINITY)),
+    )
+}
+
+fn area(p: &opo_engine::Profile) -> f64 {
+    use opo_engine::Profile;
+    let ring = |l: &opo_engine::Loop| {
+        let pts: Vec<[f64; 3]> = l.0.iter().map(|c| c.points[0]).collect();
+        let n = pts.len();
+        (0..n)
+            .map(|i| pts[i][0] * pts[(i + 1) % n][1] - pts[(i + 1) % n][0] * pts[i][1])
+            .sum::<f64>()
+            / 2.0
+    };
+    match p {
+        Profile::Area { outer, holes } => {
+            ring(outer).abs() - holes.iter().map(|h| ring(h).abs()).sum::<f64>()
+        }
+        Profile::Union { of } => of.iter().map(area).sum(),
+        Profile::Difference { .. } => panic!("not expected"),
+    }
+}
+
+/// A wall of 5 m with layers of 15, 200 and 15 mm, the front finish wrapping as `wrap`, and an
+/// empty opening of 1 m in the middle (proposal 0010): the plan area of each layer.
+fn wrapped(wrap: &str, back: &str) -> Vec<f64> {
+    use opo_engine::build_scene;
+    let lib = Library::new(&fixtures());
+    let wall = lib
+        .load(&fixtures().join("library/templates/IfcWall"))
+        .unwrap();
+    let opening = lib
+        .load(&fixtures().join("library/templates/IfcOpeningElement"))
+        .unwrap();
+    let mut values = Map::new();
+    values.insert(
+        "layers".into(),
+        json!([
+            {"material": "plaster", "thickness": 0.015, "function": "finish", "wrap": wrap},
+            {"material": "concrete_block", "thickness": 0.2, "function": "structure", "core": true},
+            {"material": "plaster", "thickness": 0.015, "function": "finish", "wrap": back},
+        ]),
+    );
+    let none = Map::new();
+    let w = wall
+        .evaluate(&lib, &values, &path(json!([[0, 0], [5, 0]])), None)
+        .unwrap();
+    let o = opening
+        .evaluate(&lib, &none, &none, Some(&w.provides().unwrap()))
+        .unwrap();
+    let scene = build_scene(&[&w], &[Placement::new(&o, 0, 2.5)], Lod::Medium).unwrap();
+    scene.walls[0].layers.iter().map(|(p, _)| area(p)).collect()
+}
+
+#[test]
+fn a_front_finish_wraps_round_an_opening() {
+    let near = |a: &[f64], b: &[f64]| {
+        assert_eq!(a.len(), b.len());
+        for (x, y) in a.iter().zip(b) {
+            assert!((x - y).abs() < 1e-9, "{a:?} vs {b:?}");
+        }
+    };
+    near(&wrapped("none", "none"), &[0.06, 0.8, 0.06]);
+    near(&wrapped("openings", "none"), &[0.06645, 0.794, 0.05955]);
+    // At an opening only: the ends are not wrapped.
+    // The whole stays 0.92 m² and the ends are free: both ends wrap too.
+    near(&wrapped("both", "none"), &[0.0729, 0.788, 0.0591]);
+    // Ends only: the front finish gains 0.00645 m² and the others lose 0.006 and 0.00045.
+    near(&wrapped("ends", "none"), &[0.06645, 0.794, 0.05955]);
+    // Both finishes wrap round the opening: the returns meet in the middle of the core.
+    let both = wrapped("openings", "openings");
+    assert!((both.iter().sum::<f64>() - 0.92).abs() < 1e-9, "{both:?}");
+    assert!(
+        both[0] > 0.06 && both[2] > 0.06 && both[1] < 0.8,
+        "{both:?}"
+    );
+    assert!((both[0] - both[2]).abs() < 1e-9, "{both:?}");
+}
+
+#[test]
+fn a_wall_end_that_meets_another_wall_does_not_wrap() {
+    use opo_engine::build_scene_with_joins;
+    use opo_recipe::joins::{JoinKind, JoinOverride, WallEnd};
+    let lib = Library::new(&fixtures());
+    let wall = lib
+        .load(&fixtures().join("library/templates/IfcWall"))
+        .unwrap();
+    let layers = |wrap: &str| {
+        let mut v = Map::new();
+        v.insert(
+            "layers".into(),
+            json!([
+                {"material": "plaster", "thickness": 0.015, "function": "finish", "wrap": wrap},
+                {"material": "concrete_block", "thickness": 0.2, "function": "structure", "core": true},
+                {"material": "plaster", "thickness": 0.015, "function": "finish"},
+            ]),
+        );
+        v
+    };
+    let none = Map::new();
+    let front = |wrap: &str, kind: Option<JoinKind>| {
+        let a = wall
+            .evaluate(&lib, &layers(wrap), &path(json!([[0, 0], [5, 0]])), None)
+            .unwrap();
+        let b = wall
+            .evaluate(&lib, &none, &path(json!([[0, 0], [0, 4]])), None)
+            .unwrap();
+        let o: Vec<JoinOverride> = kind
+            .map(|kind| JoinOverride {
+                wall: 1,
+                end: WallEnd::Start,
+                kind,
+            })
+            .into_iter()
+            .collect();
+        let s = build_scene_with_joins(&[&a, &b], &[], Lod::Medium, &o).unwrap();
+        area(&s.walls[0].layers[0].0)
+    };
+    for kind in [
+        None,
+        Some(JoinKind::Mitre),
+        Some(JoinKind::Butt),
+        Some(JoinKind::None),
+    ] {
+        let gain = front("ends", kind) - front("none", kind);
+        // Only the free end at x = 5 wraps: 15 mm wide, 215 mm deep.
+        assert!((gain - 0.003225).abs() < 1e-9, "{kind:?}: {gain}");
+    }
+}
+
+/// The example door in a temporary folder, its `Frame` parts of category `frame` if `framed`.
+fn door_copy(framed: bool) -> PathBuf {
+    fn walk(v: &mut serde_json::Value) {
+        match v {
+            serde_json::Value::Object(m) => {
+                if m.get("part") == Some(&json!("Frame")) {
+                    m.insert("category".into(), json!("frame"));
+                }
+                m.values_mut().for_each(walk);
+            }
+            serde_json::Value::Array(a) => a.iter_mut().for_each(walk),
+            _ => {}
+        }
+    }
+    let from = fixtures().join("examples/door/single-swing-door");
+    let to = std::env::temp_dir().join(format!("opo-rs-door-{framed}-{}", std::process::id()));
+    std::fs::create_dir_all(&to).unwrap();
+    for e in std::fs::read_dir(&from).unwrap() {
+        let e = e.unwrap();
+        if e.file_name() == "object.ifcx" {
+            let mut v: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(e.path()).unwrap()).unwrap();
+            if framed {
+                walk(&mut v);
+            }
+            std::fs::write(to.join("object.ifcx"), serde_json::to_vec(&v).unwrap()).unwrap();
+        } else if e.path().is_file() {
+            std::fs::copy(e.path(), to.join(e.file_name())).unwrap();
+        }
+    }
+    to
+}
+
+/// The plan area of each layer of a 5 m wall whose front finish wraps at openings, with a door
+/// 2.5 m along it.
+fn door_wrapped(framed: bool) -> Vec<f64> {
+    let lib = Library::new(&fixtures());
+    let wall = lib
+        .load(&fixtures().join("library/templates/IfcWall"))
+        .unwrap();
+    let door = lib.load(&door_copy(framed)).unwrap();
+    let none = Map::new();
+    let mut v = Map::new();
+    v.insert(
+        "layers".into(),
+        json!([
+            {"material": "plaster", "thickness": 0.015, "function": "finish", "wrap": "openings"},
+            {"material": "concrete_block", "thickness": 0.2, "function": "structure", "core": true},
+            {"material": "plaster", "thickness": 0.015, "function": "finish"},
+        ]),
+    );
+    let w = wall
+        .evaluate(&lib, &v, &path(json!([[0, 0], [5, 0]])), None)
+        .unwrap();
+    let d = door
+        .evaluate(&lib, &none, &none, Some(&w.provides().unwrap()))
+        .unwrap();
+    let s = opo_engine::build_scene(&[&w], &[Placement::new(&d, 0, 2.5)], Lod::Medium).unwrap();
+    s.walls[0].layers.iter().map(|(p, _)| area(p)).collect()
+}
+
+#[test]
+fn a_door_without_a_frame_part_is_an_empty_opening_and_one_with_a_frame_is_left_square() {
+    // No part of category `frame`: the finish wraps as at an empty opening.
+    let open = door_wrapped(false);
+    assert!(open[0] > 0.0615 + 1e-6, "{open:?}");
+    // A frame part: the return would stop at the frame, which is not implemented yet, so the
+    // opening is cut square (the finish is as it is without `wrap`).
+    let framed = door_wrapped(true);
+    assert!((framed[0] - 0.0615).abs() < 1e-6, "{framed:?}");
+}
+
+#[test]
+fn layer_wrap_follows_the_conformance_cases() {
+    let file = fixtures().join("../joins/layer-wrap.json");
+    let doc: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+    let tol = doc["tolerance"].as_f64().unwrap();
+    for case in doc["cases"].as_array().unwrap() {
+        let id = case["id"].as_str().unwrap();
+        let got = wrapped(
+            case["front"].as_str().unwrap(),
+            case["back"].as_str().unwrap(),
+        );
+        if let Some(want) = case.get("expected") {
+            for (g, w) in got.iter().zip(want.as_array().unwrap()) {
+                assert!((g - w.as_f64().unwrap()).abs() < tol, "{id}: {got:?}");
+            }
+        }
+        if let Some(sum) = case.get("sum") {
+            assert!(
+                (got.iter().sum::<f64>() - sum.as_f64().unwrap()).abs() < tol,
+                "{id}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_wall_along_an_arc_has_exact_arc_faces_and_is_not_joined_yet() {
+    // Proposal 0013, first slice: a quarter circle of radius 4 m, 0.3 m thick, 3 m high.
+    let lib = Library::new(&fixtures());
+    let wall = lib
+        .load(&fixtures().join("library/templates/IfcWall"))
+        .unwrap();
+    let layers = json!({"layers": [
+        {"material": "plaster", "thickness": 0.1, "function": "finish"},
+        {"material": "concrete_block", "thickness": 0.1, "function": "structure", "core": true},
+        {"material": "plaster", "thickness": 0.1, "function": "finish"}]});
+    let values = layers.as_object().unwrap().clone();
+    let arc = path(json!({"type": "path", "segments": [
+        {"arc": {"start": [4, 0], "end": [0, 4], "center": [0, 0], "ccw": true}}]}));
+    let ev = wall.evaluate(&lib, &values, &arc, None).unwrap();
+    let parts = ev.model(Lod::Medium).unwrap();
+    assert_eq!(parts.len(), 3);
+    let mut volume = 0.0;
+    for p in &parts {
+        let Body::Extrusion { outer, .. } = &p.body else {
+            panic!("an extrusion: {:?}", p.body)
+        };
+        assert_eq!(
+            outer.0.iter().filter(|c| c.degree == 2).count(),
+            2,
+            "two arcs"
+        );
+        assert_eq!(
+            outer.0.iter().filter(|c| c.degree == 1).count(),
+            2,
+            "two ends"
+        );
+        volume += p.body.volume();
+    }
+    assert!((volume - 5.654867).abs() < 1e-6, "{volume}");
+    assert!(
+        (ev.value("path_length").unwrap().as_f64().unwrap() - std::f64::consts::TAU).abs() < 1e-6
+    );
+    // A curved wall of its own is a scene: one solid and its layers, with true arcs (the first
+    // layer is the left one, the inner one of a counter-clockwise arc).
+    let scene = build_scene(&[&ev], &[], Lod::Medium).unwrap();
+    assert_eq!(scene.walls[0].layers.len(), 3);
+    let areas: Vec<f64> = scene.walls[0]
+        .layers
+        .iter()
+        .map(|(p, _)| p.area())
+        .collect();
+    for (got, want) in areas.iter().zip([0.612611, 0.628319, 0.644026]) {
+        assert!((got - want).abs() < 1e-6, "{areas:?}");
+    }
+    // A wall of lines given as a curve value is joined as the polyline it is.
+    let straight = path(json!({"type": "path", "segments": [
+        {"line": {"start": [0, 0], "end": [5, 0]}}]}));
+    let ev = wall.evaluate(&lib, &values, &straight, None).unwrap();
+    assert!(build_scene(&[&ev], &[], Lod::Medium).is_ok());
+}
+
+/// A quarter circle of radius `r` (counter-clockwise from [r, 0]), 0.3 m thick, 3 m high, in
+/// three layers of 0.1 m (proposal 0013).
+fn quarter_wall<'a>(
+    lib: &Library,
+    wall: &'a opo_engine::Object,
+    r: f64,
+) -> opo_engine::Evaluated<'a> {
+    let values = json!({"layers": [
+        {"material": "plaster", "thickness": 0.1, "function": "finish"},
+        {"material": "concrete_block", "thickness": 0.1, "function": "structure", "core": true},
+        {"material": "plaster", "thickness": 0.1, "function": "finish"}]});
+    let arc = path(json!({"type": "path", "segments": [
+        {"arc": {"start": [r, 0], "end": [0, r], "center": [0, 0], "ccw": true}}]}));
+    wall.evaluate(lib, values.as_object().unwrap(), &arc, None)
+        .unwrap()
+}
+
+#[test]
+fn an_opening_in_a_curved_wall_is_a_chord() {
+    let lib = Library::new(&fixtures());
+    let wall = lib
+        .load(&fixtures().join("library/templates/IfcWall"))
+        .unwrap();
+    let ev = quarter_wall(&lib, &wall, 4.0);
+    let half = std::f64::consts::FRAC_PI_2 * 4.0 / 2.0;
+    // Proposal 0013 §4: the middle of a 1.0 m opening halfway along is sqrt(4² - 0.5²) from
+    // the centre, and the path is the sagitta away from it.
+    let c = ev.chord(half, 1.0).unwrap();
+    let from_centre = c.middle[0].hypot(c.middle[1]);
+    assert!((from_centre - 3.968627).abs() < 1e-6, "{from_centre}");
+    assert!((c.sagitta.abs() - (4.0 - from_centre)).abs() < 1e-9);
+    let d = c.direction;
+    assert!(((c.end[0] - c.start[0]).hypot(c.end[1] - c.start[1]) - 1.0).abs() < 1e-9);
+    assert!((d[0].hypot(d[1]) - 1.0).abs() < 1e-12);
+    assert!(
+        (c.start[0].hypot(c.start[1]) - 4.0).abs() < 1e-9,
+        "on the path"
+    );
+    // A 0.9 m door in a wall of radius 2 m.
+    let small = quarter_wall(&lib, &wall, 2.0);
+    let c = small.chord(std::f64::consts::FRAC_PI_2, 0.9).unwrap();
+    assert!((c.middle[0].hypot(c.middle[1]) - 1.948717).abs() < 1e-6);
+    // Refused: wider than the arc allows, and ends off the path.
+    let e = small.chord(std::f64::consts::FRAC_PI_2, 4.5).unwrap_err();
+    assert!(e.0.contains("does not fit"), "{e}");
+    let e = ev.chord(0.2, 1.0).unwrap_err();
+    assert!(e.0.contains("does not fit"), "{e}");
+    // The host's offsets are measured from the chord plane at the middle of the chord.
+    let host = ev.provides().unwrap();
+    let at = ev.provides_at(&c).unwrap();
+    let g = |m: &Map<String, serde_json::Value>, k: &str| m[k].as_f64().unwrap();
+    assert!((g(&at, "thickness") - 0.3).abs() < 1e-12);
+    assert!((g(&at, "y_max") - g(&host, "y_max") - c.sagitta).abs() < 1e-12);
+    assert!((g(&at, "y_min") - g(&host, "y_min") - c.sagitta).abs() < 1e-12);
+    assert!(
+        c.sagitta.abs() > 0.05,
+        "a 0.9 m door in a wall of radius 2 m: {}",
+        c.sagitta
+    );
+    // Locate: a point off the arc gives the nearest length and the signed distance (left +).
+    let (s, dist) = ev.locate([3.0, 3.0, 0.0]).unwrap();
+    assert!(
+        (s - std::f64::consts::FRAC_PI_2 * 4.0 / 2.0).abs() < 1e-6,
+        "{s}"
+    );
+    let expect = 4.0 - 18f64.sqrt();
+    assert!((dist - expect).abs() < 1e-6, "{dist} {expect}");
+}
+
+#[test]
+fn a_door_in_a_curved_wall_cuts_the_layers_with_parallel_sides() {
+    let lib = Library::new(&fixtures());
+    let wall = lib
+        .load(&fixtures().join("library/templates/IfcWall"))
+        .unwrap();
+    let ev = quarter_wall(&lib, &wall, 4.0);
+    let none = Map::new();
+    let door = lib
+        .load(&fixtures().join("examples/door/single-swing-door"))
+        .unwrap();
+    let d = door
+        .evaluate(&lib, &none, &none, Some(&ev.provides().unwrap()))
+        .unwrap();
+    let whole = build_scene(&[&ev], &[], Lod::Medium).unwrap();
+    let plain: f64 = whole.walls[0].layers.iter().map(|(p, _)| p.area()).sum();
+    assert!((plain - 1.884956).abs() < 1e-6, "{plain}");
+    let half = std::f64::consts::FRAC_PI_2 * 4.0 / 2.0;
+    let place = Placement {
+        width: Some(1.0),
+        ..Placement::new(&d, 0, half)
+    };
+    let scene = build_scene(&[&ev], &[place], Lod::Medium).unwrap();
+    let cut: f64 = scene.walls[0].layers.iter().map(|(p, _)| p.area()).sum();
+    // The door's void is `w` wide along the chord; the plan loses the strip between its two
+    // parallel sides: the integral of the band's depth, sqrt(R² - x²) between the faces.
+    let (lo, hi) = {
+        let v = d.void().unwrap().expect("a door has a void");
+        opo_recipe_bounds(&v)
+    };
+    let w = hi[0] - lo[0];
+    let chord = ev.chord(half, w).unwrap();
+    assert!((chord.width - w).abs() < 1e-12);
+    let strip = |r: f64| {
+        // Area of the disc under x in [-w/2, w/2] above y = 0 is not needed: only the
+        // difference between the two radii, which is the closed form of the segment.
+        let h = w / 2.0;
+        h * (r * r - h * h).sqrt() + r * r * (h / r).asin()
+    };
+    let expect = strip(4.15) - strip(3.85);
+    assert!(
+        (plain - cut - expect).abs() < 1e-6,
+        "{} vs {expect}",
+        plain - cut
+    );
+    let Body::Difference { minus, .. } = &scene.walls[0].body else {
+        panic!("the wall has its opening cut")
+    };
+    assert_eq!(minus.len(), 1);
+    // A wall along an arc that meets another wall is refused until joins come.
+    let other = wall
+        .evaluate(&lib, &none, &path(json!([[4, 0], [8, 0]])), None)
+        .unwrap();
+    let e = build_scene(&[&ev, &other], &[], Lod::Medium).unwrap_err();
+    assert!(e.0.contains("joins with a wall along an arc"), "{e}");
 }
