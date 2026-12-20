@@ -27,13 +27,15 @@
 //! - materials: wall and slab layers as `IfcMaterialLayerSetUsage` (one `IfcMaterialLayerSet` per
 //!   variant), the materials of other objects' parts as an `IfcMaterialConstituentSet`.
 //! - quantities listed under `from_geometry` that exact solids give: gross and net volume, and
-//!   weight (where every part's material has a density).
+//!   weight (where every part's material has a density); for a wall also its gross footprint
+//!   area, and its weight where every layer's material has the same density.
 //!
 //! - attribute-level properties (`bsi::ifc::prop::OverallHeight`, `OverallWidth`,
 //!   `OperationType`/`PartitioningType`) as the attributes of doors, windows and their types.
 //!
-//! Not yet written: the other measured quantities (areas, lengths), the other attribute-level
-//! properties (lining and panel properties of doors and windows).
+//! Not yet written: a wall's net footprint area and side areas, the weight of a wall whose
+//! layers differ in density, the other attribute-level properties (lining and panel
+//! properties of doors and windows).
 //!
 //! The same scene, options and seed always give the same file: GlobalIds are derived from
 //! the seed and each entity's place in the scene.
@@ -387,13 +389,7 @@ pub fn write_all(
         let pl = w.add(format!("IFCLOCALPLACEMENT({storey_pl},{wcs})"));
         let path = element_path("wall", i, info);
         let id = w.element(&path, wall, info, i, &pl, shape.as_deref())?;
-        let net = sw.body.volume();
-        let gross = solid.volume();
-        let measured = Measured {
-            gross_volume: Some(gross),
-            net_volume: Some(net),
-            ..Measured::default()
-        };
+        let measured = Measured::of_wall(wall, solid, &sw.body, &sw.layers);
         w.psets(&path, wall, &id, &measured)?;
         w.material(&path, wall, &id, &[])?;
         contained[s].push(id.clone());
@@ -1291,7 +1287,8 @@ impl Writer {
     /// The object's quantity sets (`opo::ifc.quantities`): each quantity of `values` that
     /// evaluates to a number, as an `IfcQuantityLength`, `…Area`, `…Volume`, `…Weight` or
     /// `…Count` by its name, in an `IfcElementQuantity`. Quantities measured from the
-    /// geometry (`from_geometry`) are written when they are volumes or weights.
+    /// geometry (`from_geometry`) are written when [`Measured`] has them, under the name IFC
+    /// gives them.
     fn quantities(
         &mut self,
         path: &str,
@@ -1319,7 +1316,7 @@ impl Writer {
                 if q.values.contains_key(name) {
                     continue;
                 }
-                let Some(x) = measured.get(name) else {
+                let Some((name, x)) = measured.get(name) else {
                     continue;
                 };
                 let (class, unit_value) = quantity_kind(name, x);
@@ -1365,6 +1362,7 @@ impl Writer {
 /// Quantities measured from an element's exact solids (`from_geometry`).
 #[derive(Debug, Default)]
 struct Measured {
+    gross_footprint_area: Option<f64>,
     gross_volume: Option<f64>,
     net_volume: Option<f64>,
     gross_weight: Option<f64>,
@@ -1390,6 +1388,7 @@ impl Measured {
             };
         }
         Measured {
+            gross_footprint_area: None,
             gross_volume: Some(volume),
             net_volume: Some(volume),
             gross_weight: weight,
@@ -1397,16 +1396,77 @@ impl Measured {
         }
     }
 
-    /// A quantity by its IFC name, if it was measured.
-    fn get(&self, name: &str) -> Option<f64> {
-        match name {
-            "GrossVolume" => self.gross_volume,
-            "NetVolume" => self.net_volume,
-            "GrossWeight" => self.gross_weight,
-            "NetWeight" => self.net_weight,
-            _ => None,
+    /// A wall's quantities: its volumes before and after its openings are cut, the area of
+    /// its gross solid seen from above (`Qto_WallBaseQuantities.GrossFootprintArea`, "area of
+    /// the wall as viewed by a ground floor view, not taking any wall modifications into
+    /// account"), and its weights when every layer's material has a density and they are all
+    /// the same (then the weight is that density times the volume, exactly). The weight of a
+    /// wall whose layers differ is not written: the volume of each layer at the wall's ends
+    /// is not measured yet.
+    fn of_wall(
+        ev: &Evaluated<'_>,
+        gross: &Body,
+        net: &Body,
+        layers: &[(Profile, Option<String>)],
+    ) -> Measured {
+        let (gross_volume, net_volume) = (gross.volume(), net.volume());
+        let materials = &ev.object().definition().materials;
+        let density = |key: &Option<String>| {
+            let key = key.as_ref()?;
+            materials
+                .iter()
+                .flatten()
+                .find(|(m, _)| m == key)
+                .and_then(|(_, m)| m.density)
+        };
+        let densities: Option<Vec<f64>> = layers.iter().map(|(_, m)| density(m)).collect();
+        let one = densities.and_then(|d| {
+            let first = *d.first()?;
+            d.iter().all(|x| *x == first).then_some(first)
+        });
+        Measured {
+            gross_footprint_area: footprint_area(gross),
+            gross_volume: Some(gross_volume),
+            net_volume: Some(net_volume),
+            gross_weight: one.map(|d| d * gross_volume),
+            net_weight: one.map(|d| d * net_volume),
         }
     }
+
+    /// A quantity by its name, if it was measured, with the name IFC gives it. The
+    /// `FootPrint` spelling of some objects is read as IFC's `Footprint`.
+    fn get(&self, name: &str) -> Option<(&'static str, f64)> {
+        let (name, x) = match name {
+            "GrossFootprintArea" | "GrossFootPrintArea" => {
+                ("GrossFootprintArea", self.gross_footprint_area)
+            }
+            "GrossVolume" => ("GrossVolume", self.gross_volume),
+            "NetVolume" => ("NetVolume", self.net_volume),
+            "GrossWeight" => ("GrossWeight", self.gross_weight),
+            "NetWeight" => ("NetWeight", self.net_weight),
+            _ => return None,
+        };
+        Some((name, x?))
+    }
+}
+
+/// The area a solid covers seen from above, when it is one solid pulled straight up (or
+/// down) from a flat outline: the outline's area projected on the ground. Any other solid
+/// gives `None` (its plan area is not measured).
+fn footprint_area(body: &Body) -> Option<f64> {
+    let Body::Extrusion {
+        outer,
+        holes,
+        direction,
+    } = body
+    else {
+        return None;
+    };
+    if direction[0] != 0.0 || direction[1] != 0.0 || direction[2] == 0.0 {
+        return None;
+    }
+    let up = |l: &Loop| l.vector_area()[2].abs();
+    Some(up(outer) - holes.iter().map(up).sum::<f64>())
 }
 
 /// How an attribute-level property is written.

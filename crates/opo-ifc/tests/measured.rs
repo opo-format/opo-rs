@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use opo_engine::{Context, Library, Placement};
+use opo_engine::{Context, Evaluated, Library, Object, Placement};
 use opo_ifc::{Free, Hosted, Wall};
 use serde_json::{Map, Value, json};
 
@@ -81,9 +81,97 @@ fn volumes_and_weights_come_from_the_exact_solids() {
     let weight = quantity(&f, "IFCQUANTITYWEIGHT", "GrossWeight");
     assert_eq!(
         weight.len(),
-        1,
-        "only the slab has densities for all its parts"
+        2,
+        "the wall and the slab have densities for all their materials, the door not: {weight:?}"
     );
-    assert!((weight[0] - 12000.0).abs() < 1e-6, "{weight:?}");
-    assert_eq!(weight, quantity(&f, "IFCQUANTITYWEIGHT", "NetWeight"));
+    // The wall: 3 m³ of concrete at 2500 kg/m³ before its opening, less after.
+    assert!((weight[0] - 7500.0).abs() < 1e-6, "{weight:?}");
+    assert!((weight[1] - 12000.0).abs() < 1e-6, "{weight:?}");
+    let net_weight = quantity(&f, "IFCQUANTITYWEIGHT", "NetWeight");
+    assert!(
+        (net_weight[0] - 2500.0 * wall_net).abs() < 1e-6,
+        "{net_weight:?}"
+    );
+    assert!((net_weight[1] - 12000.0).abs() < 1e-6, "{net_weight:?}");
+}
+
+fn wall_with<'a>(lib: &Library, t: &'a Object, layers: Value, path: Value) -> Evaluated<'a> {
+    t.evaluate_in(
+        lib,
+        &map(json!({ "layers": layers })),
+        &map(json!({ "path": path })),
+        None,
+        &Context::default(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_walls_footprint_is_its_gross_solid_seen_from_above() {
+    let lib = Library::new(&fixtures());
+    let t = lib
+        .load(&fixtures().join("library/templates/IfcWall"))
+        .unwrap();
+    let concrete = json!([{"material": "reinforced_concrete", "thickness": 0.2}]);
+    // 5 m long and 0.2 m thick, with a door: the door does not change the footprint.
+    let straight = wall_with(&lib, &t, concrete.clone(), json!([[0, 0], [5, 0]]));
+    let door_t = lib
+        .load(&fixtures().join("examples/door/single-swing-door"))
+        .unwrap();
+    let door = door_t
+        .evaluate_in(
+            &lib,
+            &Map::new(),
+            &Map::new(),
+            Some(&straight.provides().unwrap()),
+            &Context::default(),
+        )
+        .unwrap();
+    // A half circle of radius 2 along its centre line, 0.2 m thick: half an annulus between
+    // radii 1.9 and 2.1, π (2.1² − 1.9²) / 2 = 0.4π m².
+    let arc = wall_with(
+        &lib,
+        &t,
+        concrete.clone(),
+        json!({"type": "path", "segments": [
+            {"arc": {"start": [12, 0], "end": [8, 0], "center": [10, 0], "ccw": true}}]}),
+    );
+    // Concrete and insulation: densities that differ (and one missing), so no weight.
+    let mixed = wall_with(
+        &lib,
+        &t,
+        json!([{"material": "reinforced_concrete", "thickness": 0.2},
+               {"material": "mineral_wool", "thickness": 0.1}]),
+        json!([[0, 10], [4, 10]]),
+    );
+    let walls = [Wall::new(&straight), Wall::new(&arc), Wall::new(&mixed)];
+    let hosted = [Hosted::new(Placement::new(&door, 0, 1.5))];
+    let f = opo_ifc::write_all(&walls, &hosted, &[], &opo_ifc::Options::default()).unwrap();
+
+    let area = quantity(&f, "IFCQUANTITYAREA", "GrossFootprintArea");
+    assert_eq!(area.len(), 3, "{area:?}");
+    assert!((area[0] - 1.0).abs() < 1e-9, "{area:?}");
+    assert!(
+        (area[1] - 0.4 * std::f64::consts::PI).abs() < 1e-9,
+        "{area:?}"
+    );
+    assert!((area[2] - 4.0 * 0.3).abs() < 1e-9, "{area:?}");
+    // The template lists it as `GrossFootPrintArea`; it is written with IFC's spelling.
+    assert!(!f.contains("'GrossFootPrintArea'"));
+    // Net footprint and side areas are not measured yet: nothing is written for them.
+    for name in [
+        "NetFootPrintArea",
+        "NetFootprintArea",
+        "GrossSideArea",
+        "NetSideArea",
+    ] {
+        assert!(!f.contains(&format!("'{name}'")), "{name}");
+    }
+    // Weights: the two concrete walls, not the mixed one.
+    let weight = quantity(&f, "IFCQUANTITYWEIGHT", "GrossWeight");
+    assert_eq!(weight.len(), 2, "{weight:?}");
+    assert!(
+        (weight[0] - 2500.0 * 5.0 * 0.2 * 3.0).abs() < 1e-6,
+        "{weight:?}"
+    );
 }
