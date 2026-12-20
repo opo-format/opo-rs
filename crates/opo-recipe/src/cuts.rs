@@ -154,6 +154,111 @@ impl CutLayer {
     }
 }
 
+/// A plane that cuts the layers for a drawing (proposal 0011, spec §4 "Joins merge by
+/// material"): a section `x = c` (drawn in y and z), a section `y = c` (drawn in x and z) or a
+/// plan `z = c` (drawn in x and y).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum DrawingCut {
+    /// A vertical plane `x = c`, drawn with y across and z up.
+    SectionX(f64),
+    /// A vertical plane `y = c`, drawn with x across and z up.
+    SectionY(f64),
+    /// A horizontal plane `z = c`, drawn in plan.
+    Plan(f64),
+}
+
+impl CutLayer {
+    /// What is left of the layer where the plane cuts it, in the drawing's coordinates.
+    /// `None` when the layer is held as convex solids (a sloped layer or one cut by one):
+    /// drawing those is not done yet. A plan at the height where two pieces meet takes the
+    /// piece above.
+    pub fn drawn(&self, plane: DrawingCut) -> Option<MultiPolygon<f64>> {
+        if self.solids.is_some() {
+            return None;
+        }
+        let mut out = MultiPolygon::<f64>(Vec::new());
+        for (bottom, top, region) in &self.pieces {
+            let part = match plane {
+                DrawingCut::Plan(z) => {
+                    if *bottom <= z && z < *top {
+                        region.clone()
+                    } else {
+                        continue;
+                    }
+                }
+                DrawingCut::SectionX(c) | DrawingCut::SectionY(c) => {
+                    let along_y = matches!(plane, DrawingCut::SectionX(_));
+                    let (lo, hi) = across(region, along_y);
+                    let line = if along_y {
+                        geo::LineString::from(vec![(c, lo - 1.0), (c, hi + 1.0)])
+                    } else {
+                        geo::LineString::from(vec![(lo - 1.0, c), (hi + 1.0, c)])
+                    };
+                    let inside = region.clip(&geo::MultiLineString(vec![line]), false);
+                    let rects = inside
+                        .0
+                        .iter()
+                        .filter_map(|seg| {
+                            let t: Vec<f64> = seg
+                                .0
+                                .iter()
+                                .map(|p| if along_y { p.y } else { p.x })
+                                .collect();
+                            let (a, b) = t
+                                .iter()
+                                .fold((f64::MAX, f64::MIN), |(a, b), v| (a.min(*v), b.max(*v)));
+                            (b - a > 1e-12).then(|| rect_poly([a, b], [*bottom, *top]))
+                        })
+                        .collect();
+                    MultiPolygon(rects)
+                }
+            };
+            out = out.union(&part);
+        }
+        Some(out)
+    }
+}
+
+/// The extent of a region across the drawing: along y for a section `x = c`, else along x.
+fn across(region: &MultiPolygon<f64>, along_y: bool) -> (f64, f64) {
+    region
+        .0
+        .iter()
+        .flat_map(|p| p.exterior().0.iter())
+        .map(|c| if along_y { c.y } else { c.x })
+        .fold((f64::MAX, f64::MIN), |(a, b), v| (a.min(v), b.max(v)))
+}
+
+fn rect_poly(u: [f64; 2], v: [f64; 2]) -> geo::Polygon<f64> {
+    geo::Polygon::new(
+        geo::LineString::from(vec![
+            (u[0], v[0]),
+            (u[1], v[0]),
+            (u[1], v[1]),
+            (u[0], v[1]),
+            (u[0], v[0]),
+        ]),
+        vec![],
+    )
+}
+
+/// Merge cut regions by material: regions of the same material that touch or overlap become
+/// one, so no line is drawn between them; regions of different materials keep their
+/// boundary (spec §4, proposal 0011). Materials come back in order of first appearance;
+/// each merged shape's polygons are its separate regions.
+pub fn merge_by_material<M: PartialEq + Clone>(
+    regions: impl IntoIterator<Item = (M, MultiPolygon<f64>)>,
+) -> Vec<(M, MultiPolygon<f64>)> {
+    let mut merged: Vec<(M, MultiPolygon<f64>)> = Vec::new();
+    for (m, shape) in regions {
+        match merged.iter_mut().find(|(k, _)| *k == m) {
+            Some(e) => e.1 = e.1.union(&shape),
+            None => merged.push((m, MultiPolygon(Vec::new()).union(&shape))),
+        }
+    }
+    merged
+}
+
 /// A vertical prism layer as convex solids: its region split into triangles, each pulled up.
 fn prism_solids(l: &Layer) -> Vec<Convex> {
     region_solids(&l.region, l.bottom, l.top)
@@ -367,6 +472,47 @@ mod tests {
                 "{got:?} vs {want:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_section_merges_the_core_and_the_slab_of_one_material() {
+        // Wall core and slab both concrete, plasters apart: section at x = 2 (y across, z up).
+        let wall = Element::new(
+            Kind::Wall,
+            vec![
+                layer([0.0, 4.0], [-0.12, -0.10], [-0.2, 3.0], false),
+                layer([0.0, 4.0], [-0.10, 0.10], [-0.2, 3.0], true),
+                layer([0.0, 4.0], [0.10, 0.12], [-0.2, 3.0], false),
+            ],
+        );
+        let slab = Element::new(
+            Kind::Slab,
+            vec![layer([0.0, 4.0], [-0.12, 3.0], [-0.2, 0.0], true)],
+        );
+        let r = cut(&[wall, slab], &[]);
+        let plane = DrawingCut::SectionX(2.0);
+        let names = ["plaster", "concrete", "plaster", "concrete"];
+        let drawn = r
+            .iter()
+            .flatten()
+            .zip(names)
+            .map(|(l, m)| (m, l.drawn(plane).unwrap()));
+        let merged = merge_by_material(drawn);
+        assert_eq!(merged.len(), 2);
+        let concrete = &merged[1].1;
+        assert_eq!(
+            concrete.0.len(),
+            1,
+            "one region, no line between core and slab"
+        );
+        near(&[concrete.unsigned_area()], &[0.64 + 0.004 + 0.58]);
+        assert_eq!(merged[0].1.0.len(), 2, "the two plasters stay apart");
+        // A plan above the slab shows only the wall.
+        let plan: f64 = r[1]
+            .iter()
+            .map(|l| l.drawn(DrawingCut::Plan(1.2)).unwrap().unsigned_area())
+            .sum();
+        assert_eq!(plan, 0.0);
     }
 
     #[test]
