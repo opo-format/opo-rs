@@ -26,8 +26,10 @@
 //!
 //! - materials: wall and slab layers as `IfcMaterialLayerSetUsage` (one `IfcMaterialLayerSet` per
 //!   variant), the materials of other objects' parts as an `IfcMaterialConstituentSet`.
+//! - quantities listed under `from_geometry` that exact solids give: gross and net volume, and
+//!   weight (where every part's material has a density).
 //!
-//! Not yet written: quantities measured from the geometry.
+//! Not yet written: the other measured quantities (areas, lengths).
 //!
 //! The same scene, options and seed always give the same file: GlobalIds are derived from
 //! the seed and each entity's place in the scene.
@@ -381,7 +383,14 @@ pub fn write_all(
         let pl = w.add(format!("IFCLOCALPLACEMENT({storey_pl},{wcs})"));
         let path = element_path("wall", i, info);
         let id = w.element(&path, wall, info, i, &pl, shape.as_deref())?;
-        w.psets(&path, wall, &id)?;
+        let net = sw.body.volume();
+        let gross = solid.volume();
+        let measured = Measured {
+            gross_volume: Some(gross),
+            net_volume: Some(net),
+            ..Measured::default()
+        };
+        w.psets(&path, wall, &id, &measured)?;
         w.material(&path, wall, &id, &[])?;
         contained[s].push(id.clone());
         occurrences.push((wall, id.clone()));
@@ -401,7 +410,12 @@ pub fn write_all(
         let pl = w.add(format!("IFCLOCALPLACEMENT({storey_pl},{wcs})"));
         let path = element_path("object", i, info);
         let id = w.element(&path, p.object, info, i, &pl, shape.as_deref())?;
-        w.psets(&path, p.object, &id)?;
+        w.psets(
+            &path,
+            p.object,
+            &id,
+            &Measured::of_parts(p.object, &so.parts),
+        )?;
         w.material(&path, p.object, &id, &so.parts)?;
         contained[s].push(id.clone());
         occurrences.push((p.object, id.clone()));
@@ -449,7 +463,7 @@ pub fn write_all(
         let pl = w.add(format!("IFCLOCALPLACEMENT({storey_pl},{wcs})"));
         let path = element_path("free", i, &f.info);
         let id = w.element(&path, f.object, &f.info, i, &pl, shape.as_deref())?;
-        w.psets(&path, f.object, &id)?;
+        w.psets(&path, f.object, &id, &Measured::of_parts(f.object, &parts))?;
         w.material(&path, f.object, &id, &parts)?;
         contained[f.storey].push(id.clone());
         occurrences.push((f.object, id));
@@ -1149,7 +1163,13 @@ impl Writer {
     }
 
     /// The object's property sets: its parameters and `opo::ifc` properties.
-    fn psets(&mut self, path: &str, ev: &Evaluated<'_>, element: &str) -> Result<(), Error> {
+    fn psets(
+        &mut self,
+        path: &str,
+        ev: &Evaluated<'_>,
+        element: &str,
+        measured: &Measured,
+    ) -> Result<(), Error> {
         let object = ev.object();
         let def = object.definition();
         let kinds: BTreeMap<String, String> = object
@@ -1213,14 +1233,20 @@ impl Writer {
                 "IFCRELDEFINESBYPROPERTIES({gid},$,$,$,({element}),{pset})"
             ));
         }
-        self.quantities(path, ev, element)
+        self.quantities(path, ev, element, measured)
     }
 
     /// The object's quantity sets (`opo::ifc.quantities`): each quantity of `values` that
     /// evaluates to a number, as an `IfcQuantityLength`, `…Area`, `…Volume`, `…Weight` or
     /// `…Count` by its name, in an `IfcElementQuantity`. Quantities measured from the
-    /// geometry (`from_geometry`) are not written yet.
-    fn quantities(&mut self, path: &str, ev: &Evaluated<'_>, element: &str) -> Result<(), Error> {
+    /// geometry (`from_geometry`) are written when they are volumes or weights.
+    fn quantities(
+        &mut self,
+        path: &str,
+        ev: &Evaluated<'_>,
+        element: &str,
+        measured: &Measured,
+    ) -> Result<(), Error> {
         let sets = ev
             .object()
             .definition()
@@ -1231,6 +1257,17 @@ impl Writer {
             let mut items = Vec::new();
             for (name, expr) in &q.values {
                 let Some(x) = feel(ev, expr).and_then(|v| v.as_f64()) else {
+                    continue;
+                };
+                let (class, unit_value) = quantity_kind(name, x);
+                items.push(self.add(format!("{class}({},$,$,{unit_value},$)", text(name))));
+            }
+            // Quantities listed under `from_geometry` that the exact solids give.
+            for name in q.from_geometry.iter().flatten() {
+                if q.values.contains_key(name) {
+                    continue;
+                }
+                let Some(x) = measured.get(name) else {
                     continue;
                 };
                 let (class, unit_value) = quantity_kind(name, x);
@@ -1270,6 +1307,53 @@ impl Writer {
         }
         s.push_str("ENDSEC;\nEND-ISO-10303-21;\n");
         s
+    }
+}
+
+/// Quantities measured from an element's exact solids (`from_geometry`).
+#[derive(Debug, Default)]
+struct Measured {
+    gross_volume: Option<f64>,
+    net_volume: Option<f64>,
+    gross_weight: Option<f64>,
+    net_weight: Option<f64>,
+}
+
+impl Measured {
+    /// The volume of the parts, and their weight where every part's material has a density.
+    /// The solids are written uncut, so gross and net are the same.
+    fn of_parts(ev: &Evaluated<'_>, parts: &[Part]) -> Measured {
+        let volume: f64 = parts.iter().map(|p| p.body.volume()).sum();
+        let materials = &ev.object().definition().materials;
+        let mut weight = Some(0.0);
+        for p in parts {
+            let density = p
+                .material
+                .as_ref()
+                .and_then(|k| materials.iter().flatten().find(|(m, _)| m == k))
+                .and_then(|(_, m)| m.density);
+            weight = match (weight, density) {
+                (Some(w), Some(d)) => Some(w + d * p.body.volume()),
+                _ => None,
+            };
+        }
+        Measured {
+            gross_volume: Some(volume),
+            net_volume: Some(volume),
+            gross_weight: weight,
+            net_weight: weight,
+        }
+    }
+
+    /// A quantity by its IFC name, if it was measured.
+    fn get(&self, name: &str) -> Option<f64> {
+        match name {
+            "GrossVolume" => self.gross_volume,
+            "NetVolume" => self.net_volume,
+            "GrossWeight" => self.gross_weight,
+            "NetWeight" => self.net_weight,
+            _ => None,
+        }
     }
 }
 
