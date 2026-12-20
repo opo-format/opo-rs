@@ -17,9 +17,10 @@
 //! - objects that stand on their own (slabs, columns, beams, stairs, railings…, see [`Free`]),
 //!   each as an element of its class with its model's solids;
 //! - one type object per object type and variant (`IfcDoorType`, `IfcWallType`…), declared by
-//!   the project and related to its occurrences by `IfcRelDefinesByType`.
+//!   the project and related to its occurrences by `IfcRelDefinesByType`;
+//! - the `values` of `opo::ifc.quantities` as `IfcElementQuantity` sets.
 //!
-//! Not yet written: plan representations, materials and quantities.
+//! Not yet written: plan representations, materials, quantities measured from the geometry.
 //!
 //! The same scene, options and seed always give the same file: GlobalIds are derived from
 //! the seed and each entity's place in the scene.
@@ -877,6 +878,43 @@ impl Writer {
                 "IFCRELDEFINESBYPROPERTIES({gid},$,$,$,({element}),{pset})"
             ));
         }
+        self.quantities(path, ev, element)
+    }
+
+    /// The object's quantity sets (`opo::ifc.quantities`): each quantity of `values` that
+    /// evaluates to a number, as an `IfcQuantityLength`, `…Area`, `…Volume`, `…Weight` or
+    /// `…Count` by its name, in an `IfcElementQuantity`. Quantities measured from the
+    /// geometry (`from_geometry`) are not written yet.
+    fn quantities(&mut self, path: &str, ev: &Evaluated<'_>, element: &str) -> Result<(), Error> {
+        let sets = ev
+            .object()
+            .definition()
+            .ifc
+            .quantity_sets()
+            .map_err(|e| Error(format!("opo::ifc.quantities: {e}")))?;
+        for (set, q) in sets {
+            let mut items = Vec::new();
+            for (name, expr) in &q.values {
+                let Some(x) = feel(ev, expr).and_then(|v| v.as_f64()) else {
+                    continue;
+                };
+                let (class, unit_value) = quantity_kind(name, x);
+                items.push(self.add(format!("{class}({},$,$,{unit_value},$)", text(name))));
+            }
+            if items.is_empty() {
+                continue;
+            }
+            let gid = self.gid(&format!("{path}/qto/{set}"));
+            let qto = self.add(format!(
+                "IFCELEMENTQUANTITY({gid},$,{},$,$,({}))",
+                text(&set),
+                items.join(",")
+            ));
+            let gid = self.gid(&format!("{path}/qto/{set}/rel"));
+            self.add(format!(
+                "IFCRELDEFINESBYPROPERTIES({gid},$,$,$,({element}),{qto})"
+            ));
+        }
         Ok(())
     }
 
@@ -1056,6 +1094,25 @@ fn measure(kind: &str, v: &Json) -> Option<String> {
     })
 }
 
+/// The IFC quantity entity and its value for a quantity by its name (the names of the
+/// `Qto_…BaseQuantities` sets): areas, volumes and weights by their last word, counts by
+/// `NumberOf…`, everything else (`Length`, `Width`, `Height`, `Perimeter`…) a length. Values
+/// are in the file's units: metres, square and cubic metres, kilograms.
+fn quantity_kind(name: &str, x: f64) -> (&'static str, String) {
+    let class = if name.starts_with("NumberOf") {
+        "IFCQUANTITYCOUNT"
+    } else if name.ends_with("Area") {
+        "IFCQUANTITYAREA"
+    } else if name.ends_with("Volume") {
+        "IFCQUANTITYVOLUME"
+    } else if name.ends_with("Weight") {
+        "IFCQUANTITYWEIGHT"
+    } else {
+        "IFCQUANTITYLENGTH"
+    };
+    (class, real(x))
+}
+
 /// The distinct knots of a knot vector and how often each is repeated.
 fn knot_runs(knots: &[f64]) -> (Vec<usize>, Vec<f64>) {
     let mut mults: Vec<usize> = Vec::new();
@@ -1232,6 +1289,17 @@ mod tests {
         assert_eq!(a, global_id("seed", "wall/0"));
         assert_ne!(a, global_id("seed", "wall/1"));
         assert_ne!(a, global_id("other", "wall/0"));
+    }
+
+    #[test]
+    fn quantities_take_their_entity_from_their_name() {
+        let class = |n: &str| quantity_kind(n, 1.0).0;
+        assert_eq!(class("Length"), "IFCQUANTITYLENGTH");
+        assert_eq!(class("Perimeter"), "IFCQUANTITYLENGTH");
+        assert_eq!(class("GrossFootPrintArea"), "IFCQUANTITYAREA");
+        assert_eq!(class("NetVolume"), "IFCQUANTITYVOLUME");
+        assert_eq!(class("GrossWeight"), "IFCQUANTITYWEIGHT");
+        assert_eq!(class("NumberOfRisers"), "IFCQUANTITYCOUNT");
     }
 
     #[test]
