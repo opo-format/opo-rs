@@ -200,8 +200,12 @@ fn object_cases() {
                 context: obj(case.get("context")),
             };
             let mut problems = Vec::new();
+            // `expected.error: true`: the input is refused and the run fails.
+            let refused = case["expected"]["error"] == Json::Bool(true);
             match run(&def, &input, &resolver) {
+                Ok(_) if refused => problems.push("the input should be refused".into()),
                 Ok(ev) => check_case(&def, &ev, &case["expected"], &mut problems),
+                Err(_) if refused => {}
                 Err(e) => problems.push(format!("run failed: {e}")),
             }
             if !problems.is_empty() {

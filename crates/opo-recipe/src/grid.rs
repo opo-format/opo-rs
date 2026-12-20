@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use opo_feel::{EPSILON, Value};
 
 use crate::Error;
+use crate::poly::{self, P2};
 
 type V3 = [f64; 3];
 
@@ -108,6 +109,13 @@ pub struct Segment {
     normal: V3,
     trim_start: f64,
     trim_end: f64,
+    /// Normal of the plane that cuts each end, pointing out of the member (proposal 0014 §3).
+    start_cut_normal: V3,
+    end_cut_normal: V3,
+    /// Ends in the plane of the surface (u, v), on a polygon surface.
+    uv: Option<[P2; 2]>,
+    /// The polygon edge and piece of a boundary segment that is on no grid line.
+    edge: Option<(usize, usize)>,
     /// Cells on either side (ids, after merges).
     cells: Vec<String>,
     removed: bool,
@@ -136,7 +144,11 @@ pub struct Cell {
     component: Value,
     values: Value,
     merged_into: Option<usize>,
-    panel: Option<([V3; 4], [f64; 4])>,
+    panel: Option<(Vec<V3>, Vec<f64>)>,
+    /// Corners in the plane of the surface (u, v), on a polygon surface.
+    shape: Option<Vec<P2>>,
+    /// Ids of the segments along each edge of `shape`.
+    edge_segs: Vec<Vec<String>>,
 }
 
 /// A grid before it becomes a FEEL value.
@@ -152,6 +164,30 @@ pub struct Grid {
     /// Cells (merged ones are kept with `merged_into` set and left out of the result).
     pub cells: Vec<Cell>,
     unused: Vec<Value>,
+    poly: Option<Poly>,
+}
+
+/// The outline of a surface that is not a rectangle (proposal 0014), in the plane of the
+/// surface.
+#[derive(Debug, Clone)]
+struct Poly {
+    /// Corners, counter-clockwise from the front, with the lower left of the bounding box at
+    /// (0, 0).
+    pts: Vec<P2>,
+    /// Nodes that are not line crossings: `nc{k}` (a corner) and `ne{k}.{i}` (where a grid
+    /// line meets an edge).
+    extra: Vec<(String, P2)>,
+}
+
+/// What `surface_of` makes of a surface input.
+struct Surface {
+    runs: Vec<Run>,
+    /// Extent in v (the slope length of a leaning surface).
+    height: f64,
+    /// A polygon that is not the bounding rectangle.
+    poly: Option<Vec<P2>>,
+    /// A level (a height) becomes this many metres on the surface.
+    level_scale: f64,
 }
 
 fn op(msg: impl Into<String>) -> Error {
@@ -195,39 +231,10 @@ fn s(x: &str) -> Value {
     Value::String(x.to_string())
 }
 
-/// The runs and v extent of a surface input.
-fn runs_of(surface: &Value) -> Result<(Vec<Run>, f64), Error> {
+/// The frame, extent and outline of a surface input (proposal 0014 §1).
+fn surface_of(surface: &Value) -> Result<Surface, Error> {
     if let Some(face) = field(surface, "face") {
-        let Value::List(pts) = face else {
-            return Err(op("face must be a list of points"));
-        };
-        let p: Vec<V3> = pts
-            .iter()
-            .map(|q| match point(q).as_deref() {
-                Some([x, y, z]) => Ok([*x, *y, *z]),
-                _ => Err(op("face points are [x, y, z]")),
-            })
-            .collect::<Result<_, _>>()?;
-        if p.len() != 4 {
-            return Err(op(
-                "a face has four corners (rectangular faces only in this version)",
-            ));
-        }
-        let (u, v) = (sub(p[1], p[0]), sub(p[3], p[0]));
-        if norm(sub(p[2], add(p[0], add(u, v)))) > 1e-6 || dot(unit(u), unit(v)).abs() > 1e-6 {
-            return Err(op("the face must be a rectangle"));
-        }
-        let (du, dv) = (unit(u), unit(v));
-        return Ok((
-            vec![Run {
-                origin: p[0],
-                dir: du,
-                up: dv,
-                length: norm(u),
-                normal: unit(cross(du, dv)),
-            }],
-            norm(v),
-        ));
+        return face_surface(face);
     }
     let baseline =
         field(surface, "baseline").ok_or_else(|| op("surface needs baseline or face"))?;
@@ -235,8 +242,12 @@ fn runs_of(surface: &Value) -> Result<(Vec<Run>, f64), Error> {
     let top = field(surface, "top")
         .and_then(num)
         .ok_or_else(|| op("surface needs top"))?;
+    let lean = field(surface, "lean").and_then(num).unwrap_or(0.0);
     if top <= base + EPSILON {
         return Err(op("top must be above base"));
+    }
+    if lean <= -80.0 || lean >= 80.0 {
+        return Err(op("lean must be between -80 and 80 degrees"));
     }
     let Value::List(pts) = baseline else {
         return Err(op("baseline must be a list of points"));
@@ -251,6 +262,12 @@ fn runs_of(surface: &Value) -> Result<(Vec<Run>, f64), Error> {
     if p.len() < 2 {
         return Err(op("baseline needs at least two points"));
     }
+    if lean != 0.0 && p.len() > 2 {
+        return Err(op(
+            "lean needs a baseline of one straight segment (build leaning corners from faces)",
+        ));
+    }
+    let (sin, cos) = lean.to_radians().sin_cos();
     let mut runs = Vec::new();
     for w in p.windows(2) {
         let d = [w[1][0] - w[0][0], w[1][1] - w[0][1], 0.0];
@@ -259,15 +276,127 @@ fn runs_of(surface: &Value) -> Result<(Vec<Run>, f64), Error> {
             return Err(op("baseline has a zero-length segment"));
         }
         let dir = unit(d);
+        let front = [dir[1], -dir[0], 0.0];
+        // Leaning tilts the surface about its base line, towards the front when positive.
+        let up = add(mul([0.0, 0.0, 1.0], cos), mul(front, sin));
         runs.push(Run {
             origin: [w[0][0], w[0][1], base],
             dir,
-            up: [0.0, 0.0, 1.0],
+            up,
             length: len,
-            normal: [dir[1], -dir[0], 0.0],
+            normal: unit(cross(dir, up)),
         });
     }
-    Ok((runs, top - base))
+    Ok(Surface {
+        runs,
+        height: (top - base) / cos,
+        poly: None,
+        level_scale: 1.0 / cos,
+    })
+}
+
+/// A flat closed polygon in 3D: counter-clockwise from the front, planar, convex.
+fn face_surface(face: &Value) -> Result<Surface, Error> {
+    let Value::List(pts) = face else {
+        return Err(op("face must be a list of points"));
+    };
+    let p: Vec<V3> = pts
+        .iter()
+        .map(|q| match point(q).as_deref() {
+            Some([x, y, z]) => Ok([*x, *y, *z]),
+            _ => Err(op("face points are [x, y, z]")),
+        })
+        .collect::<Result<_, _>>()?;
+    if p.len() < 3 {
+        return Err(op("a face has at least three corners"));
+    }
+    // The normal from the corners (right-hand rule), by Newell's method.
+    let mut n = [0.0; 3];
+    for i in 0..p.len() {
+        let (a, b) = (p[i], p[(i + 1) % p.len()]);
+        n = add(n, cross(a, b));
+    }
+    if norm(n) < 1e-9 {
+        return Err(op("the face has no area"));
+    }
+    let n = unit(n);
+    if p.iter().any(|q| dot(sub(*q, p[0]), n).abs() > 1e-6) {
+        return Err(op("the face is not flat (planar within 1e-6 m)"));
+    }
+    // u is horizontal in the plane and v is the steepest way up; a horizontal face takes u
+    // along its first edge.
+    let u = if n[2].abs() > 1.0 - 1e-9 {
+        unit(sub(p[1], p[0]))
+    } else {
+        unit(cross([0.0, 0.0, 1.0], n))
+    };
+    let v = cross(n, u);
+    let flat: Vec<P2> = p
+        .iter()
+        .map(|q| [dot(sub(*q, p[0]), u), dot(sub(*q, p[0]), v)])
+        .collect();
+    let (u0, v0) = flat
+        .iter()
+        .fold((f64::MAX, f64::MAX), |m, q| (m.0.min(q[0]), m.1.min(q[1])));
+    let (u1, v1) = flat
+        .iter()
+        .fold((f64::MIN, f64::MIN), |m, q| (m.0.max(q[0]), m.1.max(q[1])));
+    let flat: Vec<P2> = flat.iter().map(|q| [q[0] - u0, q[1] - v0]).collect();
+    let (w, h) = (u1 - u0, v1 - v0);
+    // Convex, and turning once round (this refuses a face that crosses itself).
+    let mut turn = 0.0;
+    for i in 0..flat.len() {
+        let (a, b, c) = (
+            flat[i],
+            flat[(i + 1) % flat.len()],
+            flat[(i + 2) % flat.len()],
+        );
+        let (e0, e1) = (poly::sub(b, a), poly::sub(c, b));
+        let x = poly::cross(e0, e1);
+        if x < -1e-9 * poly::len(e0) * poly::len(e1) {
+            return Err(op("the face must be convex (and must not cross itself)"));
+        }
+        turn += x.atan2(e0[0] * e1[0] + e0[1] * e1[1]);
+    }
+    if (turn - std::f64::consts::TAU).abs() > 1e-6 {
+        return Err(op("the face must be convex (and must not cross itself)"));
+    }
+    let flat = poly::tidy(flat);
+    let rectangle = flat.len() == 4
+        && flat.iter().all(|q| {
+            (q[0].abs() < 1e-9 || (q[0] - w).abs() < 1e-9)
+                && (q[1].abs() < 1e-9 || (q[1] - h).abs() < 1e-9)
+        });
+    Ok(Surface {
+        runs: vec![Run {
+            origin: add(p[0], add(mul(u, u0), mul(v, v0))),
+            dir: u,
+            up: v,
+            length: w,
+            normal: n,
+        }],
+        height: h,
+        poly: (!rectangle).then_some(flat),
+        level_scale: if v[2] > 1e-9 { 1.0 / v[2] } else { 1.0 },
+    })
+}
+
+/// The layout arguments with each break point of `within` multiplied by `k`.
+fn scale_within(args: &Value, k: f64) -> Value {
+    match args {
+        Value::Context(c) if k != 1.0 => {
+            let mut c = c.clone();
+            if let Some(Value::List(l)) = c.get("within").cloned() {
+                let scaled = l
+                    .iter()
+                    .map(|x| x.as_number().map_or(x.clone(), |n| Value::Number(n * k)))
+                    .collect();
+                c.insert("within".into(), Value::List(scaled));
+            }
+            Value::Context(c)
+        }
+        other => other.clone(),
+    }
 }
 
 /// `(at, cls)` of each line and `(start, end, cls)` of each bay of a layout result.
@@ -303,7 +432,12 @@ impl Grid {
     /// Lay out `u` along each run of `surface` and `v` up it (both are `layout` argument
     /// contexts), with the default member and cell classes.
     pub fn build(surface: &Value, u: &Value, v: &Value) -> Result<Grid, Error> {
-        let (runs, height) = runs_of(surface)?;
+        let Surface {
+            runs,
+            height,
+            poly,
+            level_scale,
+        } = surface_of(surface)?;
         let mut ulines: Vec<ULine> = Vec::new();
         let mut columns = Vec::new();
         let last = runs.len() - 1;
@@ -342,7 +476,7 @@ impl Grid {
                 });
             }
         }
-        let (vl, vb) = read_layout(&opo_feel::layout(height, v))?;
+        let (vl, vb) = read_layout(&opo_feel::layout(height, &scale_within(v, level_scale)))?;
         let vlines: Vec<VLine> = vl.into_iter().map(|(t, cls)| VLine { cls, t }).collect();
         let rows: Vec<Row> = vb
             .into_iter()
@@ -357,8 +491,13 @@ impl Grid {
             segments: Vec::new(),
             cells: Vec::new(),
             unused: Vec::new(),
+            poly: None,
         };
-        g.topology();
+        match poly {
+            Some(pts) => g.topology_poly(pts)?,
+            None => g.topology(),
+        }
+        g.set_default_cuts();
         Ok(g)
     }
 
@@ -395,6 +534,10 @@ impl Grid {
                     normal: self.runs[self.columns[c].run].normal,
                     trim_start: 0.0,
                     trim_end: 0.0,
+                    start_cut_normal: [0.0; 3],
+                    end_cut_normal: [0.0; 3],
+                    uv: None,
+                    edge: None,
                     cells,
                     removed: false,
                     component: Value::Null,
@@ -428,6 +571,10 @@ impl Grid {
                     normal: ul.normal,
                     trim_start: 0.0,
                     trim_end: 0.0,
+                    start_cut_normal: [0.0; 3],
+                    end_cut_normal: [0.0; 3],
+                    uv: None,
+                    edge: None,
                     cells,
                     removed: false,
                     component: Value::Null,
@@ -463,6 +610,8 @@ impl Grid {
                     values: Value::Null,
                     merged_into: None,
                     panel: None,
+                    shape: None,
+                    edge_segs: Vec::new(),
                 });
             }
         }
@@ -482,6 +631,8 @@ impl Grid {
             ("normal", v3(sg.normal)),
             ("trim_start", Value::Number(sg.trim_start)),
             ("trim_end", Value::Number(sg.trim_end)),
+            ("start_cut_normal", v3(sg.start_cut_normal)),
+            ("end_cut_normal", v3(sg.end_cut_normal)),
             (
                 "cells",
                 Value::List(sg.cells.iter().map(|c| s(c)).collect()),
@@ -509,13 +660,39 @@ impl Grid {
     pub fn cell_value(&self, c: &Cell) -> Value {
         let (r, s0, s1, t0, t1) = self.cell_box(c);
         let run = &self.runs[r];
-        let outline = [
-            run.at(s0, t0),
-            run.at(s1, t0),
-            run.at(s1, t1),
-            run.at(s0, t1),
-        ];
-        let (panel, insets) = c.panel.unwrap_or((outline, [0.0; 4]));
+        let (outline, width, height, origin): (Vec<V3>, f64, f64, V3) = match &c.shape {
+            Some(sh) => {
+                let (lo, hi) = sh.iter().fold(([f64::MAX; 2], [f64::MIN; 2]), |m, q| {
+                    (
+                        [m.0[0].min(q[0]), m.0[1].min(q[1])],
+                        [m.1[0].max(q[0]), m.1[1].max(q[1])],
+                    )
+                });
+                (
+                    sh.iter().map(|q| run.at(q[0], q[1])).collect(),
+                    hi[0] - lo[0],
+                    hi[1] - lo[1],
+                    run.at(lo[0], lo[1]),
+                )
+            }
+            None => {
+                let o = vec![
+                    run.at(s0, t0),
+                    run.at(s1, t0),
+                    run.at(s1, t1),
+                    run.at(s0, t1),
+                ];
+                (o.clone(), s1 - s0, t1 - t0, o[0])
+            }
+        };
+        let area = match &c.shape {
+            Some(sh) => poly::area(sh),
+            None => width * height,
+        };
+        let (panel, insets) = c
+            .panel
+            .clone()
+            .unwrap_or((outline.clone(), vec![0.0; outline.len()]));
         let ids = self.cell_segments(c);
         ctx(vec![
             ("id", s(&c.id)),
@@ -524,6 +701,7 @@ impl Grid {
             ("cls", s(&c.cls)),
             ("column_cls", s(&c.column_cls)),
             ("row_cls", s(&c.row_cls)),
+            ("corners", Value::Number(outline.len() as f64)),
             (
                 "outline",
                 Value::List(outline.iter().map(|p| v3(*p)).collect()),
@@ -536,9 +714,10 @@ impl Grid {
                 "insets",
                 Value::List(insets.iter().map(|x| Value::Number(*x)).collect()),
             ),
-            ("width", Value::Number(s1 - s0)),
-            ("height", Value::Number(t1 - t0)),
-            ("origin", v3(outline[0])),
+            ("width", Value::Number(width)),
+            ("height", Value::Number(height)),
+            ("area", Value::Number(area)),
+            ("origin", v3(origin)),
             ("x_axis", v3(run.dir)),
             ("y_axis", v3(run.up)),
             ("normal", v3(run.normal)),
@@ -550,6 +729,9 @@ impl Grid {
 
     /// Ids of the segments round a cell: bottom, right, top, left.
     fn cell_segments(&self, c: &Cell) -> Vec<String> {
+        if c.shape.is_some() {
+            return c.edge_segs.iter().flatten().cloned().collect();
+        }
         self.cell_sides(c).into_iter().flatten().collect()
     }
 
@@ -632,6 +814,9 @@ impl Grid {
 
     /// Remove an inner segment and merge the cells on either side, if they form a rectangle.
     fn remove(&mut self, id: &str) -> bool {
+        if self.poly.is_some() {
+            return false; // cells of a polygon surface are not merged in this version
+        }
         let Some(k) = self.seg_index(id) else {
             return false;
         };
@@ -680,6 +865,56 @@ impl Grid {
         true
     }
 
+    /// Trim of one end of a segment at a grid node, from the face widths of the members that
+    /// meet there: a continuous member runs on past a border line by half the width of the
+    /// border member it meets (a negative trim), so the frame's outer corners are square; any
+    /// other member stops short of the continuous member through the node by half its width.
+    fn node_trim(
+        &self,
+        sg: &Segment,
+        node: usize,
+        continuous: &str,
+        width_of: &dyn Fn(&str) -> Option<f64>,
+    ) -> f64 {
+        if sg.direction == continuous {
+            let (border, ids) = if sg.direction == "v" {
+                (
+                    self.vlines[node].cls == "border",
+                    [
+                        format!("h{node}.{}", sg.line),
+                        format!("h{node}.{}", sg.line.wrapping_sub(1)),
+                    ],
+                )
+            } else {
+                (
+                    self.ulines[node].cls == "border",
+                    [
+                        format!("v{node}.{}", sg.line),
+                        format!("v{node}.{}", sg.line.wrapping_sub(1)),
+                    ],
+                )
+            };
+            if border {
+                -ids.iter().find_map(|i| width_of(i)).unwrap_or(0.0) / 2.0
+            } else {
+                0.0
+            }
+        } else {
+            let ids = if sg.direction == "u" {
+                [
+                    format!("v{node}.{}", sg.line),
+                    format!("v{node}.{}", sg.line.wrapping_sub(1)),
+                ]
+            } else {
+                [
+                    format!("h{node}.{}", sg.line),
+                    format!("h{node}.{}", sg.line.wrapping_sub(1)),
+                ]
+            };
+            ids.iter().find_map(|i| width_of(i)).unwrap_or(0.0) / 2.0
+        }
+    }
+
     /// Trims and panel outlines from the members' face widths (`widths`: class → width).
     pub fn finish(&mut self, join: &str, widths: &BTreeMap<String, f64>) -> Result<(), Error> {
         let continuous = match join {
@@ -695,54 +930,15 @@ impl Grid {
             .map(|sg| (sg.id.clone(), w(sg)))
             .collect();
         let width_of = |id: &str| by_id.get(id).copied();
+        if self.poly.is_some() {
+            return self.finish_poly(continuous, widths, &by_id);
+        }
         let mut trims = Vec::new();
         for sg in &self.segments {
-            if sg.direction == continuous {
-                // A continuous member runs on past a border line by half the width of the
-                // border member it meets, so the frame's outer corners are square.
-                let ext = |node: usize| {
-                    let (border, ids) = if sg.direction == "v" {
-                        (
-                            self.vlines[node].cls == "border",
-                            [
-                                format!("h{node}.{}", sg.line),
-                                format!("h{node}.{}", sg.line.wrapping_sub(1)),
-                            ],
-                        )
-                    } else {
-                        (
-                            self.ulines[node].cls == "border",
-                            [
-                                format!("v{node}.{}", sg.line),
-                                format!("v{node}.{}", sg.line.wrapping_sub(1)),
-                            ],
-                        )
-                    };
-                    if border {
-                        -ids.iter().find_map(|i| width_of(i)).unwrap_or(0.0) / 2.0
-                    } else {
-                        0.0
-                    }
-                };
-                trims.push((ext(sg.bay), ext(sg.bay + 1)));
-                continue;
-            }
-            // The continuous member through each end node: on the same line, on either side.
-            let at = |node: usize| {
-                let ids = if sg.direction == "u" {
-                    [
-                        format!("v{node}.{}", sg.line),
-                        format!("v{node}.{}", sg.line.wrapping_sub(1)),
-                    ]
-                } else {
-                    [
-                        format!("h{node}.{}", sg.line),
-                        format!("h{node}.{}", sg.line.wrapping_sub(1)),
-                    ]
-                };
-                ids.iter().find_map(|i| width_of(i)).unwrap_or(0.0) / 2.0
-            };
-            trims.push((at(sg.bay), at(sg.bay + 1)));
+            trims.push((
+                self.node_trim(sg, sg.bay, continuous, &width_of),
+                self.node_trim(sg, sg.bay + 1, continuous, &width_of),
+            ));
         }
         for (sg, (a, b)) in self.segments.iter_mut().zip(trims) {
             sg.trim_start = a;
@@ -771,13 +967,13 @@ impl Grid {
             let run = &self.runs[r];
             let (a0, a1, b0, b1) = (s0 + ins[3], s1 - ins[1], t0 + ins[0], t1 - ins[2]);
             panels.push(Some((
-                [
+                vec![
                     run.at(a0, b0),
                     run.at(a1, b0),
                     run.at(a1, b1),
                     run.at(a0, b1),
                 ],
-                ins,
+                ins.to_vec(),
             )));
         }
         for (c, p) in self.cells.iter_mut().zip(panels) {
@@ -786,16 +982,406 @@ impl Grid {
         Ok(())
     }
 
+    /// `finish` on a polygon surface (proposal 0014 §3 and §4).
+    fn finish_poly(
+        &mut self,
+        continuous: &str,
+        widths: &BTreeMap<String, f64>,
+        by_id: &BTreeMap<String, f64>,
+    ) -> Result<(), Error> {
+        let width_of = |id: &str| by_id.get(id).copied();
+        let run = self.runs[0].clone();
+        let pts = self
+            .poly
+            .as_ref()
+            .map(|p| p.pts.clone())
+            .unwrap_or_default();
+        let n = pts.len();
+        let edge = |k: usize| (pts[k], pts[(k + 1) % n]);
+        let axis_edge = |k: usize| {
+            let (a, b) = edge(k);
+            (a[0] - b[0]).abs() < 1e-9 || (a[1] - b[1]).abs() < 1e-9
+        };
+        // The outward normal of each edge, in the plane of the surface.
+        let outward = |k: usize| {
+            let (a, b) = edge(k);
+            let d = poly::unit(poly::sub(b, a));
+            [d[1], -d[0]]
+        };
+        let to3 = |d: P2| add(mul(run.dir, d[0]), mul(run.up, d[1]));
+        let on = |x: P2, k: usize| {
+            let (a, b) = edge(k);
+            poly::distance_to_segment(x, a, b) < 1e-7
+        };
+        // The width of the boundary member of a sloping edge at a point.
+        let boundary_width = |x: P2| {
+            self.segments
+                .iter()
+                .filter(|sg| sg.edge.is_some() && !sg.removed)
+                .find(|sg| {
+                    sg.uv
+                        .is_some_and(|[a, b]| poly::distance_to_segment(x, a, b) < 1e-7)
+                })
+                .and_then(|sg| width_of(&sg.id))
+                .or_else(|| widths.get("boundary").copied())
+                .unwrap_or(0.0)
+        };
+        let mut results = Vec::new();
+        for sg in &self.segments {
+            let Some([a, b]) = sg.uv else {
+                results.push(((0.0, 0.0), (sg.start_cut_normal, sg.end_cut_normal)));
+                continue;
+            };
+            let d = poly::unit(poly::sub(b, a));
+            let member_edge = (0..n).find(|&k| on(a, k) && on(b, k));
+            let mut trims = [0.0; 2];
+            let mut cuts = [sg.start_cut_normal, sg.end_cut_normal];
+            for end in 0..2 {
+                let (p, o) = if end == 0 {
+                    (a, [-d[0], -d[1]])
+                } else {
+                    (b, d)
+                };
+                let node = if end == 0 { sg.bay } else { sg.bay + 1 };
+                let sloping: Vec<usize> = (0..n).filter(|&k| !axis_edge(k) && on(p, k)).collect();
+                let legacy = |this: &Grid| match sg.edge {
+                    Some(_) => 0.0,
+                    None => this.node_trim(sg, node, continuous, &width_of),
+                };
+                if sloping.is_empty() {
+                    trims[end] = legacy(self);
+                    cuts[end] = to3(o);
+                } else if member_edge.is_some() {
+                    // A boundary member at a corner of the outline is mitred with its
+                    // neighbour (square at a right angle).
+                    let corner = pts.iter().position(|q| poly::len(poly::sub(*q, p)) < 1e-7);
+                    let other = corner.and_then(|c| {
+                        [pts[(c + n - 1) % n], pts[(c + 1) % n]]
+                            .into_iter()
+                            .map(|q| poly::unit(poly::sub(q, p)))
+                            .find(|e| e[0] * -o[0] + e[1] * -o[1] < 0.999_999)
+                    });
+                    match other {
+                        Some(e) if (o[0] * e[0] + o[1] * e[1]).abs() > 1e-9 => {
+                            trims[end] = 0.0;
+                            cuts[end] = to3(poly::unit([o[0] + e[0], o[1] + e[1]]));
+                        }
+                        _ => {
+                            trims[end] = legacy(self);
+                            cuts[end] = to3(o);
+                        }
+                    }
+                } else {
+                    // A member that runs into a sloping edge stops at the inside face of the
+                    // boundary member, and is cut in the plane square to the edge.
+                    let sum = sloping.iter().fold([0.0, 0.0], |m, &k| {
+                        [m[0] + outward(k)[0], m[1] + outward(k)[1]]
+                    });
+                    let nrm = poly::unit(sum);
+                    let cos = o[0] * nrm[0] + o[1] * nrm[1];
+                    trims[end] = if cos > 1e-3 {
+                        boundary_width(p) / 2.0 / cos
+                    } else {
+                        0.0
+                    };
+                    cuts[end] = to3(nrm);
+                }
+            }
+            results.push(((trims[0], trims[1]), (cuts[0], cuts[1])));
+        }
+        for (sg, ((a, b), (ca, cb))) in self.segments.iter_mut().zip(results) {
+            sg.trim_start = a;
+            sg.trim_end = b;
+            sg.start_cut_normal = ca;
+            sg.end_cut_normal = cb;
+        }
+        let mut panels = Vec::new();
+        for c in &self.cells {
+            let Some(shape) = &c.shape else {
+                panels.push(None);
+                continue;
+            };
+            let ins: Vec<f64> = c
+                .edge_segs
+                .iter()
+                .map(|ids| {
+                    ids.iter()
+                        .filter_map(|i| width_of(i))
+                        .fold(0.0_f64, f64::max)
+                        / 2.0
+                })
+                .collect();
+            let outline = poly::inset(shape, &ins)
+                .map(|o| o.iter().map(|q| run.at(q[0], q[1])).collect())
+                .unwrap_or_default();
+            panels.push(Some((outline, ins)));
+        }
+        for (c, p) in self.cells.iter_mut().zip(panels) {
+            c.panel = p;
+        }
+        Ok(())
+    }
+
+    /// Square cuts at both ends of every segment (the starting point of `finish`).
+    fn set_default_cuts(&mut self) {
+        for sg in &mut self.segments {
+            let d = unit(sub(sg.end, sg.start));
+            sg.start_cut_normal = [0.0 - d[0], 0.0 - d[1], 0.0 - d[2]];
+            sg.end_cut_normal = d;
+        }
+    }
+
+    /// Cells and segments of a grid on a polygon: every grid rectangle is cut to the polygon
+    /// and every grid line to its inside (proposal 0014 §2).
+    fn topology_poly(&mut self, pts: Vec<P2>) -> Result<(), Error> {
+        let run = self.runs[0].clone();
+        let (nc, nr) = (self.columns.len(), self.rows.len());
+        let n = pts.len();
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        let seg = |id: String,
+                   direction: &'static str,
+                   line: usize,
+                   bay: usize,
+                   line_cls: &str,
+                   cls: &str,
+                   a: P2,
+                   b: P2,
+                   edge: Option<(usize, usize)>| Segment {
+            id,
+            direction,
+            line,
+            bay,
+            line_cls: line_cls.into(),
+            cls: cls.into(),
+            start: run.at(a[0], a[1]),
+            end: run.at(b[0], b[1]),
+            normal: run.normal,
+            trim_start: 0.0,
+            trim_end: 0.0,
+            start_cut_normal: [0.0; 3],
+            end_cut_normal: [0.0; 3],
+            uv: Some([a, b]),
+            edge,
+            cells: Vec::new(),
+            removed: false,
+            component: Value::Null,
+            values: Value::Null,
+        };
+        for r in 0..nr {
+            for c in 0..nc {
+                let (col, row) = (&self.columns[c], &self.rows[r]);
+                let shape = poly::clip_to_rect(&pts, col.s0, col.s1, row.t0, row.t1);
+                if shape.is_empty() {
+                    continue;
+                }
+                let (cc, rc) = (col.cls.clone(), row.cls.clone());
+                self.cells.push(Cell {
+                    id: format!("c{c}.{r}"),
+                    column: c,
+                    row: r,
+                    columns: 1,
+                    rows: 1,
+                    cls: if rc != "main" { rc.clone() } else { cc.clone() },
+                    column_cls: cc,
+                    row_cls: rc,
+                    component: Value::Null,
+                    values: Value::Null,
+                    merged_into: None,
+                    panel: None,
+                    shape: Some(shape),
+                    edge_segs: Vec::new(),
+                });
+            }
+        }
+        let piece = |a: P2, b: P2| {
+            poly::clip_segment(a, b, &pts).and_then(|(t0, t1)| {
+                let p = |t: f64| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+                (poly::len(poly::sub(p(t1), p(t0))) > 1e-9).then(|| (p(t0), p(t1)))
+            })
+        };
+        let mut segments = Vec::new();
+        for (j, vl) in self.vlines.iter().enumerate() {
+            for (c, col) in self.columns.iter().enumerate() {
+                if let Some((a, b)) = piece([col.s0, vl.t], [col.s1, vl.t]) {
+                    let cls = if vl.cls == "border" {
+                        "boundary"
+                    } else {
+                        "transom"
+                    };
+                    segments.push(seg(
+                        format!("h{j}.{c}"),
+                        "u",
+                        j,
+                        c,
+                        &vl.cls,
+                        cls,
+                        a,
+                        b,
+                        None,
+                    ));
+                }
+            }
+        }
+        for (i, ul) in self.ulines.iter().enumerate() {
+            for (r, row) in self.rows.iter().enumerate() {
+                if let Some((a, b)) = piece([ul.s, row.t0], [ul.s, row.t1]) {
+                    let cls = match ul.cls.as_str() {
+                        "border" => "boundary",
+                        "corner" => "corner",
+                        _ => "mullion",
+                    };
+                    segments.push(seg(
+                        format!("v{i}.{r}"),
+                        "v",
+                        i,
+                        r,
+                        &ul.cls,
+                        cls,
+                        a,
+                        b,
+                        None,
+                    ));
+                }
+            }
+        }
+        // Edges on no grid line are boundary segments of their own, split where grid lines
+        // meet them; corners and meeting points that are not line crossings are nodes.
+        let (w, h) = (run.length, self.vlines.last().map_or(0.0, |l| l.t));
+        let mut extra = Vec::new();
+        let crossing = |q: P2| {
+            self.ulines.iter().any(|u| near(u.s, q[0]))
+                && self.vlines.iter().any(|v| near(v.t, q[1]))
+        };
+        for k in 0..n {
+            let (a, b) = (pts[k], pts[(k + 1) % n]);
+            if !crossing(a) {
+                extra.push((format!("nc{k}"), a));
+            }
+            let on_line = (near(a[1], b[1]) && (near(a[1], 0.0) || near(a[1], h)))
+                || (near(a[0], b[0]) && (near(a[0], 0.0) || near(a[0], w)));
+            if on_line {
+                continue;
+            }
+            let mut ts: Vec<f64> = Vec::new();
+            let d = poly::sub(b, a);
+            if d[0].abs() > 1e-9 {
+                ts.extend(self.ulines.iter().map(|u| (u.s - a[0]) / d[0]));
+            }
+            if d[1].abs() > 1e-9 {
+                ts.extend(self.vlines.iter().map(|v| (v.t - a[1]) / d[1]));
+            }
+            ts.retain(|t| *t > 1e-9 && *t < 1.0 - 1e-9);
+            ts.sort_by(f64::total_cmp);
+            ts.dedup_by(|x, y| (*x - *y).abs() < 1e-9);
+            let at = |t: f64| [a[0] + d[0] * t, a[1] + d[1] * t];
+            let mut marks = vec![0.0];
+            marks.extend(ts);
+            marks.push(1.0);
+            for m in 0..marks.len() - 1 {
+                let (p, q) = (at(marks[m]), at(marks[m + 1]));
+                segments.push(seg(
+                    format!("e{k}.{m}"),
+                    "e",
+                    k,
+                    m,
+                    "border",
+                    "boundary",
+                    p,
+                    q,
+                    Some((k, m)),
+                ));
+                if m > 0 && !crossing(p) {
+                    extra.push((format!("ne{k}.{m}"), p));
+                }
+            }
+        }
+        self.segments = segments;
+        self.poly = Some(Poly { pts, extra });
+        // Which segments run along each edge of each cell, and so which cells each bounds.
+        let mut edge_segs = Vec::new();
+        for c in &self.cells {
+            let shape = c.shape.clone().unwrap_or_default();
+            let m = shape.len();
+            let mut per_edge = Vec::new();
+            for k in 0..m {
+                let (a, b) = (shape[k], shape[(k + 1) % m]);
+                let mut on: Vec<(f64, String)> = self
+                    .segments
+                    .iter()
+                    .filter_map(|sg| {
+                        let [p, q] = sg.uv?;
+                        let ab = poly::sub(b, a);
+                        let l = poly::len(ab);
+                        let t = |x: P2| {
+                            (poly::sub(x, a)[0] * ab[0] + poly::sub(x, a)[1] * ab[1]) / (l * l)
+                        };
+                        let (tp, tq) = (t(p), t(q));
+                        let overlap = tp.max(tq).min(1.0) - tp.min(tq).max(0.0);
+                        (poly::distance_to_segment(p, a, b) < 1e-7
+                            && poly::distance_to_segment(q, a, b) < 1e-7
+                            && overlap * l > 1e-9)
+                            .then(|| ((tp + tq) / 2.0, sg.id.clone()))
+                    })
+                    .collect();
+                on.sort_by(|x, y| x.0.total_cmp(&y.0));
+                per_edge.push(on.into_iter().map(|x| x.1).collect::<Vec<_>>());
+            }
+            edge_segs.push(per_edge);
+        }
+        for (c, per_edge) in self.cells.iter_mut().zip(edge_segs) {
+            for ids in &per_edge {
+                for id in ids {
+                    if let Some(sg) = self.segments.iter_mut().find(|sg| &sg.id == id) {
+                        if !sg.cells.contains(&c.id) {
+                            sg.cells.push(c.id.clone());
+                        }
+                    }
+                }
+            }
+            c.edge_segs = per_edge;
+        }
+        Ok(())
+    }
+
+    /// The outline of the whole surface when it is one polygon or one rectangle.
+    fn outline_2d(&self) -> Option<Vec<P2>> {
+        if let Some(p) = &self.poly {
+            return Some(p.pts.clone());
+        }
+        if self.runs.len() != 1 {
+            return None;
+        }
+        let (w, h) = (self.runs[0].length, self.vlines.last()?.t);
+        Some(vec![[0.0, 0.0], [w, 0.0], [w, h], [0.0, h]])
+    }
+
     /// The grid as a FEEL value.
     pub fn value(&self) -> Value {
         let mut nodes = Vec::new();
         for j in 0..self.vlines.len() {
             for i in 0..self.ulines.len() {
+                let q = self.node(i, j);
+                if let Some(p) = &self.poly {
+                    let at = [self.ulines[i].s, self.vlines[j].t];
+                    if poly::clip_segment(at, at, &p.pts).is_none() {
+                        continue;
+                    }
+                }
                 nodes.push(ctx(vec![
                     ("id", s(&format!("n{i}.{j}"))),
-                    ("point", v3(self.node(i, j))),
+                    ("point", v3(q)),
                     ("u_index", Value::Number(i as f64)),
                     ("v_index", Value::Number(j as f64)),
+                ]));
+            }
+        }
+        if let Some(p) = &self.poly {
+            for (id, q) in &p.extra {
+                nodes.push(ctx(vec![
+                    ("id", s(id)),
+                    ("point", v3(self.runs[0].at(q[0], q[1]))),
+                    ("u_index", Value::Null),
+                    ("v_index", Value::Null),
                 ]));
             }
         }
@@ -811,10 +1397,79 @@ impl Grid {
             .filter(|c| c.merged_into.is_none())
             .map(|c| self.cell_value(c))
             .collect();
+        // The edges of the outline, with the segments along each.
+        let mut edges = Vec::new();
+        if let Some(pts) = self.outline_2d() {
+            let n = pts.len();
+            for k in 0..n {
+                let (a, b) = (pts[k], pts[(k + 1) % n]);
+                let ab = poly::sub(b, a);
+                let l = poly::len(ab);
+                let mut on: Vec<(f64, &str)> = Vec::new();
+                for sg in self.segments.iter().filter(|sg| !sg.removed) {
+                    let (p, q) = match sg.uv {
+                        Some([p, q]) => (p, q),
+                        None => {
+                            let r = &self.runs[0];
+                            let inv =
+                                |x: V3| [dot(sub(x, r.origin), r.dir), dot(sub(x, r.origin), r.up)];
+                            (inv(sg.start), inv(sg.end))
+                        }
+                    };
+                    let t =
+                        |x: P2| (poly::sub(x, a)[0] * ab[0] + poly::sub(x, a)[1] * ab[1]) / (l * l);
+                    let (tp, tq) = (t(p), t(q));
+                    if poly::distance_to_segment(p, a, b) < 1e-7
+                        && poly::distance_to_segment(q, a, b) < 1e-7
+                        && (tp.max(tq).min(1.0) - tp.min(tq).max(0.0)) * l > 1e-9
+                    {
+                        on.push(((tp + tq) / 2.0, &sg.id));
+                    }
+                }
+                on.sort_by(|x, y| x.0.total_cmp(&y.0));
+                let r = &self.runs[0];
+                edges.push(ctx(vec![
+                    ("index", Value::Number(k as f64)),
+                    ("start", v3(r.at(a[0], a[1]))),
+                    ("end", v3(r.at(b[0], b[1]))),
+                    ("length", Value::Number(l)),
+                    ("segments", Value::List(on.iter().map(|x| s(x.1)).collect())),
+                ]));
+            }
+        }
+        // The grid lines, with their length inside the surface.
+        let length_of = |direction: &str, line: usize| -> f64 {
+            self.segments
+                .iter()
+                .filter(|sg| sg.direction == direction && sg.line == line)
+                .map(|sg| norm(sub(sg.end, sg.start)))
+                .sum()
+        };
+        let mut lines = Vec::new();
+        for (i, ul) in self.ulines.iter().enumerate() {
+            lines.push(ctx(vec![
+                ("direction", s("v")),
+                ("index", Value::Number(i as f64)),
+                ("at", Value::Number(ul.s)),
+                ("cls", s(&ul.cls)),
+                ("length", Value::Number(length_of("v", i))),
+            ]));
+        }
+        for (j, vl) in self.vlines.iter().enumerate() {
+            lines.push(ctx(vec![
+                ("direction", s("u")),
+                ("index", Value::Number(j as f64)),
+                ("at", Value::Number(vl.t)),
+                ("cls", s(&vl.cls)),
+                ("length", Value::Number(length_of("u", j))),
+            ]));
+        }
         ctx(vec![
             ("nodes", Value::List(nodes)),
             ("segments", Value::List(segments)),
             ("cells", Value::List(cells)),
+            ("edges", Value::List(edges)),
+            ("lines", Value::List(lines)),
             ("unused_overrides", Value::List(self.unused.clone())),
         ])
     }
@@ -935,7 +1590,7 @@ mod tests {
             "a one-row mullion runs past the top and bottom border by half the boundary width"
         );
         let c = g.cells.iter().find(|c| c.id == "c1.0").unwrap();
-        assert_eq!(c.panel.unwrap().1, [0.04, 0.03, 0.04, 0.03]);
+        assert_eq!(c.panel.clone().unwrap().1, [0.04, 0.03, 0.04, 0.03]);
         g.finish("v_continuous", &widths).unwrap();
         let v = g.segments.iter().find(|s| s.id == "v1.0").unwrap();
         assert!((v.trim_start - 0.04).abs() < 1e-12);
@@ -977,13 +1632,230 @@ mod tests {
         let n = g.runs[0].normal;
         let h = 2f64.sqrt() / 2.0;
         assert!((n[0]).abs() < 1e-12 && (n[1] + h).abs() < 1e-12 && (n[2] - h).abs() < 1e-12);
-        assert!(
-            Grid::build(
-                &val("{face: [[0, 0, 0], [2, 0, 0], [3, 1, 1], [0, 1, 1]]}"),
-                &val(U3),
-                &val(U3)
-            )
-            .is_err()
+    }
+
+    // ---- Proposal 0014: grids on a polygon and on a leaning surface ----
+
+    /// The gable of the proposal: 6 m wide, 3 m at the sides, 4.5 m at the middle; x along the
+    /// wall, y up.
+    const GABLE: &str = "{face: [[0, 0, 0], [6, 0, 0], [6, 0, 3], [3, 0, 4.5], [0, 0, 3]]}";
+    const COLS: &str = r#"{pattern: [{size: 1.5}], distribution: "fixed"}"#;
+    const ONE_BAY: &str = r#"{pattern: [{size: 1}], distribution: "count"}"#;
+
+    fn nums(v: &Value, list: &str, k: &str) -> Vec<f64> {
+        match field(v, list) {
+            Some(Value::List(l)) => l.iter().filter_map(|x| field(x, k).and_then(num)).collect(),
+            _ => panic!(),
+        }
+    }
+
+    fn close(a: &[f64], b: &[f64]) {
+        assert_eq!(a.len(), b.len(), "{a:?} {b:?}");
+        for (x, y) in a.iter().zip(b) {
+            assert!((x - y).abs() < 1e-6, "{a:?} != {b:?}");
+        }
+    }
+
+    #[test]
+    fn gable_cells_lines_and_edges() {
+        let g = grid(GABLE, COLS, ONE_BAY);
+        let v = g.value();
+        assert_eq!(ids(&v, "cells"), ["c0.0", "c1.0", "c2.0", "c3.0"]);
+        assert_eq!(nums(&v, "cells", "corners"), [4.0; 4]);
+        let area: f64 = nums(&v, "cells", "area").iter().sum();
+        assert!((area - 22.5).abs() < 1e-9);
+        let mullions: Vec<f64> = match field(&v, "lines") {
+            Some(Value::List(l)) => l
+                .iter()
+                .filter(|x| text(x, "direction").as_deref() == Some("v"))
+                .filter_map(|x| field(x, "length").and_then(num))
+                .collect(),
+            _ => panic!(),
+        };
+        close(&mullions, &[3.0, 3.75, 4.5, 3.75, 3.0]);
+        let edges = nums(&v, "edges", "length");
+        close(&edges, &[6.0, 3.0, 3.354102, 3.354102, 3.0]);
+        // The sloping edges are split where the mullions meet them.
+        assert_eq!(
+            ids(&v, "segments")
+                .into_iter()
+                .filter(|i| i.starts_with('e'))
+                .collect::<Vec<_>>(),
+            ["e2.0", "e2.1", "e3.0", "e3.1"]
         );
+        let nodes = ids(&v, "nodes");
+        assert!(nodes.contains(&"nc2".to_string()) && nodes.contains(&"nc4".to_string()));
+        assert!(nodes.contains(&"ne2.1".to_string()), "{nodes:?}");
+        assert!(
+            !nodes.contains(&"n0.1".to_string()),
+            "(0, 4.5) is outside the face"
+        );
+    }
+
+    #[test]
+    fn gable_with_a_transom_has_triangles_above_it() {
+        let g = grid(
+            GABLE,
+            COLS,
+            r#"{pattern: [{size: 1}], distribution: "count", within: [3]}"#,
+        );
+        let v = g.value();
+        assert_eq!(
+            ids(&v, "cells"),
+            [
+                "c0.0", "c1.0", "c2.0", "c3.0", "c0.1", "c1.1", "c2.1", "c3.1"
+            ]
+        );
+        assert_eq!(
+            nums(&v, "cells", "corners"),
+            [4.0, 4.0, 4.0, 4.0, 3.0, 4.0, 4.0, 3.0]
+        );
+        let areas = nums(&v, "cells", "area");
+        assert!((areas[4] - 0.5625).abs() < 1e-9 && (areas[7] - 0.5625).abs() < 1e-9);
+        assert!((areas.iter().sum::<f64>() - 22.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_grid_line_through_a_corner_gives_no_sliver_cell() {
+        let g = grid(
+            "{face: [[0, 0, 0], [2, 0, 0], [0, 0, 2]]}",
+            r#"{pattern: [{size: 1}], distribution: "fixed"}"#,
+            r#"{pattern: [{size: 1}], distribution: "fixed"}"#,
+        );
+        let v = g.value();
+        assert_eq!(ids(&v, "cells"), ["c0.0", "c1.0", "c0.1"]);
+        assert_eq!(nums(&v, "cells", "corners"), [4.0, 3.0, 3.0]);
+        assert!((nums(&v, "cells", "area").iter().sum::<f64>() - 2.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_mullion_ends_at_the_inside_face_of_a_sloping_boundary_member() {
+        let mut g = Grid::build(&val(GABLE), &val(COLS), &val(ONE_BAY)).unwrap();
+        let widths: BTreeMap<String, f64> =
+            [("boundary".into(), 0.05), ("mullion".into(), 0.05)].into();
+        g.finish("u_continuous", &widths).unwrap();
+        let m = g.segments.iter().find(|s| s.id == "v1.0").unwrap();
+        assert!((m.trim_end - 0.025 / 26.565051177f64.to_radians().cos()).abs() < 1e-6);
+        assert!((m.trim_end - 0.027951).abs() < 1e-6);
+        // Square to the edge in the plane of the surface: up and outwards (towards -x).
+        let n = m.end_cut_normal;
+        assert!(
+            (n[0] + 0.447214).abs() < 1e-6 && n[1].abs() < 1e-12 && (n[2] - 0.894427).abs() < 1e-6
+        );
+        // At the apex the two boundary members are cut by the plane x = 3.
+        let left = g.segments.iter().find(|s| s.id == "e3.0").unwrap();
+        let right = g.segments.iter().find(|s| s.id == "e2.1").unwrap();
+        close(&left.start_cut_normal, &[1.0, 0.0, 0.0]);
+        close(&right.end_cut_normal, &[-1.0, 0.0, 0.0]);
+        assert_eq!(
+            (left.trim_start, right.trim_end),
+            (0.0, 0.0),
+            "a mitre passes through the corner"
+        );
+    }
+
+    #[test]
+    fn panels_of_any_corner_count_are_inset_edge_by_edge() {
+        let mut g = Grid::build(
+            &val(GABLE),
+            &val(COLS),
+            &val(r#"{pattern: [{size: 1}], distribution: "count", within: [3]}"#),
+        )
+        .unwrap();
+        let widths: BTreeMap<String, f64> = [
+            ("boundary".into(), 0.1),
+            ("mullion".into(), 0.05),
+            ("transom".into(), 0.04),
+        ]
+        .into();
+        g.finish("u_continuous", &widths).unwrap();
+        let c = g.cells.iter().find(|c| c.id == "c0.1").unwrap();
+        let (outline, ins) = c.panel.clone().unwrap();
+        assert_eq!(outline.len(), 3);
+        assert_eq!(ins.len(), 3);
+        // Bottom edge: the transom (0.04); right: the mullion (0.05); the sloping edge: 0.1.
+        assert!(
+            (ins[0] - 0.02).abs() < 1e-12
+                && (ins[1] - 0.025).abs() < 1e-12
+                && (ins[2] - 0.05).abs() < 1e-12,
+            "{ins:?}"
+        );
+    }
+
+    #[test]
+    fn a_leaning_surface_is_the_face_of_its_four_corners() {
+        let lean = grid(
+            "{baseline: [[0, 0], [6, 0]], base: 0, top: 3, lean: 10}",
+            COLS,
+            r#"{pattern: [{size: 1}], distribution: "count", within: [1.5]}"#,
+        );
+        let v = lean.value();
+        let lines = match field(&v, "lines") {
+            Some(Value::List(l)) => l.clone(),
+            _ => panic!(),
+        };
+        let first = &lines[0];
+        assert!((field(first, "length").and_then(num).unwrap() - 3.046280).abs() < 1e-6);
+        assert!((nums(&v, "cells", "area").iter().sum::<f64>() - 18.277679).abs() < 1e-6);
+        // Levels stay where the floors are: a transom at 1.5 m height is 1.523140 m up the slope.
+        let transoms: Vec<f64> = lines
+            .iter()
+            .filter(|l| text(l, "direction").as_deref() == Some("u"))
+            .filter_map(|l| field(l, "at").and_then(num))
+            .collect();
+        close(&transoms, &[0.0, 1.523140, 3.046280]);
+        // The top edge stands out by 0.528981 m (towards the front, -y for this baseline).
+        let top = lean.runs[0].at(0.0, 3.046280);
+        assert!((top[1] + 0.528981).abs() < 1e-6 && (top[2] - 3.0).abs() < 1e-6);
+        // The same surface as a face gives the same ids and numbers.
+        let face = grid(
+            "{face: [[0, 0, 0], [6, 0, 0], [6, -0.528981, 3], [0, -0.528981, 3]]}",
+            COLS,
+            r#"{pattern: [{size: 1}], distribution: "count", within: [1.5]}"#,
+        );
+        let f = face.value();
+        assert_eq!(ids(&f, "cells"), ids(&v, "cells"));
+        close(&nums(&f, "cells", "area"), &nums(&v, "cells", "area"));
+        // Leaning back is negative.
+        let back = grid(
+            "{baseline: [[0, 0], [6, 0]], base: 0, top: 3, lean: -10}",
+            COLS,
+            ONE_BAY,
+        );
+        assert!((back.runs[0].at(0.0, 3.046280)[1] - 0.528981).abs() < 1e-6);
+    }
+
+    #[test]
+    fn faces_that_cannot_be_laid_out_are_refused() {
+        let build = |surface: &str| Grid::build(&val(surface), &val(U3), &val(U3));
+        assert!(
+            build("{face: [[0, 0, 0], [2, 0, 0], [2, 1, 1], [0, 2, 0]]}").is_err(),
+            "not flat"
+        );
+        assert!(
+            build("{face: [[0, 0, 0], [2, 0, 2], [2, 0, 0], [0, 0, 2]]}").is_err(),
+            "crosses itself"
+        );
+        assert!(
+            build("{face: [[0, 0, 0], [4, 0, 0], [4, 0, 4], [2, 0, 1], [0, 0, 4]]}").is_err(),
+            "not convex"
+        );
+        assert!(build("{baseline: [[0, 0], [3, 0]], base: 0, top: 3, lean: 80}").is_err());
+        assert!(build("{baseline: [[0, 0], [3, 0], [3, 3]], base: 0, top: 3, lean: 5}").is_err());
+        assert!(build("{face: [[0, 0, 0], [2, 0, 0]]}").is_err());
+    }
+
+    #[test]
+    fn a_trapezoid_roof_light_is_laid_out_on_its_own_frame() {
+        // A horizontal face: u follows the first edge.
+        let g = grid(
+            "{face: [[0, 0, 5], [4, 0, 5], [3, 2, 5], [1, 2, 5]]}",
+            r#"{pattern: [{size: 1}], distribution: "fixed"}"#,
+            r#"{pattern: [{size: 1}], distribution: "fixed"}"#,
+        );
+        let v = g.value();
+        assert_eq!(nums(&v, "cells", "corners").len(), 8);
+        assert!((nums(&v, "cells", "area").iter().sum::<f64>() - 6.0).abs() < 1e-9);
+        assert_eq!(g.runs[0].normal, [0.0, 0.0, 1.0]);
     }
 }

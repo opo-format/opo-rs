@@ -19,6 +19,7 @@ pub mod joins;
 pub mod load;
 mod mesh;
 mod ops;
+mod poly;
 mod run;
 
 use std::fmt;
