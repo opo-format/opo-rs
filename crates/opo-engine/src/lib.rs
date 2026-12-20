@@ -652,6 +652,64 @@ pub struct SceneWall {
     /// layer of the wall type, front to back, as finished areas (the openings already cut
     /// out; an empty union where nothing of a layer is left).
     pub layers: Vec<(Profile, Option<String>)>,
+    /// What a vertical section across the wall needs (see [`SceneWall::section`]); `None` for
+    /// a wall along an arc.
+    pub section: Option<WallSection>,
+}
+
+/// The layers of a wall and its voids, as a vertical section across the wall needs them
+/// (proposal 0010).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct WallSection {
+    /// The layers front to back with the material key of each.
+    pub layers: Vec<(opo_recipe::wrap::WrapLayer, Option<String>)>,
+    /// Offset of the wall's front (left) face from its path.
+    pub left: f64,
+    /// The wall's thickness.
+    pub thickness: f64,
+    /// Height of the wall's bottom and top.
+    pub heights: [f64; 2],
+    /// Its voids: the range along the path, as a distance from its start, and the void.
+    pub voids: Vec<([f64; 2], opo_recipe::wrap::SectionVoid)>,
+}
+
+impl SceneWall {
+    /// The layers in a vertical section across the wall at distance `at` along its path
+    /// (proposal 0010), as areas with `x` the height and `y` the offset from the path
+    /// (positive to the left). The openings that the section passes through are cut from
+    /// every layer, and the layers that wrap turn under the head and over the sill, stopping
+    /// on the frame of a hosted object that has one. A wall along an arc gives nothing.
+    pub fn section(&self, at: f64) -> Vec<(Profile, Option<String>)> {
+        let Some(s) = &self.section else {
+            return Vec::new();
+        };
+        let voids: Vec<_> = s
+            .voids
+            .iter()
+            .filter(|(a, _)| a[0] < at && at < a[1])
+            .map(|(_, v)| *v)
+            .collect();
+        let layers: Vec<_> = s.layers.iter().map(|(l, _)| *l).collect();
+        opo_recipe::wrap::section_areas(
+            &layers,
+            s.left,
+            s.thickness,
+            s.heights[0],
+            s.heights[1],
+            &voids,
+        )
+        .into_iter()
+        .zip(&s.layers)
+        .map(|(a, (_, m))| {
+            let profile = if a.0.is_empty() {
+                Profile::Union { of: Vec::new() }
+            } else {
+                Profile::polygons(&a)
+            };
+            (profile, m.clone())
+        })
+        .collect()
+    }
 }
 
 /// A hosted object of a scene, placed in the world.
@@ -787,6 +845,7 @@ pub fn build_scene_with_joins(
             scene_walls.push(SceneWall {
                 body,
                 layers: Vec::new(),
+                section: None,
             });
             layer_areas.push(Vec::new());
             continue;
@@ -811,6 +870,7 @@ pub fn build_scene_with_joins(
         scene_walls.push(SceneWall {
             body,
             layers: Vec::new(),
+            section: None,
         });
         layer_areas.push(
             j.layers
@@ -820,9 +880,18 @@ pub fn build_scene_with_joins(
         );
     }
     // Openings that layers may wrap round (proposal 0010): wall, footprint, origin and direction
-    // of the wall there. An opening of an object with a frame part is left square: the return
-    // would have to stop at the frame, which is not implemented yet.
-    type Opening = (usize, opo_recipe::MultiPolygon<f64>, [f64; 2], [f64; 2]);
+    // of the wall there, and the range across the wall of the object's frame, if it has one
+    // (the return stops on it).
+    type Opening = (
+        usize,
+        opo_recipe::MultiPolygon<f64>,
+        [f64; 2],
+        [f64; 2],
+        Option<[f64; 2]>,
+    );
+    // The voids of each wall as a section sees them (proposal 0010).
+    let mut section_voids: Vec<Vec<([f64; 2], opo_recipe::wrap::SectionVoid)>> =
+        vec![Vec::new(); walls.len()];
     let mut openings: Vec<Opening> = Vec::new();
     let mut scene_objects = Vec::new();
     let mut curved_openings: Vec<Vec<(opo_recipe::chord::Chord, f64, f64)>> =
@@ -927,12 +996,55 @@ pub fn build_scene_with_joins(
                 part
             })
             .collect();
-        if let Some(o) = opening
-            && !parts
+        // Where the object's frame parts lie across the wall (offsets from the path).
+        let frame = {
+            let n = [-d[1], d[0]];
+            let across: Vec<f64> = parts
                 .iter()
-                .any(|x| x.category == Some(PartCategory::Frame))
+                .filter(|x| x.category == Some(PartCategory::Frame))
+                .filter_map(|x| opo_recipe::chord::bounds(&x.body))
+                .flat_map(|(lo, hi)| {
+                    [
+                        [lo[0], lo[1]],
+                        [lo[0], hi[1]],
+                        [hi[0], lo[1]],
+                        [hi[0], hi[1]],
+                    ]
+                })
+                .map(|q| (q[0] - o[0]) * n[0] + (q[1] - o[1]) * n[1])
+                .collect();
+            (!across.is_empty()).then(|| {
+                [
+                    across.iter().copied().fold(f64::INFINITY, f64::min),
+                    across.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+                ]
+            })
+        };
+        if let Some((w, foot, o, d)) = opening {
+            openings.push((w, foot, o, d, frame));
+        }
+        if chord.is_none()
+            && let Some((lo, hi)) = placed_void.as_ref().and_then(opo_recipe::chord::bounds)
         {
-            openings.push(o);
+            let along: Vec<f64> = [
+                [lo[0], lo[1]],
+                [lo[0], hi[1]],
+                [hi[0], lo[1]],
+                [hi[0], hi[1]],
+            ]
+            .iter()
+            .map(|q| p.at + (q[0] - o[0]) * d[0] + (q[1] - o[1]) * d[1])
+            .collect();
+            section_voids[p.wall].push((
+                [
+                    along.iter().copied().fold(f64::INFINITY, f64::min),
+                    along.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+                ],
+                opo_recipe::wrap::SectionVoid {
+                    z: [lo[2], hi[2]],
+                    frame,
+                },
+            ));
         }
         let symbols = p
             .object
@@ -991,7 +1103,7 @@ pub fn build_scene_with_joins(
             .collect();
         let mut polys: Vec<opo_recipe::MultiPolygon<f64>> =
             areas.iter().map(|(a, _)| a.clone()).collect();
-        for (wall, foot, o, d) in &openings {
+        for (wall, foot, o, d, frame) in &openings {
             if *wall == i {
                 opo_recipe::wrap::wrap_at_opening(
                     &mut polys,
@@ -1001,6 +1113,7 @@ pub fn build_scene_with_joins(
                     foot,
                     *o,
                     *d,
+                    *frame,
                 );
             }
         }
@@ -1070,6 +1183,29 @@ pub fn build_scene_with_joins(
                 .collect::<Result<Vec<_>, Error>>()?;
             continue;
         }
+        let plan = &plans[i];
+        let wraps = opo_recipe::wrap::layer_wraps(&walls[i].ev);
+        w.section = Some(WallSection {
+            layers: plan
+                .layers
+                .iter()
+                .enumerate()
+                .map(|(k, (start, thickness, material, _))| {
+                    (
+                        opo_recipe::wrap::WrapLayer {
+                            start: *start,
+                            thickness: *thickness,
+                            wrap: wraps.get(k).copied().unwrap_or_default(),
+                        },
+                        material.clone(),
+                    )
+                })
+                .collect(),
+            left: plan.left,
+            thickness: plan.thickness,
+            heights: [plan.bottom, plan.top],
+            voids: std::mem::take(&mut section_voids[i]),
+        });
         w.layers = areas
             .into_iter()
             .map(|(a, m)| {
