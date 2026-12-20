@@ -1,0 +1,473 @@
+//! Openings in a wall along an arc (proposal 0013 §4).
+//!
+//! A door, window or opening is straight. In a curved wall its width is a *chord*: two points
+//! on the path, one each side of the position, at equal path lengths from it, whose straight
+//! distance is the opening's width. The hosted object's frame sits at the middle of the chord
+//! with x along it; its void has parallel sides and is extended along y until it passes right
+//! through the wall. This module finds the chord ([`chord`]), moves the host's offsets onto the
+//! chord plane ([`on_chord_plane`]), extends a void ([`extend_along_y`]) and cuts openings out
+//! of the layers of a wall along one arc with true arcs and lines ([`arc_layer`]).
+
+use std::f64::consts::TAU;
+
+use opo_feel::curve::{Curve, Piece};
+use serde_json::{Map, Value as Json};
+
+use crate::Error;
+use crate::exact::{Body, Loop, NurbsCurve, Profile};
+
+/// An opening's chord in a curved wall, in plan.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Chord {
+    /// Position on the path (length from its start) the opening was placed at.
+    pub at: f64,
+    /// The straight width of the opening.
+    pub width: f64,
+    /// The chord's end nearer the start of the path.
+    pub start: [f64; 2],
+    /// The chord's end nearer the end of the path.
+    pub end: [f64; 2],
+    /// The middle of the chord: the origin of the hosted object's frame.
+    pub middle: [f64; 2],
+    /// Unit vector along the chord, from `start` to `end`: the object's x axis (y is to its
+    /// left).
+    pub direction: [f64; 2],
+    /// How far the path is from the chord plane at the middle of the chord, to the left of
+    /// the chord positive (the sagitta, with a sign).
+    pub sagitta: f64,
+}
+
+fn d2(a: [f64; 3], b: [f64; 3]) -> f64 {
+    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt()
+}
+
+/// The chord of an opening `width` wide placed at distance `at` along `curve` (proposal 0013
+/// §4): the points at `at − u` and `at + u` whose straight distance is `width`. Refused where
+/// the ends would lie off the path, or `width` is more than the arc allows.
+pub fn chord(curve: &Curve, at: f64, width: f64) -> Result<Chord, Error> {
+    if width.is_nan() || width <= 0.0 {
+        return Err(Error::Op("an opening needs a width above zero".into()));
+    }
+    let total = curve.length();
+    if at < 0.0 || at > total + 1e-9 {
+        return Err(Error::Op(format!(
+            "an opening at {at} m is off its wall, which is {total} m long"
+        )));
+    }
+    let umax = at.min(total - at).max(0.0);
+    let f = |u: f64| d2(curve.point_at(at - u), curve.point_at(at + u));
+    let refused = || {
+        Error::Op(format!(
+            "an opening {width} m wide at {at} m does not fit on its wall: its ends would lie off the path, or it is wider than the chord of the arc allows"
+        ))
+    };
+    // The first u (scanning outwards) where the chord reaches the width, then bisection.
+    const STEPS: usize = 2000;
+    let mut hi = None;
+    for i in 1..=STEPS {
+        let u = umax * i as f64 / STEPS as f64;
+        if f(u) >= width {
+            hi = Some(u);
+            break;
+        }
+    }
+    let mut hi = hi.ok_or_else(refused)?;
+    let mut lo = hi - umax / STEPS as f64;
+    for _ in 0..80 {
+        let m = (lo + hi) / 2.0;
+        if f(m) >= width {
+            hi = m;
+        } else {
+            lo = m;
+        }
+    }
+    let u = (lo + hi) / 2.0;
+    let (a, b) = (curve.point_at(at - u), curve.point_at(at + u));
+    let len = d2(a, b);
+    let dir = [(b[0] - a[0]) / len, (b[1] - a[1]) / len];
+    let mid = [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0];
+    let p = curve.point_at(at);
+    let sagitta = (p[0] - mid[0]) * -dir[1] + (p[1] - mid[1]) * dir[0];
+    Ok(Chord {
+        at,
+        width,
+        start: [a[0], a[1]],
+        end: [b[0], b[1]],
+        middle: mid,
+        direction: dir,
+        sagitta,
+    })
+}
+
+/// The host's values with every offset measured from the chord plane at the middle of the
+/// chord instead of from the path (proposal 0013 §4, point 5): `face_front`, `core_front`,
+/// `y_max` and `y_min` move by the signed sagitta, `face_back` and `core_back` the other way.
+/// `thickness` and the layers are unchanged.
+pub fn on_chord_plane(host: &Map<String, Json>, chord: &Chord) -> Map<String, Json> {
+    let mut out = host.clone();
+    let s = chord.sagitta;
+    for (key, sign) in [
+        ("face_front", 1.0),
+        ("core_front", 1.0),
+        ("y_max", 1.0),
+        ("y_min", 1.0),
+        ("face_back", -1.0),
+        ("core_back", -1.0),
+    ] {
+        if let Some(v) = host.get(key).and_then(Json::as_f64) {
+            out.insert(key.into(), Json::from(v + sign * s));
+        }
+    }
+    out
+}
+
+/// A void made longer along y by `ext` at both ends, so it passes right through the wall
+/// (proposal 0013 §4, point 4). An extrusion along y has its profile moved back and is pulled
+/// further; bodies extruded another way are left as they are.
+pub fn extend_along_y(body: &Body, ext: f64) -> Body {
+    match body {
+        Body::Extrusion {
+            outer,
+            holes,
+            direction,
+        } if direction[0].abs() < 1e-12 && direction[2].abs() < 1e-12 && direction[1] != 0.0 => {
+            let sign = direction[1].signum();
+            let shift = |p: [f64; 3]| [p[0], p[1] - sign * ext, p[2]];
+            Body::Extrusion {
+                outer: outer.mapped(&shift),
+                holes: holes.iter().map(|h| h.mapped(&shift)).collect(),
+                direction: [0.0, direction[1] + 2.0 * sign * ext, 0.0],
+            }
+        }
+        Body::Union { of } => Body::Union {
+            of: of.iter().map(|b| extend_along_y(b, ext)).collect(),
+        },
+        Body::Difference { from, minus } => Body::Difference {
+            from: Box::new(extend_along_y(from, ext)),
+            minus: minus.iter().map(|b| extend_along_y(b, ext)).collect(),
+        },
+        other => other.clone(),
+    }
+}
+
+/// Where a point lies on a curve: the length along it of the nearest point, and the signed
+/// distance to the path, positive to its left (proposal 0013 §3).
+pub fn locate(curve: &Curve, p: [f64; 2]) -> (f64, f64) {
+    let total = curve.length();
+    let dist2 = |s: f64| {
+        let q = curve.point_at(s);
+        (q[0] - p[0]).powi(2) + (q[1] - p[1]).powi(2)
+    };
+    const N: usize = 4000;
+    let mut best = (0.0, f64::INFINITY);
+    for i in 0..=N {
+        let s = total * i as f64 / N as f64;
+        let d = dist2(s);
+        if d < best.1 {
+            best = (s, d);
+        }
+    }
+    // Golden-section refinement around the best sample.
+    let step = total / N as f64;
+    let (mut a, mut b) = ((best.0 - step).max(0.0), (best.0 + step).min(total));
+    let g = (5f64.sqrt() - 1.0) / 2.0;
+    for _ in 0..80 {
+        let (c, d) = (b - g * (b - a), a + g * (b - a));
+        if dist2(c) < dist2(d) {
+            b = d;
+        } else {
+            a = c;
+        }
+    }
+    let s = (a + b) / 2.0;
+    let q = curve.point_at(s);
+    let t = curve.tangent_at(s);
+    let signed = (p[0] - q[0]) * -t[1] + (p[1] - q[1]) * t[0];
+    (s, signed)
+}
+
+/// A boundary of a piece of a layer: the start or end of the arc (a radial line), or the
+/// parallel side of an opening (a line square to the chord).
+#[derive(Clone, Copy)]
+enum Edge {
+    Start,
+    End,
+    /// The line at distance `x` along the chord direction from the chord's middle.
+    Cut {
+        chord: Chord,
+        x: f64,
+    },
+}
+
+/// The region of a wall layer between the offsets `left` and `right` (to the left of the
+/// direction of travel; as for `band`) of a path of one arc, with the openings cut out (each
+/// given as a chord and the range `[x0, x1]` its void covers along the chord, measured from
+/// the middle). Bounded by true arcs and lines. The openings must lie on the arc and not
+/// overlap, and the layer must reach the openings' lines (a layer whose inner radius has
+/// collapsed on the centre of a tight arc cannot hold one).
+pub fn arc_layer(
+    curve: &Curve,
+    left: f64,
+    right: f64,
+    openings: &[(Chord, f64, f64)],
+) -> Result<Profile, Error> {
+    let [Piece::Arc(arc)] = curve.pieces.as_slice() else {
+        return Err(Error::Op(
+            "openings are supported in a wall along one arc so far (a chain of lines and arcs, a circle: a later slice of proposal 0013)".into(),
+        ));
+    };
+    let ccw = arc.normal()[2] > 0.0;
+    let sgn = if ccw { 1.0 } else { -1.0 };
+    let radius = |d: f64| (if ccw { arc.r - d } else { arc.r + d }).max(0.0);
+    let (ra, rb) = (radius(left), radius(right));
+    let (r1, r2) = (ra.min(rb), ra.max(rb));
+    if r2 < 1e-9 {
+        return Ok(Profile::Union { of: Vec::new() });
+    }
+    let (alpha, sweep) = arc.plan_angles();
+    let span = sweep.abs();
+    let c = [arc.c[0], arc.c[1]];
+    // Angle about the centre of the point at angle `theta`, as a turn from the start along
+    // the arc's direction, in [0, 2π).
+    let turn = |theta: f64| (sgn * (theta - alpha)).rem_euclid(TAU);
+    let mut order: Vec<(Edge, Edge)> = Vec::new();
+    let mut sorted: Vec<&(Chord, f64, f64)> = openings.iter().collect();
+    sorted.sort_by(|a, b| a.0.at.total_cmp(&b.0.at));
+    let mut from = Edge::Start;
+    for (ch, x0, x1) in sorted {
+        order.push((from, Edge::Cut { chord: *ch, x: *x0 }));
+        from = Edge::Cut { chord: *ch, x: *x1 };
+    }
+    order.push((from, Edge::End));
+    // The turn (from the start) and the point of an edge on the circle of radius `r`.
+    let on = |e: Edge, r: f64| -> Result<(f64, [f64; 2]), Error> {
+        match e {
+            Edge::Start => Ok((0.0, [c[0] + r * alpha.cos(), c[1] + r * alpha.sin()])),
+            Edge::End => {
+                let th = alpha + sweep;
+                Ok((span, [c[0] + r * th.cos(), c[1] + r * th.sin()]))
+            }
+            Edge::Cut { chord, x } => {
+                let d = chord.direction;
+                let phi = d[1].atan2(d[0]);
+                let off = (c[0] - chord.middle[0]) * d[0] + (c[1] - chord.middle[1]) * d[1];
+                let k = (x - off) / r;
+                if r < 1e-9 || k.abs() > 1.0 {
+                    return Err(Error::Op(
+                        "an opening reaches past a layer of a tight arc (the layer has no radius there)".into(),
+                    ));
+                }
+                let w = k.acos();
+                // Of the two points on the line, the one on the opening's side of the arc.
+                let at = curve.point_at(chord.at);
+                let th_at = (at[1] - c[1]).atan2(at[0] - c[0]);
+                let pick = [phi + w, phi - w]
+                    .into_iter()
+                    .min_by(|a, b| {
+                        let da = (a - th_at + std::f64::consts::PI).rem_euclid(TAU)
+                            - std::f64::consts::PI;
+                        let db = (b - th_at + std::f64::consts::PI).rem_euclid(TAU)
+                            - std::f64::consts::PI;
+                        da.abs().total_cmp(&db.abs())
+                    })
+                    .expect("two angles");
+                let t = turn(pick);
+                if t > span + 1e-9 {
+                    return Err(Error::Op(
+                        "an opening reaches past the end of its wall's arc".into(),
+                    ));
+                }
+                Ok((t.min(span), [c[0] + r * pick.cos(), c[1] + r * pick.sin()]))
+            }
+        }
+    };
+    let mut pieces = Vec::new();
+    let mut last_end = -1.0;
+    for (s, e) in order {
+        let (s1, ps1) = on(s, r1)?;
+        let (s2, ps2) = on(s, r2)?;
+        let (e1, pe1) = on(e, r1)?;
+        let (e2, pe2) = on(e, r2)?;
+        if e2 - s2 < -1e-9 || e1 - s1 < -1e-9 {
+            return Err(Error::Op("two openings overlap".into()));
+        }
+        if e2 - s2 <= 1e-12 && e1 - s1 <= 1e-12 {
+            continue;
+        }
+        if s2.min(s1) < last_end - 1e-9 {
+            return Err(Error::Op("two openings overlap".into()));
+        }
+        last_end = e2.max(e1);
+        let arc_at = |r: f64, from: f64, to: f64| {
+            NurbsCurve::arc(c, r, alpha + sgn * from, sgn * (to - from), 0.0)
+        };
+        let z = |p: [f64; 2]| [p[0], p[1], 0.0];
+        let mut curves = Vec::new();
+        if r1 > 1e-9 {
+            curves.push(arc_at(r1, s1, e1));
+        }
+        curves.push(NurbsCurve::line(z(pe1), z(pe2)));
+        curves.push(arc_at(r2, e2, s2));
+        curves.push(NurbsCurve::line(z(ps2), z(ps1)));
+        curves.retain(|k| k.knots.last().copied().unwrap_or(0.0) > 1e-12);
+        let mut lp = Loop(curves);
+        if lp.vector_area()[2] < 0.0 {
+            lp = lp.reversed();
+        }
+        pieces.push(Profile::Area {
+            outer: lp,
+            holes: Vec::new(),
+        });
+    }
+    Ok(match pieces.len() {
+        1 => pieces.pop().expect("one"),
+        _ => Profile::Union { of: pieces },
+    })
+}
+
+/// The box round a body's control points: its lowest and highest corners. The control points
+/// of a NURBS curve lie outside it only for a curved profile, which an opening rarely has.
+pub fn bounds(body: &Body) -> Option<([f64; 3], [f64; 3])> {
+    fn walk(b: &Body, lo: &mut [f64; 3], hi: &mut [f64; 3], any: &mut bool) {
+        match b {
+            Body::Extrusion {
+                outer,
+                holes,
+                direction,
+            } => {
+                for l in std::iter::once(outer).chain(holes) {
+                    for c in &l.0 {
+                        for p in &c.points {
+                            for q in [
+                                *p,
+                                [
+                                    p[0] + direction[0],
+                                    p[1] + direction[1],
+                                    p[2] + direction[2],
+                                ],
+                            ] {
+                                *any = true;
+                                for k in 0..3 {
+                                    lo[k] = lo[k].min(q[k]);
+                                    hi[k] = hi[k].max(q[k]);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Body::Union { of } => of.iter().for_each(|x| walk(x, lo, hi, any)),
+            Body::Difference { from, .. } => walk(from, lo, hi, any),
+        }
+    }
+    let (mut lo, mut hi, mut any) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3], false);
+    walk(body, &mut lo, &mut hi, &mut any);
+    any.then_some((lo, hi))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use opo_feel::{Scope, eval_str};
+
+    fn quarter(r: f64, ccw: bool) -> Curve {
+        let (start, end) = if ccw {
+            ("[R, 0]", "[0, R]")
+        } else {
+            ("[0, R]", "[R, 0]")
+        };
+        let src = format!(
+            "{{type: \"path\", segments: [{{arc: {{start: {start}, end: {end}, center: [0, 0], ccw: {ccw}}}}}]}}"
+        )
+        .replace('R', &r.to_string());
+        Curve::from_value(&eval_str(&src, &Scope::new()).unwrap(), false).unwrap()
+    }
+
+    fn area(p: &Profile) -> f64 {
+        p.area()
+    }
+
+    #[test]
+    fn a_one_metre_opening_halfway_removes_the_strip_between_its_parallel_sides() {
+        // Proposal 0013 §4: plan area removed 0.300788 m² (a straight wall: 0.3 m²).
+        for ccw in [true, false] {
+            let curve = quarter(4.0, ccw);
+            let half = curve.length() / 2.0;
+            let ch = chord(&curve, half, 1.0).unwrap();
+            let whole = arc_layer(&curve, 0.15, -0.15, &[]).unwrap();
+            let cut = arc_layer(&curve, 0.15, -0.15, &[(ch, -0.5, 0.5)]).unwrap();
+            assert!((area(&whole) - 1.884956).abs() < 1e-6, "{}", area(&whole));
+            assert!(
+                (area(&whole) - area(&cut) - 0.300788).abs() < 1e-6,
+                "ccw {ccw}: {}",
+                area(&whole) - area(&cut)
+            );
+            // Two pieces, one each side of the opening, bounded by arcs and the two lines.
+            let Profile::Union { of } = &cut else {
+                panic!("two pieces")
+            };
+            assert_eq!(of.len(), 2);
+            // The outer face is still a true arc of the same circle.
+            let Profile::Area { outer, .. } = &of[0] else {
+                panic!("an area")
+            };
+            assert_eq!(outer.0.iter().filter(|c| c.degree == 2).count(), 2);
+        }
+    }
+
+    #[test]
+    fn two_openings_and_one_at_the_end_of_the_arc() {
+        let curve = quarter(4.0, true);
+        let l = curve.length();
+        let a = chord(&curve, 1.0, 0.8).unwrap();
+        let b = chord(&curve, l - 1.0, 0.8).unwrap();
+        let whole = area(&arc_layer(&curve, 0.15, -0.15, &[]).unwrap());
+        let one = area(&arc_layer(&curve, 0.15, -0.15, &[(a, -0.4, 0.4)]).unwrap());
+        let two = area(&arc_layer(&curve, 0.15, -0.15, &[(a, -0.4, 0.4), (b, -0.4, 0.4)]).unwrap());
+        assert!(
+            (whole - one - (whole - two) / 2.0).abs() < 1e-6,
+            "{whole} {one} {two}"
+        );
+        // Order of the list does not matter.
+        let swapped =
+            area(&arc_layer(&curve, 0.15, -0.15, &[(b, -0.4, 0.4), (a, -0.4, 0.4)]).unwrap());
+        assert!((two - swapped).abs() < 1e-12);
+        // Two openings that overlap are refused.
+        let c = chord(&curve, 1.3, 0.8).unwrap();
+        assert!(arc_layer(&curve, 0.15, -0.15, &[(a, -0.4, 0.4), (c, -0.4, 0.4)]).is_err());
+    }
+
+    #[test]
+    fn chords_on_straight_and_curved_paths() {
+        let curve = quarter(2.0, true);
+        let ch = chord(&curve, curve.length() / 2.0, 0.9).unwrap();
+        assert!((ch.middle[0].hypot(ch.middle[1]) - 1.948717).abs() < 1e-6);
+        assert!(
+            ch.sagitta < 0.0,
+            "the path bulges to the right of the chord"
+        );
+        let cw = quarter(2.0, false);
+        let ch = chord(&cw, cw.length() / 2.0, 0.9).unwrap();
+        assert!(ch.sagitta > 0.0, "a clockwise arc bulges to the left");
+        assert!(chord(&curve, 1.0, 0.0).is_err());
+        assert!(chord(&curve, 99.0, 0.5).is_err());
+    }
+
+    #[test]
+    fn a_void_is_extended_along_y_only() {
+        // A profile in the x-z plane at y = -0.1, pulled 0.2 along y (a door's void).
+        let (lo, hi) = ([-0.5, -0.1, 0.0], [0.5, -0.1, 2.0]);
+        let b = Body::Extrusion {
+            outer: Loop::polygon(&[lo, [hi[0], lo[1], lo[2]], hi, [lo[0], lo[1], hi[2]]]),
+            holes: Vec::new(),
+            direction: [0.0, 0.2, 0.0],
+        };
+        let e = extend_along_y(&b, 0.05);
+        let (lo, hi) = bounds(&e).unwrap();
+        assert!(
+            (lo[1] + 0.15).abs() < 1e-12 && (hi[1] - 0.15).abs() < 1e-12,
+            "{lo:?} {hi:?}"
+        );
+        assert!((lo[0] + 0.5).abs() < 1e-12 && (hi[2] - 2.0).abs() < 1e-12);
+    }
+}

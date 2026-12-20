@@ -167,6 +167,30 @@ impl Loop {
         Loop(vec![NurbsCurve::arc(c, r, 0.0, std::f64::consts::TAU, z)])
     }
 
+    /// The vector area of the loop, `½ ∮ p × dp`: for a flat loop its length is the area and
+    /// it points along the normal the loop turns counter-clockwise about. Exact for lines and
+    /// arcs, and integrated (10-point Gauss–Legendre on every knot span) for splines.
+    pub fn vector_area(&self) -> [f64; 3] {
+        let mut total = [0.0; 3];
+        for c in &self.0 {
+            let s = opo_feel::curve::Spline {
+                degree: c.degree,
+                knots: c.knots.clone(),
+                hom: c
+                    .points
+                    .iter()
+                    .zip(&c.weights)
+                    .map(|(p, w)| [p[0] * w, p[1] * w, p[2] * w, *w])
+                    .collect(),
+            };
+            let t = s.half_cross_integral();
+            for k in 0..3 {
+                total[k] += t[k];
+            }
+        }
+        total
+    }
+
     /// The loop with every control point mapped.
     pub fn mapped(&self, f: &impl Fn([f64; 3]) -> [f64; 3]) -> Loop {
         Loop(self.0.iter().map(|c| c.mapped(f)).collect())
@@ -226,6 +250,24 @@ impl Profile {
             many => Profile::Union {
                 of: many.iter().map(area).collect(),
             },
+        }
+    }
+
+    /// The area of the profile in its plane: the outer loop less the holes; a union adds its
+    /// profiles (which must not overlap) and a difference takes away profiles that lie inside.
+    pub fn area(&self) -> f64 {
+        match self {
+            Profile::Area { outer, holes } => {
+                let a = |l: &Loop| {
+                    let v = l.vector_area();
+                    (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
+                };
+                a(outer) - holes.iter().map(a).sum::<f64>()
+            }
+            Profile::Union { of } => of.iter().map(Profile::area).sum(),
+            Profile::Difference { from, minus } => {
+                from.area() - minus.iter().map(Profile::area).sum::<f64>()
+            }
         }
     }
 
@@ -315,6 +357,29 @@ pub enum Body {
 }
 
 impl Body {
+    /// The volume of the solid, exactly: an extrusion is the area of its loops times the
+    /// distance along their normal. A union adds its bodies (they must not overlap); a
+    /// difference takes away bodies that lie inside the one cut from.
+    pub fn volume(&self) -> f64 {
+        match self {
+            Body::Extrusion {
+                outer,
+                holes,
+                direction,
+            } => {
+                let along = |l: &Loop| {
+                    let a = l.vector_area();
+                    (a[0] * direction[0] + a[1] * direction[1] + a[2] * direction[2]).abs()
+                };
+                along(outer) - holes.iter().map(along).sum::<f64>()
+            }
+            Body::Union { of } => of.iter().map(Body::volume).sum(),
+            Body::Difference { from, minus } => {
+                from.volume() - minus.iter().map(Body::volume).sum::<f64>()
+            }
+        }
+    }
+
     /// The body with every control point mapped by an affine map of space. A map that mirrors
     /// reverses the loops, so they keep their turn about the extrusion direction. Directions
     /// are mapped as `f(d) − f(0)`, which can round; use [`Body::transformed`] when the map is

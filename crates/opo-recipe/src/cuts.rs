@@ -407,6 +407,7 @@ mod tests {
             ],
             bottom: -0.26,
             top: 3.0,
+            curve: None,
         };
         let j = join(&[w]);
         let e = Element::from_wall(&j[0], -0.26, 3.0);

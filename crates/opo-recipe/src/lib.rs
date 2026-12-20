@@ -7,9 +7,12 @@
 //! h)`); geometry travels through formulas as an opaque value.
 //!
 //! 2D unions and differences are exact polygon operations; 3D unions are lists of solids (no
-//! solid boolean operations). Curved shapes are polygons: a circle with `segments` = 48 is a
-//! 48-gon.
+//! solid boolean operations). The mesh of a curved shape is a polygon (a circle with `segments`
+//! = 48 is a 48-gon) but every region also keeps its exact form, with true arcs. Drawn inputs may
+//! be curve values of lines, arcs and splines (`region`, `polyline`, `sweep`; proposal 0012).
 
+pub mod chord;
+mod curve_ops;
 pub mod cuts;
 pub mod derive;
 pub mod exact;
@@ -21,6 +24,7 @@ pub mod load;
 mod mesh;
 mod ops;
 mod run;
+mod slot_check;
 pub mod wrap;
 
 use std::fmt;
