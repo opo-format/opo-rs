@@ -272,11 +272,13 @@ fn object_cases() {
                 context: obj(case.get("context")),
             };
             let mut problems = Vec::new();
+            // A case may say the input is refused: `error: true`, or `error` as a text the message
+            // contains.
             match (run(&def, &input, &resolver), case["expected"].get("error")) {
-                // A case may say the input is refused: `error` is a text the message contains.
                 (Err(e), Some(want)) => {
-                    let want = want.as_str().unwrap();
-                    if !e.to_string().contains(want) {
+                    if let Some(want) = want.as_str()
+                        && !e.to_string().contains(want)
+                    {
                         problems.push(format!("refused with \"{e}\", want \"{want}\""));
                     }
                 }

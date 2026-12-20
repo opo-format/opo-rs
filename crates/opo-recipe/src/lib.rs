@@ -23,6 +23,7 @@ pub mod joins;
 pub mod load;
 mod mesh;
 mod ops;
+mod poly;
 mod run;
 mod slot_check;
 pub mod wrap;
