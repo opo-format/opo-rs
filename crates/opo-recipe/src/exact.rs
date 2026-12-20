@@ -253,6 +253,42 @@ impl Profile {
         }
     }
 
+    /// The profile as polygons, if all its edges are straight lines; `None` if a curve is not.
+    pub fn to_polygons(&self) -> Option<MultiPolygon<f64>> {
+        use geo::BooleanOps;
+        let ring = |l: &Loop| -> Option<geo::LineString<f64>> {
+            let mut pts: Vec<(f64, f64)> = Vec::new();
+            for c in &l.0 {
+                if c.degree != 1 || c.points.len() != 2 {
+                    return None;
+                }
+                pts.push((c.points[0][0], c.points[0][1]));
+            }
+            pts.push(*pts.first()?);
+            Some(geo::LineString::from(pts))
+        };
+        match self {
+            Profile::Area { outer, holes } => {
+                let h = holes.iter().map(ring).collect::<Option<Vec<_>>>()?;
+                Some(MultiPolygon(vec![Polygon::new(ring(outer)?, h)]))
+            }
+            Profile::Union { of } => {
+                let mut all = MultiPolygon::<f64>(Vec::new());
+                for p in of {
+                    all = all.union(&p.to_polygons()?);
+                }
+                Some(all)
+            }
+            Profile::Difference { from, minus } => {
+                let mut all = from.to_polygons()?;
+                for p in minus {
+                    all = all.difference(&p.to_polygons()?);
+                }
+                Some(all)
+            }
+        }
+    }
+
     /// The area of the profile in its plane: the outer loop less the holes; a union adds its
     /// profiles (which must not overlap) and a difference takes away profiles that lie inside.
     pub fn area(&self) -> f64 {
