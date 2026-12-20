@@ -309,7 +309,13 @@ impl Model {
     }
 }
 
-/// The class tree under `IfcElement` (`[[depth, class, abstract, predefined types | null]…]`)
+/// Classes outside the `IfcElement` tree that the library still gives a class template, each
+/// read as a tree of its own at depth 0. `IfcSpace` is a spatial element (a room), not a
+/// built element, but it is placed, drawn and quantified like one.
+const EXTRA_ROOTS: &[&str] = &["IfcSpace"];
+
+/// The class tree under `IfcElement` and under the extra roots (`[[depth, class, abstract,
+/// predefined types | null]…]`)
 /// and the property and quantity set templates per class (`{class: [set…]}`), read from the
 /// `*.uml` files in `dir`.
 pub fn extract_ifc_uml(dir: &Path) -> Result<(Json, Json), Error> {
@@ -362,14 +368,16 @@ pub fn extract_ifc_uml(dir: &Path) -> Result<(Json, Json), Error> {
             })
     };
     let mut elements = Vec::new();
-    let mut todo = vec![("IfcElement", 0usize)];
-    while let Some((name, depth)) = todo.pop() {
-        let Some((_, c)) = by_name.get(name) else {
-            continue;
-        };
-        elements.push(json!([depth, name, c.is_abstract, predefined(name)]));
-        if let Some(kids) = children.get(name) {
-            todo.extend(kids.iter().rev().map(|k| (*k, depth + 1)));
+    for root in std::iter::once(&"IfcElement").chain(EXTRA_ROOTS) {
+        let mut todo = vec![(*root, 0usize)];
+        while let Some((name, depth)) = todo.pop() {
+            let Some((_, c)) = by_name.get(name) else {
+                continue;
+            };
+            elements.push(json!([depth, name, c.is_abstract, predefined(name)]));
+            if let Some(kids) = children.get(name) {
+                todo.extend(kids.iter().rev().map(|k| (*k, depth + 1)));
+            }
         }
     }
     if elements.is_empty() {
@@ -578,6 +586,43 @@ mod tests {
         assert_eq!(sets[1]["props"][0]["template"], "Q_LENGTH");
         assert_eq!(sets[1]["props"][1]["template"], "Q_WEIGHT");
         assert_eq!(sets[1]["props"][1]["measure"], Json::Null);
+    }
+
+    // IfcSpace is not under IfcElement but is read as a root of its own, with its predefined types.
+    #[test]
+    fn reads_space_as_an_extra_root() {
+        let dir = std::env::temp_dir().join(format!("opo-ifc-uml-space-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.uml"), KERNEL).unwrap();
+        std::fs::write(dir.join("b.uml"), SETS).unwrap();
+        std::fs::write(
+            dir.join("c.uml"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<uml:Model xmlns:xmi="http://www.omg.org/spec/XMI/20131001" xmlns:uml="http://www.eclipse.org/uml2/5.0.0/UML" xmi:id="pk_c" name="c">
+  <packagedElement xmi:type="uml:Class" xmi:id="cl_IfcSpatialStructureElement" name="IfcSpatialStructureElement" isAbstract="true"/>
+  <packagedElement xmi:type="uml:Class" xmi:id="cl_IfcSpace" name="IfcSpace">
+    <generalization xmi:type="uml:Generalization" xmi:id="gs" general="cl_IfcSpatialStructureElement"/>
+  </packagedElement>
+  <packagedElement xmi:type="uml:Enumeration" xmi:id="en_IfcSpaceTypeEnum" name="IfcSpaceTypeEnum">
+    <ownedLiteral xmi:type="uml:EnumerationLiteral" xmi:id="s1" name="INTERNAL"/>
+    <ownedLiteral xmi:type="uml:EnumerationLiteral" xmi:id="s2" name="EXTERNAL"/>
+    <ownedLiteral xmi:type="uml:EnumerationLiteral" xmi:id="s3" name="USERDEFINED"/>
+  </packagedElement>
+</uml:Model>
+"#,
+        )
+        .unwrap();
+        let (elements, psets) = extract_ifc_uml(&dir).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(
+            elements,
+            json!([
+                [0, "IfcElement", true, null],
+                [1, "IfcBox", false, ["TALL"]],
+                [0, "IfcSpace", false, ["INTERNAL", "EXTERNAL"]]
+            ])
+        );
+        assert!(psets.get("IfcSpace").is_some());
     }
 
     #[test]
