@@ -959,13 +959,11 @@ fn a_door_in_a_curved_wall_cuts_the_layers_with_parallel_sides() {
         panic!("the wall has its opening cut")
     };
     assert_eq!(minus.len(), 1);
-    // A wall along an arc that meets another wall other than end to end (a T) is refused until
-    // those joins come.
+    // A wall that crosses the arc is joined to it (see `curved_joins.rs`).
     let other = wall
         .evaluate(&lib, &none, &path(json!([[2, 2], [8, 2]])), None)
         .unwrap();
-    let e = build_scene(&[&ev, &other], &[], Lod::Medium).unwrap_err();
-    assert!(e.0.contains("joins with a wall along an arc"), "{e}");
+    assert!(build_scene(&[&ev, &other], &[], Lod::Medium).is_ok());
 }
 
 /// The section across a 5 m wall (layers 15, 200 and 15 mm, the front finish wrapping at

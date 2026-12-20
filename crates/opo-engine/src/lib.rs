@@ -829,7 +829,6 @@ pub fn build_scene_with_elements(
     // arcs. Any other meeting with a wall along an arc is refused. The other walls are joined
     // among themselves.
     let mut arc_joins = opo_recipe::curve_join::join_arcs(&plans, joins).map_err(err)?;
-    meets_nothing_curved(&plans, &arc_joins)?;
     let straight: Vec<usize> = (0..plans.len())
         .filter(|i| plans[*i].curve.is_none() && arc_joins[*i].is_none())
         .collect();
@@ -845,7 +844,7 @@ pub fn build_scene_with_elements(
         .collect();
     let mut joined_straight =
         opo_recipe::joins::join_with(&straight_plans, &straight_joins).into_iter();
-    let joined: Vec<opo_recipe::joins::JoinedWall> = (0..plans.len())
+    let mut joined: Vec<opo_recipe::joins::JoinedWall> = (0..plans.len())
         .map(|i| {
             if let Some(a) = &arc_joins[i] {
                 a.joined.clone()
@@ -861,6 +860,8 @@ pub fn build_scene_with_elements(
             }
         })
         .collect();
+    // Walls that meet a wall along an arc other than end to end (T joins, crossings).
+    opo_recipe::curve_join::join_tees(&plans, joins, &mut joined, &mut arc_joins).map_err(err)?;
     let num = |w: &Evaluated<'_>, k: &str| -> Result<f64, Error> {
         w.value(k)?
             .as_f64()
@@ -1326,31 +1327,6 @@ fn exact_layer(w: &Evaluated<'_>, index: usize) -> Result<Profile, Error> {
             "the wall's layer_bands have no exact shape for each layer".into(),
         )),
     }
-}
-
-/// A wall along an arc that meets a wall other than end to end (joined by
-/// [`opo_recipe::curve_join::join_arcs`]) is refused: T joins and crossings come later.
-fn meets_nothing_curved(
-    plans: &[opo_recipe::joins::WallPlan],
-    joined: &[Option<opo_recipe::curve_join::ArcWall>],
-) -> Result<(), Error> {
-    for (i, a) in plans.iter().enumerate() {
-        if a.curve.is_none() || joined[i].is_some() {
-            continue;
-        }
-        for (j, b) in plans.iter().enumerate() {
-            if i == j || !a.meets_in_height(b) {
-                continue;
-            }
-            let reach = (a.thickness + b.thickness) / 2.0 + opo_recipe::joins::MEET;
-            if opo_recipe::joins::polylines_within(&a.path, &b.path, reach) {
-                return Err(Error(format!(
-                    "wall {i} runs along an arc and meets wall {j}: joins with a wall along an arc come in a later slice of proposal 0013"
-                )));
-            }
-        }
-    }
-    Ok(())
 }
 
 /// Cut the walls and the other elements against each other (proposal 0011): fill each wall's
