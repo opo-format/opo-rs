@@ -1212,16 +1212,22 @@ pub fn build_scene_with_elements(
         if let Some(curve) = &plans[i].curve {
             let plan = &plans[i];
             if let Some(a) = arc_joins[i].take() {
-                if !curved_openings[i].is_empty() {
-                    return Err(Error(
-                        "an opening in a wall along an arc that is joined to another wall is not supported yet (proposal 0013)".into(),
-                    ));
-                }
+                // Openings in a joined wall: its layers are polygons (arcs tessellated at 10 µm)
+                // with the opening strips cut out.
+                let reach = plan.thickness + 0.05;
                 w.layers = a
                     .layers
                     .into_iter()
+                    .zip(&a.joined.layers)
                     .zip(&plan.layers)
-                    .map(|(p, (_, _, material, _))| (p, material.clone()))
+                    .map(|((p, (poly, _, _)), (_, _, material, _))| {
+                        let profile = if curved_openings[i].is_empty() {
+                            p
+                        } else {
+                            opo_recipe::chord::polygon_layer(poly, &curved_openings[i], reach)
+                        };
+                        (profile, material.clone())
+                    })
                     .collect();
                 continue;
             }
