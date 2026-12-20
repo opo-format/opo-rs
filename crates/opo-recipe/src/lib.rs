@@ -30,7 +30,7 @@ pub mod wrap;
 
 use std::fmt;
 
-pub use geo::{BooleanOps, MultiPolygon};
+pub use geo::{Area, BooleanOps, LineString, MultiPolygon, Polygon};
 pub use geometry::{Geometry, Plane, Shape, Solid, flatten};
 pub use run::{Evaluation, Input, MAX_DEPTH, NoNesting, Resolver, resolve_material, run};
 
