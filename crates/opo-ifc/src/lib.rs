@@ -3,7 +3,8 @@
 //!
 //! What is written:
 //! - a project with SI units (metre, square and cubic metre, radian), one site, one building
-//!   and one storey at the context's elevation;
+//!   and its storeys, each with a name and an elevation ([`Options::storeys`]; without them,
+//!   one storey at the context's elevation);
 //! - each wall as an element of its type's IFC class (`IfcWall`), its solid uncut;
 //! - each hosted object as an element of its type's IFC class (`IfcDoor`, `IfcWindow`…),
 //!   with an `IfcOpeningElement` that voids its wall and that it fills;
@@ -30,6 +31,33 @@ use opo_engine::{Body, Context, Evaluated, Loop, NurbsCurve, Placement, build_sc
 use opo_model::Lod;
 use serde_json::Value as Json;
 
+/// A storey of the building.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Storey {
+    /// Its name.
+    pub name: String,
+    /// Elevation of its floor level in metres. The heights of what stands on it are measured
+    /// from it, so evaluate its walls and objects in a [`Context`] with the same
+    /// `level_elevation`.
+    pub elevation: f64,
+}
+
+/// A wall of the building and the storey it stands on.
+#[derive(Debug, Clone, Copy)]
+pub struct Wall<'a, 'b> {
+    /// The evaluated wall.
+    pub object: &'b Evaluated<'a>,
+    /// Its storey: a place in [`Options::storeys`] (0 when there is only one).
+    pub storey: usize,
+}
+
+impl<'a, 'b> Wall<'a, 'b> {
+    /// A wall on the first storey.
+    pub fn new(object: &'b Evaluated<'a>) -> Wall<'a, 'b> {
+        Wall { object, storey: 0 }
+    }
+}
+
 /// An error writing a scene.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Error(pub String);
@@ -53,10 +81,15 @@ impl From<opo_engine::Error> for Error {
 pub struct Options {
     /// Name of the project.
     pub project: String,
-    /// Name of the storey the walls stand on.
+    /// Name of the one storey of a building without [`Options::storeys`].
     pub storey: String,
     /// The storey (its elevation places it; the scene's heights are measured from it).
     pub context: Context,
+    /// The storeys of the building, each with a name and an elevation. Walls, and free
+    /// objects, name the one they belong to by its place in this list ([`Wall::storey`],
+    /// [`Free::storey`]); objects in a wall follow their wall. Empty: one storey, named
+    /// [`Options::storey`], at the context's elevation.
+    pub storeys: Vec<Storey>,
     /// Level of detail of the objects' solids.
     pub lod: Lod,
     /// Seed of the GlobalIds: the same seed gives the same ids, so a scene written again
@@ -72,6 +105,7 @@ impl Default for Options {
             project: "Project".into(),
             storey: "Storey".into(),
             context: Context::default(),
+            storeys: Vec::new(),
             lod: Lod::High,
             seed: "opo".into(),
             timestamp: String::new(),
@@ -91,6 +125,8 @@ pub struct Free<'a, 'b> {
     pub rotation: f64,
     /// Height of the object's z = 0 above the storey, in metres.
     pub height: f64,
+    /// The storey it stands on: a place in [`Options::storeys`] (0 when there is only one).
+    pub storey: usize,
 }
 
 impl<'a, 'b> Free<'a, 'b> {
@@ -101,6 +137,7 @@ impl<'a, 'b> Free<'a, 'b> {
             at,
             rotation: 0.0,
             height: 0.0,
+            storey: 0,
         }
     }
 }
@@ -112,18 +149,74 @@ pub fn write(
     objects: &[Placement<'_, '_>],
     options: &Options,
 ) -> Result<String, Error> {
-    write_all(walls, objects, &[], options)
+    let walls: Vec<Wall<'_, '_>> = walls.iter().map(|w| Wall::new(w)).collect();
+    write_all(&walls, objects, &[], options)
 }
 
 /// Write walls, the objects placed in them and the objects that stand on their own as an
 /// IFC 4.3 STEP file. Free objects are written after the hosted ones, in the order given.
+///
+/// Walls are joined per storey, so walls of different storeys never join. A [`Placement`]
+/// names its wall by its place in `walls`.
 pub fn write_all(
-    walls: &[&Evaluated<'_>],
+    walls: &[Wall<'_, '_>],
     objects: &[Placement<'_, '_>],
     free: &[Free<'_, '_>],
     options: &Options,
 ) -> Result<String, Error> {
-    let scene = build_scene(walls, objects, options.lod)?;
+    let storeys: Vec<Storey> = if options.storeys.is_empty() {
+        vec![Storey {
+            name: options.storey.clone(),
+            elevation: options.context.level_elevation,
+        }]
+    } else {
+        options.storeys.clone()
+    };
+    let too_high = |what: &str, i: usize, storey: usize| {
+        Error(format!(
+            "{what} {i} stands on storey {storey}, but there are {} storeys",
+            storeys.len()
+        ))
+    };
+    for (i, wall) in walls.iter().enumerate() {
+        if wall.storey >= storeys.len() {
+            return Err(too_high("wall", i, wall.storey));
+        }
+    }
+    for (i, f) in free.iter().enumerate() {
+        if f.storey >= storeys.len() {
+            return Err(too_high("free object", i, f.storey));
+        }
+    }
+    // One scene per storey: its walls, and the objects in them, with their walls' places
+    // in the storey's own list.
+    let mut scenes = Vec::new();
+    let mut wall_at = vec![(0, 0); walls.len()];
+    let mut object_at = vec![(0, 0); objects.len()];
+    for s in 0..storeys.len() {
+        let mut here: Vec<&Evaluated<'_>> = Vec::new();
+        for (i, wall) in walls.iter().enumerate().filter(|(_, x)| x.storey == s) {
+            wall_at[i] = (s, here.len());
+            here.push(wall.object);
+        }
+        let mut placed = Vec::new();
+        for (i, p) in objects.iter().enumerate() {
+            let wall = walls.get(p.wall).ok_or_else(|| {
+                Error(format!(
+                    "an object names wall {}, which is not in the scene",
+                    p.wall
+                ))
+            })?;
+            if wall.storey == s {
+                object_at[i] = (s, placed.len());
+                placed.push(Placement {
+                    wall: wall_at[p.wall].1,
+                    ..*p
+                });
+            }
+        }
+        scenes.push(build_scene(&here, &placed, options.lod)?);
+    }
     let mut w = Writer::new(&options.seed);
 
     // Project, units and contexts.
@@ -160,16 +253,19 @@ pub fn write_all(
     let building = w.add(format!(
         "IFCBUILDING({gid},$,'Building',$,$,{building_pl},$,$,.ELEMENT.,$,$,$)"
     ));
-    let elevation = options.context.level_elevation;
-    let storey_at = w.add(format!("IFCCARTESIANPOINT((0.,0.,{}))", real(elevation)));
-    let storey_axes = w.add(format!("IFCAXIS2PLACEMENT3D({storey_at},$,$)"));
-    let storey_pl = w.add(format!("IFCLOCALPLACEMENT({building_pl},{storey_axes})"));
-    let gid = w.gid("storey");
-    let storey = w.add(format!(
-        "IFCBUILDINGSTOREY({gid},$,{},$,$,{storey_pl},$,$,.ELEMENT.,{})",
-        text(&options.storey),
-        real(elevation)
-    ));
+    let mut storey_ids = Vec::new();
+    for (k, st) in storeys.iter().enumerate() {
+        let at = w.add(format!("IFCCARTESIANPOINT((0.,0.,{}))", real(st.elevation)));
+        let axes = w.add(format!("IFCAXIS2PLACEMENT3D({at},$,$)"));
+        let pl = w.add(format!("IFCLOCALPLACEMENT({building_pl},{axes})"));
+        let gid = w.gid(&storey_path(k, ""));
+        let id = w.add(format!(
+            "IFCBUILDINGSTOREY({gid},$,{},$,$,{pl},$,$,.ELEMENT.,{})",
+            text(&st.name),
+            real(st.elevation)
+        ));
+        storey_ids.push((id, pl));
+    }
     w.relate(
         "aggregates/project",
         "IFCRELAGGREGATES",
@@ -182,20 +278,19 @@ pub fn write_all(
         &site,
         std::slice::from_ref(&building),
     );
-    w.relate(
-        "aggregates/building",
-        "IFCRELAGGREGATES",
-        &building,
-        std::slice::from_ref(&storey),
-    );
+    let all: Vec<String> = storey_ids.iter().map(|(id, _)| id.clone()).collect();
+    w.relate("aggregates/building", "IFCRELAGGREGATES", &building, &all);
 
-    let mut contained = Vec::new();
+    let mut contained: Vec<Vec<String>> = vec![Vec::new(); storeys.len()];
     // Every element with its evaluated object, for the type objects.
     let mut occurrences: Vec<(&Evaluated<'_>, String)> = Vec::new();
 
     // Walls, their own solids before openings are cut (the openings are their own elements).
     let mut wall_ids = Vec::new();
-    for (i, (wall, sw)) in walls.iter().zip(&scene.walls).enumerate() {
+    for (i, wall) in walls.iter().enumerate() {
+        let (s, j) = wall_at[i];
+        let (wall, sw) = (wall.object, &scenes[s].walls[j]);
+        let storey_pl = &storey_ids[s].1;
         let solid = match &sw.body {
             Body::Difference { from, .. } => from.as_ref(),
             b => b,
@@ -204,20 +299,23 @@ pub fn write_all(
         let pl = w.add(format!("IFCLOCALPLACEMENT({storey_pl},{wcs})"));
         let id = w.element(&format!("wall/{i}"), wall, i, &pl, shape.as_deref())?;
         w.psets(&format!("wall/{i}"), wall, &id)?;
-        contained.push(id.clone());
-        occurrences.push((*wall, id.clone()));
+        contained[s].push(id.clone());
+        occurrences.push((wall, id.clone()));
         wall_ids.push((id, pl));
     }
 
     // Hosted objects, with the openings they cut and fill.
-    for (i, (p, so)) in objects.iter().zip(&scene.objects).enumerate() {
+    for (i, p) in objects.iter().enumerate() {
+        let (s, k) = object_at[i];
+        let so = &scenes[s].objects[k];
+        let storey_pl = &storey_ids[s].1;
         let bodies: Vec<Body> = so.parts.iter().map(|part| part.body.clone()).collect();
         let shape = w.shape(&body_ctx, &bodies)?;
         let (wall_id, wall_pl) = wall_ids[p.wall].clone();
         let pl = w.add(format!("IFCLOCALPLACEMENT({storey_pl},{wcs})"));
         let id = w.element(&format!("object/{i}"), p.object, i, &pl, shape.as_deref())?;
         w.psets(&format!("object/{i}"), p.object, &id)?;
-        contained.push(id.clone());
+        contained[s].push(id.clone());
         occurrences.push((p.object, id.clone()));
         if let Some(void) = &so.void {
             let shape = w.shape(&body_ctx, std::slice::from_ref(void))?;
@@ -253,21 +351,25 @@ pub fn write_all(
             .map(|part| part.body.mapped(&place))
             .collect();
         let shape = w.shape(&body_ctx, &bodies)?;
+        let storey_pl = &storey_ids[f.storey].1;
         let pl = w.add(format!("IFCLOCALPLACEMENT({storey_pl},{wcs})"));
         let path = format!("free/{i}");
         let id = w.element(&path, f.object, i, &pl, shape.as_deref())?;
         w.psets(&path, f.object, &id)?;
-        contained.push(id.clone());
+        contained[f.storey].push(id.clone());
         occurrences.push((f.object, id));
     }
 
     w.types(&project, &occurrences);
-    if !contained.is_empty() {
-        let gid = w.gid("storey/contains");
-        w.add(format!(
-            "IFCRELCONTAINEDINSPATIALSTRUCTURE({gid},$,$,$,({}),{storey})",
-            contained.join(",")
-        ));
+    for (k, ids) in contained.iter().enumerate() {
+        if !ids.is_empty() {
+            let gid = w.gid(&storey_path(k, "/contains"));
+            w.add(format!(
+                "IFCRELCONTAINEDINSPATIALSTRUCTURE({gid},$,$,$,({}),{})",
+                ids.join(","),
+                storey_ids[k].0
+            ));
+        }
     }
     Ok(w.finish(options))
 }
@@ -796,6 +898,15 @@ fn circular(p0: [f64; 3], p1: [f64; 3], p2: [f64; 3], w: f64) -> bool {
         return false;
     }
     (la - lb).abs() < 1e-9 * la.max(1.0) && (dot(a, chord) / (la * lc) - w).abs() < 1e-9
+}
+
+/// The path of a storey (or of what belongs to it) in the GlobalIds: the first storey keeps
+/// the path it always had.
+fn storey_path(k: usize, tail: &str) -> String {
+    match k {
+        0 => format!("storey{tail}"),
+        _ => format!("storey/{k}{tail}"),
+    }
 }
 
 /// What makes two elements the same variant of a type: the object's name and the values of

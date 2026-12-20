@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use opo_engine::{Context, Evaluated, Library, Object};
+use opo_engine::{Context, Library, Object};
 use opo_ifc::Free;
 use serde_json::{Map, Value, json};
 
@@ -74,7 +74,7 @@ fn written() -> String {
             ..Free::new(&stair, [2.0, 0.5])
         },
     ];
-    let walls: Vec<&Evaluated<'_>> = Vec::new();
+    let walls: Vec<opo_ifc::Wall<'_, '_>> = Vec::new();
     opo_ifc::write_all(&walls, &[], &free, &opo_ifc::Options::default()).unwrap()
 }
 
