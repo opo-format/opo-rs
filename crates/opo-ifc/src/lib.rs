@@ -13,6 +13,8 @@
 //! - parameters in the type's parameter property set (`opo::ifc.parameter_pset`), and the
 //!   properties of `opo::ifc.property_sets` and `opo::ifc.properties`.
 //!
+//! - objects that stand on their own (slabs, columns, beams, stairs, railings…, see [`Free`]),
+//!   each as an element of its class with its model's solids;
 //! - one type object per object type and variant (`IfcDoorType`, `IfcWallType`…), declared by
 //!   the project and related to its occurrences by `IfcRelDefinesByType`.
 //!
@@ -77,10 +79,48 @@ impl Default for Options {
     }
 }
 
-/// Write walls and the objects placed in them as an IFC 4.3 STEP file.
+/// An object that stands on its own, not in a wall: a slab, column, beam, stair, railing,
+/// curtain wall… Its model is placed on the storey at a point, turned about the vertical.
+#[derive(Debug, Clone, Copy)]
+pub struct Free<'a, 'b> {
+    /// The evaluated object (its slots hold its drawn geometry, in its own coordinates).
+    pub object: &'b Evaluated<'a>,
+    /// Where the object's origin stands on the storey, in metres.
+    pub at: [f64; 2],
+    /// Turn about the vertical axis through `at`, in degrees, counter-clockwise.
+    pub rotation: f64,
+    /// Height of the object's z = 0 above the storey, in metres.
+    pub height: f64,
+}
+
+impl<'a, 'b> Free<'a, 'b> {
+    /// An object with its origin at a point on the storey, not turned, at the storey's level.
+    pub fn new(object: &'b Evaluated<'a>, at: [f64; 2]) -> Free<'a, 'b> {
+        Free {
+            object,
+            at,
+            rotation: 0.0,
+            height: 0.0,
+        }
+    }
+}
+
+/// Write walls and the objects placed in them as an IFC 4.3 STEP file (see [`write_all`] for
+/// objects that stand on their own too).
 pub fn write(
     walls: &[&Evaluated<'_>],
     objects: &[Placement<'_, '_>],
+    options: &Options,
+) -> Result<String, Error> {
+    write_all(walls, objects, &[], options)
+}
+
+/// Write walls, the objects placed in them and the objects that stand on their own as an
+/// IFC 4.3 STEP file. Free objects are written after the hosted ones, in the order given.
+pub fn write_all(
+    walls: &[&Evaluated<'_>],
+    objects: &[Placement<'_, '_>],
+    free: &[Free<'_, '_>],
     options: &Options,
 ) -> Result<String, Error> {
     let scene = build_scene(walls, objects, options.lod)?;
@@ -194,6 +234,31 @@ pub fn write(
             let gid = w.gid(&format!("object/{i}/fills"));
             w.add(format!("IFCRELFILLSELEMENT({gid},$,$,$,{opening},{id})"));
         }
+    }
+
+    // Objects that stand on their own: their model's solids, turned and moved in place.
+    for (i, f) in free.iter().enumerate() {
+        let (sin, cos) = f.rotation.to_radians().sin_cos();
+        let place = |q: [f64; 3]| {
+            [
+                f.at[0] + q[0] * cos - q[1] * sin,
+                f.at[1] + q[0] * sin + q[1] * cos,
+                q[2] + f.height,
+            ]
+        };
+        let bodies: Vec<Body> = f
+            .object
+            .model(options.lod)?
+            .into_iter()
+            .map(|part| part.body.mapped(&place))
+            .collect();
+        let shape = w.shape(&body_ctx, &bodies)?;
+        let pl = w.add(format!("IFCLOCALPLACEMENT({storey_pl},{wcs})"));
+        let path = format!("free/{i}");
+        let id = w.element(&path, f.object, i, &pl, shape.as_deref())?;
+        w.psets(&path, f.object, &id)?;
+        contained.push(id.clone());
+        occurrences.push((f.object, id));
     }
 
     w.types(&project, &occurrences);
