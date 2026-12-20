@@ -20,7 +20,11 @@
 //!   the project and related to its occurrences by `IfcRelDefinesByType`;
 //! - the `values` of `opo::ifc.quantities` as `IfcElementQuantity` sets.
 //!
-//! Not yet written: plan representations, materials, quantities measured from the geometry.
+//! - plan representations: the curves of plan symbols as an `Annotation` (`Annotation2D`)
+//!   and the outlines of areas (a wall's layers, a symbol's hatched area) as a `FootPrint`
+//!   (`Curve2D`), in a 2D `Plan` context with those two subcontexts (`PLAN_VIEW`).
+//!
+//! Not yet written: materials, quantities measured from the geometry.
 //!
 //! The same scene, options and seed always give the same file: GlobalIds are derived from
 //! the seed and each entity's place in the scene.
@@ -28,7 +32,9 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use opo_engine::{Body, Context, Evaluated, Loop, NurbsCurve, Placement, build_scene};
+use opo_engine::{
+    Body, Context, DrawingItem, Evaluated, Loop, NurbsCurve, Placement, Profile, build_scene,
+};
 use opo_model::Lod;
 use serde_json::Value as Json;
 
@@ -306,6 +312,7 @@ pub fn write_all(
         "IFCPROJECT({gid},$,{},$,$,$,$,({model}),{units})",
         text(&options.project)
     ));
+    w.project = Some((w.lines.len() - 1, model.clone()));
 
     // Site, building and storey.
     let site_pl = w.add(format!("IFCLOCALPLACEMENT($,{wcs})"));
@@ -362,7 +369,12 @@ pub fn write_all(
             Body::Difference { from, .. } => from.as_ref(),
             b => b,
         };
-        let shape = w.shape(&body_ctx, std::slice::from_ref(solid))?;
+        let plan: Vec<PlanItem> = sw
+            .layers
+            .iter()
+            .flat_map(|(profile, _)| outlines(profile))
+            .collect();
+        let shape = w.shape_with_plan(&body_ctx, std::slice::from_ref(solid), &plan)?;
         let pl = w.add(format!("IFCLOCALPLACEMENT({storey_pl},{wcs})"));
         let path = element_path("wall", i, info);
         let id = w.element(&path, wall, info, i, &pl, shape.as_deref())?;
@@ -379,7 +391,8 @@ pub fn write_all(
         let so = &scenes[s].objects[k];
         let storey_pl = &storey_ids[s].1;
         let bodies: Vec<Body> = so.parts.iter().map(|part| part.body.clone()).collect();
-        let shape = w.shape(&body_ctx, &bodies)?;
+        let plan = symbol_items(&so.symbols);
+        let shape = w.shape_with_plan(&body_ctx, &bodies, &plan)?;
         let (wall_id, wall_pl) = wall_ids[p.wall].clone();
         let pl = w.add(format!("IFCLOCALPLACEMENT({storey_pl},{wcs})"));
         let path = element_path("object", i, info);
@@ -420,7 +433,17 @@ pub fn write_all(
             .into_iter()
             .map(|part| part.body.mapped(&place))
             .collect();
-        let shape = w.shape(&body_ctx, &bodies)?;
+        let symbols: Vec<DrawingItem> = f
+            .object
+            .plan_symbols(options.lod)?
+            .into_iter()
+            .map(|d| DrawingItem {
+                curves: d.curves.iter().map(|c| c.mapped(&place)).collect(),
+                area: d.area.map(|a| a.mapped(&place)),
+                ..d
+            })
+            .collect();
+        let shape = w.shape_with_plan(&body_ctx, &bodies, &symbol_items(&symbols))?;
         let storey_pl = &storey_ids[f.storey].1;
         let pl = w.add(format!("IFCLOCALPLACEMENT({storey_pl},{wcs})"));
         let path = element_path("free", i, &f.info);
@@ -448,6 +471,10 @@ pub fn write_all(
 struct Writer {
     lines: Vec<String>,
     seed: String,
+    /// The project's line and its model context, so the plan context can be added to it.
+    project: Option<(usize, String)>,
+    /// The plan context's subcontexts (annotation, footprint), once an element needs them.
+    plan: Option<(String, String)>,
 }
 
 impl Writer {
@@ -455,6 +482,8 @@ impl Writer {
         Writer {
             lines: Vec::new(),
             seed: seed.into(),
+            project: None,
+            plan: None,
         }
     }
 
@@ -475,8 +504,84 @@ impl Writer {
         self.add(format!("{class}({gid},$,$,$,{from},({}))", to.join(",")));
     }
 
+    /// The product shape of solids and plan items, or `None` for neither.
+    fn shape_with_plan(
+        &mut self,
+        ctx: &str,
+        bodies: &[Body],
+        plan: &[PlanItem],
+    ) -> Result<Option<String>, Error> {
+        let reps = self.plan_reps(plan);
+        self.shape_and(ctx, bodies, reps)
+    }
+
     /// The product shape of solids, or `None` for no solid.
     fn shape(&mut self, ctx: &str, bodies: &[Body]) -> Result<Option<String>, Error> {
+        self.shape_and(ctx, bodies, Vec::new())
+    }
+
+    /// The plan context and its two subcontexts, made on first use and added to the project.
+    fn plan_contexts(&mut self) -> (String, String) {
+        if let Some(p) = &self.plan {
+            return p.clone();
+        }
+        let o = self.add("IFCCARTESIANPOINT((0.,0.))");
+        let axes = self.add(format!("IFCAXIS2PLACEMENT2D({o},$)"));
+        let ctx = self.add(format!(
+            "IFCGEOMETRICREPRESENTATIONCONTEXT($,'Plan',2,1.E-05,{axes},$)"
+        ));
+        let sub = |w: &mut Writer, id: &str| {
+            w.add(format!(
+                "IFCGEOMETRICREPRESENTATIONSUBCONTEXT('{id}','Plan',*,*,*,*,{ctx},$,.PLAN_VIEW.,$)"
+            ))
+        };
+        let annotation = sub(self, "Annotation");
+        let footprint = sub(self, "FootPrint");
+        if let Some((line, model)) = self.project.clone() {
+            self.lines[line] =
+                self.lines[line].replace(&format!("({model})"), &format!("({model},{ctx})"));
+        }
+        self.plan = Some((annotation.clone(), footprint.clone()));
+        (annotation, footprint)
+    }
+
+    /// The plan representations of items: curves as `Annotation` (`Annotation2D`), outlines
+    /// of areas as `FootPrint` (`Curve2D`), both in the plan context.
+    fn plan_reps(&mut self, items: &[PlanItem]) -> Vec<String> {
+        if items.is_empty() {
+            return Vec::new();
+        }
+        let (annotation, footprint) = self.plan_contexts();
+        let local = |p: [f64; 3]| [p[0], p[1]];
+        let (mut curves, mut outlines) = (Vec::new(), Vec::new());
+        for item in items {
+            match item {
+                PlanItem::Curve(c) => curves.push(self.curve(c, &local)),
+                PlanItem::Outline(l) => outlines.push(self.loop_curve(l, &local)),
+            }
+        }
+        let mut reps = Vec::new();
+        for (ctx, id, kind, refs) in [
+            (annotation, "Annotation", "Annotation2D", curves),
+            (footprint, "FootPrint", "Curve2D", outlines),
+        ] {
+            if !refs.is_empty() {
+                reps.push(self.add(format!(
+                    "IFCSHAPEREPRESENTATION({ctx},'{id}','{kind}',({}))",
+                    refs.join(",")
+                )));
+            }
+        }
+        reps
+    }
+
+    /// The product shape of solids with other representations already made.
+    fn shape_and(
+        &mut self,
+        ctx: &str,
+        bodies: &[Body],
+        mut reps: Vec<String>,
+    ) -> Result<Option<String>, Error> {
         let mut items = Vec::new();
         let mut swept = true;
         for b in bodies {
@@ -486,7 +591,13 @@ impl Writer {
             }
         }
         if items.is_empty() {
-            return Ok(None);
+            if reps.is_empty() {
+                return Ok(None);
+            }
+            return Ok(Some(self.add(format!(
+                "IFCPRODUCTDEFINITIONSHAPE($,$,({}))",
+                reps.join(",")
+            ))));
         }
         // Booleans are wrapped as CSG solids when they stand beside extrusions, so every
         // item is a solid model.
@@ -511,9 +622,11 @@ impl Writer {
             "IFCSHAPEREPRESENTATION({ctx},'Body','{kind}',({}))",
             refs.join(",")
         ));
-        Ok(Some(
-            self.add(format!("IFCPRODUCTDEFINITIONSHAPE($,$,({rep}))")),
-        ))
+        reps.insert(0, rep);
+        Ok(Some(self.add(format!(
+            "IFCPRODUCTDEFINITIONSHAPE($,$,({}))",
+            reps.join(",")
+        ))))
     }
 
     /// A solid: its reference and whether it is a plain extrusion; `None` for an empty union.
@@ -1014,6 +1127,38 @@ impl Writer {
         s.push_str("ENDSEC;\nEND-ISO-10303-21;\n");
         s
     }
+}
+
+/// Something drawn in a plan.
+enum PlanItem {
+    /// A line or curve of a symbol.
+    Curve(NurbsCurve),
+    /// The outline of an area (a hole too).
+    Outline(Loop),
+}
+
+/// The outlines of an area, holes included. A difference is its first part's outline.
+fn outlines(p: &Profile) -> Vec<PlanItem> {
+    match p {
+        Profile::Area { outer, holes } => std::iter::once(outer)
+            .chain(holes)
+            .map(|l| PlanItem::Outline(l.clone()))
+            .collect(),
+        Profile::Union { of } => of.iter().flat_map(outlines).collect(),
+        Profile::Difference { from, .. } => outlines(from),
+    }
+}
+
+/// The curves and area outlines of plan symbols.
+fn symbol_items(symbols: &[DrawingItem]) -> Vec<PlanItem> {
+    let mut out = Vec::new();
+    for s in symbols {
+        out.extend(s.curves.iter().cloned().map(PlanItem::Curve));
+        if let Some(a) = &s.area {
+            out.extend(outlines(a));
+        }
+    }
+    out
 }
 
 /// Points of a loop, and its segments as indices into them.
