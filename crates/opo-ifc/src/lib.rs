@@ -524,6 +524,22 @@ impl Writer {
                 holes,
                 direction,
             } => Some((self.extrusion(outer, holes, *direction)?, true)),
+            Body::Revolution {
+                outer,
+                holes,
+                center,
+                axis,
+                angle,
+                rise,
+            } => {
+                if rise.abs() > 1e-12 {
+                    // IFC 4.3 has no solid for a screw motion (proposal 0015 §5).
+                    return Err(Error(
+                        "a revolution with a rise has no IFC solid yet".into(),
+                    ));
+                }
+                Some((self.revolution(outer, holes, *center, *axis, *angle)?, true))
+            }
             Body::Union { of } => {
                 let mut acc: Option<String> = None;
                 let mut swept = true;
@@ -622,6 +638,68 @@ impl Writer {
         Ok(self.add(format!(
             "IFCEXTRUDEDAREASOLID({profile},{axes},{along},{})",
             real(depth)
+        )))
+    }
+
+    /// A revolved area solid: the loops placed in their own plane (which contains the axis),
+    /// turned about the axis by `angle` degrees.
+    fn revolution(
+        &mut self,
+        outer: &Loop,
+        holes: &[Loop],
+        center: [f64; 3],
+        axis: [f64; 3],
+        angle: f64,
+    ) -> Result<String, Error> {
+        let pts: Vec<[f64; 3]> = outer.0.iter().flat_map(|c| c.points.clone()).collect();
+        let Some(&o) = pts.first() else {
+            return Err(Error("a revolution has an empty loop".into()));
+        };
+        let mut n = [0.0; 3];
+        for k in 0..pts.len() {
+            let (a, b) = (pts[k], pts[(k + 1) % pts.len()]);
+            n[0] += (a[1] - b[1]) * (a[2] + b[2]);
+            n[1] += (a[2] - b[2]) * (a[0] + b[0]);
+            n[2] += (a[0] - b[0]) * (a[1] + b[1]);
+        }
+        let z = unit(n).ok_or_else(|| Error("a revolution's loop has no plane".into()))?;
+        let x = pts
+            .iter()
+            .find_map(|p| {
+                let e = sub(*p, o);
+                unit(sub(e, scale(z, dot(e, z))))
+            })
+            .ok_or_else(|| Error("a revolution's loop is a point".into()))?;
+        let y = cross(z, x);
+        let local = |p: [f64; 3]| {
+            let e = sub(p, o);
+            [dot(e, x), dot(e, y)]
+        };
+        let outer_curve = self.loop_curve(outer, &local);
+        let profile = if holes.is_empty() {
+            self.add(format!(
+                "IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,$,{outer_curve})"
+            ))
+        } else {
+            let inner: Vec<String> = holes.iter().map(|h| self.loop_curve(h, &local)).collect();
+            self.add(format!(
+                "IFCARBITRARYPROFILEDEFWITHVOIDS(.AREA.,$,{outer_curve},({}))",
+                inner.join(",")
+            ))
+        };
+        let at = self.point3(o);
+        let zd = self.direction(z);
+        let xd = self.direction(x);
+        let axes = self.add(format!("IFCAXIS2PLACEMENT3D({at},{zd},{xd})"));
+        // The axis in the profile's own coordinates (it lies in the plane).
+        let c = local(center);
+        let k = [dot(axis, x), dot(axis, y)];
+        let loc = self.point3([c[0], c[1], 0.0]);
+        let dir = self.direction([k[0], k[1], 0.0]);
+        let ax = self.add(format!("IFCAXIS1PLACEMENT({loc},{dir})"));
+        Ok(self.add(format!(
+            "IFCREVOLVEDAREASOLID({profile},{axes},{ax},{})",
+            real(angle.to_radians())
         )))
     }
 
@@ -1261,6 +1339,36 @@ mod tests {
             let dir = std::path::PathBuf::from(dir);
             std::fs::write(dir.join("tube.ifc"), file_of(&[tube])).unwrap();
         }
+    }
+
+    #[test]
+    fn a_revolution_is_a_revolved_area_solid_and_a_climbing_one_is_refused() {
+        // 0.2 x 0.4 m in the xz plane, centre 4 m from the z axis, a quarter turn.
+        let outer = Loop::polygon(&[
+            [3.9, 0.0, -0.2],
+            [4.1, 0.0, -0.2],
+            [4.1, 0.0, 0.2],
+            [3.9, 0.0, 0.2],
+        ]);
+        let rev = |rise: f64| Body::Revolution {
+            outer: outer.clone(),
+            holes: Vec::new(),
+            center: [0.0; 3],
+            axis: [0.0, 0.0, 1.0],
+            angle: 90.0,
+            rise,
+        };
+        let f = file_of(&[rev(0.0)]);
+        assert!(f.contains("IFCREVOLVEDAREASOLID("), "{f}");
+        assert!(f.contains("IFCAXIS1PLACEMENT("));
+        assert!(
+            f.contains("1.5707963267948966);") || f.contains("1.57079632679"),
+            "{f}"
+        );
+        assert!(f.contains("'SweptSolid'"));
+        let mut w = Writer::new("test");
+        let e = w.shape("#1", &[rev(3.0)]).unwrap_err();
+        assert!(e.0.contains("rise"), "{}", e.0);
     }
 
     #[test]

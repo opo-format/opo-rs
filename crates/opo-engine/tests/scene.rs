@@ -29,6 +29,7 @@ fn extrusions(b: &Body, out: &mut Vec<([f64; 3], f64)>) {
             let len = direction.iter().map(|d| d * d).sum::<f64>().sqrt();
             out.push((p, len));
         }
+        Body::Revolution { outer, .. } => out.push((outer.0[0].points[0], 0.0)),
         Body::Union { of } => of.iter().for_each(|x| extrusions(x, out)),
         Body::Difference { from, minus } => {
             extrusions(from, out);
@@ -545,7 +546,7 @@ fn opo_recipe_bounds(b: &Body) -> ([f64; 3], [f64; 3]) {
     let mut pts = Vec::new();
     fn walk(b: &Body, out: &mut Vec<[f64; 3]>) {
         match b {
-            Body::Extrusion { outer, .. } => {
+            Body::Extrusion { outer, .. } | Body::Revolution { outer, .. } => {
                 out.extend(outer.0.iter().flat_map(|c| c.points.clone()))
             }
             Body::Union { of } => of.iter().for_each(|x| walk(x, out)),
