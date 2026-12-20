@@ -260,3 +260,50 @@ fn a_kink_between_a_line_and_an_arc_is_a_mitre() {
     assert!((got - expect).abs() < TOL, "{got} vs {expect}");
     assert!((layer_area(&scene, 1) - 1.2).abs() < TOL);
 }
+
+#[test]
+fn a_butt_join_with_a_wall_along_an_arc_lets_the_first_wall_run_through() {
+    // Proposal 0009: the wall placed first runs through, zone by zone, to the outer face of the
+    // other's zone; the other starts at the inner face of the first's zone. Wall A runs along
+    // the x axis from the origin; wall B leaves the origin upwards on an arc about (-4, 0).
+    let lib = Library::new(&fixtures());
+    let wall = load(&lib);
+    let a = wall_along(&lib, &wall, json!([[0, 0], [8, 0]]));
+    let b = wall_along(
+        &lib,
+        &wall,
+        json!({"type": "path", "segments": [
+            {"arc": {"start": [0, 0], "end": [-4, 4], "center": [-4, 0], "ccw": true}}]}),
+    );
+    let butt = |kind| {
+        opo_engine::build_scene_with_joins(
+            &[&a, &b],
+            &[],
+            Lod::Medium,
+            &[opo_recipe::joins::JoinOverride {
+                wall: 0,
+                end: opo_recipe::joins::WallEnd::Start,
+                kind,
+            }],
+        )
+        .unwrap()
+    };
+    let scene = butt(opo_recipe::joins::JoinKind::Butt);
+    // A runs on to B's outer face of each zone: x = -4 + sqrt(r² - y²).
+    let reach = |r: f64, y0: f64, y1: f64| integrate(y0, y1, |y| 4.0 - (r * r - y * y).sqrt());
+    let expect_a =
+        2.4 + reach(3.85, -0.15, -0.05) + reach(3.95, -0.05, 0.05) + reach(4.05, 0.05, 0.15);
+    // B starts where A's zones end: from y = -0.05, 0.05 and 0.15 up to the end at 90°.
+    let from = |r1: f64, r2: f64, y: f64| {
+        integrate(r1, r2, |r| {
+            r * (std::f64::consts::FRAC_PI_2 - (y / r).asin())
+        })
+    };
+    let expect_b = from(3.85, 3.95, -0.05) + from(3.95, 4.05, 0.05) + from(4.05, 4.15, 0.15);
+    let (got_a, got_b) = (layer_area(&scene, 0), layer_area(&scene, 1));
+    assert!((got_a - expect_a).abs() < TOL, "{got_a} vs {expect_a}");
+    assert!((got_b - expect_b).abs() < TOL, "{got_b} vs {expect_b}");
+    // Not the same as the default mitre.
+    let mitre = build_scene(&[&a, &b], &[], Lod::Medium).unwrap();
+    assert!((layer_area(&mitre, 0) - got_a).abs() > 1e-3);
+}
