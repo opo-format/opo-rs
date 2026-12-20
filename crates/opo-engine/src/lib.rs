@@ -733,8 +733,14 @@ pub fn build_scene_with_joins(
                 .collect::<Vec<_>>(),
         );
     }
+    // Openings that layers may wrap round (proposal 0010): wall, footprint, origin and direction
+    // of the wall there. An opening of an object with a frame part is left square: the return
+    // would have to stop at the frame, which is not implemented yet.
+    type Opening = (usize, opo_recipe::MultiPolygon<f64>, [f64; 2], [f64; 2]);
+    let mut openings: Vec<Opening> = Vec::new();
     let mut scene_objects = Vec::new();
     for p in objects {
+        let mut opening = None;
         let wall = walls.get(p.wall).ok_or_else(|| {
             Error(format!(
                 "an object names wall {}, which is not in the scene",
@@ -774,8 +780,9 @@ pub fn build_scene_with_joins(
             for (area, _) in &mut layer_areas[p.wall] {
                 *area = opo_recipe::joins::difference_exact(area, &foot);
             }
+            opening = Some((p.wall, foot, o, d));
         }
-        let parts = p
+        let parts: Vec<Part> = p
             .object
             .model(lod)?
             .into_iter()
@@ -784,6 +791,13 @@ pub fn build_scene_with_joins(
                 part
             })
             .collect();
+        if let Some(o) = opening
+            && !parts
+                .iter()
+                .any(|x| x.category == Some(PartCategory::Frame))
+        {
+            openings.push(o);
+        }
         let symbols = p
             .object
             .plan_symbols(lod)?
@@ -814,6 +828,86 @@ pub fn build_scene_with_joins(
             plan_cut,
             void: placed_void,
         });
+    }
+    // Layers that wrap (proposal 0010): the returns, once every opening is cut.
+    for (i, (w, areas)) in walls.iter().zip(layer_areas.iter_mut()).enumerate() {
+        let wraps = opo_recipe::wrap::layer_wraps(&w.ev);
+        if wraps.iter().all(|x| *x == opo_recipe::wrap::Wrap::None) {
+            continue;
+        }
+        let plan = &plans[i];
+        let layers: Vec<opo_recipe::wrap::WrapLayer> = plan
+            .layers
+            .iter()
+            .zip(&wraps)
+            .map(
+                |((start, thickness, _, _), wrap)| opo_recipe::wrap::WrapLayer {
+                    start: *start,
+                    thickness: *thickness,
+                    wrap: *wrap,
+                },
+            )
+            .collect();
+        let mut polys: Vec<opo_recipe::MultiPolygon<f64>> =
+            areas.iter().map(|(a, _)| a.clone()).collect();
+        for (wall, foot, o, d) in &openings {
+            if *wall == i {
+                opo_recipe::wrap::wrap_at_opening(
+                    &mut polys,
+                    &layers,
+                    plan.left,
+                    plan.thickness,
+                    foot,
+                    *o,
+                    *d,
+                );
+            }
+        }
+        // Free ends: a path end that meets no wall.
+        let path = &plan.path;
+        if path.len() >= 2 {
+            let last = path.len() - 1;
+            for (start, point, dir) in [
+                (
+                    true,
+                    path[0],
+                    [path[1][0] - path[0][0], path[1][1] - path[0][1]],
+                ),
+                (
+                    false,
+                    path[last],
+                    [
+                        path[last][0] - path[last - 1][0],
+                        path[last][1] - path[last - 1][1],
+                    ],
+                ),
+            ] {
+                let end = if start {
+                    opo_recipe::joins::WallEnd::Start
+                } else {
+                    opo_recipe::joins::WallEnd::End
+                };
+                if joined[i].meetings.iter().any(|m| m.end == end) {
+                    continue;
+                }
+                let len = (dir[0] * dir[0] + dir[1] * dir[1]).sqrt();
+                if len < 1e-12 {
+                    continue;
+                }
+                opo_recipe::wrap::wrap_at_end(
+                    &mut polys,
+                    &layers,
+                    plan.left,
+                    plan.thickness,
+                    point,
+                    [dir[0] / len, dir[1] / len],
+                    start,
+                );
+            }
+        }
+        for ((a, _), p) in areas.iter_mut().zip(polys) {
+            *a = p;
+        }
     }
     for (w, areas) in scene_walls.iter_mut().zip(layer_areas) {
         w.layers = areas

@@ -303,10 +303,10 @@ pub fn locate(path: &[[f64; 2]], p: [f64; 2]) -> (f64, f64) {
 /// every vertex is put back on these lines at the end ([`snap`]): a corner at 0.115 m comes out
 /// at 0.115, not 0.11499999.
 #[derive(Default)]
-struct Lines(Vec<([f64; 2], [f64; 2])>);
+pub(crate) struct Lines(Vec<([f64; 2], [f64; 2])>);
 
 impl Lines {
-    fn add(&mut self, p: [f64; 2], d: [f64; 2]) {
+    pub(crate) fn add(&mut self, p: [f64; 2], d: [f64; 2]) {
         let d = unit(d);
         if d != [0.0, 0.0] {
             self.0.push((p, d));
@@ -387,7 +387,7 @@ impl Lines {
     }
 
     /// A shape with every vertex snapped (see [`Lines::snap`]), repeated vertices dropped.
-    fn snapped(&self, shape: &MultiPolygon<f64>, tol: f64) -> MultiPolygon<f64> {
+    pub(crate) fn snapped(&self, shape: &MultiPolygon<f64>, tol: f64) -> MultiPolygon<f64> {
         let ring = |ls: &LineString<f64>| {
             let mut pts: Vec<(f64, f64)> = Vec::new();
             for c in ls.coords() {

@@ -20,6 +20,7 @@ pub mod load;
 mod mesh;
 mod ops;
 mod run;
+pub mod wrap;
 
 use std::fmt;
 
