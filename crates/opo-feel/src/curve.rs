@@ -158,7 +158,7 @@ impl Spline {
     }
 
     /// The derivative at `t`, by the homogeneous derivative curve (quotient rule).
-    fn derivative(&self, t: f64) -> P {
+    pub(crate) fn derivative(&self, t: f64) -> P {
         let p = self.degree;
         if p == 0 {
             return [0.0; 3];
@@ -208,7 +208,7 @@ impl Spline {
     }
 
     /// Distinct knot values: the spans between them are polynomial (or rational) pieces.
-    fn spans(&self) -> Vec<(f64, f64)> {
+    pub(crate) fn spans(&self) -> Vec<(f64, f64)> {
         let (lo, hi) = (self.knots[self.degree], self.knots[self.hom.len()]);
         let mut out = Vec::new();
         let mut prev = lo;
