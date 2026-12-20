@@ -52,6 +52,11 @@ pub struct Info {
     pub description: Option<String>,
     /// Its `Tag` (the mark on the drawing, a number…).
     pub tag: Option<String>,
+    /// The application's own id for the element, unique in the file. Its `GlobalId`, and
+    /// those of its opening, its relations and its property sets, come from it, so they stay
+    /// the same when elements are added, removed or put in another order. Without one they
+    /// come from the element's place in its list.
+    pub key: Option<String>,
 }
 
 /// A wall of the building and the storey it stands on.
@@ -235,6 +240,17 @@ pub fn write_all(
             return Err(too_high("free object", i, f.storey));
         }
     }
+    let mut keys = std::collections::BTreeSet::new();
+    let given = walls
+        .iter()
+        .map(|x| &x.info)
+        .chain(objects.iter().map(|x| &x.info))
+        .chain(free.iter().map(|x| &x.info));
+    for key in given.filter_map(|i| i.key.as_ref()) {
+        if !keys.insert(key) {
+            return Err(Error(format!("the key {key:?} is given to two elements")));
+        }
+    }
     // One scene per storey: its walls, and the objects in them, with their walls' places
     // in the storey's own list.
     let mut scenes = Vec::new();
@@ -347,8 +363,9 @@ pub fn write_all(
         };
         let shape = w.shape(&body_ctx, std::slice::from_ref(solid))?;
         let pl = w.add(format!("IFCLOCALPLACEMENT({storey_pl},{wcs})"));
-        let id = w.element(&format!("wall/{i}"), wall, info, i, &pl, shape.as_deref())?;
-        w.psets(&format!("wall/{i}"), wall, &id)?;
+        let path = element_path("wall", i, info);
+        let id = w.element(&path, wall, info, i, &pl, shape.as_deref())?;
+        w.psets(&path, wall, &id)?;
         contained[s].push(id.clone());
         occurrences.push((wall, id.clone()));
         wall_ids.push((id, pl));
@@ -364,30 +381,24 @@ pub fn write_all(
         let shape = w.shape(&body_ctx, &bodies)?;
         let (wall_id, wall_pl) = wall_ids[p.wall].clone();
         let pl = w.add(format!("IFCLOCALPLACEMENT({storey_pl},{wcs})"));
-        let id = w.element(
-            &format!("object/{i}"),
-            p.object,
-            info,
-            i,
-            &pl,
-            shape.as_deref(),
-        )?;
-        w.psets(&format!("object/{i}"), p.object, &id)?;
+        let path = element_path("object", i, info);
+        let id = w.element(&path, p.object, info, i, &pl, shape.as_deref())?;
+        w.psets(&path, p.object, &id)?;
         contained[s].push(id.clone());
         occurrences.push((p.object, id.clone()));
         if let Some(void) = &so.void {
             let shape = w.shape(&body_ctx, std::slice::from_ref(void))?;
             let opening_pl = w.add(format!("IFCLOCALPLACEMENT({wall_pl},{wcs})"));
-            let gid = w.gid(&format!("object/{i}/opening"));
+            let gid = w.gid(&format!("{path}/opening"));
             let opening = w.add(format!(
                 "IFCOPENINGELEMENT({gid},$,'Opening',$,$,{opening_pl},{},$,.OPENING.)",
                 shape.as_deref().unwrap_or("$")
             ));
-            let gid = w.gid(&format!("object/{i}/voids"));
+            let gid = w.gid(&format!("{path}/voids"));
             w.add(format!(
                 "IFCRELVOIDSELEMENT({gid},$,$,$,{wall_id},{opening})"
             ));
-            let gid = w.gid(&format!("object/{i}/fills"));
+            let gid = w.gid(&format!("{path}/fills"));
             w.add(format!("IFCRELFILLSELEMENT({gid},$,$,$,{opening},{id})"));
         }
     }
@@ -411,7 +422,7 @@ pub fn write_all(
         let shape = w.shape(&body_ctx, &bodies)?;
         let storey_pl = &storey_ids[f.storey].1;
         let pl = w.add(format!("IFCLOCALPLACEMENT({storey_pl},{wcs})"));
-        let path = format!("free/{i}");
+        let path = element_path("free", i, &f.info);
         let id = w.element(&path, f.object, &f.info, i, &pl, shape.as_deref())?;
         w.psets(&path, f.object, &id)?;
         contained[f.storey].push(id.clone());
@@ -962,6 +973,15 @@ fn circular(p0: [f64; 3], p1: [f64; 3], p2: [f64; 3], w: f64) -> bool {
         return false;
     }
     (la - lb).abs() < 1e-9 * la.max(1.0) && (dot(a, chord) / (la * lc) - w).abs() < 1e-9
+}
+
+/// The path of an element in the GlobalIds: its key where the application gave one, else its
+/// kind and its place in its list.
+fn element_path(kind: &str, i: usize, info: &Info) -> String {
+    match &info.key {
+        Some(key) => format!("key/{key}"),
+        None => format!("{kind}/{i}"),
+    }
 }
 
 /// The path of a storey (or of what belongs to it) in the GlobalIds: the first storey keeps
