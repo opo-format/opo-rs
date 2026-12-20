@@ -15,9 +15,11 @@
 //!
 //! T joins and crossings are in [`join_tees`], which works on the polygons.
 //!
-//! Not yet (the engine refuses them, with a message): walls of several straight pieces, kinks
-//! next to arcs, three walls at one corner, butt joins, tight arcs, and walls of different
-//! heights that meet.
+//! A wall's path may have kinks (a line meeting an arc at an angle, or two arcs): the faces are
+//! cut where they cross, a mitre as for a polyline.
+//!
+//! Not yet (the engine refuses them, with a message): three walls at one corner, tight arcs,
+//! and walls of different heights that meet.
 
 mod tee;
 pub use tee::join_tees;
@@ -241,7 +243,7 @@ impl Seg {
 }
 
 /// A line (point, unit direction) or a circle (centre, radius): what a piece lies on.
-enum Under {
+pub(crate) enum Under {
     Line(P2, P2),
     Circle(P2, f64),
 }
@@ -256,7 +258,7 @@ impl Seg {
 }
 
 /// Where two lines and circles cross (none where they are parallel, or apart).
-fn cross_points(a: &Under, b: &Under) -> Vec<P2> {
+pub(crate) fn cross_points(a: &Under, b: &Under) -> Vec<P2> {
     let line_circle = |p: P2, d: P2, c: P2, r: f64| {
         let f = sub(p, c);
         let bb = dot(f, d);
@@ -303,7 +305,7 @@ fn cross_points(a: &Under, b: &Under) -> Vec<P2> {
     }
 }
 
-fn nearest_to(points: Vec<P2>, to: P2) -> Option<P2> {
+pub(crate) fn nearest_to(points: Vec<P2>, to: P2) -> Option<P2> {
     points
         .into_iter()
         .min_by(|a, b| dist(*a, to).total_cmp(&dist(*b, to)))
@@ -371,20 +373,6 @@ fn segs_of(plan: &WallPlan) -> Result<(Vec<Seg>, bool), Error> {
 
 fn wall_of(plan: &WallPlan) -> Result<Wall, Error> {
     let (segs, closed) = segs_of(plan)?;
-    if plan.curve.is_none() && segs.len() != 1 {
-        return Err(Error::Op(
-            "a wall of several straight pieces joined to a wall along an arc is not supported yet"
-                .into(),
-        ));
-    }
-    for w in segs.windows(2) {
-        if dot(w[0].dir_end(), w[1].dir_start()) < 1.0 - 1e-9 {
-            return Err(Error::Op(
-                "a join with a wall whose path has a corner next to an arc is not supported yet"
-                    .into(),
-            ));
-        }
-    }
     let offs = plan.zone_offsets();
     let layers = plan
         .layers
@@ -433,8 +421,35 @@ impl Wall {
             WallEnd::End => self.segs[self.segs.len() - 1].offset(d),
         }
     }
+    /// The whole path offset by `d` to the left. Where two pieces meet at a corner (a kink), the
+    /// offsets of the two are cut where they cross: a mitre on the outer side, an overlap
+    /// removed on the inner side, as for the bends of a polyline.
     fn offset_all(&self, d: f64) -> Result<Vec<Seg>, Error> {
-        self.segs.iter().map(|s| s.offset(d)).collect()
+        let mut out: Vec<Seg> = self
+            .segs
+            .iter()
+            .map(|s| s.offset(d))
+            .collect::<Result<_, _>>()?;
+        let n = out.len();
+        for i in 0..n {
+            let j = (i + 1) % n;
+            if i == j || (!self.closed && j == 0) {
+                continue;
+            }
+            if dot(self.segs[i].dir_end(), self.segs[j].dir_start()) >= 1.0 - 1e-9 {
+                continue;
+            }
+            let p = nearest_to(cross_points(&out[i].under(), &out[j].under()), out[i].end())
+                .ok_or_else(|| {
+                    Error::Op(
+                        "the faces of two pieces of a wall's path do not meet at their corner"
+                            .into(),
+                    )
+                })?;
+            out[i] = out[i].with_end(p)?;
+            out[j] = out[j].with_start(p)?;
+        }
+        Ok(out)
     }
     /// The line across the path at an end, square to it.
     fn square(&self, end: WallEnd) -> Cut {

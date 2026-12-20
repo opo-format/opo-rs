@@ -223,3 +223,40 @@ fn a_straight_wall_crosses_a_wall_along_an_arc() {
     let core = scene.walls[0].layers[1].0.area();
     assert!((core - 0.6).abs() < 1e-6, "{core}");
 }
+
+#[test]
+fn a_kink_between_a_line_and_an_arc_is_a_mitre() {
+    // A wall along a line to (4, 0) and then a quarter arc about the origin (R = 4 m) that
+    // leaves at a right angle, joined in line to a straight wall at its start. The faces meet
+    // where they cross: the left one (y = 0.15, r = 3.85) at P, the right one (y = -0.15,
+    // r = 4.15) at Q.
+    let lib = Library::new(&fixtures());
+    let wall = load(&lib);
+    let kinked = wall_along(
+        &lib,
+        &wall,
+        json!({"type": "path", "segments": [
+            {"line": {"start": [0, 0], "end": [4, 0]}},
+            {"arc": {"start": [4, 0], "end": [0, 4], "center": [0, 0], "ccw": true}}]}),
+    );
+    let before = wall_along(&lib, &wall, json!([[-4, 0], [0, 0]]));
+    let scene = build_scene(&[&kinked, &before], &[], Lod::Medium).unwrap();
+    let p = [(3.85f64 * 3.85 - 0.15 * 0.15).sqrt(), 0.15];
+    let q = [(4.15f64 * 4.15 - 0.15 * 0.15).sqrt(), -0.15];
+    // The straight part: the polygon (0, 0.15), P, Q, (0, -0.15).
+    let pts = [[0.0, 0.15], p, q, [0.0, -0.15]];
+    let shoelace: f64 = (0..4)
+        .map(|i| pts[i][0] * pts[(i + 1) % 4][1] - pts[(i + 1) % 4][0] * pts[i][1])
+        .sum::<f64>()
+        / 2.0;
+    // The arc part, from the mitre line PQ to the end at 90°: the integral of r dr (π/2 - φ).
+    let (dx, dy) = (q[0] - p[0], q[1] - p[1]);
+    let arc_part = integrate(0.0, 1.0, |t| {
+        let (x, y) = (p[0] + t * dx, p[1] + t * dy);
+        (x * dx + y * dy) * (std::f64::consts::FRAC_PI_2 - y.atan2(x))
+    });
+    let expect = shoelace.abs() + arc_part;
+    let got = layer_area(&scene, 0);
+    assert!((got - expect).abs() < TOL, "{got} vs {expect}");
+    assert!((layer_area(&scene, 1) - 1.2).abs() < TOL);
+}
