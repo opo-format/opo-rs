@@ -710,7 +710,10 @@ impl Op {
             Op::Extrude => (&["profile", "from", "to"], &[]),
             Op::Sweep => (&["profile", "path"], &["roll"]),
             Op::Loft => (&["sections"], &[]),
-            Op::Revolve => (&["profile", "center", "axis", "angle"], &["segments"]),
+            Op::Revolve => (
+                &["profile", "center", "axis", "angle"],
+                &["segments", "rise"],
+            ),
             Op::Cylinder => (&["start", "end", "radius"], &["segments"]),
             Op::Move => (&["geometry", "by"], &[]),
             Op::Rotate => (&["geometry", "center", "angle"], &[]),

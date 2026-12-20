@@ -158,7 +158,7 @@ impl Spline {
     }
 
     /// The derivative at `t`, by the homogeneous derivative curve (quotient rule).
-    fn derivative(&self, t: f64) -> P {
+    pub fn derivative(&self, t: f64) -> P {
         let p = self.degree;
         if p == 0 {
             return [0.0; 3];
@@ -208,7 +208,7 @@ impl Spline {
     }
 
     /// Distinct knot values: the spans between them are polynomial (or rational) pieces.
-    fn spans(&self) -> Vec<(f64, f64)> {
+    pub fn spans(&self) -> Vec<(f64, f64)> {
         let (lo, hi) = (self.knots[self.degree], self.knots[self.hom.len()]);
         let mut out = Vec::new();
         let mut prev = lo;
@@ -823,6 +823,97 @@ impl Curve {
             .collect()
     }
 
+    /// The part of the curve between the lengths `from` and `to` from its start (proposal
+    /// 0015): lines stay lines, arcs stay arcs about the same centre. `None` unless
+    /// `0 ≤ from < to ≤ length`, or where a piece cut is a spline (cut splines are not
+    /// defined yet). The result is open.
+    pub fn sub(&self, from: f64, to: f64) -> Option<Curve> {
+        let total = self.length();
+        let eps = 1e-9;
+        if !(from.is_finite() && to.is_finite())
+            || from < -eps
+            || to > total + eps
+            || to - from <= 1e-12
+        {
+            return None;
+        }
+        let (from, to) = (from.max(0.0), to.min(total));
+        let mut pieces = Vec::new();
+        let mut at = 0.0;
+        for piece in &self.pieces {
+            let l = piece.length();
+            let (lo, hi) = (from.max(at) - at, to.min(at + l) - at);
+            at += l;
+            if hi - lo <= 1e-12 {
+                continue;
+            }
+            let whole = lo <= 1e-12 && hi >= l - 1e-12;
+            pieces.push(match piece {
+                Piece::Line { a, b } => {
+                    let d = scale(sub(*b, *a), 1.0 / l);
+                    Piece::Line {
+                        a: if lo <= 1e-12 {
+                            *a
+                        } else {
+                            add(*a, scale(d, lo))
+                        },
+                        b: if hi >= l - 1e-12 {
+                            *b
+                        } else {
+                            add(*a, scale(d, hi))
+                        },
+                    }
+                }
+                Piece::Arc(a) => {
+                    let t0 = lo / a.r;
+                    let (s, c) = t0.sin_cos();
+                    Piece::Arc(Arc {
+                        c: a.c,
+                        e1: add(scale(a.e1, c), scale(a.e2, s)),
+                        e2: add(scale(a.e1, -s), scale(a.e2, c)),
+                        r: a.r,
+                        sweep: if whole { a.sweep } else { (hi - lo) / a.r },
+                    })
+                }
+                Piece::Spline(_) if whole => piece.clone(),
+                Piece::Spline(_) => return None,
+            });
+        }
+        (!pieces.is_empty()).then_some(Curve {
+            pieces,
+            closed: false,
+            plan: self.plan,
+        })
+    }
+
+    /// The curve as a curve value: a context `{start, segments}` of lines and arcs. `None`
+    /// for a curve with a spline.
+    pub fn to_value(&self) -> Option<Value> {
+        use std::collections::BTreeMap;
+        let pt = |p: P| point_value(p, self.plan);
+        let one = |k: &str, f: BTreeMap<String, Value>| {
+            Value::Context(BTreeMap::from([(k.to_string(), Value::Context(f))]))
+        };
+        let mut segments = Vec::new();
+        for piece in &self.pieces {
+            segments.push(match piece {
+                Piece::Line { b, .. } => one("line", BTreeMap::from([("to".to_string(), pt(*b))])),
+                Piece::Arc(a) => one(
+                    "arc",
+                    BTreeMap::from([
+                        ("through".to_string(), pt(a.at_angle(a.sweep / 2.0))),
+                        ("to".to_string(), pt(a.at_angle(a.sweep))),
+                    ]),
+                ),
+                Piece::Spline(_) => return None,
+            });
+        }
+        Some(Value::Context(BTreeMap::from([
+            ("start".to_string(), pt(self.start())),
+            ("segments".to_string(), Value::List(segments)),
+        ])))
+    }
+
     /// The curve as a chain of points no further than `sag` metres from the true curve (a
     /// closed curve ends at its first point).
     pub fn polyline(&self, sag: f64) -> Vec<P> {
@@ -866,7 +957,7 @@ fn parse(args: &[Value], closed: bool) -> Option<Curve> {
 }
 
 /// The curve functions: `area(loop)`, `perimeter(loop)`, `length(curve)`, `point_at(curve, s)`,
-/// `divide(curve, n)` and `count_by_spacing(curve, max)`. An argument that is no curve, or
+/// `divide(curve, n)`, `sub_curve(curve, from, to)` and `count_by_spacing(curve, max)`. An argument that is no curve, or
 /// a loop without an area in plan, gives `null`.
 pub(crate) fn call(name: &str, args: &[Value]) -> Value {
     match name {
@@ -886,6 +977,17 @@ pub(crate) fn call(name: &str, args: &[Value]) -> Value {
                     .map(|p| point_value(p, c.plan))
                     .collect(),
             ),
+            _ => Value::Null,
+        },
+        "sub_curve" => match (
+            parse(args, false),
+            args.get(1).and_then(Value::as_number),
+            args.get(2).and_then(Value::as_number),
+        ) {
+            (Some(c), Some(a), Some(b)) => c
+                .sub(a, b)
+                .and_then(|c| c.to_value())
+                .unwrap_or(Value::Null),
             _ => Value::Null,
         },
         "count_by_spacing" => match (parse(args, false), args.get(1).and_then(Value::as_number)) {
@@ -1079,5 +1181,66 @@ mod tests {
         )
         .unwrap_err();
         assert!(e.contains("line between its ends"), "{e}");
+    }
+}
+
+#[cfg(test)]
+mod sub_curve_tests {
+    use crate::{Scope, Value, eval_str};
+
+    fn ev(src: &str) -> Value {
+        eval_str(src, &Scope::new()).unwrap()
+    }
+    fn num(src: &str) -> f64 {
+        ev(src).as_number().unwrap()
+    }
+    const QUARTER: &str = "{start: [3, 0], segments: [{arc: {through: [2.1213203435596424, 2.1213203435596424], to: [0, 3]}}]}";
+
+    #[test]
+    fn a_piece_of_an_arc_is_an_arc_about_the_same_centre() {
+        let src = format!("sub_curve({QUARTER}, 0, 0.2945243112740431)");
+        assert!((num(&format!("length({src})")) - 0.2945243112740431).abs() < 1e-12);
+        let p = ev(&format!("point_at({src}, 0.2945243112740431)"));
+        let p = p.as_list().unwrap();
+        // 5.625 degrees about the origin, radius 3.
+        let t = 5.625_f64.to_radians();
+        assert!((p[0].as_number().unwrap() - 3.0 * t.cos()).abs() < 1e-12);
+        assert!((p[1].as_number().unwrap() - 3.0 * t.sin()).abs() < 1e-12);
+        // Seen from its start, a later piece is the same arc turned.
+        let l = 3.0 * std::f64::consts::FRAC_PI_2 / 16.0;
+        let q = ev(&format!(
+            "point_at(sub_curve({QUARTER}, {}, {}), 0)",
+            3.0 * l,
+            4.0 * l
+        ));
+        let q = q.as_list().unwrap();
+        let t = (3.0 * 5.625_f64).to_radians();
+        assert!((q[0].as_number().unwrap() - 3.0 * t.cos()).abs() < 1e-12);
+        assert!((q[1].as_number().unwrap() - 3.0 * t.sin()).abs() < 1e-12);
+    }
+
+    #[test]
+    fn a_piece_across_a_corner_keeps_both_pieces() {
+        let src = "sub_curve([[0, 0], [3, 0], [3, 4]], 2, 5)";
+        assert!((num(&format!("length({src})")) - 3.0).abs() < 1e-12);
+        let c = ev("sub_curve([[0, 0], [3, 0], [3, 4]], 2, 5)");
+        let Value::Context(c) = c else { panic!() };
+        assert_eq!(c["segments"].as_list().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_3d_curve_stays_3d_and_bad_ranges_are_null() {
+        let p = ev("point_at(sub_curve([[0, 0, 0], [0, 0, 4]], 1, 3), 0)");
+        assert_eq!(p.as_list().unwrap().len(), 3);
+        assert!((p.as_list().unwrap()[2].as_number().unwrap() - 1.0).abs() < 1e-12);
+        for bad in [
+            "sub_curve([[0, 0], [1, 0]], 0.5, 0.5)",
+            "sub_curve([[0, 0], [1, 0]], 0.7, 0.5)",
+            "sub_curve([[0, 0], [1, 0]], 0, 2)",
+            "sub_curve([[0, 0], [1, 0]], -1, 0.5)",
+            "sub_curve(5, 0, 1)",
+        ] {
+            assert_eq!(ev(bad), Value::Null, "{bad}");
+        }
     }
 }

@@ -512,7 +512,8 @@ pub(crate) fn apply(op: Op, plane: Plane, a: &[Value]) -> Result<Value, Error> {
             let (c, k) = (p3(op, "center", arg(1))?, unit(p3(op, "axis", arg(2))?));
             let angle = num(op, "angle", arg(3))?;
             let segments = opt_num(op, "segments", a.get(4), 24.0)?;
-            revolve(arg(0), c, k, angle, segments)?
+            let rise = opt_num(op, "rise", a.get(5), 0.0)?;
+            revolve(arg(0), c, k, angle, segments, rise)?
         }
         Op::Box => {
             let (lo, hi) = (p3(op, "min", arg(0))?, p3(op, "max", arg(1))?);
@@ -808,7 +809,7 @@ fn transform_3d(
 
 /// The polygons of a region, each with its exact profile: per polygon when the region's edges
 /// are straight, else the whole profile on the first polygon and empty ones on the rest.
-fn exact_parts(
+pub(crate) fn exact_parts(
     shape: MultiPolygon<f64>,
     whole: Option<Profile>,
 ) -> Vec<(Polygon<f64>, Option<Profile>)> {
@@ -1043,12 +1044,22 @@ fn prism(rings: &[Vec<V3>]) -> Option<Body> {
     })
 }
 
-fn revolve(profile: &Value, c: V3, k: V3, angle: f64, segments: f64) -> Result<Value, Error> {
-    let rot = |p: V3, a: f64| {
+fn revolve(
+    profile: &Value,
+    c: V3,
+    k: V3,
+    angle: f64,
+    segments: f64,
+    rise: f64,
+) -> Result<Value, Error> {
+    if norm(k) < 1e-12 {
+        return Err(Error::Op("revolve: 'axis' must not be zero".into()));
+    }
+    let rot = |p: V3, a: f64, climb: f64| {
         let a = a.to_radians();
         let p = sub(p, c);
         add(
-            c,
+            add(c, scale(k, climb)),
             add(
                 add(scale(p, a.cos()), scale(cross(k, p), a.sin())),
                 scale(k, dot(k, p) * (1.0 - a.cos())),
@@ -1057,16 +1068,43 @@ fn revolve(profile: &Value, c: V3, k: V3, angle: f64, segments: f64) -> Result<V
     };
     let steps = ((segments * angle.abs() / 360.0).floor() as usize + 1).max(2);
     let mut out = Vec::new();
-    for (plane, shape) in regions(profile)? {
-        for poly in &shape {
-            let cap = triangulate(&polygon(&ring_ccw(poly)))?;
+    for g in flatten(profile)? {
+        let Shape::Region { plane, shape } = g.shape else {
+            return Err(Error::Op(format!(
+                "expected a region, got {}",
+                kind(&g.shape)
+            )));
+        };
+        let whole = match g.exact {
+            Some(Exact::Profile { profile, .. }) => Some(profile),
+            _ => None,
+        };
+        for (poly, exact) in exact_parts(shape, whole) {
+            let cap = triangulate(&polygon(&ring_ccw(&poly)))?;
             let ring = &cap.verts;
             let m = ring.len();
+            let base: Vec<V3> = ring
+                .iter()
+                .map(|[u, v]| plane.to_3d(*u, *v, 0.0))
+                .collect::<Result<_, _>>()?;
+            if rise != 0.0 && angle.abs() >= 360.0 - 1e-9 {
+                let heights = base.iter().map(|p| dot(sub(*p, c), k));
+                let (lo, hi) = heights.fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), x| {
+                    (l.min(x), h.max(x))
+                });
+                let pitch = rise.abs() * 360.0 / angle.abs();
+                if pitch <= hi - lo + 1e-9 {
+                    return Err(Error::Op(format!(
+                        "revolve: the profile overlaps itself: the rise of {pitch} m per turn is not more than its height of {} m along the axis",
+                        hi - lo
+                    )));
+                }
+            }
             let mut pts = Vec::with_capacity((steps + 1) * m);
             for s in 0..=steps {
-                let a = angle * s as f64 / steps as f64;
-                for [u, v] in ring {
-                    pts.push(rot(plane.to_3d(*u, *v, 0.0)?, a));
+                let f = s as f64 / steps as f64;
+                for p in &base {
+                    pts.push(rot(*p, angle * f, rise * f));
                 }
             }
             let mut faces = Vec::new();
@@ -1084,7 +1122,14 @@ fn revolve(profile: &Value, c: V3, k: V3, angle: f64, segments: f64) -> Result<V
                     .iter()
                     .map(|&[a, b, c]| [a + last, b + last, c + last]),
             );
-            out.push(Geometry::new(Shape::Solid(Solid::new(pts, faces))));
+            let body = exact.and_then(|p| {
+                let place = |q: V3| plane.to_3d(q[0], q[1], 0.0).unwrap_or([0.0; 3]);
+                p.revolved(&place, c, k, angle, rise)
+            });
+            out.push(
+                Geometry::new(Shape::Solid(Solid::new(pts, faces)))
+                    .with_exact(body.map(|body| Exact::Body { body })),
+            );
         }
     }
     Ok(list_value(out))
@@ -1342,6 +1387,122 @@ mod tests {
         .unwrap();
         let exact = std::f64::consts::PI * (4.0 - 1.0);
         assert!((volume(&s) - exact).abs() / exact < 0.01);
+    }
+
+    fn exact_volume(v: &V) -> f64 {
+        flatten(v)
+            .unwrap()
+            .iter()
+            .map(|g| match &g.exact {
+                Some(Exact::Body { body }) => body.volume(),
+                _ => panic!("no exact body"),
+            })
+            .sum()
+    }
+
+    fn revolve_args(r: V, angle: f64, rise: Option<f64>) -> Vec<V> {
+        let mut a = vec![
+            r,
+            pt(&[0.0, 0.0, 0.0]),
+            pt(&[0.0, 0.0, 1.0]),
+            n(angle),
+            n(720.0),
+        ];
+        if let Some(rise) = rise {
+            a.push(n(rise));
+        }
+        a
+    }
+
+    #[test]
+    fn revolve_is_exact_with_and_without_a_rise() {
+        // Rectangle 0.2 x 0.4 m, its centre 4 m from the axis, a quarter turn.
+        let r = apply(
+            Op::Rectangle,
+            Plane::Xz,
+            &[pt(&[3.9, -0.2]), pt(&[4.1, 0.2])],
+        )
+        .unwrap();
+        let s = apply(Op::Revolve, Plane::Xy, &revolve_args(r, 90.0, None)).unwrap();
+        let want = 0.08 * 4.0 * std::f64::consts::FRAC_PI_2;
+        assert!(
+            (exact_volume(&s) - want).abs() < 1e-9,
+            "{}",
+            exact_volume(&s)
+        );
+        // The waist slab of a curved stair: 1.0 x 0.15 m, centre 3 m out, rising 3 m.
+        let r = apply(
+            Op::Rectangle,
+            Plane::Xz,
+            &[pt(&[2.5, 0.0]), pt(&[3.5, 0.15])],
+        )
+        .unwrap();
+        let s = apply(Op::Revolve, Plane::Xy, &revolve_args(r, 90.0, Some(3.0))).unwrap();
+        let want = 0.15 * 1.0 * 3.0 * std::f64::consts::FRAC_PI_2;
+        assert!((exact_volume(&s) - want).abs() < 1e-9);
+        // The mesh climbs too (a fine one, here): the last ring is 3 m above the first.
+        let top = flatten(&s).unwrap()[0].solid().unwrap().clone();
+        let zmax = top.points.iter().map(|p| p[2]).fold(f64::MIN, f64::max);
+        assert!((zmax - 3.15).abs() < 1e-9, "{zmax}");
+        assert!(
+            (top.volume() - want).abs() / want < 1e-2,
+            "{} vs {want}",
+            top.volume()
+        );
+    }
+
+    #[test]
+    fn a_helical_handrail_has_the_volume_of_its_path() {
+        let c = apply(Op::Circle, Plane::Xz, &[pt(&[0.75, 1.0]), n(0.02), n(48.0)]).unwrap();
+        let s = apply(Op::Revolve, Plane::Xy, &revolve_args(c, 336.0, Some(2.8))).unwrap();
+        let want = std::f64::consts::PI * 0.02_f64.powi(2) * 0.75 * 336.0_f64.to_radians();
+        assert!(
+            (exact_volume(&s) - want).abs() < 1e-9,
+            "{}",
+            exact_volume(&s)
+        );
+        assert!((want - 0.005527).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_climbing_revolve_that_overlaps_itself_is_refused() {
+        let r = apply(
+            Op::Rectangle,
+            Plane::Xz,
+            &[pt(&[1.0, 0.0]), pt(&[2.0, 0.5])],
+        )
+        .unwrap();
+        // One turn, rising 0.4 m: the profile is 0.5 m tall.
+        let e = apply(
+            Op::Revolve,
+            Plane::Xy,
+            &revolve_args(r.clone(), 360.0, Some(0.4)),
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("overlaps itself"), "{e}");
+        // Rising more than its height is fine, and so is a part turn.
+        assert!(
+            apply(
+                Op::Revolve,
+                Plane::Xy,
+                &revolve_args(r.clone(), 360.0, Some(0.6))
+            )
+            .is_ok()
+        );
+        assert!(apply(Op::Revolve, Plane::Xy, &revolve_args(r, 200.0, Some(0.1))).is_ok());
+    }
+
+    #[test]
+    fn a_profile_off_the_axis_plane_has_no_exact_revolution() {
+        // A square in the xy plane revolved about z: it lies square to the axis.
+        let r = apply(
+            Op::Rectangle,
+            Plane::Xy,
+            &[pt(&[1.0, 0.0]), pt(&[2.0, 1.0])],
+        )
+        .unwrap();
+        let s = apply(Op::Revolve, Plane::Xy, &revolve_args(r, 90.0, None)).unwrap();
+        assert!(flatten(&s).unwrap()[0].exact.is_none());
     }
 
     #[test]

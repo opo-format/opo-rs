@@ -141,6 +141,15 @@ fn dist(a: [f64; 3], b: [f64; 3]) -> f64 {
     ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
 }
 
+/// Gauss–Legendre nodes and weights on [-1, 1] (10 points; each pair is used at ±node).
+const GAUSS: [(f64, f64); 5] = [
+    (0.148_874_338_981_631_2, 0.295_524_224_714_752_9),
+    (0.433_395_394_129_247_2, 0.269_266_719_309_996_35),
+    (0.679_409_568_299_024_4, 0.219_086_362_515_982_04),
+    (0.865_063_366_688_984_5, 0.149_451_349_150_580_6),
+    (0.973_906_528_517_171_7, 0.066_671_344_308_688_14),
+];
+
 /// A closed loop of curves, each starting where the one before ends.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Loop(pub Vec<NurbsCurve>);
@@ -189,6 +198,66 @@ impl Loop {
             }
         }
         total
+    }
+
+    /// `∬ r dA` over the area inside the loop, `r` the distance from the axis through `center`
+    /// along `axis` (the loop lies in a plane through the axis; the result is the area times
+    /// the distance of its centroid from the axis). Green's theorem, `∮ ½ r² dh`, integrated
+    /// with 10-point Gauss–Legendre on every knot span of every curve: exact for lines and
+    /// to rounding for arcs. Always positive.
+    pub fn revolved_moment(&self, center: [f64; 3], axis: [f64; 3]) -> f64 {
+        let n = self.vector_area();
+        // In-plane unit vector square to the axis: the radial direction.
+        let er = {
+            let c = [
+                n[1] * axis[2] - n[2] * axis[1],
+                n[2] * axis[0] - n[0] * axis[2],
+                n[0] * axis[1] - n[1] * axis[0],
+            ];
+            let l = (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt();
+            [c[0] / l, c[1] / l, c[2] / l]
+        };
+        let dotp = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let mut total = 0.0;
+        for c in &self.0 {
+            let s = opo_feel::curve::Spline {
+                degree: c.degree,
+                knots: c.knots.clone(),
+                hom: c
+                    .points
+                    .iter()
+                    .zip(&c.weights)
+                    .map(|(p, w)| [p[0] * w, p[1] * w, p[2] * w, *w])
+                    .collect(),
+            };
+            for (lo, hi) in s.spans() {
+                let (m, h) = ((lo + hi) / 2.0, (hi - lo) / 2.0);
+                for (x, w) in GAUSS {
+                    for sign in [-1.0, 1.0] {
+                        let t = m + sign * x * h;
+                        let p = s.point(t);
+                        let r = dotp([p[0] - center[0], p[1] - center[1], p[2] - center[2]], er);
+                        total += w * h * 0.5 * r * r * dotp(s.derivative(t), axis);
+                    }
+                }
+            }
+        }
+        total.abs()
+    }
+
+    /// The smallest and largest distance of the loop's control points along `axis` from
+    /// `center` (the curve lies within their hull).
+    pub fn extent_along(&self, center: [f64; 3], axis: [f64; 3]) -> (f64, f64) {
+        let mut lo = f64::INFINITY;
+        let mut hi = f64::NEG_INFINITY;
+        for p in self.0.iter().flat_map(|c| &c.points) {
+            let h = (p[0] - center[0]) * axis[0]
+                + (p[1] - center[1]) * axis[1]
+                + (p[2] - center[2]) * axis[2];
+            lo = lo.min(h);
+            hi = hi.max(h);
+        }
+        (lo, hi)
     }
 
     /// The loop with every control point mapped.
@@ -364,6 +433,67 @@ impl Profile {
     }
 }
 
+impl Profile {
+    /// The solid made by placing this profile with `place` and turning it about the axis
+    /// through `center` along `axis` (unit) by `angle` degrees, rising `rise` metres along the
+    /// axis over the whole turn (proposal 0015). `None` when the profile is not in a plane
+    /// through the axis, or lies on both sides of it, or is a difference of profiles.
+    pub fn revolved(
+        &self,
+        place: &impl Fn([f64; 3]) -> [f64; 3],
+        center: [f64; 3],
+        axis: [f64; 3],
+        angle: f64,
+        rise: f64,
+    ) -> Option<Body> {
+        match self {
+            Profile::Area { outer, holes } => {
+                let (outer, holes) = (outer.mapped(place), holes.iter().map(|h| h.mapped(place)));
+                let n = outer.vector_area();
+                let nl = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+                // The plane contains the axis: its normal is square to the axis, and the
+                // centre lies in it.
+                let o = *outer.0.first()?.points.first()?;
+                let along = (n[0] * axis[0] + n[1] * axis[1] + n[2] * axis[2]) / nl;
+                let off = (n[0] * (o[0] - center[0])
+                    + n[1] * (o[1] - center[1])
+                    + n[2] * (o[2] - center[2]))
+                    / nl;
+                if nl < 1e-12 || along.abs() > 1e-9 || off.abs() > 1e-9 {
+                    return None;
+                }
+                // One side of the axis only.
+                let er = [
+                    n[1] * axis[2] - n[2] * axis[1],
+                    n[2] * axis[0] - n[0] * axis[2],
+                    n[0] * axis[1] - n[1] * axis[0],
+                ];
+                let el = (er[0] * er[0] + er[1] * er[1] + er[2] * er[2]).sqrt();
+                let er = [er[0] / el, er[1] / el, er[2] / el];
+                let (lo, hi) = outer.extent_along(center, er);
+                if lo * hi < -1e-12 {
+                    return None;
+                }
+                Some(Body::Revolution {
+                    outer,
+                    holes: holes.collect(),
+                    center,
+                    axis,
+                    angle,
+                    rise,
+                })
+            }
+            Profile::Union { of } => Some(Body::Union {
+                of: of
+                    .iter()
+                    .map(|p| p.revolved(place, center, axis, angle, rise))
+                    .collect::<Option<_>>()?,
+            }),
+            Profile::Difference { .. } => None,
+        }
+    }
+}
+
 /// A solid.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -377,6 +507,23 @@ pub enum Body {
         holes: Vec<Loop>,
         /// The extrusion vector.
         direction: [f64; 3],
+    },
+    /// A flat area (as for an extrusion) turned about an axis, and moved along it in
+    /// proportion to the turn (proposal 0015): a revolution, or with `rise` a screw motion.
+    /// The loops lie in a plane through the axis.
+    Revolution {
+        /// Outer boundary (flat).
+        outer: Loop,
+        /// Holes, in the same plane.
+        holes: Vec<Loop>,
+        /// A point on the axis.
+        center: [f64; 3],
+        /// The direction of the axis (a unit vector); the turn is counter-clockwise about it.
+        axis: [f64; 3],
+        /// The angle turned, in degrees (negative: clockwise).
+        angle: f64,
+        /// The distance moved along `axis` over the whole angle, in metres.
+        rise: f64,
     },
     /// The union of bodies.
     Union {
@@ -408,6 +555,17 @@ impl Body {
                     (a[0] * direction[0] + a[1] * direction[1] + a[2] * direction[2]).abs()
                 };
                 along(outer) - holes.iter().map(along).sum::<f64>()
+            }
+            Body::Revolution {
+                outer,
+                holes,
+                center,
+                axis,
+                angle,
+                ..
+            } => {
+                let m = |l: &Loop| l.revolved_moment(*center, *axis);
+                angle.to_radians().abs() * (m(outer) - holes.iter().map(m).sum::<f64>())
             }
             Body::Union { of } => of.iter().map(Body::volume).sum(),
             Body::Difference { from, minus } => {
@@ -469,6 +627,34 @@ impl Body {
                     outer: lp(outer),
                     holes: holes.iter().map(lp).collect(),
                     direction: v(*direction),
+                }
+            }
+            Body::Revolution {
+                outer,
+                holes,
+                center,
+                axis,
+                angle,
+                rise,
+            } => {
+                let (a, b, c) = (v([1.0, 0.0, 0.0]), v([0.0, 1.0, 0.0]), v([0.0, 0.0, 1.0]));
+                let det = a[0] * (b[1] * c[2] - b[2] * c[1]) - b[0] * (a[1] * c[2] - a[2] * c[1])
+                    + c[0] * (a[1] * b[2] - a[2] * b[1]);
+                let lp = |l: &Loop| {
+                    let m = l.mapped(f);
+                    if det < 0.0 { m.reversed() } else { m }
+                };
+                let axis = v(*axis);
+                let len = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
+                let unit = [axis[0] / len, axis[1] / len, axis[2] / len];
+                // A mirror turns the other way about the mapped axis.
+                Body::Revolution {
+                    outer: lp(outer),
+                    holes: holes.iter().map(lp).collect(),
+                    center: f(*center),
+                    axis: unit,
+                    angle: if det < 0.0 { -*angle } else { *angle },
+                    rise: *rise * len,
                 }
             }
             Body::Union { of } => Body::Union {

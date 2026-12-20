@@ -394,6 +394,43 @@ pub fn bounds(body: &Body) -> Option<([f64; 3], [f64; 3])> {
                     }
                 }
             }
+            Body::Revolution {
+                outer,
+                holes,
+                center,
+                axis,
+                angle,
+                rise,
+            } => {
+                // The control points turned in steps of at most 15 degrees.
+                let steps = ((angle.abs() / 15.0).ceil() as usize).max(1);
+                for l in std::iter::once(outer).chain(holes) {
+                    for p in l.0.iter().flat_map(|c| &c.points) {
+                        for s in 0..=steps {
+                            let f = s as f64 / steps as f64;
+                            let (sn, cs) = (angle * f).to_radians().sin_cos();
+                            let d = [p[0] - center[0], p[1] - center[1], p[2] - center[2]];
+                            let k = axis;
+                            let kd = k[0] * d[0] + k[1] * d[1] + k[2] * d[2];
+                            let kx = [
+                                k[1] * d[2] - k[2] * d[1],
+                                k[2] * d[0] - k[0] * d[2],
+                                k[0] * d[1] - k[1] * d[0],
+                            ];
+                            *any = true;
+                            for i in 0..3 {
+                                let q = center[i]
+                                    + d[i] * cs
+                                    + kx[i] * sn
+                                    + k[i] * kd * (1.0 - cs)
+                                    + k[i] * rise * f;
+                                lo[i] = lo[i].min(q);
+                                hi[i] = hi[i].max(q);
+                            }
+                        }
+                    }
+                }
+            }
             Body::Union { of } => of.iter().for_each(|x| walk(x, lo, hi, any)),
             Body::Difference { from, .. } => walk(from, lo, hi, any),
         }

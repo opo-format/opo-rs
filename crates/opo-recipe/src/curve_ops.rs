@@ -13,7 +13,7 @@ use opo_feel::curve::{Arc, Curve, Piece};
 
 use crate::Error;
 use crate::curve_join::{Under, cross_points, nearest_to};
-use crate::exact::{Exact, Loop, NurbsCurve, Profile};
+use crate::exact::{Body, Exact, Loop, NurbsCurve, Profile};
 use crate::geometry::{Geometry, Plane, Shape, Solid, flatten, list_value};
 use crate::mesh::{polygon, triangulate};
 
@@ -265,15 +265,19 @@ pub(crate) fn sweep(profile: &Value, path: &Value, roll: f64) -> Result<Value, E
         });
     }
     let (cr, sr) = (roll.to_radians().cos(), roll.to_radians().sin());
-    let mut polys: Vec<Polygon<f64>> = Vec::new();
+    let mut polys: Vec<(Polygon<f64>, Option<Profile>)> = Vec::new();
     for g in flatten(profile)? {
         let Shape::Region { shape, .. } = g.shape else {
             return Err(Error::Op("sweep: 'profile' must be a region".into()));
         };
-        polys.extend(shape.0);
+        let whole = match g.exact {
+            Some(Exact::Profile { profile, .. }) => Some(profile),
+            _ => None,
+        };
+        polys.extend(crate::ops::exact_parts(shape, whole));
     }
     let mut out = Vec::new();
-    for poly in polys {
+    for (poly, exact_profile) in polys {
         let t = triangulate(&poly)?;
         let n = t.verts.len();
         let mut points: Vec<V3> = Vec::with_capacity(n * pts.len());
@@ -316,9 +320,74 @@ pub(crate) fn sweep(profile: &Value, path: &Value, roll: f64) -> Result<Value, E
                 start += m;
             }
         }
-        out.push(Geometry::new(Shape::Solid(Solid::new(points, faces))));
+        let body = exact_profile.and_then(|p| exact_sweep(&curve, &p, roll));
+        out.push(
+            Geometry::new(Shape::Solid(Solid::new(points, faces)))
+                .with_exact(body.map(|body| Exact::Body { body })),
+        );
     }
     Ok(list_value(out))
+}
+
+/// The exact solid of a sweep along lines and arcs (proposal 0015 §1): a line piece is the
+/// profile extruded along it, an arc piece the profile revolved about the axis through the
+/// arc's centre. Where two pieces meet the tangents must agree (a joint with a kink is cut by
+/// the bisecting plane, which has no exact form yet), else `None`; so too for a spline, a
+/// closed curve, or a profile that straddles the axis of an arc.
+fn exact_sweep(curve: &Curve, profile: &Profile, roll: f64) -> Option<Body> {
+    if curve.closed || curve.pieces.is_empty() {
+        return None;
+    }
+    let (cr, sr) = (roll.to_radians().cos(), roll.to_radians().sin());
+    let mut bodies: Vec<Body> = Vec::new();
+    // The frame carried along: tangent, u (left) and v (up), at the start of the next piece.
+    let mut carried: Option<(V3, V3, V3)> = None;
+    for piece in &curve.pieces {
+        let (start, t0) = match piece {
+            Piece::Line { a, b } => (*a, unit(sub(*b, *a))),
+            Piece::Arc(a) => (a.at_angle(0.0), unit(a.e2)),
+            Piece::Spline(_) => return None,
+        };
+        let (t, u, v) = match carried {
+            None => {
+                let (u, v) = first_frame(t0);
+                (
+                    t0,
+                    add(scale(u, cr), scale(v, sr)),
+                    add(scale(u, -sr), scale(v, cr)),
+                )
+            }
+            Some((t, u, v)) => {
+                if dot(t, t0) < 1.0 - 1e-9 {
+                    return None;
+                }
+                (t, u, v)
+            }
+        };
+        let place = |p: V3| add(start, add(scale(u, p[0]), scale(v, p[1])));
+        match piece {
+            Piece::Line { a, b } => {
+                bodies.push(profile.pulled(&place, sub(*b, *a)));
+                carried = Some((t, u, v));
+            }
+            Piece::Arc(a) => {
+                let axis = unit(cross(a.e1, a.e2));
+                bodies.push(profile.revolved(&place, a.c, axis, a.sweep.to_degrees(), 0.0)?);
+                let (s, c) = a.sweep.sin_cos();
+                carried = Some((
+                    rotate(t, axis, s, c),
+                    rotate(u, axis, s, c),
+                    rotate(v, axis, s, c),
+                ));
+            }
+            Piece::Spline(_) => return None,
+        }
+    }
+    Some(if bodies.len() == 1 {
+        bodies.remove(0)
+    } else {
+        Body::Union { of: bodies }
+    })
 }
 
 /// One piece of an offset: a line or an arc, in plan.
@@ -935,5 +1004,101 @@ mod tests {
             .sum();
         let want = 0.04 * std::f64::consts::TAU;
         assert!((v - want).abs() < 1e-6 * want, "{v} vs {want}");
+    }
+
+    fn beam(path: &str) -> Value {
+        let profile = crate::ops::apply(
+            opo_model::Op::Rectangle,
+            Plane::Profile,
+            &[val("[-0.05, -0.05]"), val("[0.05, 0.05]")],
+        )
+        .unwrap();
+        sweep(&profile, &val(path), 0.0).unwrap()
+    }
+
+    fn exact_volume(v: &Value) -> Option<f64> {
+        let mut total = 0.0;
+        for g in flatten(v).unwrap() {
+            match g.exact {
+                Some(Exact::Body { body }) => total += body.volume(),
+                _ => return None,
+            }
+        }
+        Some(total)
+    }
+
+    #[test]
+    fn a_sweep_along_a_quarter_circle_is_one_revolution() {
+        let s = beam(
+            "{start: [4, 0, 0], segments: [{arc: {through: [2.8284271247461903, 2.8284271247461903, 0], to: [0, 4, 0]}}]}",
+        );
+        let g = flatten(&s).unwrap();
+        assert!(matches!(
+            g[0].exact,
+            Some(Exact::Body {
+                body: Body::Revolution { .. }
+            })
+        ));
+        let want = 0.01 * 4.0 * std::f64::consts::FRAC_PI_2;
+        assert!((exact_volume(&s).unwrap() - want).abs() < 1e-12);
+    }
+
+    #[test]
+    fn a_line_an_arc_and_a_line_need_no_cut_at_tangent_joints() {
+        // 1 m line, a tangent quarter arc of radius 2 m, 1 m line: 5.141593 m of path.
+        let s = beam(
+            "{start: [0, 0, 0], segments: [{line: {to: [1, 0, 0]}}, {arc: {through: [2.414213562373095, 0.5857864376269049, 0], to: [3, 2, 0]}}, {line: {to: [3, 3, 0]}}]}",
+        );
+        let Some(Exact::Body {
+            body: Body::Union { of },
+        }) = &flatten(&s).unwrap()[0].exact
+        else {
+            panic!()
+        };
+        assert_eq!(of.len(), 3);
+        let want = 0.01 * (2.0 + std::f64::consts::PI);
+        assert!((exact_volume(&s).unwrap() - want).abs() < 1e-12);
+        // The mesh agrees to the sag.
+        let mesh = flatten(&s).unwrap()[0].solid().unwrap().volume();
+        assert!((mesh - want).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_sweep_in_a_vertical_plane_is_exact_too() {
+        let s = beam("{start: [2, 0, 0], segments: [{arc: {through: [0, 0, 2], to: [-2, 0, 0]}}]}");
+        let want = 0.01 * 2.0 * std::f64::consts::PI;
+        assert!((exact_volume(&s).unwrap() - want).abs() < 1e-12);
+    }
+
+    #[test]
+    fn a_kink_or_a_spline_has_no_exact_sweep_yet() {
+        let kink = beam(
+            "{start: [0, 0, 0], segments: [{line: {to: [2, 0, 0]}}, {line: {to: [2, 2, 0]}}]}",
+        );
+        assert!(exact_volume(&kink).is_none());
+        let spline = beam(
+            "{start: [0, 0, 0], segments: [{spline: {controls: [[1, 1, 0], [2, 1, 0]], to: [3, 0, 0]}}]}",
+        );
+        assert!(exact_volume(&spline).is_none());
+    }
+
+    #[test]
+    fn a_profile_across_the_axis_has_no_exact_revolution() {
+        // The beam is 2 m wide on an arc of radius 0.5 m: it reaches over the centre.
+        let profile = crate::ops::apply(
+            opo_model::Op::Rectangle,
+            Plane::Profile,
+            &[val("[-1, -0.05]"), val("[1, 0.05]")],
+        )
+        .unwrap();
+        let s = sweep(
+            &profile,
+            &val(
+                "{start: [0.5, 0, 0], segments: [{arc: {through: [0, 0.5, 0], to: [-0.5, 0, 0]}}]}",
+            ),
+            0.0,
+        )
+        .unwrap();
+        assert!(exact_volume(&s).is_none());
     }
 }
