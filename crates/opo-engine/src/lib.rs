@@ -16,7 +16,7 @@ use std::path::Path;
 use opo_model::{Lod, PartCategory, TypeDefinition};
 pub use opo_recipe::cuts;
 mod elements;
-pub use elements::{CutPart, SceneElement};
+pub use elements::{CutPart, SceneElement, merge_by_material};
 use opo_recipe::exact::Exact;
 pub use opo_recipe::exact::{Body, Loop, NurbsCurve, Profile};
 use serde::{Deserialize, Serialize};

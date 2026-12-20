@@ -373,3 +373,32 @@ pub(crate) fn result(
         body: Body::Union { of },
     }
 }
+
+/// The cut regions of a drawing with the regions of the same material merged (proposal 0011):
+/// where parts that touch or overlap have the same material, no line is drawn between them.
+/// `regions` are the cut areas of every part in the view (the layers of walls, slabs, roofs,
+/// beams and columns, as the application cuts them), each with its material key. The result
+/// has one entry per material, in order of first appearance, with the union of its regions;
+/// regions of different materials keep their boundaries. A region with a curved edge is
+/// kept as it is, apart from the others of its material.
+pub fn merge_by_material(regions: &[(Profile, Option<String>)]) -> Vec<(Profile, Option<String>)> {
+    use opo_recipe::BooleanOps;
+    let mut merged: Vec<(Option<String>, MultiPolygon<f64>)> = Vec::new();
+    let mut curved: Vec<(Profile, Option<String>)> = Vec::new();
+    for (p, m) in regions {
+        let Some(mp) = p.to_polygons() else {
+            curved.push((p.clone(), m.clone()));
+            continue;
+        };
+        match merged.iter_mut().find(|(k, _)| k == m) {
+            Some(e) => e.1 = e.1.union(&mp),
+            None => merged.push((m.clone(), mp)),
+        }
+    }
+    merged
+        .into_iter()
+        .filter(|(_, mp)| !mp.0.is_empty())
+        .map(|(m, mp)| (Profile::polygons(&mp), m))
+        .chain(curved)
+        .collect()
+}

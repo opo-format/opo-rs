@@ -290,3 +290,38 @@ fn a_sloped_slab_cuts_the_finishes_of_a_wall() {
         opo_recipe::exact::Body::Difference { .. }
     ));
 }
+
+fn area_of(x: [f64; 2], y: [f64; 2]) -> opo_engine::Profile {
+    let (a, b) = (x, y);
+    opo_engine::Profile::Area {
+        outer: opo_engine::Loop::polygon(&[
+            [a[0], b[0], 0.0],
+            [a[1], b[0], 0.0],
+            [a[1], b[1], 0.0],
+            [a[0], b[1], 0.0],
+        ]),
+        holes: vec![],
+    }
+}
+
+#[test]
+fn touching_regions_of_one_material_merge_and_others_keep_their_line() {
+    let concrete = Some("concrete".to_string());
+    let brick = Some("brick".to_string());
+    // A slab section, a beam of the same material under it (touching), and a brick wall
+    // beside the slab.
+    let regions = vec![
+        (area_of([0.0, 4.0], [0.0, 0.2]), concrete.clone()),
+        (area_of([1.0, 1.4], [-0.4, 0.0]), concrete.clone()),
+        (area_of([4.0, 4.2], [-0.4, 0.2]), brick.clone()),
+    ];
+    let merged = opo_engine::merge_by_material(&regions);
+    assert_eq!(merged.len(), 2);
+    assert_eq!(merged[0].1, concrete);
+    // One piece (no line between slab and beam): its outline has the notch of the beam.
+    let c = merged[0].0.to_polygons().unwrap();
+    assert_eq!(c.0.len(), 1);
+    near(merged[0].0.area(), 0.8 + 0.16);
+    assert_eq!(merged[1].1, brick);
+    near(merged[1].0.area(), 0.12);
+}
