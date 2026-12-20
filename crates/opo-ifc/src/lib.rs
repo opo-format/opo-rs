@@ -24,7 +24,10 @@
 //!   and the outlines of areas (a wall's layers, a symbol's hatched area) as a `FootPrint`
 //!   (`Curve2D`), in a 2D `Plan` context with those two subcontexts (`PLAN_VIEW`).
 //!
-//! Not yet written: materials, quantities measured from the geometry.
+//! - materials: wall and slab layers as `IfcMaterialLayerSetUsage` (one `IfcMaterialLayerSet` per
+//!   variant), the materials of other objects' parts as an `IfcMaterialConstituentSet`.
+//!
+//! Not yet written: quantities measured from the geometry.
 //!
 //! The same scene, options and seed always give the same file: GlobalIds are derived from
 //! the seed and each entity's place in the scene.
@@ -33,7 +36,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use opo_engine::{
-    Body, Context, DrawingItem, Evaluated, Loop, NurbsCurve, Placement, Profile, build_scene,
+    Body, Context, DrawingItem, Evaluated, Loop, NurbsCurve, Part, Placement, Profile, build_scene,
 };
 use opo_model::Lod;
 use serde_json::Value as Json;
@@ -379,6 +382,7 @@ pub fn write_all(
         let path = element_path("wall", i, info);
         let id = w.element(&path, wall, info, i, &pl, shape.as_deref())?;
         w.psets(&path, wall, &id)?;
+        w.material(&path, wall, &id, &[])?;
         contained[s].push(id.clone());
         occurrences.push((wall, id.clone()));
         wall_ids.push((id, pl));
@@ -398,6 +402,7 @@ pub fn write_all(
         let path = element_path("object", i, info);
         let id = w.element(&path, p.object, info, i, &pl, shape.as_deref())?;
         w.psets(&path, p.object, &id)?;
+        w.material(&path, p.object, &id, &so.parts)?;
         contained[s].push(id.clone());
         occurrences.push((p.object, id.clone()));
         if let Some(void) = &so.void {
@@ -427,12 +432,8 @@ pub fn write_all(
                 q[2] + f.height,
             ]
         };
-        let bodies: Vec<Body> = f
-            .object
-            .model(options.lod)?
-            .into_iter()
-            .map(|part| part.body.mapped(&place))
-            .collect();
+        let parts = f.object.model(options.lod)?;
+        let bodies: Vec<Body> = parts.iter().map(|part| part.body.mapped(&place)).collect();
         let symbols: Vec<DrawingItem> = f
             .object
             .plan_symbols(options.lod)?
@@ -449,6 +450,7 @@ pub fn write_all(
         let path = element_path("free", i, &f.info);
         let id = w.element(&path, f.object, &f.info, i, &pl, shape.as_deref())?;
         w.psets(&path, f.object, &id)?;
+        w.material(&path, f.object, &id, &parts)?;
         contained[f.storey].push(id.clone());
         occurrences.push((f.object, id));
     }
@@ -475,6 +477,9 @@ struct Writer {
     project: Option<(usize, String)>,
     /// The plan context's subcontexts (annotation, footprint), once an element needs them.
     plan: Option<(String, String)>,
+    /// `IfcMaterial`s made so far, by name, and layer sets, by their key.
+    materials: BTreeMap<String, String>,
+    layer_sets: BTreeMap<String, String>,
 }
 
 impl Writer {
@@ -484,6 +489,8 @@ impl Writer {
             seed: seed.into(),
             project: None,
             plan: None,
+            materials: BTreeMap::new(),
+            layer_sets: BTreeMap::new(),
         }
     }
 
@@ -1002,6 +1009,143 @@ impl Writer {
                 declared.join(",")
             ));
         }
+    }
+
+    /// The `IfcMaterial` of a material key of the object (its `ifc_name`, else its label,
+    /// else the key), made once per name.
+    fn material_of(&mut self, ev: &Evaluated<'_>, key: &str) -> String {
+        let name = ev
+            .object()
+            .definition()
+            .materials
+            .iter()
+            .flatten()
+            .find(|(k, _)| k == key)
+            .map(|(_, m)| m.ifc_name.clone().unwrap_or_else(|| m.label.clone()))
+            .unwrap_or_else(|| key.to_string());
+        if let Some(id) = self.materials.get(&name) {
+            return id.clone();
+        }
+        let id = self.add(format!("IFCMATERIAL({})", text(&name)));
+        self.materials.insert(name, id.clone());
+        id
+    }
+
+    /// The element's material: the layers of `opo::ifc.material_layer_set` as an
+    /// `IfcMaterialLayerSetUsage` (the layer set is shared by every element of the same
+    /// variant), else the materials of its parts as an `IfcMaterialConstituentSet`; related
+    /// by `IfcRelAssociatesMaterial`.
+    fn material(
+        &mut self,
+        path: &str,
+        ev: &Evaluated<'_>,
+        element: &str,
+        parts: &[Part],
+    ) -> Result<(), Error> {
+        let def = ev.object().definition();
+        let relating = if let Some(Json::Object(set)) = def.ifc.extra.get("material_layer_set") {
+            self.layer_usage(ev, set)
+        } else {
+            None
+        };
+        let relating = match relating {
+            Some(r) => Some(r),
+            None => self.constituents(ev, parts),
+        };
+        if let Some(relating) = relating {
+            let gid = self.gid(&format!("{path}/material"));
+            self.add(format!(
+                "IFCRELASSOCIATESMATERIAL({gid},$,$,$,({element}),{relating})"
+            ));
+        }
+        Ok(())
+    }
+
+    /// An `IfcMaterialLayerSetUsage` of the layers an object's `material_layer_set` names.
+    fn layer_usage(
+        &mut self,
+        ev: &Evaluated<'_>,
+        set: &serde_json::Map<String, Json>,
+    ) -> Option<String> {
+        let Json::Array(layers) = set.get("layers").and_then(|e| feel(ev, e))? else {
+            return None;
+        };
+        let key = format!("layers/{}", variant_key(ev));
+        let layer_set = match self.layer_sets.get(&key) {
+            Some(id) => id.clone(),
+            None => {
+                let mut refs = Vec::new();
+                for layer in &layers {
+                    let thickness = layer.get("thickness").and_then(Json::as_f64)?;
+                    let material = layer.get("material").and_then(Json::as_str)?;
+                    if thickness <= 0.0 {
+                        continue;
+                    }
+                    let material = self.material_of(ev, material);
+                    refs.push(self.add(format!(
+                        "IFCMATERIALLAYER({material},{},$,$,$,$,$)",
+                        real(thickness)
+                    )));
+                }
+                if refs.is_empty() {
+                    return None;
+                }
+                let name = text(&ev.object().definition().object.name);
+                let id = self.add(format!(
+                    "IFCMATERIALLAYERSET(({}),{name},$)",
+                    refs.join(",")
+                ));
+                self.layer_sets.insert(key, id.clone());
+                id
+            }
+        };
+        let word = |name: &str, default: &str| -> String {
+            match set.get(name).and_then(|e| feel(ev, e)) {
+                Some(Json::String(s)) => s.to_uppercase(),
+                _ => default.into(),
+            }
+        };
+        let (direction, sense) = (
+            word("LayerSetDirection", "AXIS2"),
+            word("DirectionSense", "POSITIVE"),
+        );
+        let offset = set
+            .get("OffsetFromReferenceLine")
+            .and_then(|e| feel(ev, e))
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        Some(self.add(format!(
+            "IFCMATERIALLAYERSETUSAGE({layer_set},.{direction}.,.{sense}.,{},$)",
+            real(offset)
+        )))
+    }
+
+    /// An `IfcMaterialConstituentSet` of the materials of an element's parts: one constituent
+    /// per part name and material, named by the part (or the material).
+    fn constituents(&mut self, ev: &Evaluated<'_>, parts: &[Part]) -> Option<String> {
+        let mut seen: Vec<(String, String)> = Vec::new();
+        let mut refs = Vec::new();
+        for part in parts {
+            let Some(key) = &part.material else { continue };
+            let material = self.material_of(ev, key);
+            let name = part.part.clone().unwrap_or_else(|| key.clone());
+            if seen.contains(&(name.clone(), material.clone())) {
+                continue;
+            }
+            refs.push(self.add(format!(
+                "IFCMATERIALCONSTITUENT({},$,{material},$,$)",
+                text(&name)
+            )));
+            seen.push((name, material));
+        }
+        if refs.is_empty() {
+            return None;
+        }
+        let name = text(&ev.object().definition().object.name);
+        Some(self.add(format!(
+            "IFCMATERIALCONSTITUENTSET({name},$,({}))",
+            refs.join(",")
+        )))
     }
 
     /// The object's property sets: its parameters and `opo::ifc` properties.
