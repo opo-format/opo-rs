@@ -12,6 +12,7 @@ use opo_feel::Value;
 use opo_feel::curve::{Arc, Curve, Piece};
 
 use crate::Error;
+use crate::curve_join::{Under, cross_points, nearest_to};
 use crate::exact::{Exact, Loop, NurbsCurve, Profile};
 use crate::geometry::{Geometry, Plane, Shape, Solid, flatten, list_value};
 use crate::mesh::{polygon, triangulate};
@@ -372,6 +373,98 @@ impl Off {
     }
 }
 
+impl Off {
+    /// What the piece lies on, in plan: a line or a circle.
+    fn under(&self) -> Under {
+        match self {
+            Off::Line(a, b) => {
+                let d = unit(sub(*b, *a));
+                Under::Line([a[0], a[1]], [d[0], d[1]])
+            }
+            Off::Arc(a) => Under::Circle([a.c[0], a.c[1]], a.r),
+        }
+    }
+    /// The angle of `p` about the centre, from the start, turning the way the arc goes.
+    fn turn_of(a: &Arc, p: V3) -> f64 {
+        let v = sub(p, a.c);
+        dot(v, a.e2).atan2(dot(v, a.e1))
+    }
+    /// The same piece ending at `p`, a point on it or on its extension.
+    fn ending_at(&self, p: V3) -> Result<Off, Error> {
+        match self {
+            Off::Line(a, b) => {
+                let d = unit(sub(*b, *a));
+                let q = add(*a, scale(d, dot(sub(p, *a), d)));
+                if dot(sub(q, *a), d) < 1e-9 {
+                    return Err(Error::Op("band: a corner next to an arc cuts a piece away (the piece is shorter than the mitre)".into()));
+                }
+                Ok(Off::Line(*a, q))
+            }
+            Off::Arc(a) => {
+                let pi = std::f64::consts::PI;
+                let delta =
+                    (Self::turn_of(a, p) - a.sweep + pi).rem_euclid(std::f64::consts::TAU) - pi;
+                let sweep = a.sweep + delta;
+                if sweep < 1e-9 {
+                    return Err(Error::Op("band: a corner next to an arc cuts a piece away (the piece is shorter than the mitre)".into()));
+                }
+                Ok(Off::Arc(Arc { sweep, ..a.clone() }))
+            }
+        }
+    }
+    /// The same piece starting at `p`, a point on it or on its extension.
+    fn starting_at(&self, p: V3) -> Result<Off, Error> {
+        match self {
+            Off::Line(a, b) => {
+                let d = unit(sub(*b, *a));
+                let q = add(*a, scale(d, dot(sub(p, *a), d)));
+                if dot(sub(*b, q), d) < 1e-9 {
+                    return Err(Error::Op("band: a corner next to an arc cuts a piece away (the piece is shorter than the mitre)".into()));
+                }
+                Ok(Off::Line(q, *b))
+            }
+            Off::Arc(a) => {
+                let pi = std::f64::consts::PI;
+                let delta = (Self::turn_of(a, p) + pi).rem_euclid(std::f64::consts::TAU) - pi;
+                let sweep = a.sweep - delta;
+                if sweep < 1e-9 {
+                    return Err(Error::Op("band: a corner next to an arc cuts a piece away (the piece is shorter than the mitre)".into()));
+                }
+                let (s, c) = delta.sin_cos();
+                Ok(Off::Arc(Arc {
+                    c: a.c,
+                    e1: add(scale(a.e1, c), scale(a.e2, s)),
+                    e2: add(scale(a.e1, -s), scale(a.e2, c)),
+                    r: a.r,
+                    sweep,
+                }))
+            }
+        }
+    }
+}
+
+/// Cut offsets `i` and `i + 1` where they cross (the corner between two pieces of a path).
+fn mitre(side: &mut [Off], i: usize) -> Result<(), Error> {
+    let degenerate = |o: &Off| matches!(o, Off::Arc(a) if a.r < 1e-9);
+    if degenerate(&side[i]) || degenerate(&side[i + 1]) {
+        return Ok(());
+    }
+    let end = side[i].end();
+    let near = [end[0], end[1]];
+    let p = nearest_to(cross_points(&side[i].under(), &side[i + 1].under()), near).ok_or_else(
+        || {
+            Error::Op(
+                "band: a corner next to an arc where the faces of the two pieces do not meet (the path turns back on itself) is not supported".into(),
+            )
+        },
+    )?;
+    let p = [p[0], p[1], end[2]];
+    let (a, b) = (side[i].ending_at(p)?, side[i + 1].starting_at(p)?);
+    side[i] = a;
+    side[i + 1] = b;
+    Ok(())
+}
+
 /// The piece's unit tangent at its start and at its end.
 fn end_tangents(p: &Piece) -> (V3, V3) {
     match p {
@@ -410,14 +503,6 @@ pub(crate) fn band(plane: Plane, path: &Value, left: f64, right: f64) -> Result<
             "band: splines are not offset yet (proposal 0013, slice 2)".into(),
         ));
     }
-    for w in curve.pieces.windows(2) {
-        let ((_, t0), (t1, _)) = (end_tangents(&w[0]), end_tangents(&w[1]));
-        if dot(t0, t1) < 1.0 - 1e-9 {
-            return Err(Error::Op(
-                "band: a path with a corner next to an arc is not supported yet (the pieces of a curved wall must run smoothly into each other)".into(),
-            ));
-        }
-    }
     // The offset of every piece by `d` to the left.
     let offset = |d: f64| -> Vec<Off> {
         curve
@@ -442,7 +527,17 @@ pub(crate) fn band(plane: Plane, path: &Value, left: f64, right: f64) -> Result<
             })
             .collect()
     };
-    let (lo, ro) = (offset(left), offset(right));
+    let (mut lo, mut ro) = (offset(left), offset(right));
+    // A kink (the end of a piece is not the start of the next in direction): the offsets are cut
+    // where they cross, a mitre on the outer side, an overlap taken off on the inner side.
+    for (i, w) in curve.pieces.windows(2).enumerate() {
+        let ((_, t0), (t1, _)) = (end_tangents(&w[0]), end_tangents(&w[1]));
+        if dot(t0, t1) < 1.0 - 1e-9 {
+            for side in [&mut lo, &mut ro] {
+                mitre(side, i)?;
+            }
+        }
+    }
     let empty = |o: &[Off]| o.iter().any(|p| matches!(p, Off::Arc(a) if a.r < 1e-9));
     let one_piece = curve.pieces.len() == 1;
     // The pieces of the loop, round the region once.
@@ -767,10 +862,37 @@ mod tests {
     }
 
     #[test]
-    fn a_corner_next_to_an_arc_is_refused_in_this_slice() {
-        let kink = "{type: \"path\", segments: [{line: {start: [0, 0], end: [3, 0]}}, {arc: {start: [3, 0], end: [3, 2], center: [3, 1], ccw: false}}]}";
-        let e = band(Plane::Xy, &val(kink), 0.15, -0.15).unwrap_err();
-        assert!(e.to_string().contains("corner next to an arc"), "{e}");
+    fn a_corner_next_to_an_arc_is_a_mitre() {
+        // A line to (4, 0) and then a quarter arc about the origin: the faces meet where they
+        // cross, at P on the left (y = 0.15, r = 3.85) and Q on the right (y = -0.15, r = 4.15).
+        let kink = "{type: \"path\", segments: [{line: {start: [0, 0], end: [4, 0]}}, {arc: {start: [4, 0], end: [0, 4], center: [0, 0], ccw: true}}]}";
+        let b = band(Plane::Xy, &val(kink), 0.15, -0.15).unwrap();
+        let p = [(3.85f64 * 3.85 - 0.15 * 0.15).sqrt(), 0.15];
+        let q = [(4.15f64 * 4.15 - 0.15 * 0.15).sqrt(), -0.15];
+        let pts = [[0.0, 0.15], p, q, [0.0, -0.15]];
+        let straight: f64 = (0..4)
+            .map(|i| pts[i][0] * pts[(i + 1) % 4][1] - pts[(i + 1) % 4][0] * pts[i][1])
+            .sum::<f64>()
+            .abs()
+            / 2.0;
+        // The arc part: the integral of r dr (π/2 - φ) along PQ, by Simpson's rule.
+        let (dx, dy) = (q[0] - p[0], q[1] - p[1]);
+        let f = |t: f64| {
+            let (x, y) = (p[0] + t * dx, p[1] + t * dy);
+            (x * dx + y * dy) * (std::f64::consts::FRAC_PI_2 - y.atan2(x))
+        };
+        let n = 2000;
+        let h = 1.0 / n as f64;
+        let mut arc = f(0.0) + f(1.0);
+        for i in 1..n {
+            arc += f(h * i as f64) * if i % 2 == 1 { 4.0 } else { 2.0 };
+        }
+        let want = straight + arc * h / 3.0;
+        assert!(
+            (band_area(&b) - want).abs() < 1e-9,
+            "{} vs {want}",
+            band_area(&b)
+        );
     }
 
     #[test]
