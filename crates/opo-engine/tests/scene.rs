@@ -465,6 +465,45 @@ fn a_value_that_is_not_an_option_is_refused() {
 }
 
 #[test]
+fn a_round_slab_keeps_its_arcs_in_the_exact_solids() {
+    // Proposal 0012: a boundary and a hole drawn as circles give extrusions whose loops are true
+    // arcs, and the volumes of the exact solids are those of the true circles.
+    let lib = Library::new(&fixtures());
+    let slab = lib
+        .load(&fixtures().join("library/templates/IfcSlab"))
+        .unwrap();
+    assert!(
+        slab.slots()
+            .iter()
+            .any(|s| s.name == "boundary" && s.kind == "curve_loop")
+    );
+    let none = Map::new();
+    let mut inputs = Map::new();
+    inputs.insert(
+        "boundary".into(),
+        json!({"circle": {"centre": [0, 0], "radius": 3}}),
+    );
+    inputs.insert(
+        "holes".into(),
+        json!([{"circle": {"centre": [1, 0], "radius": 0.5}}]),
+    );
+    let ev = slab.evaluate(&lib, &none, &inputs, None).unwrap();
+    let parts = ev.model(Lod::Medium).unwrap();
+    assert_eq!(parts.len(), 3, "three layers");
+    let mut volume = 0.0;
+    for p in &parts {
+        let Body::Extrusion { outer, holes, .. } = &p.body else {
+            panic!("an extrusion with a hole: {:?}", p.body)
+        };
+        assert!(outer.0.iter().all(|c| c.degree == 2), "the outline is arcs");
+        assert_eq!(holes.len(), 1);
+        volume += p.body.volume();
+    }
+    let want = (std::f64::consts::PI * (9.0 - 0.25)) * 0.29;
+    assert!((volume - want).abs() < 1e-9, "{volume} vs {want}");
+}
+
+#[test]
 fn the_application_chooses_how_walls_meet() {
     use opo_engine::build_scene_with_joins;
     use opo_recipe::joins::{JoinKind, JoinOverride, WallEnd};

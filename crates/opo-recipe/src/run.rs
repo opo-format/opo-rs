@@ -187,14 +187,19 @@ fn environment(
         let crossing_banned = s.rules.as_ref().and_then(|r| r.non_self_intersecting) == Some(true);
         if crossing_banned {
             if let Some(Json::Array(p)) = env.get(&s.name) {
-                let closed = matches!(s.kind, opo_model::SlotType::Polygon)
-                    || s.rules.as_ref().and_then(|r| r.closed) == Some(true);
+                let closed = matches!(
+                    s.kind,
+                    opo_model::SlotType::Polygon | opo_model::SlotType::CurveLoop
+                ) || s.rules.as_ref().and_then(|r| r.closed) == Some(true);
                 if let Some(pts) = plan_points(p) {
                     if crosses_itself(&pts, closed) {
                         return Err(Error::Op(format!("slot {} crosses itself", s.name)));
                     }
                 }
             }
+        }
+        if let Some(v) = env.get(&s.name).filter(|v| !v.is_null()) {
+            crate::slot_check::check(s, v, &|n| env.get(n).cloned())?;
         }
         if let (Some(n), Some(Json::Array(p))) = (s.count, env.get(&s.name)) {
             if p.len() != n as usize {

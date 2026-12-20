@@ -318,6 +318,12 @@ pub enum SlotType {
     Polygon,
     PolygonList,
     Curve,
+    /// A 3D curve of lines, arcs and splines (proposal 0012).
+    Curve3,
+    /// A closed curve of lines, arcs and splines (proposal 0012).
+    CurveLoop,
+    /// A list of closed curves (proposal 0012).
+    CurveLoopList,
     Region,
     /// `{baseline, base, top}` or `{face}` (proposal 0001 §4).
     Surface,
@@ -586,6 +592,8 @@ pub fn check_provenance(p: &Provenance) -> Vec<String> {
 pub enum Op {
     Rectangle,
     Polygon,
+    /// A region from a closed curve value, or a list of them (proposal 0012).
+    Region,
     Circle,
     Polyline,
     Line,
@@ -614,9 +622,10 @@ pub enum Op {
 
 impl Op {
     /// Every operation.
-    pub const ALL: [Op; 25] = [
+    pub const ALL: [Op; 26] = [
         Op::Rectangle,
         Op::Polygon,
+        Op::Region,
         Op::Circle,
         Op::Polyline,
         Op::Line,
@@ -647,6 +656,7 @@ impl Op {
         match self {
             Op::Rectangle => "rectangle",
             Op::Polygon => "polygon",
+            Op::Region => "region",
             Op::Circle => "circle",
             Op::Polyline => "polyline",
             Op::Line => "line",
@@ -683,6 +693,7 @@ impl Op {
         match self {
             Op::Rectangle | Op::Box => (&["min", "max"], &[]),
             Op::Polygon | Op::Polyline | Op::Path3 => (&["points"], &[]),
+            Op::Region => (&["curve"], &[]),
             Op::Circle => (&["center", "radius"], &["segments"]),
             Op::Line => (&["start", "end"], &[]),
             Op::Arc => (
