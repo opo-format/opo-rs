@@ -124,6 +124,7 @@ fn names_descriptions_and_tags_come_from_the_application() {
         name: Some("C1".into()),
         description: Some("Concrete column, grid B/2".into()),
         tag: Some("17".into()),
+        key: None,
     };
     let f = written_with(options, info);
     let column = f
