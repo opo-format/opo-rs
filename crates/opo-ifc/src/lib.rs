@@ -42,19 +42,56 @@ pub struct Storey {
     pub elevation: f64,
 }
 
+/// What the application calls an element: its name, description and tag. A field left `None`
+/// keeps the default (the object type's name and a number for the name; none for the others).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Info {
+    /// The element's `Name`.
+    pub name: Option<String>,
+    /// Its `Description`.
+    pub description: Option<String>,
+    /// Its `Tag` (the mark on the drawing, a number…).
+    pub tag: Option<String>,
+}
+
 /// A wall of the building and the storey it stands on.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Wall<'a, 'b> {
     /// The evaluated wall.
     pub object: &'b Evaluated<'a>,
     /// Its storey: a place in [`Options::storeys`] (0 when there is only one).
     pub storey: usize,
+    /// Its name, description and tag.
+    pub info: Info,
 }
 
 impl<'a, 'b> Wall<'a, 'b> {
-    /// A wall on the first storey.
+    /// A wall on the first storey, with the default name.
     pub fn new(object: &'b Evaluated<'a>) -> Wall<'a, 'b> {
-        Wall { object, storey: 0 }
+        Wall {
+            object,
+            storey: 0,
+            info: Info::default(),
+        }
+    }
+}
+
+/// An object placed in a wall (a door, a window…), with its name, description and tag.
+#[derive(Debug, Clone)]
+pub struct Hosted<'a, 'b> {
+    /// Where it stands in its wall.
+    pub placement: Placement<'a, 'b>,
+    /// Its name, description and tag.
+    pub info: Info,
+}
+
+impl<'a, 'b> Hosted<'a, 'b> {
+    /// An object in a wall, with the default name.
+    pub fn new(placement: Placement<'a, 'b>) -> Hosted<'a, 'b> {
+        Hosted {
+            placement,
+            info: Info::default(),
+        }
     }
 }
 
@@ -81,6 +118,10 @@ impl From<opo_engine::Error> for Error {
 pub struct Options {
     /// Name of the project.
     pub project: String,
+    /// Name of the site.
+    pub site: String,
+    /// Name of the building.
+    pub building: String,
     /// Name of the one storey of a building without [`Options::storeys`].
     pub storey: String,
     /// The storey (its elevation places it; the scene's heights are measured from it).
@@ -103,6 +144,8 @@ impl Default for Options {
     fn default() -> Options {
         Options {
             project: "Project".into(),
+            site: "Site".into(),
+            building: "Building".into(),
             storey: "Storey".into(),
             context: Context::default(),
             storeys: Vec::new(),
@@ -115,7 +158,7 @@ impl Default for Options {
 
 /// An object that stands on its own, not in a wall: a slab, column, beam, stair, railing,
 /// curtain wall… Its model is placed on the storey at a point, turned about the vertical.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Free<'a, 'b> {
     /// The evaluated object (its slots hold its drawn geometry, in its own coordinates).
     pub object: &'b Evaluated<'a>,
@@ -127,6 +170,8 @@ pub struct Free<'a, 'b> {
     pub height: f64,
     /// The storey it stands on: a place in [`Options::storeys`] (0 when there is only one).
     pub storey: usize,
+    /// Its name, description and tag.
+    pub info: Info,
 }
 
 impl<'a, 'b> Free<'a, 'b> {
@@ -138,6 +183,7 @@ impl<'a, 'b> Free<'a, 'b> {
             rotation: 0.0,
             height: 0.0,
             storey: 0,
+            info: Info::default(),
         }
     }
 }
@@ -150,7 +196,8 @@ pub fn write(
     options: &Options,
 ) -> Result<String, Error> {
     let walls: Vec<Wall<'_, '_>> = walls.iter().map(|w| Wall::new(w)).collect();
-    write_all(&walls, objects, &[], options)
+    let objects: Vec<Hosted<'_, '_>> = objects.iter().map(|p| Hosted::new(*p)).collect();
+    write_all(&walls, &objects, &[], options)
 }
 
 /// Write walls, the objects placed in them and the objects that stand on their own as an
@@ -160,7 +207,7 @@ pub fn write(
 /// names its wall by its place in `walls`.
 pub fn write_all(
     walls: &[Wall<'_, '_>],
-    objects: &[Placement<'_, '_>],
+    objects: &[Hosted<'_, '_>],
     free: &[Free<'_, '_>],
     options: &Options,
 ) -> Result<String, Error> {
@@ -200,7 +247,8 @@ pub fn write_all(
             here.push(wall.object);
         }
         let mut placed = Vec::new();
-        for (i, p) in objects.iter().enumerate() {
+        for (i, h) in objects.iter().enumerate() {
+            let p = &h.placement;
             let wall = walls.get(p.wall).ok_or_else(|| {
                 Error(format!(
                     "an object names wall {}, which is not in the scene",
@@ -211,7 +259,7 @@ pub fn write_all(
                 object_at[i] = (s, placed.len());
                 placed.push(Placement {
                     wall: wall_at[p.wall].1,
-                    ..*p
+                    ..h.placement
                 });
             }
         }
@@ -246,12 +294,14 @@ pub fn write_all(
     let site_pl = w.add(format!("IFCLOCALPLACEMENT($,{wcs})"));
     let gid = w.gid("site");
     let site = w.add(format!(
-        "IFCSITE({gid},$,'Site',$,$,{site_pl},$,$,.ELEMENT.,$,$,$,$,$)"
+        "IFCSITE({gid},$,{},$,$,{site_pl},$,$,.ELEMENT.,$,$,$,$,$)",
+        text(&options.site)
     ));
     let building_pl = w.add(format!("IFCLOCALPLACEMENT({site_pl},{wcs})"));
     let gid = w.gid("building");
     let building = w.add(format!(
-        "IFCBUILDING({gid},$,'Building',$,$,{building_pl},$,$,.ELEMENT.,$,$,$)"
+        "IFCBUILDING({gid},$,{},$,$,{building_pl},$,$,.ELEMENT.,$,$,$)",
+        text(&options.building)
     ));
     let mut storey_ids = Vec::new();
     for (k, st) in storeys.iter().enumerate() {
@@ -289,7 +339,7 @@ pub fn write_all(
     let mut wall_ids = Vec::new();
     for (i, wall) in walls.iter().enumerate() {
         let (s, j) = wall_at[i];
-        let (wall, sw) = (wall.object, &scenes[s].walls[j]);
+        let (info, wall, sw) = (&wall.info, wall.object, &scenes[s].walls[j]);
         let storey_pl = &storey_ids[s].1;
         let solid = match &sw.body {
             Body::Difference { from, .. } => from.as_ref(),
@@ -297,7 +347,7 @@ pub fn write_all(
         };
         let shape = w.shape(&body_ctx, std::slice::from_ref(solid))?;
         let pl = w.add(format!("IFCLOCALPLACEMENT({storey_pl},{wcs})"));
-        let id = w.element(&format!("wall/{i}"), wall, i, &pl, shape.as_deref())?;
+        let id = w.element(&format!("wall/{i}"), wall, info, i, &pl, shape.as_deref())?;
         w.psets(&format!("wall/{i}"), wall, &id)?;
         contained[s].push(id.clone());
         occurrences.push((wall, id.clone()));
@@ -305,7 +355,8 @@ pub fn write_all(
     }
 
     // Hosted objects, with the openings they cut and fill.
-    for (i, p) in objects.iter().enumerate() {
+    for (i, h) in objects.iter().enumerate() {
+        let (p, info) = (&h.placement, &h.info);
         let (s, k) = object_at[i];
         let so = &scenes[s].objects[k];
         let storey_pl = &storey_ids[s].1;
@@ -313,7 +364,14 @@ pub fn write_all(
         let shape = w.shape(&body_ctx, &bodies)?;
         let (wall_id, wall_pl) = wall_ids[p.wall].clone();
         let pl = w.add(format!("IFCLOCALPLACEMENT({storey_pl},{wcs})"));
-        let id = w.element(&format!("object/{i}"), p.object, i, &pl, shape.as_deref())?;
+        let id = w.element(
+            &format!("object/{i}"),
+            p.object,
+            info,
+            i,
+            &pl,
+            shape.as_deref(),
+        )?;
         w.psets(&format!("object/{i}"), p.object, &id)?;
         contained[s].push(id.clone());
         occurrences.push((p.object, id.clone()));
@@ -354,7 +412,7 @@ pub fn write_all(
         let storey_pl = &storey_ids[f.storey].1;
         let pl = w.add(format!("IFCLOCALPLACEMENT({storey_pl},{wcs})"));
         let path = format!("free/{i}");
-        let id = w.element(&path, f.object, i, &pl, shape.as_deref())?;
+        let id = w.element(&path, f.object, &f.info, i, &pl, shape.as_deref())?;
         w.psets(&path, f.object, &id)?;
         contained[f.storey].push(id.clone());
         occurrences.push((f.object, id));
@@ -650,13 +708,19 @@ impl Writer {
         &mut self,
         path: &str,
         ev: &Evaluated<'_>,
+        info: &Info,
         index: usize,
         placement: &str,
         shape: Option<&str>,
     ) -> Result<String, Error> {
         let def = ev.object().definition();
         let class = def.ifc.class.to_uppercase();
-        let name = text(&format!("{} {}", def.object.name, index + 1));
+        let name = match &info.name {
+            Some(n) => text(n),
+            None => text(&format!("{} {}", def.object.name, index + 1)),
+        };
+        let optional = |v: &Option<String>| v.as_deref().map_or_else(|| "$".into(), text);
+        let (description, tag) = (optional(&info.description), optional(&info.tag));
         let predefined = def
             .ifc
             .predefined_type
@@ -674,7 +738,7 @@ impl Writer {
         let predefined = predefined.unwrap_or_else(|| "$".into());
         let gid = self.gid(path);
         let shape = shape.unwrap_or("$");
-        let head = format!("{gid},$,{name},$,{object_type},{placement},{shape},$");
+        let head = format!("{gid},$,{name},{description},{object_type},{placement},{shape},{tag}");
         Ok(self.add(match class.as_str() {
             // Overall height and width, predefined type, operation type, user-defined one.
             "IFCDOOR" | "IFCWINDOW" => format!("{class}({head},$,$,{predefined},$,$)"),
