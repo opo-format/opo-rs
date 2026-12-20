@@ -595,7 +595,45 @@ impl Evaluated<'_> {
     /// a little is not on the wall: the application decides how much to allow.
     pub fn locate(&self, point: [f64; 3]) -> Result<(f64, f64), Error> {
         let plan = opo_recipe::joins::WallPlan::from_evaluation(&self.ev).map_err(err)?;
+        if let Some(curve) = &plan.curve {
+            return Ok(opo_recipe::chord::locate(curve, [point[0], point[1]]));
+        }
         Ok(opo_recipe::joins::locate(&plan.path, [point[0], point[1]]))
+    }
+
+    /// The chord of an opening `width` wide placed at distance `at` along this wall's path
+    /// (proposal 0013 §4): two points on the path, at equal path lengths either side of `at`,
+    /// whose straight distance is `width`. A hosted object's frame sits at the middle of the
+    /// chord with x along it. In a straight wall the chord is the stretch of path itself.
+    /// Refused where the ends would lie off the path or `width` is more than the arc allows.
+    pub fn chord(&self, at: f64, width: f64) -> Result<opo_recipe::chord::Chord, Error> {
+        let plan = opo_recipe::joins::WallPlan::from_evaluation(&self.ev).map_err(err)?;
+        match &plan.curve {
+            Some(curve) => opo_recipe::chord::chord(curve, at, width).map_err(err),
+            None => {
+                let (o, d) = opo_recipe::joins::point_at(&plan.path, at);
+                let half = [d[0] * width / 2.0, d[1] * width / 2.0];
+                Ok(opo_recipe::chord::Chord {
+                    at,
+                    width,
+                    start: [o[0] - half[0], o[1] - half[1]],
+                    end: [o[0] + half[0], o[1] + half[1]],
+                    middle: o,
+                    direction: d,
+                    sagitta: 0.0,
+                })
+            }
+        }
+    }
+
+    /// The values this wall provides to an object whose opening has the chord `chord` (from
+    /// [`Evaluated::chord`]): every offset measured from the chord plane at the middle of the
+    /// chord, not from the path (proposal 0013 §4). `thickness` is the wall's real thickness.
+    pub fn provides_at(
+        &self,
+        chord: &opo_recipe::chord::Chord,
+    ) -> Result<Map<String, Json>, Error> {
+        Ok(opo_recipe::chord::on_chord_plane(&self.provides()?, chord))
     }
 
     /// The values a host (a wall) provides to the objects placed in it (proposal 0004).
@@ -652,6 +690,9 @@ pub struct Placement<'a, 'b> {
     /// Offset of the object across the wall, towards its front (left of the path), added to
     /// its seat (proposal 0004): 0 keeps it where its seat puts it.
     pub offset: f64,
+    /// The straight width of the opening in a wall along an arc (its chord; proposal 0013
+    /// §4). `None`: the width of the object's void along x. Straight walls ignore it.
+    pub width: Option<f64>,
 }
 
 impl<'a, 'b> Placement<'a, 'b> {
@@ -663,6 +704,7 @@ impl<'a, 'b> Placement<'a, 'b> {
             at,
             height: 0.0,
             offset: 0.0,
+            width: None,
         }
     }
 }
@@ -693,7 +735,38 @@ pub fn build_scene_with_joins(
         .map(|w| opo_recipe::joins::WallPlan::from_evaluation(&w.ev))
         .collect::<Result<Vec<_>, _>>()
         .map_err(err)?;
-    let joined = opo_recipe::joins::join_with(&plans, joins);
+    // A wall along an arc is not joined yet (proposal 0013, a later slice): it must meet no
+    // other wall. The straight walls are joined among themselves.
+    let straight: Vec<usize> = (0..plans.len())
+        .filter(|i| plans[*i].curve.is_none())
+        .collect();
+    meets_nothing_curved(&plans)?;
+    let straight_plans: Vec<_> = straight.iter().map(|i| plans[*i].clone()).collect();
+    let straight_joins: Vec<_> = joins
+        .iter()
+        .filter_map(|o| {
+            straight
+                .iter()
+                .position(|i| *i == o.wall)
+                .map(|wall| opo_recipe::joins::JoinOverride { wall, ..*o })
+        })
+        .collect();
+    let mut joined_straight =
+        opo_recipe::joins::join_with(&straight_plans, &straight_joins).into_iter();
+    let joined: Vec<opo_recipe::joins::JoinedWall> = (0..plans.len())
+        .map(|i| {
+            if plans[i].curve.is_none() {
+                joined_straight.next().expect("one join per straight wall")
+            } else {
+                opo_recipe::joins::JoinedWall {
+                    meetings: Vec::new(),
+                    shape: opo_recipe::MultiPolygon(Vec::new()),
+                    layers: Vec::new(),
+                    pieces: Vec::new(),
+                }
+            }
+        })
+        .collect();
     let num = |w: &Evaluated<'_>, k: &str| -> Result<f64, Error> {
         w.value(k)?
             .as_f64()
@@ -703,8 +776,20 @@ pub fn build_scene_with_joins(
     // Layer areas in plan, kept as polygons until every opening is cut, then handed over
     // finished (opo-rs#68).
     let mut layer_areas = Vec::new();
-    for (w, j) in walls.iter().zip(&joined) {
+    for (wi, (w, j)) in walls.iter().zip(&joined).enumerate() {
         let (bottom, top) = (num(w, "bottom")?, num(w, "top")?);
+        if plans[wi].curve.is_some() {
+            let outline = exact_profile(w, "outline")?;
+            let body = outline
+                .extruded(opo_recipe::Plane::Xy, bottom, top)
+                .ok_or_else(|| Error("a wall could not be extruded".into()))?;
+            scene_walls.push(SceneWall {
+                body,
+                layers: Vec::new(),
+            });
+            layer_areas.push(Vec::new());
+            continue;
+        }
         // One extrusion per height range where its joins differ (opo-rs#76).
         let extrude = |shape: &opo_recipe::MultiPolygon<f64>, lo: f64, hi: f64| {
             Profile::polygons(shape)
@@ -739,6 +824,8 @@ pub fn build_scene_with_joins(
     type Opening = (usize, opo_recipe::MultiPolygon<f64>, [f64; 2], [f64; 2]);
     let mut openings: Vec<Opening> = Vec::new();
     let mut scene_objects = Vec::new();
+    let mut curved_openings: Vec<Vec<(opo_recipe::chord::Chord, f64, f64)>> =
+        vec![Vec::new(); walls.len()];
     for p in objects {
         let mut opening = None;
         let wall = walls.get(p.wall).ok_or_else(|| {
@@ -748,9 +835,37 @@ pub fn build_scene_with_joins(
             ))
         })?;
         let host = wall.provides()?;
-        let seat = p.object.seat(&host) + p.offset;
         let lift = num(wall, "bottom")? + p.height;
-        let (o, d) = opo_recipe::joins::point_at(&plans[p.wall].path, p.at);
+        let raw_void = p.object.void()?;
+        // In a wall along an arc the opening is a chord (proposal 0013 §4).
+        let chord = match &plans[p.wall].curve {
+            Some(curve) => {
+                let width = p
+                    .width
+                    .or_else(|| {
+                        raw_void
+                            .as_ref()
+                            .and_then(opo_recipe::chord::bounds)
+                            .map(|(lo, hi)| hi[0] - lo[0])
+                    })
+                    .ok_or_else(|| {
+                        Error(
+                            "an object without a void needs a width in a wall along an arc".into(),
+                        )
+                    })?;
+                Some(opo_recipe::chord::chord(curve, p.at, width).map_err(err)?)
+            }
+            None => None,
+        };
+        let host = match &chord {
+            Some(c) => opo_recipe::chord::on_chord_plane(&host, c),
+            None => host,
+        };
+        let seat = p.object.seat(&host) + p.offset;
+        let (o, d) = match &chord {
+            Some(c) => (c.middle, c.direction),
+            None => opo_recipe::joins::point_at(&plans[p.wall].path, p.at),
+        };
         let place = move |q: [f64; 3]| {
             let y = q[1] + seat;
             [
@@ -759,7 +874,11 @@ pub fn build_scene_with_joins(
                 q[2] + lift,
             ]
         };
-        let placed_void = p.object.void()?.map(|v| v.mapped(&place));
+        let placed_void = raw_void.as_ref().map(|v| match &chord {
+            // Parallel sides, run on along y until they pass right through the wall.
+            Some(c) => opo_recipe::chord::extend_along_y(v, c.sagitta.abs() + 0.01).mapped(&place),
+            None => v.mapped(&place),
+        });
         if let Some(void) = placed_void.clone() {
             let w = &mut scene_walls[p.wall];
             w.body = match std::mem::replace(&mut w.body, Body::Union { of: Vec::new() }) {
@@ -772,15 +891,31 @@ pub fn build_scene_with_joins(
                     minus: vec![void],
                 },
             };
-            // The opening in the layer areas too, from its footprint at the wall's cut height.
             let h = opo_recipe::derive::cut_height(&wall.ev) - lift;
-            let foot =
-                opo_recipe::host::void_footprint(&p.object.object.def, &p.object.ev, o, d, seat, h)
-                    .map_err(err)?;
-            for (area, _) in &mut layer_areas[p.wall] {
-                *area = opo_recipe::joins::difference_exact(area, &foot);
+            if let Some(c) = &chord {
+                // The opening in the layer areas, if the void reaches the plan cut.
+                if let Some((lo, hi)) = raw_void.as_ref().and_then(opo_recipe::chord::bounds)
+                    && lo[2] <= h
+                    && h <= hi[2]
+                {
+                    curved_openings[p.wall].push((*c, lo[0], hi[0]));
+                }
+            } else {
+                // The opening in the layer areas too, from its footprint at the wall's cut height.
+                let foot = opo_recipe::host::void_footprint(
+                    &p.object.object.def,
+                    &p.object.ev,
+                    o,
+                    d,
+                    seat,
+                    h,
+                )
+                .map_err(err)?;
+                for (area, _) in &mut layer_areas[p.wall] {
+                    *area = opo_recipe::joins::difference_exact(area, &foot);
+                }
+                opening = Some((p.wall, foot, o, d));
             }
-            opening = Some((p.wall, foot, o, d));
         }
         let parts: Vec<Part> = p
             .object
@@ -834,6 +969,11 @@ pub fn build_scene_with_joins(
         let wraps = opo_recipe::wrap::layer_wraps(&w.ev);
         if wraps.iter().all(|x| *x == opo_recipe::wrap::Wrap::None) {
             continue;
+        }
+        if plans[i].curve.is_some() {
+            return Err(Error(
+                "layers that wrap are not supported in a wall along an arc yet (proposal 0013, a later slice)".into(),
+            ));
         }
         let plan = &plans[i];
         let layers: Vec<opo_recipe::wrap::WrapLayer> = plan
@@ -909,7 +1049,26 @@ pub fn build_scene_with_joins(
             *a = p;
         }
     }
-    for (w, areas) in scene_walls.iter_mut().zip(layer_areas) {
+    for (i, (w, areas)) in scene_walls.iter_mut().zip(layer_areas).enumerate() {
+        if let Some(curve) = &plans[i].curve {
+            let plan = &plans[i];
+            w.layers = plan
+                .layers
+                .iter()
+                .enumerate()
+                .map(|(k, (start, thickness, material, _))| {
+                    let (l, r) = (plan.left - start, plan.left - start - thickness);
+                    let profile = if curved_openings[i].is_empty() {
+                        exact_layer(walls[i], k)?
+                    } else {
+                        opo_recipe::chord::arc_layer(curve, l, r, &curved_openings[i])
+                            .map_err(err)?
+                    };
+                    Ok((profile, material.clone()))
+                })
+                .collect::<Result<Vec<_>, Error>>()?;
+            continue;
+        }
         w.layers = areas
             .into_iter()
             .map(|(a, m)| {
@@ -926,4 +1085,49 @@ pub fn build_scene_with_joins(
         walls: scene_walls,
         objects: scene_objects,
     })
+}
+
+/// The exact profile of a wall's recipe step that gives a region (a wall along an arc).
+fn exact_profile(w: &Evaluated<'_>, step: &str) -> Result<Profile, Error> {
+    w.ev.items(step)
+        .map_err(err)?
+        .into_iter()
+        .find_map(|g| match g.exact {
+            Some(opo_recipe::exact::Exact::Profile { profile, .. }) => Some(profile),
+            _ => None,
+        })
+        .ok_or_else(|| Error(format!("the wall's {step} has no exact shape")))
+}
+
+/// Layer `index` of a wall along arcs with no opening: the exact band of the wall's own recipe
+/// (`layer_bands`).
+fn exact_layer(w: &Evaluated<'_>, index: usize) -> Result<Profile, Error> {
+    let bands = w.ev.items("layer_bands").map_err(err)?;
+    match bands.get(index).and_then(|g| g.exact.clone()) {
+        Some(opo_recipe::exact::Exact::Profile { profile, .. }) => Ok(profile),
+        _ => Err(Error(
+            "the wall's layer_bands have no exact shape for each layer".into(),
+        )),
+    }
+}
+
+/// A wall along an arc is not joined yet: refuse a scene where it meets or crosses another wall.
+fn meets_nothing_curved(plans: &[opo_recipe::joins::WallPlan]) -> Result<(), Error> {
+    for (i, a) in plans.iter().enumerate() {
+        if a.curve.is_none() {
+            continue;
+        }
+        for (j, b) in plans.iter().enumerate() {
+            if i == j || !a.meets_in_height(b) {
+                continue;
+            }
+            let reach = (a.thickness + b.thickness) / 2.0 + opo_recipe::joins::MEET;
+            if opo_recipe::joins::polylines_within(&a.path, &b.path, reach) {
+                return Err(Error(format!(
+                    "wall {i} runs along an arc and meets wall {j}: joins with a wall along an arc come in a later slice of proposal 0013"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
