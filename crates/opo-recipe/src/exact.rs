@@ -200,6 +200,24 @@ impl Loop {
     pub fn reversed(&self) -> Loop {
         Loop(self.0.iter().rev().map(NurbsCurve::reversed).collect())
     }
+
+    /// The loop as a polygon: lines keep their corners, every other curve is cut into
+    /// `per_curve` chords (its end points are corners). For measuring and display only; the
+    /// exact loop stays the loop.
+    pub fn faceted(&self, per_curve: usize) -> Loop {
+        let mut pts: Vec<[f64; 3]> = Vec::new();
+        for c in &self.0 {
+            if c.degree == 1 && c.points.len() == 2 {
+                pts.push(c.points[0]);
+                continue;
+            }
+            let (t0, t1) = (c.knots[c.degree], c.knots[c.points.len()]);
+            for k in 0..per_curve.max(2) {
+                pts.push(c.point_at(t0 + (t1 - t0) * k as f64 / per_curve.max(2) as f64));
+            }
+        }
+        Loop::polygon(&pts)
+    }
 }
 
 /// A region in its plane's (u, v) coordinates (z = 0).
@@ -410,10 +428,69 @@ impl Body {
                 along(outer) - holes.iter().map(along).sum::<f64>()
             }
             Body::Union { of } => of.iter().map(Body::volume).sum(),
-            Body::Difference { from, minus } => {
-                from.volume() - minus.iter().map(Body::volume).sum::<f64>()
+            Body::Difference { from, minus } => self
+                .exact_volume()
+                .unwrap_or_else(|_| from.volume() - minus.iter().map(Body::volume).sum::<f64>()),
+        }
+    }
+
+    /// The body with every curved edge replaced by chords (`per_curve` to a curve): a body of
+    /// straight faces that approximates it, for display and for tests of its measure.
+    pub fn faceted(&self, per_curve: usize) -> Body {
+        match self {
+            Body::Extrusion {
+                outer,
+                holes,
+                direction,
+            } => Body::Extrusion {
+                outer: outer.faceted(per_curve),
+                holes: holes.iter().map(|h| h.faceted(per_curve)).collect(),
+                direction: *direction,
+            },
+            Body::Union { of } => Body::Union {
+                of: of.iter().map(|b| b.faceted(per_curve)).collect(),
+            },
+            Body::Difference { from, minus } => Body::Difference {
+                from: Box::new(from.faceted(per_curve)),
+                minus: minus.iter().map(|b| b.faceted(per_curve)).collect(),
+            },
+        }
+    }
+
+    /// The volume of the solid, exactly, or why the engine cannot give it (proposal 0017).
+    ///
+    /// A difference of straight-edged extrusions is measured exactly, whatever the cutters
+    /// do: the part of the cutter inside the body is found, not assumed. A cutter with curved
+    /// edges is measured when it passes right through a body that is one extrusion of
+    /// straight edges: it takes out its cross-section square to its direction times the
+    /// thickness of the body square to its faces over the cosine between the two (a hole of
+    /// area *A* cut straight down through a slab of thickness *t* sloped at *α* takes out
+    /// *A·t/cos α*). Several cutters are taken not to overlap each other when one is curved.
+    /// Any other pair is refused with the reason.
+    pub fn exact_volume(&self) -> Result<f64, String> {
+        let Body::Difference { from, minus } = self else {
+            return Ok(self.volume());
+        };
+        let Some(pieces) = crate::convex::from_body(from) else {
+            return Err("the body cut from has curved edges or is itself a difference".into());
+        };
+        let mut left = pieces.clone();
+        let mut curved = Vec::new();
+        for m in minus {
+            match crate::convex::from_body(m) {
+                Some(cutter) => {
+                    for c in &cutter {
+                        left = left.iter().flat_map(|p| p.minus(c)).collect();
+                    }
+                }
+                None => curved.push(m),
             }
         }
+        let mut v: f64 = left.iter().map(crate::convex::Convex::volume).sum();
+        for m in curved {
+            v -= through_volume(from, &pieces, m)?;
+        }
+        Ok(v)
     }
 
     /// The body with every control point mapped by an affine map of space. A map that mirrors
@@ -533,6 +610,63 @@ impl Body {
             direction: d,
         })
     }
+}
+
+/// The volume a cutter with curved edges takes out of `from` (one extrusion of straight
+/// edges, `pieces` its convex parts) when it passes right through it: see
+/// [`Body::exact_volume`]. Refused when the cutter is not a plain extrusion or does not pass
+/// through.
+fn through_volume(
+    from: &Body,
+    pieces: &[crate::convex::Convex],
+    cutter: &Body,
+) -> Result<f64, String> {
+    let (
+        Body::Extrusion {
+            direction: da,
+            outer: fo,
+            ..
+        },
+        Body::Extrusion { direction: db, .. },
+    ) = (from, cutter)
+    else {
+        return Err("a cutter with curved edges is measured only in one extrusion".into());
+    };
+    let n = fo.vector_area();
+    let nl = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+    let dl = (db[0] * db[0] + db[1] * db[1] + db[2] * db[2]).sqrt();
+    if nl < 1e-12 || dl < 1e-12 {
+        return Err("a body or cutter without a face".into());
+    }
+    let n = [n[0] / nl, n[1] / nl, n[2] / nl];
+    let t = (da[0] * n[0] + da[1] * n[1] + da[2] * n[2]).abs();
+    let cos = (db[0] * n[0] + db[1] * n[1] + db[2] * n[2]).abs() / dl;
+    if cos < 1e-9 {
+        return Err("the cutter runs along the faces of the body".into());
+    }
+    // Per unit of length along the cutter: its volume over its length is the cross-section
+    // square to its direction.
+    let through = |b: &Body| b.volume() / dl * t / cos;
+    // The faceted cutter must lose exactly what passing through takes: then it does.
+    let faceted = cutter.faceted(48);
+    let Some(parts) = crate::convex::from_body(&faceted) else {
+        return Err("a cutter with curved edges is measured only in one extrusion".into());
+    };
+    let inside: f64 = pieces
+        .iter()
+        .map(|p| {
+            parts
+                .iter()
+                .filter_map(|c| p.meet(c))
+                .map(|m| m.volume())
+                .sum::<f64>()
+        })
+        .sum();
+    let want = through(&faceted);
+    if (inside - want).abs() > 1e-9 * want.abs().max(1.0) {
+        return Err("a cutter with curved edges does not pass right through the body".into());
+    }
+    Ok(through(cutter))
 }
 
 /// The exact meaning of a geometry value.

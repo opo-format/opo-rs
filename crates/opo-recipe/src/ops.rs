@@ -367,6 +367,9 @@ pub(crate) fn apply(op: Op, plane: Plane, a: &[Value]) -> Result<Value, Error> {
             crate::curve_ops::offset(arg(0), num(op, "distance", arg(1))?, join)?
         }
         Op::Bounds => crate::curve_ops::bounds(arg(0))?,
+        Op::Difference if is_solid_operand(arg(0)) || is_solid_operand(arg(1)) => {
+            difference_solids(arg(0), arg(1))?
+        }
         Op::Difference => {
             let a_regions = regions(arg(0))?;
             let Some(&(p, _)) = a_regions.first() else {
@@ -828,6 +831,126 @@ fn exact_parts(
         (poly, exact)
     };
     shape.0.into_iter().enumerate().map(part).collect()
+}
+
+/// Does the value hold a solid (anywhere in its lists)?
+fn is_solid_operand(v: &Value) -> bool {
+    flatten(v).is_ok_and(|g| g.iter().any(|g| matches!(g.shape, Shape::Solid(_))))
+}
+
+/// The corners of a mesh box: lowest and highest.
+fn mesh_bounds(s: &Solid) -> ([f64; 3], [f64; 3]) {
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    for p in &s.points {
+        for k in 0..3 {
+            lo[k] = lo[k].min(p[k]);
+            hi[k] = hi[k].max(p[k]);
+        }
+    }
+    (lo, hi)
+}
+
+/// `difference` of solids (proposal 0017): every solid of `a` with every solid of `b` cut
+/// away. The result keeps the exact form (a [`Body::Difference`]) and its volume is measured
+/// now, so a pair the engine cannot measure is refused here, naming the step. A cutter that
+/// does not touch a solid leaves it as it is; a solid with nothing left is dropped.
+fn difference_solids(a: &Value, b: &Value) -> Result<Value, Error> {
+    let a = flatten(a)?;
+    let b = flatten(b)?;
+    let all_solids = |g: &[Geometry]| g.iter().all(|g| matches!(g.shape, Shape::Solid(_)));
+    if !all_solids(&a) || !all_solids(&b) {
+        return Err(Error::Op(
+            "difference: 'a' and 'b' must both be regions or both be solids".into(),
+        ));
+    }
+    let mut out = Vec::new();
+    for ga in a {
+        let Shape::Solid(sa) = &ga.shape else {
+            continue;
+        };
+        let (alo, ahi) = mesh_bounds(sa);
+        let touching: Vec<&Geometry> = b
+            .iter()
+            .filter(|g| {
+                let Shape::Solid(sb) = &g.shape else {
+                    return false;
+                };
+                let (lo, hi) = mesh_bounds(sb);
+                (0..3).all(|k| lo[k] < ahi[k] - 1e-9 && hi[k] > alo[k] + 1e-9)
+            })
+            .collect();
+        if touching.is_empty() {
+            out.push(ga);
+            continue;
+        }
+        let refuse = |why: &str| {
+            Error::Op(format!(
+                "difference: cannot give the exact result of this solid and cutter: {why}"
+            ))
+        };
+        let Some(Exact::Body { body: from }) = &ga.exact else {
+            return Err(refuse("the solid has no exact form"));
+        };
+        let mut cutters = Vec::new();
+        for g in &touching {
+            match &g.exact {
+                Some(Exact::Body { body }) => cutters.push(body.clone()),
+                _ => return Err(refuse("the cutter has no exact form")),
+            }
+        }
+        let body = match from {
+            Body::Difference { from, minus } => {
+                let mut minus = minus.clone();
+                minus.extend(cutters);
+                Body::Difference {
+                    from: from.clone(),
+                    minus,
+                }
+            }
+            other => Body::Difference {
+                from: Box::new(other.clone()),
+                minus: cutters,
+            },
+        };
+        let volume = body.exact_volume().map_err(|why| refuse(&why))?;
+        if volume <= 1e-12 {
+            continue;
+        }
+        // The mesh is for display: the pieces of the solid that are left, with chords for
+        // curved cutters.
+        let mesh = faceted_difference(&body).unwrap_or_else(|| sa.clone());
+        out.push(Geometry {
+            shape: Shape::Solid(mesh),
+            exact: Some(Exact::Body { body }),
+            ..ga
+        });
+    }
+    Ok(list_value(out))
+}
+
+/// The convex pieces of what is left of a difference, as one mesh (the pieces are closed
+/// meshes that share no volume); `None` if the body cut from is not straight-edged.
+fn faceted_difference(body: &Body) -> Option<Solid> {
+    let Body::Difference { from, minus } = body else {
+        return None;
+    };
+    let mut left = crate::convex::from_body(&from.faceted(48))?;
+    for m in minus {
+        for c in crate::convex::from_body(&m.faceted(48))? {
+            left = left.iter().flat_map(|p| p.minus(&c)).collect();
+        }
+    }
+    let mut points = Vec::new();
+    let mut faces = Vec::new();
+    for piece in &left {
+        for t in piece.triangles() {
+            let i = points.len();
+            points.extend(t);
+            faces.push([i, i + 1, i + 2]);
+        }
+    }
+    (!faces.is_empty()).then(|| Solid::new(points, faces))
 }
 
 pub(crate) fn extrude(profile: &Value, lo: f64, hi: f64) -> Result<Value, Error> {
@@ -1328,6 +1451,173 @@ mod tests {
         assert!((volume(&s) - 2.0).abs() < 1e-9, "{}", volume(&s));
         assert!(flatten(&s).unwrap()[0].exact.is_none());
         assert!(apply(Op::Loft, Plane::Xy, &[V::List(vec![sq(0.0, 0.0)])]).is_err());
+    }
+
+    /// The sloped slab of the issue (proposal 0017): 6 m wide, 3.464102 m deep in plan,
+    /// rising 30 degrees along +y, 0.3 m thick square to the slope, boundary on the top face;
+    /// the bottom section is the top one moved by `by`.
+    fn sloped_slab(by: [f64; 3]) -> V {
+        let d = 4.0 * 30f64.to_radians().cos();
+        let top = |dz: f64, dy: f64| {
+            V::List(
+                [[0.0, 0.0], [6.0, 0.0], [6.0, d], [0.0, d]]
+                    .iter()
+                    .map(|p| pt(&[p[0], p[1] + dy, 30f64.to_radians().tan() * p[1] + dz]))
+                    .collect(),
+            )
+        };
+        apply(
+            Op::Loft,
+            Plane::Xy,
+            &[V::List(vec![top(0.0, 0.0), top(by[2], by[1])])],
+        )
+        .unwrap()
+    }
+    fn plumb() -> V {
+        sloped_slab([0.0, 0.0, -0.3 / 30f64.to_radians().cos()])
+    }
+    fn vertical_hole(x: f64, y: f64, w: f64, h: f64) -> V {
+        let r = apply(
+            Op::Rectangle,
+            Plane::Xy,
+            &[pt(&[x, y]), pt(&[x + w, y + h])],
+        )
+        .unwrap();
+        apply(Op::Extrude, Plane::Xy, &[r, n(-5.0), n(5.0)]).unwrap()
+    }
+    fn exact_volume(v: &V) -> f64 {
+        flatten(v)
+            .unwrap()
+            .iter()
+            .map(|g| match &g.exact {
+                Some(Exact::Body { body }) => body.exact_volume().unwrap(),
+                _ => panic!("no exact body"),
+            })
+            .sum()
+    }
+    fn cut(a: &V, b: &V) -> Result<V, Error> {
+        apply(Op::Difference, Plane::Xy, &[a.clone(), b.clone()])
+    }
+
+    #[test]
+    fn a_hole_cut_straight_down_through_a_sloped_slab() {
+        // Proposal 0017: the hole of 1 x 1 m in plan takes out 1 x 0.3 / cos 30.
+        assert!((exact_volume(&plumb()) - 7.2).abs() < 1e-6);
+        let r = cut(&plumb(), &vertical_hole(2.5, 1.0, 1.0, 1.0)).unwrap();
+        assert!(
+            (exact_volume(&r) - 6.853590).abs() < 1e-6,
+            "{}",
+            exact_volume(&r)
+        );
+        // The mesh agrees with the exact result.
+        assert!((volume(&r) - 6.853590).abs() < 1e-6, "{}", volume(&r));
+        // Square edges, the same hole far from the edges.
+        let sq = sloped_slab([0.0, 0.3 * 0.5, -0.3 * 30f64.to_radians().cos()]);
+        let r = cut(&sq, &vertical_hole(2.5, 1.0, 1.0, 1.0)).unwrap();
+        assert!((exact_volume(&r) - 6.853590).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_hole_near_a_square_low_edge_cuts_only_a_wedge_there() {
+        let sq = sloped_slab([0.0, 0.3 * 0.5, -0.3 * 30f64.to_radians().cos()]);
+        let r = cut(&sq, &vertical_hole(2.5, 0.1, 1.0, 1.0)).unwrap();
+        let removed = 7.2 - exact_volume(&r);
+        assert!((removed - 0.343523).abs() < 1e-6, "{removed}");
+        assert!((volume(&r) - exact_volume(&r)).abs() < 1e-6);
+    }
+
+    /// The wedge of a level low edge: a triangle prism along x.
+    fn wedge() -> V {
+        let t = |x: f64| {
+            V::List(vec![
+                pt(&[x, 0.0, 0.0]),
+                pt(&[x, 0.0, -0.3 / 30f64.to_radians().cos()]),
+                pt(&[x, 0.3 / 30f64.to_radians().sin(), 0.0]),
+            ])
+        };
+        apply(Op::Loft, Plane::Xy, &[V::List(vec![t(0.0), t(6.0)])]).unwrap()
+    }
+
+    #[test]
+    fn a_level_low_edge_and_a_hole_near_it() {
+        let level = cut(&plumb(), &wedge()).unwrap();
+        assert!(
+            (exact_volume(&level) - 6.576462).abs() < 1e-6,
+            "{}",
+            exact_volume(&level)
+        );
+        let r = cut(&level, &vertical_hole(2.5, 0.1, 1.0, 1.0)).unwrap();
+        let removed = exact_volume(&level) - exact_volume(&r);
+        assert!((removed - 0.274241).abs() < 1e-6, "{removed}");
+        assert_eq!(flatten(&r).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_round_hole_takes_out_its_section_times_thickness_over_cosine() {
+        let c = apply(Op::Circle, Plane::Xy, &[pt(&[3.0, 1.5]), n(0.4), n(32.0)]).unwrap();
+        let cutter = apply(Op::Extrude, Plane::Xy, &[c, n(-5.0), n(5.0)]).unwrap();
+        let r = cut(&plumb(), &cutter).unwrap();
+        let want = 7.2 - std::f64::consts::PI * 0.16 * 0.3 / 30f64.to_radians().cos();
+        assert!(
+            (exact_volume(&r) - want).abs() < 1e-9,
+            "{}",
+            exact_volume(&r)
+        );
+    }
+
+    #[test]
+    fn solids_that_do_not_touch_or_leave_nothing() {
+        let b = |lo: f64, hi: f64| {
+            apply(Op::Box, Plane::Xy, &[pt(&[lo, lo, lo]), pt(&[hi, hi, hi])]).unwrap()
+        };
+        let r = cut(&b(0.0, 1.0), &b(5.0, 6.0)).unwrap();
+        assert!((volume(&r) - 1.0).abs() < 1e-12);
+        let r = cut(&b(0.0, 1.0), &b(-1.0, 2.0)).unwrap();
+        assert!(flatten(&r).unwrap().is_empty());
+        // A list for `a` gives a list, each solid cut in turn.
+        let two = V::List(vec![b(0.0, 1.0), b(0.5, 1.5)]);
+        let r = cut(&two, &b(0.0, 0.5)).unwrap();
+        assert_eq!(flatten(&r).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_region_and_a_solid_are_refused() {
+        let r = apply(
+            Op::Rectangle,
+            Plane::Xy,
+            &[pt(&[0.0, 0.0]), pt(&[1.0, 1.0])],
+        )
+        .unwrap();
+        let s = apply(Op::Box, Plane::Xy, &[pt(&[0.0; 3]), pt(&[1.0; 3])]).unwrap();
+        assert!(cut(&r, &s).is_err());
+        assert!(cut(&s, &r).is_err());
+    }
+
+    #[test]
+    fn a_pair_the_engine_cannot_measure_is_refused() {
+        // A loft through three different sections has no exact form.
+        let sq = |s: f64, z: f64| {
+            V::List(vec![
+                pt(&[0.0, 0.0, z]),
+                pt(&[s, 0.0, z]),
+                pt(&[s, s, z]),
+                pt(&[0.0, s, z]),
+            ])
+        };
+        let odd = apply(
+            Op::Loft,
+            Plane::Xy,
+            &[V::List(vec![sq(1.0, 0.0), sq(2.0, 1.0), sq(1.0, 2.0)])],
+        )
+        .unwrap();
+        let b = apply(
+            Op::Box,
+            Plane::Xy,
+            &[pt(&[0.5, 0.5, 0.5]), pt(&[3.0, 3.0, 1.5])],
+        )
+        .unwrap();
+        let e = cut(&odd, &b).unwrap_err().to_string();
+        assert!(e.contains("difference") && e.contains("exact"), "{e}");
     }
 
     #[test]
