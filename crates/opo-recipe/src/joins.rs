@@ -87,6 +87,30 @@ impl WallPlan {
                 })
                 .collect::<Option<Vec<_>>>()
                 .ok_or_else(|| bad("path"))?,
+            // A path of lines given as a curve value; one with arcs is not joined yet.
+            v @ Value::Context(_) => match opo_feel::curve::Curve::from_value(&v, false) {
+                Ok(c) if c.straight() => {
+                    let mut pts: Vec<[f64; 2]> = c
+                        .pieces
+                        .iter()
+                        .map(|p| {
+                            let a = p.start();
+                            [a[0], a[1]]
+                        })
+                        .collect();
+                    if let Some(last) = c.pieces.last() {
+                        let e = last.end();
+                        pts.push([e[0], e[1]]);
+                    }
+                    pts
+                }
+                Ok(_) => {
+                    return Err(Error::Op(
+                        "wall join: a wall along an arc cannot be joined or hold openings yet (proposal 0013, first slice)".into(),
+                    ));
+                }
+                Err(e) => return Err(Error::Op(format!("wall join: path: {e}"))),
+            },
             _ => return Err(bad("path")),
         };
         let left = num(&ev.eval("left_face")?).ok_or_else(|| bad("left_face"))?;

@@ -224,7 +224,11 @@ pub(crate) fn check(
             }
             Ok(())
         }
-        SlotType::Curve | SlotType::Curve3 | SlotType::Polyline | SlotType::Polyline3
+        SlotType::Curve
+        | SlotType::Curve3
+        | SlotType::Path
+        | SlotType::Polyline
+        | SlotType::Polyline3
             if is_curve_value(value) =>
         {
             let c = curve(name, value, must_close)?;

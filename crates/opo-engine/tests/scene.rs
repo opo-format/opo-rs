@@ -51,7 +51,7 @@ fn a_door_in_joined_walls_is_exact() {
     assert!(
         wall.slots()
             .iter()
-            .any(|s| s.name == "path" && s.kind == "polyline")
+            .any(|s| s.name == "path" && s.kind == "path")
     );
     let none = Map::new();
     let a = wall
@@ -763,4 +763,52 @@ fn layer_wrap_follows_the_conformance_cases() {
             );
         }
     }
+}
+
+#[test]
+fn a_wall_along_an_arc_has_exact_arc_faces_and_is_not_joined_yet() {
+    // Proposal 0013, first slice: a quarter circle of radius 4 m, 0.3 m thick, 3 m high.
+    let lib = Library::new(&fixtures());
+    let wall = lib
+        .load(&fixtures().join("library/templates/IfcWall"))
+        .unwrap();
+    let layers = json!({"layers": [
+        {"material": "plaster", "thickness": 0.1, "function": "finish"},
+        {"material": "concrete_block", "thickness": 0.1, "function": "structure", "core": true},
+        {"material": "plaster", "thickness": 0.1, "function": "finish"}]});
+    let values = layers.as_object().unwrap().clone();
+    let arc = path(json!({"type": "path", "segments": [
+        {"arc": {"start": [4, 0], "end": [0, 4], "center": [0, 0], "ccw": true}}]}));
+    let ev = wall.evaluate(&lib, &values, &arc, None).unwrap();
+    let parts = ev.model(Lod::Medium).unwrap();
+    assert_eq!(parts.len(), 3);
+    let mut volume = 0.0;
+    for p in &parts {
+        let Body::Extrusion { outer, .. } = &p.body else {
+            panic!("an extrusion: {:?}", p.body)
+        };
+        assert_eq!(
+            outer.0.iter().filter(|c| c.degree == 2).count(),
+            2,
+            "two arcs"
+        );
+        assert_eq!(
+            outer.0.iter().filter(|c| c.degree == 1).count(),
+            2,
+            "two ends"
+        );
+        volume += p.body.volume();
+    }
+    assert!((volume - 5.654867).abs() < 1e-6, "{volume}");
+    assert!(
+        (ev.value("path_length").unwrap().as_f64().unwrap() - std::f64::consts::TAU).abs() < 1e-6
+    );
+    // Joins and openings of curved walls come later: a clear error, not a wrong shape.
+    let e = build_scene(&[&ev], &[], Lod::Medium).unwrap_err();
+    assert!(e.0.contains("along an arc"), "{e}");
+    // A wall of lines given as a curve value is joined as the polyline it is.
+    let straight = path(json!({"type": "path", "segments": [
+        {"line": {"start": [0, 0], "end": [5, 0]}}]}));
+    let ev = wall.evaluate(&lib, &values, &straight, None).unwrap();
+    assert!(build_scene(&[&ev], &[], Lod::Medium).is_ok());
 }

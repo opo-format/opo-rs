@@ -320,6 +320,8 @@ pub enum SlotType {
     Curve,
     /// A 3D curve of lines, arcs and splines (proposal 0012).
     Curve3,
+    /// A wall path of lines and arcs, in plan (proposal 0013).
+    Path,
     /// A closed curve of lines, arcs and splines (proposal 0012).
     CurveLoop,
     /// A list of closed curves (proposal 0012).

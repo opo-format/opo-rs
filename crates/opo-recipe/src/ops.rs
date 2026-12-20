@@ -344,6 +344,17 @@ pub(crate) fn apply(op: Op, plane: Plane, a: &[Value]) -> Result<Value, Error> {
                 .with_exact(exact_curves(plane, vec![arc]))
                 .into_value()
         }
+        Op::Band
+            if crate::curve_ops::is_curve_context(arg(0))
+                && !crate::curve_ops::is_straight(arg(0)) =>
+        {
+            crate::curve_ops::band(
+                plane,
+                arg(0),
+                num(op, "left", arg(1))?,
+                num(op, "right", arg(2))?,
+            )?
+        }
         Op::Band => {
             let path = points2(op, "path", arg(0))?;
             let (l, r) = (num(op, "left", arg(1))?, num(op, "right", arg(2))?);

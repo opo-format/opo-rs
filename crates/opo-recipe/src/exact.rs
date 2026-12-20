@@ -253,6 +253,24 @@ impl Profile {
         }
     }
 
+    /// The area of the profile in its plane: the outer loop less the holes; a union adds its
+    /// profiles (which must not overlap) and a difference takes away profiles that lie inside.
+    pub fn area(&self) -> f64 {
+        match self {
+            Profile::Area { outer, holes } => {
+                let a = |l: &Loop| {
+                    let v = l.vector_area();
+                    (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
+                };
+                a(outer) - holes.iter().map(a).sum::<f64>()
+            }
+            Profile::Union { of } => of.iter().map(Profile::area).sum(),
+            Profile::Difference { from, minus } => {
+                from.area() - minus.iter().map(Profile::area).sum::<f64>()
+            }
+        }
+    }
+
     /// The profile with every control point mapped by an affine map of the plane; a map that
     /// mirrors reverses the loops so outer boundaries stay counter-clockwise.
     pub fn mapped(&self, f: &impl Fn([f64; 3]) -> [f64; 3]) -> Profile {

@@ -520,6 +520,9 @@ impl Curve {
                 if let Some(Value::Context(circle)) = c.get("circle") {
                     return Curve::circle(circle);
                 }
+                if c.get("type") == Some(&Value::String("path".into())) {
+                    return Curve::wall_path(c);
+                }
                 let start_v = c
                     .get("start")
                     .ok_or("a curve needs a list of points, or `start` and `segments`")?;
@@ -644,6 +647,96 @@ impl Curve {
             pieces,
             closed,
             plan,
+        })
+    }
+
+    /// A wall path (proposal 0013): `{type: "path", closed, segments}` with `{line: {start, end}}`
+    /// and `{arc: {start, end, center, ccw}}` segments. An arc whose start equals its end is a
+    /// full circle. Each segment starts where the one before ends (to 1e-6 m).
+    fn wall_path(c: &std::collections::BTreeMap<String, Value>) -> Result<Curve, CurveError> {
+        let segs = c
+            .get("segments")
+            .and_then(Value::as_list)
+            .ok_or("a path needs `segments`")?;
+        let closed = matches!(c.get("closed"), Some(Value::Bool(true)));
+        let mut pieces: Vec<Piece> = Vec::new();
+        for (i, seg) in segs.iter().enumerate() {
+            let n = i + 1;
+            let Value::Context(sc) = seg else {
+                return Err(format!("segment {n} must be a line or an arc"));
+            };
+            let (kind, f) = match (sc.get("line"), sc.get("arc")) {
+                (Some(Value::Context(f)), None) => ("line", f),
+                (None, Some(Value::Context(f))) => ("arc", f),
+                _ => return Err(format!("segment {n} must be exactly one of line or arc")),
+            };
+            let pt = |k: &str| -> Result<P, CurveError> {
+                let v = f
+                    .get(k)
+                    .ok_or_else(|| format!("segment {n}: `{kind}` needs `{k}`"))?;
+                let (q, plan) = point(v, k)?;
+                if !plan {
+                    return Err(format!("segment {n}: a wall path is flat: use [x, y]"));
+                }
+                Ok(q)
+            };
+            let (a, b) = (pt("start")?, pt("end")?);
+            if let Some(prev) = pieces.last() {
+                if dist(prev.end(), a) > 1e-6 {
+                    return Err(format!("segment {n} does not start where segment {i} ends"));
+                }
+            }
+            let piece = if kind == "line" {
+                Piece::Line { a, b }
+            } else {
+                let centre = pt("center")?;
+                let ccw = match f.get("ccw") {
+                    Some(Value::Bool(v)) => *v,
+                    _ => return Err(format!("segment {n}: `arc` needs `ccw` (true or false)")),
+                };
+                let (ra, rb) = (dist(a, centre), dist(b, centre));
+                if ra < 1e-9 || (ra - rb).abs() > 1e-6 {
+                    return Err(format!(
+                        "segment {n}: the ends of an arc must be the same distance from its centre"
+                    ));
+                }
+                let e1 = scale(sub(a, centre), 1.0 / ra);
+                let nz = if ccw { 1.0 } else { -1.0 };
+                let e2 = [-nz * e1[1], nz * e1[0], 0.0];
+                let d = sub(b, centre);
+                let mut sweep = dot(d, e2).atan2(dot(d, e1));
+                if sweep < 0.0 {
+                    sweep += TAU;
+                }
+                if dist(a, b) < 1e-9 {
+                    sweep = TAU;
+                }
+                Piece::Arc(Arc {
+                    c: centre,
+                    e1,
+                    e2,
+                    r: ra,
+                    sweep,
+                })
+            };
+            if piece.length() < 1e-9 {
+                return Err(format!("segment {n} has no length"));
+            }
+            pieces.push(piece);
+        }
+        if pieces.is_empty() {
+            return Err("a path needs at least one segment".into());
+        }
+        if closed {
+            let (s, e) = (pieces[0].start(), pieces[pieces.len() - 1].end());
+            if dist(s, e) > 1e-6 {
+                return Err("a closed path must end where it starts".into());
+            }
+        }
+        Ok(Curve {
+            pieces,
+            closed,
+            plan: true,
         })
     }
 
@@ -933,6 +1026,38 @@ mod tests {
         let s = "{start: [0, 0], segments: [{spline: {controls: [[4, 0], [4, 3]], degree: 1, to: [0, 3]}}], closed: true}";
         assert!((num(&format!("area({s})")) - 12.0).abs() < 1e-12);
         assert!((num(&format!("perimeter({s})")) - 14.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn a_wall_path_of_lines_and_arcs_reads_like_a_curve() {
+        // Proposal 0013: a line, then a quarter circle of radius 4 turning left.
+        let path = "{type: \"path\", segments: [{line: {start: [0, 0], end: [3, 0]}}, {arc: {start: [3, 0], end: [7, 4], center: [3, 4], ccw: true}}]}";
+        let want = 3.0 + 2.0 * std::f64::consts::PI;
+        assert!((num(&format!("length({path})")) - want).abs() < 1e-12);
+        let e = ev(&format!("point_at({path}, 3 + 2 * 3.141592653589793 / 2)"));
+        let e = e.as_list().unwrap();
+        let (x, y) = (e[0].as_number().unwrap(), e[1].as_number().unwrap());
+        assert!((x - (3.0 + 4.0 * 0.5f64.sqrt())).abs() < 1e-9, "{x}");
+        assert!((y - (4.0 - 4.0 * 0.5f64.sqrt())).abs() < 1e-9, "{y}");
+        // Clockwise, and the long way round: three quarters of a circle.
+        let cw = "{type: \"path\", segments: [{arc: {start: [1, 0], end: [0, 1], center: [0, 0], ccw: false}}]}";
+        assert!((num(&format!("length({cw})")) - 3.0 * std::f64::consts::FRAC_PI_2).abs() < 1e-12);
+        // A full circle, closed.
+        let circle = "{type: \"path\", closed: true, segments: [{arc: {start: [2, 0], end: [2, 0], center: [0, 0], ccw: true}}]}";
+        assert!((num(&format!("perimeter({circle})")) - 4.0 * std::f64::consts::PI).abs() < 1e-12);
+        // Refused: ends at different distances from the centre; a gap between segments.
+        assert_eq!(
+            ev(
+                "length({type: \"path\", segments: [{arc: {start: [1, 0], end: [0, 2], center: [0, 0], ccw: true}}]})"
+            ),
+            Value::Null
+        );
+        assert_eq!(
+            ev(
+                "length({type: \"path\", segments: [{line: {start: [0, 0], end: [1, 0]}}, {line: {start: [2, 0], end: [3, 0]}}]})"
+            ),
+            Value::Null
+        );
     }
 
     #[test]
