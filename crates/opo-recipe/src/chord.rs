@@ -325,6 +325,44 @@ pub fn arc_layer(
     })
 }
 
+/// A layer of a joined wall along arcs (given as the polygons of its joined shape, arcs
+/// tessellated finely) with openings cut out: each opening is the strip between the chord's
+/// two parallel sides, `reach` metres each side of the chord's middle across the wall, so it
+/// goes right through. The faces are polygons (sag 10 µm) rather than true arcs, because the
+/// wall's joins have already trimmed them.
+pub fn polygon_layer(
+    layer: &geo::MultiPolygon<f64>,
+    openings: &[(Chord, f64, f64)],
+    reach: f64,
+) -> Profile {
+    use geo::BooleanOps;
+    let mut shape = layer.clone();
+    for (ch, x0, x1) in openings {
+        let (d, n) = (ch.direction, [-ch.direction[1], ch.direction[0]]);
+        let at = |x: f64, y: f64| geo::Coord {
+            x: ch.middle[0] + d[0] * x + n[0] * y,
+            y: ch.middle[1] + d[1] * x + n[1] * y,
+        };
+        let r = reach + ch.sagitta.abs();
+        let strip = geo::Polygon::new(
+            geo::LineString::new(vec![
+                at(*x0, -r),
+                at(*x1, -r),
+                at(*x1, r),
+                at(*x0, r),
+                at(*x0, -r),
+            ]),
+            Vec::new(),
+        );
+        shape = shape.difference(&geo::MultiPolygon(vec![strip]));
+    }
+    if shape.0.is_empty() {
+        Profile::Union { of: Vec::new() }
+    } else {
+        Profile::polygons(&shape)
+    }
+}
+
 /// The box round a body's control points: its lowest and highest corners. The control points
 /// of a NURBS curve lie outside it only for a curved profile, which an opening rarely has.
 pub fn bounds(body: &Body) -> Option<([f64; 3], [f64; 3])> {
