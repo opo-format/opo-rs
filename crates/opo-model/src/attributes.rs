@@ -601,6 +601,10 @@ pub enum Op {
     Line,
     Arc,
     Band,
+    /// The outline moved a fixed distance square to itself (proposal 0016).
+    Offset,
+    /// The box around the true outline of a shape (proposal 0016).
+    Bounds,
     Difference,
     Union,
     BoundaryCurves,
@@ -624,7 +628,7 @@ pub enum Op {
 
 impl Op {
     /// Every operation.
-    pub const ALL: [Op; 26] = [
+    pub const ALL: [Op; 28] = [
         Op::Rectangle,
         Op::Polygon,
         Op::Region,
@@ -633,6 +637,8 @@ impl Op {
         Op::Line,
         Op::Arc,
         Op::Band,
+        Op::Offset,
+        Op::Bounds,
         Op::Difference,
         Op::Union,
         Op::BoundaryCurves,
@@ -664,6 +670,8 @@ impl Op {
             Op::Line => "line",
             Op::Arc => "arc",
             Op::Band => "band",
+            Op::Offset => "offset",
+            Op::Bounds => "bounds",
             Op::Difference => "difference",
             Op::Union => "union",
             Op::BoundaryCurves => "boundary_curves",
@@ -703,6 +711,8 @@ impl Op {
                 &["segments"],
             ),
             Op::Band => (&["path", "left", "right"], &[]),
+            Op::Offset => (&["shape", "distance"], &["join"]),
+            Op::Bounds => (&["shape"], &[]),
             Op::Difference => (&["a", "b"], &[]),
             Op::Union => (&["items"], &[]),
             Op::BoundaryCurves => (&["region"], &[]),

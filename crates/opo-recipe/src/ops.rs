@@ -362,6 +362,11 @@ pub(crate) fn apply(op: Op, plane: Plane, a: &[Value]) -> Result<Value, Error> {
             ring.extend(offset(&path, r).into_iter().rev());
             flat_region(plane, normalise(&[polygon(&ring)]))
         }
+        Op::Offset => {
+            let join = opo_feel::offset::join_of(a.get(2)).map_err(Error::Op)?;
+            crate::curve_ops::offset(arg(0), num(op, "distance", arg(1))?, join)?
+        }
+        Op::Bounds => crate::curve_ops::bounds(arg(0))?,
         Op::Difference if is_solid_operand(arg(0)) || is_solid_operand(arg(1)) => {
             difference_solids(arg(0), arg(1))?
         }
@@ -1348,6 +1353,65 @@ mod tests {
         let b = apply(Op::Band, Plane::Xy, &[path, n(0.1), n(-0.1)]).unwrap();
         // Centre-line length 7 × width 0.2; the mitred corner adds nothing net.
         assert!((area(&b) - 1.4).abs() < 1e-9, "area {}", area(&b));
+    }
+
+    #[test]
+    fn offset_and_bounds_of_a_round_arch_make_a_frame_of_equal_width() {
+        let arch = V::from_json(&serde_json::json!({
+            "start": [0, 0],
+            "segments": [
+                {"line": {"to": [1.2, 0]}},
+                {"line": {"to": [1.2, 1.0]}},
+                {"arc": {"through": [0.6, 1.6], "to": [0, 1.0]}}
+            ],
+            "closed": true
+        }));
+        let bx = apply(Op::Bounds, Plane::Xy, std::slice::from_ref(&arch)).unwrap();
+        let V::Context(c) = &bx else { panic!("{bx:?}") };
+        let size = c["size"].as_list().unwrap();
+        assert!((size[0].as_number().unwrap() - 1.2).abs() < 1e-9);
+        assert!((size[1].as_number().unwrap() - 1.6).abs() < 1e-9);
+        let inner = apply(Op::Offset, Plane::Xy, &[arch.clone(), n(-0.07), V::Null]).unwrap();
+        let hole = apply(Op::Region, Plane::Xy, std::slice::from_ref(&arch)).unwrap();
+        let glass = apply(Op::Region, Plane::Xy, &[inner]).unwrap();
+        // Frame = hole minus glass: 1.765487 − 1.427037 m².
+        let frame = apply(Op::Difference, Plane::Xy, &[hole, glass]).unwrap();
+        assert!(
+            (area(&frame) - (1.765_487 - 1.427_037)).abs() < 1e-4,
+            "{}",
+            area(&frame)
+        );
+        // A spline is refused, naming the operation.
+        let spline = V::from_json(&serde_json::json!({
+            "start": [0, 0],
+            "segments": [{"spline": {"controls": [[1, 1], [2, 1]], "to": [3, 0]}}],
+            "closed": true
+        }));
+        let e = apply(Op::Offset, Plane::Xy, &[spline, n(0.1), V::Null]).unwrap_err();
+        assert!(e.to_string().contains("offset"), "{e}");
+        let e = apply(Op::Bounds, Plane::Xy, &[V::List(vec![])]).unwrap_err();
+        assert!(e.to_string().contains("bounds"), "{e}");
+    }
+
+    #[test]
+    fn offset_of_a_region_moves_its_holes_so_it_grows() {
+        let sq = |a: f64, b: f64| V::List(vec![pt(&[a, a]), pt(&[b, a]), pt(&[b, b]), pt(&[a, b])]);
+        let outer = apply(Op::Region, Plane::Xy, &[sq(0.0, 4.0)]).unwrap();
+        let hole = apply(Op::Region, Plane::Xy, &[sq(1.0, 3.0)]).unwrap();
+        let ring = apply(Op::Difference, Plane::Xy, &[outer, hole]).unwrap();
+        assert!((area(&ring) - 12.0).abs() < 1e-9);
+        let grown = apply(Op::Offset, Plane::Xy, &[ring.clone(), n(0.25), V::Null]).unwrap();
+        // Outer 4.5 × 4.5, hole 1.5 × 1.5.
+        assert!((area(&grown) - 18.0).abs() < 1e-9, "{}", area(&grown));
+        let shrunk = apply(Op::Offset, Plane::Xy, &[ring, n(-0.25), V::Null]).unwrap();
+        assert!((area(&shrunk) - (3.5 * 3.5 - 2.5 * 2.5)).abs() < 1e-9);
+        let bx = apply(Op::Bounds, Plane::Xy, &[shrunk]).unwrap();
+        let V::Context(c) = &bx else { panic!() };
+        assert!((c["size"].as_list().unwrap()[0].as_number().unwrap() - 3.5).abs() < 1e-9);
+        // A circle region.
+        let disc = apply(Op::Circle, Plane::Xy, &[pt(&[0.5, 0.5]), n(0.5), V::Null]).unwrap();
+        let inner = apply(Op::Offset, Plane::Xy, &[disc, n(-0.07), V::Null]).unwrap();
+        assert!((area(&inner) - 0.580_880).abs() < 1e-3, "{}", area(&inner));
     }
 
     #[test]

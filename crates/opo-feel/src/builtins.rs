@@ -4,7 +4,7 @@
 use crate::Error;
 use crate::value::{EPSILON, Value};
 
-const NAMES: [&str; 37] = [
+const NAMES: [&str; 39] = [
     "layout",
     "component_for",
     "mm",
@@ -42,6 +42,8 @@ const NAMES: [&str; 37] = [
     "divide",
     "count_by_spacing",
     "sub_curve",
+    "bounds",
+    "offset",
 ];
 
 /// True if `name` is a built-in function.
@@ -283,6 +285,18 @@ pub(crate) fn call(name: &str, args: &[Value]) -> Result<Value, Error> {
         "sub_curve" => {
             arity(name, args, |n| n == 3)?;
             return Ok(crate::curve::call(name, args));
+        }
+        "bounds" => {
+            arity(name, args, |n| n == 1)?;
+            return Ok(crate::offset::bounds_value(&args[0]).unwrap_or(Value::Null));
+        }
+        "offset" => {
+            arity(name, args, |n| n == 2 || n == 3)?;
+            let r = args[1].as_number().ok_or(()).and_then(|d| {
+                let join = crate::offset::join_of(args.get(2)).map_err(|_| ())?;
+                crate::offset::offset_value(&args[0], d, join).map_err(|_| ())
+            });
+            return Ok(r.unwrap_or(Value::Null));
         }
         "not" => {
             arity(name, args, |n| n == 1)?;
