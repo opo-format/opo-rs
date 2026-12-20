@@ -12,6 +12,7 @@
 //! be curve values of lines, arcs and splines (`region`, `polyline`, `sweep`; proposal 0012).
 
 pub mod chord;
+pub mod curve_join;
 mod curve_ops;
 pub mod cuts;
 pub mod derive;

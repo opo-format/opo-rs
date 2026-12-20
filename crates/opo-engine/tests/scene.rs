@@ -959,9 +959,10 @@ fn a_door_in_a_curved_wall_cuts_the_layers_with_parallel_sides() {
         panic!("the wall has its opening cut")
     };
     assert_eq!(minus.len(), 1);
-    // A wall along an arc that meets another wall is refused until joins come.
+    // A wall along an arc that meets another wall other than end to end (a T) is refused until
+    // those joins come.
     let other = wall
-        .evaluate(&lib, &none, &path(json!([[4, 0], [8, 0]])), None)
+        .evaluate(&lib, &none, &path(json!([[2, 2], [8, 2]])), None)
         .unwrap();
     let e = build_scene(&[&ev, &other], &[], Lod::Medium).unwrap_err();
     assert!(e.0.contains("joins with a wall along an arc"), "{e}");
@@ -1038,4 +1039,142 @@ fn a_section_through_an_opening_wraps_under_the_head_and_over_the_sill() {
         (floor[0] - floor_none[0] - 0.015 * 0.215).abs() < 1e-9,
         "{floor_none:?} {floor:?}"
     );
+}
+
+/// Simpson's rule for `f` from `a` to `b`.
+fn integrate(a: f64, b: f64, f: impl Fn(f64) -> f64) -> f64 {
+    let n = 2000;
+    let h = (b - a) / n as f64;
+    let mut s = f(a) + f(b);
+    for i in 1..n {
+        s += f(a + h * i as f64) * if i % 2 == 1 { 4.0 } else { 2.0 };
+    }
+    s * h / 3.0
+}
+
+fn layer_area(scene: &opo_engine::Scene, wall: usize) -> f64 {
+    scene.walls[wall].layers.iter().map(|(p, _)| p.area()).sum()
+}
+
+#[test]
+fn an_arc_and_a_straight_wall_meet_at_an_l_without_gap_or_overlap() {
+    // Proposal 0013 §5: a quarter circle (R = 4 m, 0.3 m thick) leaves (4, 0) upwards, and a
+    // straight wall leaves it to the right. The walls are split on the line through the corner
+    // that halves the angle between their tangents: y = x - 4.
+    let lib = Library::new(&fixtures());
+    let wall = lib
+        .load(&fixtures().join("library/templates/IfcWall"))
+        .unwrap();
+    let arc = quarter_wall(&lib, &wall, 4.0);
+    let three = json!({"layers": [
+        {"material": "plaster", "thickness": 0.1, "function": "finish"},
+        {"material": "concrete_block", "thickness": 0.1, "function": "structure", "core": true},
+        {"material": "plaster", "thickness": 0.1, "function": "finish"}]});
+    let line = wall
+        .evaluate(
+            &lib,
+            three.as_object().unwrap(),
+            &path(json!([[4, 0], [8, 0]])),
+            None,
+        )
+        .unwrap();
+    let scene = build_scene(&[&arc, &line], &[], Lod::Medium).unwrap();
+    // The arc wall: the annulus between 3.85 and 4.15 from the cut line to the end at 90°.
+    let expect_arc = integrate(3.85, 4.15, |r| {
+        let theta0 = std::f64::consts::FRAC_PI_4 - (4.0 / (r * 2f64.sqrt())).asin();
+        r * (std::f64::consts::FRAC_PI_2 - theta0)
+    });
+    let got = layer_area(&scene, 0);
+    assert!((got - expect_arc).abs() < 1e-6, "{got} vs {expect_arc}");
+    // The straight wall: 0.3 m wide, from the cut line y = x - 4 to x = 8.
+    let got = layer_area(&scene, 1);
+    assert!((got - 1.2).abs() < 1e-6, "{got}");
+    // One solid each, as tall as the walls: volumes follow the plan areas.
+    let height = arc.value("top").unwrap().as_f64().unwrap()
+        - arc.value("bottom").unwrap().as_f64().unwrap();
+    for (i, area) in [(0, expect_arc), (1, 1.2)] {
+        let v = scene.walls[i].body.volume();
+        assert!((v - area * height).abs() < 1e-5, "wall {i}: {v}");
+    }
+    // The curved faces are still true arcs.
+    let Body::Extrusion { outer, .. } = &scene.walls[0].body else {
+        panic!("an extrusion")
+    };
+    assert_eq!(outer.0.iter().filter(|c| c.degree == 2).count(), 2);
+    // `none`: not joined, each wall keeps its square end.
+    let unjoined = opo_engine::build_scene_with_joins(
+        &[&arc, &line],
+        &[],
+        Lod::Medium,
+        &[opo_recipe::joins::JoinOverride {
+            wall: 0,
+            end: opo_recipe::joins::WallEnd::Start,
+            kind: opo_recipe::joins::JoinKind::None,
+        }],
+    )
+    .unwrap();
+    assert!((layer_area(&unjoined, 0) - 1.884956).abs() < 1e-6);
+    assert!((layer_area(&unjoined, 1) - 1.2).abs() < 1e-6);
+}
+
+#[test]
+fn two_arcs_meet_at_an_l_on_the_line_between_them() {
+    // Two quarter circles of R = 4 m meet at (0, 4): the first arrives going left, the second
+    // (centre (-4, 4)) leaves it going up. By symmetry the cut is the line y = x + 4.
+    let lib = Library::new(&fixtures());
+    let wall = lib
+        .load(&fixtures().join("library/templates/IfcWall"))
+        .unwrap();
+    let a = quarter_wall(&lib, &wall, 4.0);
+    let values = json!({"layers": [
+        {"material": "plaster", "thickness": 0.1, "function": "finish"},
+        {"material": "concrete_block", "thickness": 0.1, "function": "structure", "core": true},
+        {"material": "plaster", "thickness": 0.1, "function": "finish"}]});
+    let second = path(json!({"type": "path", "segments": [
+        {"arc": {"start": [0, 4], "end": [-4, 8], "center": [-4, 4], "ccw": true}}]}));
+    let c = wall
+        .evaluate(&lib, values.as_object().unwrap(), &second, None)
+        .unwrap();
+    let scene = build_scene(&[&a, &c], &[], Lod::Medium).unwrap();
+    let one = integrate(3.85, 4.15, |r| {
+        r * (std::f64::consts::FRAC_PI_4 + (4.0 / (r * 2f64.sqrt())).asin())
+    });
+    for i in 0..2 {
+        let got = layer_area(&scene, i);
+        assert!((got - one).abs() < 1e-6, "wall {i}: {got} vs {one}");
+        let Body::Extrusion { outer, .. } = &scene.walls[i].body else {
+            panic!("an extrusion")
+        };
+        assert_eq!(
+            outer.0.iter().filter(|c| c.degree == 2).count(),
+            2,
+            "wall {i}"
+        );
+    }
+}
+
+#[test]
+fn a_straight_wall_that_runs_on_into_an_arc_meets_it_square() {
+    // A line that leaves the arc's start going the way the arc does: the walls are in line (the
+    // faces touch at the tangent), so each stays square at the meeting.
+    let lib = Library::new(&fixtures());
+    let wall = lib
+        .load(&fixtures().join("library/templates/IfcWall"))
+        .unwrap();
+    let arc = quarter_wall(&lib, &wall, 4.0);
+    let three = json!({"layers": [
+        {"material": "plaster", "thickness": 0.1, "function": "finish"},
+        {"material": "concrete_block", "thickness": 0.1, "function": "structure", "core": true},
+        {"material": "plaster", "thickness": 0.1, "function": "finish"}]});
+    let line = wall
+        .evaluate(
+            &lib,
+            three.as_object().unwrap(),
+            &path(json!([[4, -3], [4, 0]])),
+            None,
+        )
+        .unwrap();
+    let scene = build_scene(&[&arc, &line], &[], Lod::Medium).unwrap();
+    assert!((layer_area(&scene, 0) - 1.884956).abs() < 1e-6);
+    assert!((layer_area(&scene, 1) - 0.9).abs() < 1e-6);
 }

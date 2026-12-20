@@ -825,12 +825,14 @@ pub fn build_scene_with_elements(
         .map(|w| opo_recipe::joins::WallPlan::from_evaluation(&w.ev))
         .collect::<Result<Vec<_>, _>>()
         .map_err(err)?;
-    // A wall along an arc is not joined yet (proposal 0013, a later slice): it must meet no
-    // other wall. The straight walls are joined among themselves.
+    // Walls joined end to end where a wall runs along an arc (proposal 0013 §5): exact lines and
+    // arcs. Any other meeting with a wall along an arc is refused. The other walls are joined
+    // among themselves.
+    let mut arc_joins = opo_recipe::curve_join::join_arcs(&plans, joins).map_err(err)?;
+    meets_nothing_curved(&plans, &arc_joins)?;
     let straight: Vec<usize> = (0..plans.len())
-        .filter(|i| plans[*i].curve.is_none())
+        .filter(|i| plans[*i].curve.is_none() && arc_joins[*i].is_none())
         .collect();
-    meets_nothing_curved(&plans)?;
     let straight_plans: Vec<_> = straight.iter().map(|i| plans[*i].clone()).collect();
     let straight_joins: Vec<_> = joins
         .iter()
@@ -845,7 +847,9 @@ pub fn build_scene_with_elements(
         opo_recipe::joins::join_with(&straight_plans, &straight_joins).into_iter();
     let joined: Vec<opo_recipe::joins::JoinedWall> = (0..plans.len())
         .map(|i| {
-            if plans[i].curve.is_none() {
+            if let Some(a) = &arc_joins[i] {
+                a.joined.clone()
+            } else if plans[i].curve.is_none() {
                 joined_straight.next().expect("one join per straight wall")
             } else {
                 opo_recipe::joins::JoinedWall {
@@ -869,7 +873,10 @@ pub fn build_scene_with_elements(
     for (wi, (w, j)) in walls.iter().zip(&joined).enumerate() {
         let (bottom, top) = (num(w, "bottom")?, num(w, "top")?);
         if plans[wi].curve.is_some() {
-            let outline = exact_profile(w, "outline")?;
+            let outline = match &arc_joins[wi] {
+                Some(a) => a.outline.clone(),
+                None => exact_profile(w, "outline")?,
+            };
             let body = outline
                 .extruded(opo_recipe::Plane::Xy, bottom, top)
                 .ok_or_else(|| Error("a wall could not be extruded".into()))?;
@@ -1204,6 +1211,20 @@ pub fn build_scene_with_elements(
     for (i, (w, areas)) in scene_walls.iter_mut().zip(layer_areas).enumerate() {
         if let Some(curve) = &plans[i].curve {
             let plan = &plans[i];
+            if let Some(a) = arc_joins[i].take() {
+                if !curved_openings[i].is_empty() {
+                    return Err(Error(
+                        "an opening in a wall along an arc that is joined to another wall is not supported yet (proposal 0013)".into(),
+                    ));
+                }
+                w.layers = a
+                    .layers
+                    .into_iter()
+                    .zip(&plan.layers)
+                    .map(|(p, (_, _, material, _))| (p, material.clone()))
+                    .collect();
+                continue;
+            }
             w.layers = plan
                 .layers
                 .iter()
@@ -1301,10 +1322,14 @@ fn exact_layer(w: &Evaluated<'_>, index: usize) -> Result<Profile, Error> {
     }
 }
 
-/// A wall along an arc is not joined yet: refuse a scene where it meets or crosses another wall.
-fn meets_nothing_curved(plans: &[opo_recipe::joins::WallPlan]) -> Result<(), Error> {
+/// A wall along an arc that meets a wall other than end to end (joined by
+/// [`opo_recipe::curve_join::join_arcs`]) is refused: T joins and crossings come later.
+fn meets_nothing_curved(
+    plans: &[opo_recipe::joins::WallPlan],
+    joined: &[Option<opo_recipe::curve_join::ArcWall>],
+) -> Result<(), Error> {
     for (i, a) in plans.iter().enumerate() {
-        if a.curve.is_none() {
+        if a.curve.is_none() || joined[i].is_some() {
             continue;
         }
         for (j, b) in plans.iter().enumerate() {
