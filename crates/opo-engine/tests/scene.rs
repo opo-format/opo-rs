@@ -500,3 +500,228 @@ fn the_application_chooses_how_walls_meet() {
     assert_ne!(automatic, scene(Some(JoinKind::Butt)));
     assert_ne!(automatic, scene(Some(JoinKind::None)));
 }
+
+/// Plan area of a profile made of straight edges.
+fn area(p: &opo_engine::Profile) -> f64 {
+    use opo_engine::Profile;
+    let ring = |l: &opo_engine::Loop| {
+        let pts: Vec<[f64; 3]> = l.0.iter().map(|c| c.points[0]).collect();
+        let n = pts.len();
+        (0..n)
+            .map(|i| pts[i][0] * pts[(i + 1) % n][1] - pts[(i + 1) % n][0] * pts[i][1])
+            .sum::<f64>()
+            / 2.0
+    };
+    match p {
+        Profile::Area { outer, holes } => {
+            ring(outer).abs() - holes.iter().map(|h| ring(h).abs()).sum::<f64>()
+        }
+        Profile::Union { of } => of.iter().map(area).sum(),
+        Profile::Difference { .. } => panic!("not expected"),
+    }
+}
+
+/// A wall of 5 m with layers of 15, 200 and 15 mm, the front finish wrapping as `wrap`, and an
+/// empty opening of 1 m in the middle (proposal 0010): the plan area of each layer.
+fn wrapped(wrap: &str, back: &str) -> Vec<f64> {
+    use opo_engine::build_scene;
+    let lib = Library::new(&fixtures());
+    let wall = lib
+        .load(&fixtures().join("library/templates/IfcWall"))
+        .unwrap();
+    let opening = lib
+        .load(&fixtures().join("library/templates/IfcOpeningElement"))
+        .unwrap();
+    let mut values = Map::new();
+    values.insert(
+        "layers".into(),
+        json!([
+            {"material": "plaster", "thickness": 0.015, "function": "finish", "wrap": wrap},
+            {"material": "concrete_block", "thickness": 0.2, "function": "structure", "core": true},
+            {"material": "plaster", "thickness": 0.015, "function": "finish", "wrap": back},
+        ]),
+    );
+    let none = Map::new();
+    let w = wall
+        .evaluate(&lib, &values, &path(json!([[0, 0], [5, 0]])), None)
+        .unwrap();
+    let o = opening
+        .evaluate(&lib, &none, &none, Some(&w.provides().unwrap()))
+        .unwrap();
+    let scene = build_scene(&[&w], &[Placement::new(&o, 0, 2.5)], Lod::Medium).unwrap();
+    scene.walls[0].layers.iter().map(|(p, _)| area(p)).collect()
+}
+
+#[test]
+fn a_front_finish_wraps_round_an_opening() {
+    let near = |a: &[f64], b: &[f64]| {
+        assert_eq!(a.len(), b.len());
+        for (x, y) in a.iter().zip(b) {
+            assert!((x - y).abs() < 1e-9, "{a:?} vs {b:?}");
+        }
+    };
+    near(&wrapped("none", "none"), &[0.06, 0.8, 0.06]);
+    near(&wrapped("openings", "none"), &[0.06645, 0.794, 0.05955]);
+    // At an opening only: the ends are not wrapped.
+    // The whole stays 0.92 m² and the ends are free: both ends wrap too.
+    near(&wrapped("both", "none"), &[0.0729, 0.788, 0.0591]);
+    // Ends only: the front finish gains 0.00645 m² and the others lose 0.006 and 0.00045.
+    near(&wrapped("ends", "none"), &[0.06645, 0.794, 0.05955]);
+    // Both finishes wrap round the opening: the returns meet in the middle of the core.
+    let both = wrapped("openings", "openings");
+    assert!((both.iter().sum::<f64>() - 0.92).abs() < 1e-9, "{both:?}");
+    assert!(
+        both[0] > 0.06 && both[2] > 0.06 && both[1] < 0.8,
+        "{both:?}"
+    );
+    assert!((both[0] - both[2]).abs() < 1e-9, "{both:?}");
+}
+
+#[test]
+fn a_wall_end_that_meets_another_wall_does_not_wrap() {
+    use opo_engine::build_scene_with_joins;
+    use opo_recipe::joins::{JoinKind, JoinOverride, WallEnd};
+    let lib = Library::new(&fixtures());
+    let wall = lib
+        .load(&fixtures().join("library/templates/IfcWall"))
+        .unwrap();
+    let layers = |wrap: &str| {
+        let mut v = Map::new();
+        v.insert(
+            "layers".into(),
+            json!([
+                {"material": "plaster", "thickness": 0.015, "function": "finish", "wrap": wrap},
+                {"material": "concrete_block", "thickness": 0.2, "function": "structure", "core": true},
+                {"material": "plaster", "thickness": 0.015, "function": "finish"},
+            ]),
+        );
+        v
+    };
+    let none = Map::new();
+    let front = |wrap: &str, kind: Option<JoinKind>| {
+        let a = wall
+            .evaluate(&lib, &layers(wrap), &path(json!([[0, 0], [5, 0]])), None)
+            .unwrap();
+        let b = wall
+            .evaluate(&lib, &none, &path(json!([[0, 0], [0, 4]])), None)
+            .unwrap();
+        let o: Vec<JoinOverride> = kind
+            .map(|kind| JoinOverride {
+                wall: 1,
+                end: WallEnd::Start,
+                kind,
+            })
+            .into_iter()
+            .collect();
+        let s = build_scene_with_joins(&[&a, &b], &[], Lod::Medium, &o).unwrap();
+        area(&s.walls[0].layers[0].0)
+    };
+    for kind in [
+        None,
+        Some(JoinKind::Mitre),
+        Some(JoinKind::Butt),
+        Some(JoinKind::None),
+    ] {
+        let gain = front("ends", kind) - front("none", kind);
+        // Only the free end at x = 5 wraps: 15 mm wide, 215 mm deep.
+        assert!((gain - 0.003225).abs() < 1e-9, "{kind:?}: {gain}");
+    }
+}
+
+/// The example door in a temporary folder, its `Frame` parts of category `frame` if `framed`.
+fn door_copy(framed: bool) -> PathBuf {
+    fn walk(v: &mut serde_json::Value) {
+        match v {
+            serde_json::Value::Object(m) => {
+                if m.get("part") == Some(&json!("Frame")) {
+                    m.insert("category".into(), json!("frame"));
+                }
+                m.values_mut().for_each(walk);
+            }
+            serde_json::Value::Array(a) => a.iter_mut().for_each(walk),
+            _ => {}
+        }
+    }
+    let from = fixtures().join("examples/door/single-swing-door");
+    let to = std::env::temp_dir().join(format!("opo-rs-door-{framed}-{}", std::process::id()));
+    std::fs::create_dir_all(&to).unwrap();
+    for e in std::fs::read_dir(&from).unwrap() {
+        let e = e.unwrap();
+        if e.file_name() == "object.ifcx" {
+            let mut v: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(e.path()).unwrap()).unwrap();
+            if framed {
+                walk(&mut v);
+            }
+            std::fs::write(to.join("object.ifcx"), serde_json::to_vec(&v).unwrap()).unwrap();
+        } else if e.path().is_file() {
+            std::fs::copy(e.path(), to.join(e.file_name())).unwrap();
+        }
+    }
+    to
+}
+
+/// The plan area of each layer of a 5 m wall whose front finish wraps at openings, with a door
+/// 2.5 m along it.
+fn door_wrapped(framed: bool) -> Vec<f64> {
+    let lib = Library::new(&fixtures());
+    let wall = lib
+        .load(&fixtures().join("library/templates/IfcWall"))
+        .unwrap();
+    let door = lib.load(&door_copy(framed)).unwrap();
+    let none = Map::new();
+    let mut v = Map::new();
+    v.insert(
+        "layers".into(),
+        json!([
+            {"material": "plaster", "thickness": 0.015, "function": "finish", "wrap": "openings"},
+            {"material": "concrete_block", "thickness": 0.2, "function": "structure", "core": true},
+            {"material": "plaster", "thickness": 0.015, "function": "finish"},
+        ]),
+    );
+    let w = wall
+        .evaluate(&lib, &v, &path(json!([[0, 0], [5, 0]])), None)
+        .unwrap();
+    let d = door
+        .evaluate(&lib, &none, &none, Some(&w.provides().unwrap()))
+        .unwrap();
+    let s = opo_engine::build_scene(&[&w], &[Placement::new(&d, 0, 2.5)], Lod::Medium).unwrap();
+    s.walls[0].layers.iter().map(|(p, _)| area(p)).collect()
+}
+
+#[test]
+fn a_door_without_a_frame_part_is_an_empty_opening_and_one_with_a_frame_is_left_square() {
+    // No part of category `frame`: the finish wraps as at an empty opening.
+    let open = door_wrapped(false);
+    assert!(open[0] > 0.0615 + 1e-6, "{open:?}");
+    // A frame part: the return would stop at the frame, which is not implemented yet, so the
+    // opening is cut square (the finish is as it is without `wrap`).
+    let framed = door_wrapped(true);
+    assert!((framed[0] - 0.0615).abs() < 1e-6, "{framed:?}");
+}
+
+#[test]
+fn layer_wrap_follows_the_conformance_cases() {
+    let file = fixtures().join("../joins/layer-wrap.json");
+    let doc: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+    let tol = doc["tolerance"].as_f64().unwrap();
+    for case in doc["cases"].as_array().unwrap() {
+        let id = case["id"].as_str().unwrap();
+        let got = wrapped(
+            case["front"].as_str().unwrap(),
+            case["back"].as_str().unwrap(),
+        );
+        if let Some(want) = case.get("expected") {
+            for (g, w) in got.iter().zip(want.as_array().unwrap()) {
+                assert!((g - w.as_f64().unwrap()).abs() < tol, "{id}: {got:?}");
+            }
+        }
+        if let Some(sum) = case.get("sum") {
+            assert!(
+                (got.iter().sum::<f64>() - sum.as_f64().unwrap()).abs() < tol,
+                "{id}"
+            );
+        }
+    }
+}
