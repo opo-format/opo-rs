@@ -691,6 +691,135 @@ pub(crate) fn mesh_region(v: &Value) -> Result<MultiPolygon<f64>, Error> {
     }
 }
 
+// ------------------------------------------------------------------ offset and bounds (0016)
+
+/// A loop of exact curves as one closed curve value (lines and arcs only), in the plane's
+/// (u, v) coordinates.
+fn loop_value(lp: &Loop) -> Result<Value, Error> {
+    let pt = |p: V3| Value::List(vec![Value::Number(p[0]), Value::Number(p[1])]);
+    let ctx = |items: Vec<(&str, Value)>| {
+        Value::Context(items.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
+    };
+    let mut start = None;
+    let mut segs = Vec::new();
+    for c in &lp.0 {
+        let (a, b) = c.ends();
+        start.get_or_insert(a);
+        let n = c.points.len();
+        match c.degree {
+            1 if n == 2 => segs.push(ctx(vec![("line", ctx(vec![("to", pt(b))]))])),
+            2 => {
+                let mid = c.point_at(0.5 * (c.knots[2] + c.knots[n]));
+                if sub(a, b).iter().all(|x| x.abs() < 1e-9) {
+                    // A full circle: its centre is half way to the opposite point.
+                    let ctr = scale(add(a, mid), 0.5);
+                    let r = dist2(a, ctr).sqrt();
+                    return Ok(ctx(vec![(
+                        "circle",
+                        ctx(vec![("centre", pt(ctr)), ("radius", Value::Number(r))]),
+                    )]));
+                }
+                segs.push(ctx(vec![(
+                    "arc",
+                    ctx(vec![("through", pt(mid)), ("to", pt(b))]),
+                )]));
+            }
+            _ => {
+                return Err(Error::Op(
+                    "offset: this region has free curves, which are not offset (no exact geometry yet)"
+                        .into(),
+                ));
+            }
+        }
+    }
+    Ok(ctx(vec![
+        ("start", pt(start.unwrap_or([0.0; 3]))),
+        ("segments", Value::List(segs)),
+        ("closed", Value::Bool(true)),
+    ]))
+}
+
+/// A region's plane, outer loop and holes.
+type RegionLoops = (Plane, Loop, Vec<Loop>);
+
+/// The outer loops and holes of each region in a value, or `None` where the value is not
+/// regions made from curves.
+fn region_loops(v: &Value) -> Result<Option<Vec<RegionLoops>>, Error> {
+    if !matches!(v, Value::Foreign(_))
+        && !matches!(v, Value::List(l) if l.first().is_some_and(|x| matches!(x, Value::Foreign(_))))
+    {
+        return Ok(None);
+    }
+    let mut out = Vec::new();
+    for g in flatten(v)? {
+        match g.exact {
+            Some(Exact::Profile {
+                plane,
+                profile: Profile::Area { outer, holes },
+            }) => out.push((plane, outer, holes)),
+            _ => {
+                return Err(Error::Op(
+                    "offset: only a region made from curves (with holes) is offset".into(),
+                ));
+            }
+        }
+    }
+    Ok(Some(out))
+}
+
+/// `offset(shape, distance, join)`: curve values give curve values; a region made from
+/// curves gives a region (its holes move so that the region grows).
+pub(crate) fn offset(
+    shape: &Value,
+    distance: f64,
+    join: opo_feel::offset::Join,
+) -> Result<Value, Error> {
+    use opo_feel::offset::offset_value;
+    let strip = |e: String| Error::Op(format!("offset: {}", e.trim_start_matches("offset: ")));
+    let Some(regions) = region_loops(shape)? else {
+        return offset_value(shape, distance, join).map_err(strip);
+    };
+    let mut out = Vec::new();
+    for (plane, outer, holes) in regions {
+        let grown = offset_value(&loop_value(&outer)?, distance, join).map_err(strip)?;
+        let outer_regions = region(plane, &grown)?;
+        let mut hole_curves = Vec::new();
+        for h in &holes {
+            let moved = offset_value(&loop_value(h)?, -distance, join).map_err(strip)?;
+            match moved {
+                Value::List(l) => hole_curves.extend(l),
+                v => hole_curves.push(v),
+            }
+        }
+        let result = if hole_curves.is_empty() {
+            outer_regions
+        } else {
+            let holes_r = region(plane, &Value::List(hole_curves))?;
+            crate::ops::apply(opo_model::Op::Difference, plane, &[outer_regions, holes_r])?
+        };
+        out.extend(flatten(&result)?);
+    }
+    Ok(if out.len() == 1 {
+        out.remove(0).into_value()
+    } else {
+        list_value(out)
+    })
+}
+
+/// `bounds(shape)` of curve values, or of the outer boundaries of regions.
+pub(crate) fn bounds(shape: &Value) -> Result<Value, Error> {
+    let shape = match region_loops(shape)? {
+        None => shape.clone(),
+        Some(regions) => Value::List(
+            regions
+                .iter()
+                .map(|(_, outer, _)| loop_value(outer))
+                .collect::<Result<_, _>>()?,
+        ),
+    };
+    opo_feel::offset::bounds_value(&shape).map_err(Error::Op)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

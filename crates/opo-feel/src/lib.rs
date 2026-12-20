@@ -21,6 +21,7 @@ mod error;
 mod eval;
 mod layout;
 mod lexer;
+pub mod offset;
 mod parser;
 mod value;
 
