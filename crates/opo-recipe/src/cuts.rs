@@ -10,6 +10,8 @@
 
 use geo::{Area, BooleanOps, MultiPolygon};
 
+use crate::convex::Convex;
+
 /// The kind of an element, from its IFC class.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -58,6 +60,9 @@ pub struct Layer {
     pub top: f64,
     /// Whether the layer is core: marked `core` or of function `structure`.
     pub core: bool,
+    /// The layer as convex solids, when it is not a vertical prism (a sloped slab, a roof).
+    /// Then `region` is its footprint and `bottom` and `top` its lowest and highest point.
+    pub solid: Option<Vec<Convex>>,
 }
 
 /// An element to cut.
@@ -97,6 +102,7 @@ impl Element {
                     bottom,
                     top,
                     core: function.as_deref() == Some("structure"),
+                    solid: None,
                 })
                 .collect(),
         )
@@ -110,6 +116,61 @@ pub struct CutLayer {
     pub pieces: Vec<(f64, f64, MultiPolygon<f64>)>,
     /// Its volume.
     pub volume: f64,
+    /// What is left as convex solids, when the layer or a layer that cuts it is not a vertical
+    /// prism (then `pieces` is empty).
+    pub solids: Option<Vec<Convex>>,
+    /// The layers that took space from this one, as (element, layer) positions.
+    pub beaten_by: Vec<(usize, usize)>,
+}
+
+impl CutLayer {
+    /// The footprint in plan of what is left.
+    pub fn footprint(&self) -> MultiPolygon<f64> {
+        let mut foot = MultiPolygon::<f64>(Vec::new());
+        match &self.solids {
+            None => {
+                for (_, _, r) in &self.pieces {
+                    foot = foot.union(r);
+                }
+            }
+            Some(solids) => {
+                for s in solids {
+                    let pts: Vec<geo::Coord<f64>> = s
+                        .points()
+                        .map(|p| geo::Coord { x: p[0], y: p[1] })
+                        .collect();
+                    use geo::ConvexHull;
+                    let hull = geo::MultiPoint::from(
+                        pts.iter().map(|c| geo::Point::from(*c)).collect::<Vec<_>>(),
+                    )
+                    .convex_hull();
+                    if hull.unsigned_area() > 1e-12 {
+                        foot = foot.union(&MultiPolygon(vec![hull]));
+                    }
+                }
+            }
+        }
+        foot
+    }
+}
+
+/// A vertical prism layer as convex solids: its region split into triangles, each pulled up.
+fn prism_solids(l: &Layer) -> Vec<Convex> {
+    region_solids(&l.region, l.bottom, l.top)
+}
+
+/// A plan region between two heights as convex solids.
+pub fn region_solids(region: &MultiPolygon<f64>, bottom: f64, top: f64) -> Vec<Convex> {
+    let mut out = Vec::new();
+    for poly in &region.0 {
+        if let Ok(t) = crate::mesh::triangulate(poly) {
+            for &[a, b, c] in &t.tris {
+                let p = |i: usize| [t.verts[i][0], t.verts[i][1], bottom];
+                out.push(Convex::prism([p(a), p(b), p(c)], [0.0, 0.0, top - bottom]));
+            }
+        }
+    }
+    out
 }
 
 /// Whether layer `a` (of element `ea`, listed at `ia`) takes space from layer `b` (of element
@@ -143,19 +204,25 @@ pub fn cut(elements: &[Element], whole: &[(usize, usize)]) -> Vec<Vec<CutLayer>>
                 .iter()
                 .map(|lb| {
                     // The layers that beat this one.
-                    let beaters: Vec<&Layer> = elements
+                    let beaters: Vec<(usize, usize, &Layer)> = elements
                         .iter()
                         .enumerate()
                         .filter(|&(ia, ea)| ia != ib && !is_whole(ia, ib) && ea.kind != Kind::Other)
                         .flat_map(|(ia, ea)| {
                             ea.layers
                                 .iter()
-                                .filter(move |la| beats(ea, la, ia, eb, lb, ib))
+                                .enumerate()
+                                .filter(move |(_, la)| beats(ea, la, ia, eb, lb, ib))
+                                .map(move |(k, la)| (ia, k, la))
                         })
-                        .filter(|la| {
+                        .filter(|(_, _, la)| {
                             eb.kind != Kind::Other && la.top > lb.bottom && la.bottom < lb.top
                         })
                         .collect();
+                    if lb.solid.is_some() || beaters.iter().any(|(_, _, m)| m.solid.is_some()) {
+                        return cut_solids(lb, &beaters);
+                    }
+                    let beaters: Vec<&Layer> = beaters.into_iter().map(|b| b.2).collect();
                     let mut zs = vec![lb.bottom, lb.top];
                     for m in &beaters {
                         zs.extend(
@@ -185,11 +252,53 @@ pub fn cut(elements: &[Element], whole: &[(usize, usize)]) -> Vec<Vec<CutLayer>>
                             _ => pieces.push((z[0], z[1], region)),
                         }
                     }
-                    CutLayer { pieces, volume }
+                    CutLayer {
+                        pieces,
+                        volume,
+                        solids: None,
+                        beaten_by: Vec::new(),
+                    }
                 })
                 .collect()
         })
         .collect()
+}
+
+/// Cut a layer by solids: the layer as convex pieces minus the pieces of every layer that
+/// beats it, each in its original shape.
+fn cut_solids(lb: &Layer, beaters: &[(usize, usize, &Layer)]) -> CutLayer {
+    let mut left = lb.solid.clone().unwrap_or_else(|| prism_solids(lb));
+    let mut beaten_by = Vec::new();
+    for (ia, k, la) in beaters {
+        let cutter = la.solid.clone().unwrap_or_else(|| prism_solids(la));
+        let before = left.len();
+        let vol: f64 = left.iter().map(Convex::volume).sum();
+        for c in &cutter {
+            let [clo, chi] = c.bounds();
+            left = left
+                .into_iter()
+                .flat_map(|p| {
+                    let [lo, hi] = p.bounds();
+                    if (0..3).any(|i| clo[i] >= hi[i] - 1e-12 || chi[i] <= lo[i] + 1e-12) {
+                        vec![p]
+                    } else {
+                        p.minus(c)
+                    }
+                })
+                .collect();
+        }
+        let _ = before;
+        if left.iter().map(Convex::volume).sum::<f64>() < vol - 1e-12 {
+            beaten_by.push((*ia, *k));
+        }
+    }
+    let volume = left.iter().map(Convex::volume).sum();
+    CutLayer {
+        pieces: Vec::new(),
+        volume,
+        solids: Some(left),
+        beaten_by,
+    }
 }
 
 #[cfg(test)]
@@ -216,6 +325,7 @@ mod tests {
             bottom: z[0],
             top: z[1],
             core,
+            solid: None,
         }
     }
 
@@ -417,5 +527,63 @@ mod tests {
         );
         let r = cut(&[e], &[]);
         near(&vols(&r, 0), &[0.2608, 2.608, 0.2608]);
+    }
+
+    /// A slab layer as convex solids instead of a prism.
+    fn solidified(mut e: Element) -> Element {
+        for l in &mut e.layers {
+            l.solid = Some(prism_solids(l));
+        }
+        e
+    }
+
+    #[test]
+    fn the_solid_path_agrees_with_the_prism_path() {
+        for y0 in [-0.12, -0.10] {
+            let flat = cut(&[wall(), slab(y0)], &[]);
+            let solid = cut(&[solidified(wall()), solidified(slab(y0))], &[]);
+            near(&vols(&solid, 0), &vols(&flat, 0));
+            near(&vols(&solid, 1), &vols(&flat, 1));
+        }
+        // Mixed: a prism wall against a solid slab.
+        let flat = cut(&[wall(), slab(-0.12)], &[]);
+        let mixed = cut(&[wall(), solidified(slab(-0.12))], &[]);
+        near(&vols(&mixed, 0), &vols(&flat, 0));
+        near(&vols(&mixed, 1), &vols(&flat, 1));
+        assert!(mixed[0][0].beaten_by == vec![(1, 1)] || !mixed[0][0].beaten_by.is_empty());
+    }
+
+    #[test]
+    fn a_sloped_slab_cuts_the_finishes_of_a_wall() {
+        use crate::exact::{Body, Loop};
+        // A slab 0.24 m wide in y, 4 m long in x, 0.2 m thick, rising 10 m per m:
+        // bottom z = 10 (y + 0.12) - 0.3.
+        let body = Body::Extrusion {
+            outer: Loop::polygon(&[
+                [0.0, -0.12, -0.3],
+                [0.0, 0.12, 2.1],
+                [0.0, 0.12, 2.3],
+                [0.0, -0.12, -0.1],
+            ]),
+            holes: vec![],
+            direction: [4.0, 0.0, 0.0],
+        };
+        let solid = crate::convex::from_body(&body).unwrap();
+        let slab = Element::new(
+            Kind::Slab,
+            vec![Layer {
+                region: rect([0.0, 4.0], [-0.12, 0.12]),
+                bottom: -0.3,
+                top: 2.3,
+                core: true,
+                solid: Some(solid),
+            }],
+        );
+        let r = cut(&[wall(), slab], &[]);
+        // The brick runs through; the plasters lose what the slab takes.
+        near(&vols(&r, 0), &[0.2608 - 0.01568, 2.608, 0.2608 - 0.016]);
+        // The slab loses the part inside the brick.
+        near(&vols(&r, 1), &[0.032]);
+        assert_eq!(r[0][0].beaten_by, vec![(1, 0)]);
     }
 }

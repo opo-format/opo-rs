@@ -50,6 +50,7 @@ fn element(e: &Value) -> Element {
                 bottom: z[0],
                 top: z[1],
                 core: l["core"].as_bool().unwrap(),
+                solid: None,
             }
         })
         .collect();

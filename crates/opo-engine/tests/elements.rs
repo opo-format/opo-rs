@@ -228,3 +228,65 @@ fn the_openings_of_a_wall_are_taken_out_of_its_cut_layers() {
     let layers: f64 = wall_volumes(&r).iter().sum();
     near(layers, 3.0976 - 0.24);
 }
+
+/// The slab template with its layer solids replaced by a sloped bar: 0.24 m across (y from
+/// -0.12 to 0.12), 4 m along x, 0.2 m thick and rising 10 m per metre of y.
+fn sloped_slab_object(lib: &Library) -> Object {
+    fn copy(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for e in std::fs::read_dir(from).unwrap() {
+            let e = e.unwrap();
+            if e.path().is_dir() {
+                copy(&e.path(), &to.join(e.file_name()));
+            } else {
+                std::fs::copy(e.path(), to.join(e.file_name())).unwrap();
+            }
+        }
+    }
+    let to = std::env::temp_dir().join(format!("opo-rs-sloped-{}", std::process::id()));
+    copy(&fixtures().join("library/templates/IfcSlab"), &to);
+    let file = to.join("object.ifcx");
+    let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    let steps = v["data"][0]["attributes"]["opo::recipe"]
+        .as_array_mut()
+        .unwrap();
+    let step = steps
+        .iter_mut()
+        .find(|s| s["id"] == "layer_solids")
+        .unwrap();
+    step["plane"] = json!("yz");
+    step["args"]["do"] =
+        json!("extrude(region([[-0.12, -0.3], [0.12, 2.1], [0.12, 2.3], [-0.12, -0.1]]), 0, 4)");
+    std::fs::write(&file, serde_json::to_string(&v).unwrap()).unwrap();
+    lib.load(&to).unwrap()
+}
+
+#[test]
+fn a_sloped_slab_cuts_the_finishes_of_a_wall() {
+    let lib = Library::new(&fixtures());
+    let (wo, so) = (template(&lib, "IfcWall"), sloped_slab_object(&lib));
+    let w = wall(&lib, &wo);
+    let s = so
+        .evaluate(
+            &lib,
+            &map(json!({"layers": [
+                {"material": "concrete", "thickness": 0.2, "function": "structure", "core": true}
+            ]})),
+            &map(json!({"boundary": rect([0.0, 4.0], [-0.12, 0.12])})),
+            None,
+        )
+        .unwrap();
+    let r = scene(&w, &[&s], &[]);
+    // The brick runs through; each plaster loses what the slab takes (0.016 and 0.01568 m³, the layer on the high side first).
+    let v = wall_volumes(&r);
+    near(v[0], 0.2608 - 0.016);
+    near(v[1], 2.608);
+    near(v[2], 0.2608 - 0.01568);
+    // The slab loses the part inside the brick.
+    near(element_volumes(&r, 0)[0], 0.032);
+    // Its solid is the bar less the brick that beats it.
+    assert!(matches!(
+        r.elements[0].layers[0].body,
+        opo_recipe::exact::Body::Difference { .. }
+    ));
+}

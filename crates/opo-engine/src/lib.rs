@@ -1385,15 +1385,51 @@ fn cut_elements(
         .collect::<Result<Vec<_>, _>>()?;
     all.extend(reads.iter().map(|r| r.element.clone()));
     let result = cuts::cut(&all, whole);
+    // The original solid of a layer, by (element, layer), for the layers that cut it.
+    let body_of = |(e, l): (usize, usize)| -> Option<Body> {
+        if e < walls.len() {
+            let layer = all[e].layers.get(l)?;
+            elements::extruded(&layer.region, layer.bottom, layer.top)
+        } else {
+            reads[e - walls.len()].original.get(l).cloned()
+        }
+    };
     for (i, sw) in scene_walls.iter_mut().enumerate() {
         if plans[i].curve.is_some() {
             continue;
         }
         let mut minus = Vec::new();
-        for ((layer, c), (region, material, _)) in
-            all[i].layers.iter().zip(&result[i]).zip(&joined[i].layers)
+        for (k, ((layer, c), (region, material, _))) in all[i]
+            .layers
+            .iter()
+            .zip(&result[i])
+            .zip(&joined[i].layers)
+            .enumerate()
         {
             let _ = region;
+            if let Some(solids) = &c.solids {
+                // Beaten by a sloped or leaning layer: the layer's solids, less the openings.
+                use opo_recipe::convex::Convex;
+                let mut left: Vec<Convex> = solids.clone();
+                for (foot, a, b) in &void_boxes[i] {
+                    for v in cuts::region_solids(foot, *a, *b) {
+                        left = left.iter().flat_map(|p| p.minus(&v)).collect();
+                    }
+                }
+                let was = elements::with_voids(&elements::whole(layer), &void_boxes[i]);
+                let from = elements::solid(&was);
+                let mut cut_layer = c.clone();
+                cut_layer.volume = left.iter().map(Convex::volume).sum();
+                cut_layer.solids = Some(left);
+                sw.cut.push(CutPart {
+                    material: material.clone(),
+                    body: elements::difference(&from, &c.beaten_by, &body_of),
+                    volume: cut_layer.volume,
+                    footprint: elements::footprint_of(&cut_layer),
+                });
+                let _ = k;
+                continue;
+            }
             let was = elements::with_voids(&elements::whole(layer), &void_boxes[i]);
             let now = elements::with_voids(&c.pieces, &void_boxes[i]);
             minus.extend(elements::minus(&was, &now));
@@ -1420,6 +1456,6 @@ fn cut_elements(
     Ok(reads
         .iter()
         .enumerate()
-        .map(|(k, r)| elements::result(r, &result[walls.len() + k]))
+        .map(|(k, r)| elements::result(r, &result[walls.len() + k], &body_of))
         .collect())
 }
