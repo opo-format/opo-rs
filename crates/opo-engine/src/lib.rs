@@ -15,6 +15,8 @@ use std::path::Path;
 
 use opo_model::{Lod, PartCategory, TypeDefinition};
 pub use opo_recipe::cuts;
+mod elements;
+pub use elements::{CutPart, SceneElement};
 use opo_recipe::exact::Exact;
 pub use opo_recipe::exact::{Body, Loop, NurbsCurve, Profile};
 use serde::{Deserialize, Serialize};
@@ -652,6 +654,10 @@ pub struct SceneWall {
     /// layer of the wall type, front to back, as finished areas (the openings already cut
     /// out; an empty union where nothing of a layer is left).
     pub layers: Vec<(Profile, Option<String>)>,
+    /// Its layers after the cuts between elements (proposal 0011), as solids with their
+    /// volumes, in the order of `layers`. Empty when the scene has no other element and for a
+    /// wall along an arc. The openings are taken as prisms at the plan's cut height.
+    pub cut: Vec<CutPart>,
     /// What a vertical section across the wall needs (see [`SceneWall::section`]); `None` for
     /// a wall along an arc.
     pub section: Option<WallSection>,
@@ -732,6 +738,9 @@ pub struct Scene {
     pub walls: Vec<SceneWall>,
     /// The hosted objects, in the order given.
     pub objects: Vec<SceneObject>,
+    /// The other elements (slabs, columns…) in the order given, with their layers cut
+    /// (proposal 0011).
+    pub elements: Vec<SceneElement>,
 }
 
 /// An object placed in a wall of a scene.
@@ -789,6 +798,28 @@ pub fn build_scene_with_joins(
     lod: Lod,
     joins: &[opo_recipe::joins::JoinOverride],
 ) -> Result<Scene, Error> {
+    build_scene_with_elements(walls, objects, &[], lod, joins, &[])
+}
+
+/// [`build_scene_with_joins`] with the other elements of the scene: slabs, columns and the
+/// like (proposal 0011). Where elements share space, one keeps it and the other loses it,
+/// layer by layer, by the table of the proposal ([`cuts`]); each wall's cut layers are in
+/// [`SceneWall::cut`] and each other element's in [`Scene::elements`]. A wall that loses
+/// something is cut in its solid too. `others` must be passed in a stable order: where the
+/// table says "the one listed first", that is the one first in `others`. `whole` lists pairs
+/// that the application wants left whole, as positions in the list of all elements: the
+/// walls first, then `others`.
+///
+/// An element whose layers are not prisms (an arc, a slope) is left whole and cuts nothing;
+/// sloped slabs and roofs are a later slice. Walls along arcs are left whole too.
+pub fn build_scene_with_elements(
+    walls: &[&Evaluated<'_>],
+    objects: &[Placement<'_, '_>],
+    others: &[&Evaluated<'_>],
+    lod: Lod,
+    joins: &[opo_recipe::joins::JoinOverride],
+    whole: &[(usize, usize)],
+) -> Result<Scene, Error> {
     let plans = walls
         .iter()
         .map(|w| opo_recipe::joins::WallPlan::from_evaluation(&w.ev))
@@ -845,6 +876,7 @@ pub fn build_scene_with_joins(
             scene_walls.push(SceneWall {
                 body,
                 layers: Vec::new(),
+                cut: Vec::new(),
                 section: None,
             });
             layer_areas.push(Vec::new());
@@ -870,6 +902,7 @@ pub fn build_scene_with_joins(
         scene_walls.push(SceneWall {
             body,
             layers: Vec::new(),
+            cut: Vec::new(),
             section: None,
         });
         layer_areas.push(
@@ -893,6 +926,8 @@ pub fn build_scene_with_joins(
     let mut section_voids: Vec<Vec<([f64; 2], opo_recipe::wrap::SectionVoid)>> =
         vec![Vec::new(); walls.len()];
     let mut openings: Vec<Opening> = Vec::new();
+    // The openings as prisms, for the cuts between elements.
+    let mut void_boxes: Vec<Vec<elements::Void>> = vec![Vec::new(); walls.len()];
     let mut scene_objects = Vec::new();
     let mut curved_openings: Vec<Vec<(opo_recipe::chord::Chord, f64, f64)>> =
         vec![Vec::new(); walls.len()];
@@ -983,6 +1018,9 @@ pub fn build_scene_with_joins(
                 .map_err(err)?;
                 for (area, _) in &mut layer_areas[p.wall] {
                     *area = opo_recipe::joins::difference_exact(area, &foot);
+                }
+                if let Some((lo, hi)) = raw_void.as_ref().and_then(opo_recipe::chord::bounds) {
+                    void_boxes[p.wall].push((foot.clone(), lo[2] + lift, hi[2] + lift));
                 }
                 opening = Some((p.wall, foot, o, d));
             }
@@ -1218,9 +1256,24 @@ pub fn build_scene_with_joins(
             })
             .collect();
     }
+    let elements = if others.is_empty() {
+        Vec::new()
+    } else {
+        cut_elements(
+            walls,
+            &plans,
+            &joined,
+            &mut scene_walls,
+            &void_boxes,
+            others,
+            lod,
+            whole,
+        )?
+    };
     Ok(Scene {
         walls: scene_walls,
         objects: scene_objects,
+        elements,
     })
 }
 
@@ -1267,4 +1320,81 @@ fn meets_nothing_curved(plans: &[opo_recipe::joins::WallPlan]) -> Result<(), Err
         }
     }
     Ok(())
+}
+
+/// Cut the walls and the other elements against each other (proposal 0011): fill each wall's
+/// cut layers, take what a wall lost from its solid, and return the other elements.
+#[allow(clippy::too_many_arguments)]
+fn cut_elements(
+    walls: &[&Evaluated<'_>],
+    plans: &[opo_recipe::joins::WallPlan],
+    joined: &[opo_recipe::joins::JoinedWall],
+    scene_walls: &mut [SceneWall],
+    void_boxes: &[Vec<elements::Void>],
+    others: &[&Evaluated<'_>],
+    lod: Lod,
+    whole: &[(usize, usize)],
+) -> Result<Vec<SceneElement>, Error> {
+    let heights = |w: &Evaluated<'_>| -> Result<(f64, f64), Error> {
+        let n = |k: &str| {
+            w.value(k)?
+                .as_f64()
+                .ok_or_else(|| Error(format!("the wall's {k} is not a number")))
+        };
+        Ok((n("bottom")?, n("top")?))
+    };
+    let mut all = Vec::new();
+    let mut spans = Vec::new();
+    for (w, (plan, j)) in walls.iter().zip(plans.iter().zip(joined)) {
+        let (bottom, top) = heights(w)?;
+        spans.push((bottom, top));
+        all.push(if plan.curve.is_some() {
+            cuts::Element::new(cuts::Kind::Other, Vec::new())
+        } else {
+            cuts::Element::from_wall(j, bottom, top)
+        });
+    }
+    let reads = others
+        .iter()
+        .map(|e| elements::read(e, lod))
+        .collect::<Result<Vec<_>, _>>()?;
+    all.extend(reads.iter().map(|r| r.element.clone()));
+    let result = cuts::cut(&all, whole);
+    for (i, sw) in scene_walls.iter_mut().enumerate() {
+        if plans[i].curve.is_some() {
+            continue;
+        }
+        let mut minus = Vec::new();
+        for ((layer, c), (region, material, _)) in
+            all[i].layers.iter().zip(&result[i]).zip(&joined[i].layers)
+        {
+            let _ = region;
+            let was = elements::with_voids(&elements::whole(layer), &void_boxes[i]);
+            let now = elements::with_voids(&c.pieces, &void_boxes[i]);
+            minus.extend(elements::minus(&was, &now));
+            sw.cut.push(CutPart {
+                material: material.clone(),
+                body: elements::solid(&now),
+                volume: elements::volume(&now),
+                footprint: elements::footprint(&now),
+            });
+        }
+        if !minus.is_empty() {
+            sw.body = match std::mem::replace(&mut sw.body, Body::Union { of: Vec::new() }) {
+                Body::Difference { from, minus: mut m } => {
+                    m.extend(minus);
+                    Body::Difference { from, minus: m }
+                }
+                b => Body::Difference {
+                    from: Box::new(b),
+                    minus,
+                },
+            };
+        }
+    }
+    Ok(reads
+        .iter()
+        .enumerate()
+        .map(|(k, r)| elements::result(r, &result[walls.len() + k]))
+        .collect())
 }

@@ -1,0 +1,230 @@
+//! Slabs and columns in a scene, cut against walls (proposal 0011): the volumes of the
+//! conformance cases, from real objects.
+
+use std::path::{Path, PathBuf};
+
+use opo_engine::{Evaluated, Library, Object, Scene, build_scene_with_elements};
+use opo_model::Lod;
+use serde_json::{Map, Value, json};
+
+fn fixtures() -> PathBuf {
+    std::env::var_os("OPO_SPEC_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../opo-spec"))
+        .join("conformance/fixtures")
+}
+
+fn map(v: Value) -> Map<String, Value> {
+    v.as_object().unwrap().clone()
+}
+
+fn near(got: f64, want: f64) {
+    assert!(
+        (got - want).abs() <= 1e-6 * want.abs().max(1e-3),
+        "{got} vs {want}"
+    );
+}
+
+fn rect(x: [f64; 2], y: [f64; 2]) -> Value {
+    json!([[x[0], y[0]], [x[1], y[0]], [x[1], y[1]], [x[0], y[1]]])
+}
+
+fn template(lib: &Library, name: &str) -> Object {
+    lib.load(&fixtures().join("library/templates").join(name))
+        .unwrap()
+}
+
+/// The slab template as a column: the same layers and boundary, another class.
+fn column_object(lib: &Library) -> Object {
+    fn copy(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for e in std::fs::read_dir(from).unwrap() {
+            let e = e.unwrap();
+            if e.path().is_dir() {
+                copy(&e.path(), &to.join(e.file_name()));
+            } else if e.file_name() == "object.ifcx" {
+                let text = std::fs::read_to_string(e.path())
+                    .unwrap()
+                    .replace("IfcSlab", "IfcColumn");
+                std::fs::write(to.join("object.ifcx"), text).unwrap();
+            } else {
+                std::fs::copy(e.path(), to.join(e.file_name())).unwrap();
+            }
+        }
+    }
+    let to = std::env::temp_dir().join(format!("opo-rs-column-{}", std::process::id()));
+    copy(&fixtures().join("library/templates/IfcSlab"), &to);
+    lib.load(&to).unwrap()
+}
+
+/// A wall of plaster 0.02, brick 0.2 (core) and plaster 0.02, 4 m long along x, from z = -0.26
+/// to 3, centred on y = 0.
+fn wall<'a>(lib: &Library, o: &'a Object) -> Evaluated<'a> {
+    o.evaluate(
+        lib,
+        &map(json!({
+            "layers": [
+                {"material": "plaster", "thickness": 0.02, "function": "finish"},
+                {"material": "brick", "thickness": 0.2, "function": "structure", "core": true},
+                {"material": "plaster", "thickness": 0.02, "function": "finish"},
+            ],
+            "base_offset": -0.26,
+        })),
+        &map(json!({"path": [[0, 0], [4, 0]]})),
+        None,
+    )
+    .unwrap()
+}
+
+/// A slab with its top at z = `top`, layers top to bottom as `(thickness, core)`.
+fn slab<'a>(
+    lib: &Library,
+    o: &'a Object,
+    boundary: Value,
+    top: f64,
+    layers: &[(f64, bool)],
+) -> Evaluated<'a> {
+    let layers: Vec<Value> = layers
+        .iter()
+        .map(|(t, core)| {
+            if *core {
+                json!({"material": "concrete", "thickness": t, "function": "structure", "core": true})
+            } else {
+                json!({"material": "screed", "thickness": t, "function": "finish"})
+            }
+        })
+        .collect();
+    o.evaluate(
+        lib,
+        &map(json!({"layers": layers, "elevation_offset": top})),
+        &map(json!({"boundary": boundary})),
+        None,
+    )
+    .unwrap()
+}
+
+fn wall_volumes(s: &Scene) -> Vec<f64> {
+    s.walls[0].cut.iter().map(|p| p.volume).collect()
+}
+
+fn element_volumes(s: &Scene, i: usize) -> Vec<f64> {
+    s.elements[i].layers.iter().map(|p| p.volume).collect()
+}
+
+fn scene(w: &Evaluated, others: &[&Evaluated], whole: &[(usize, usize)]) -> Scene {
+    build_scene_with_elements(&[w], &[], others, Lod::Medium, &[], whole).unwrap()
+}
+
+#[test]
+fn a_slab_cuts_a_wall_and_the_wall_cuts_the_slab() {
+    let lib = Library::new(&fixtures());
+    let (wo, so) = (template(&lib, "IfcWall"), template(&lib, "IfcSlab"));
+    let w = wall(&lib, &wo);
+    let layers = [(0.06, false), (0.2, true)];
+    // Test 1: wall 3.1296 -> 3.0976, screed 0.7488 -> 0.7008, concrete 2.496 -> 2.336.
+    let s = slab(&lib, &so, rect([0.0, 4.0], [-0.12, 3.0]), 0.0, &layers);
+    let r = scene(&w, &[&s], &[]);
+    near(wall_volumes(&r).iter().sum(), 3.0976);
+    near(r.walls[0].body.volume(), 3.0976);
+    near(wall_volumes(&r)[1], 4.0 * 0.2 * 3.26);
+    let v = element_volumes(&r, 0);
+    near(v[0], 0.7008);
+    near(v[1], 2.336);
+    near(r.elements[0].body.volume(), 0.7008 + 2.336);
+    // Test 2: the slab starts at the outer face of the brick.
+    let s = slab(&lib, &so, rect([0.0, 4.0], [-0.10, 3.0]), 0.0, &layers);
+    let r = scene(&w, &[&s], &[]);
+    near(wall_volumes(&r).iter().sum(), 3.1136);
+    near(r.walls[0].body.volume(), 3.1136);
+    let v = element_volumes(&r, 0);
+    near(v[0], 0.696);
+    near(v[1], 2.32);
+    // The application keeps the pair whole: nothing is cut.
+    let r = scene(&w, &[&s], &[(0, 1)]);
+    near(wall_volumes(&r).iter().sum(), 3.1296);
+    near(r.walls[0].body.volume(), 3.1296);
+    near(element_volumes(&r, 0).iter().sum(), 0.744 + 2.48);
+}
+
+#[test]
+fn a_column_cuts_a_wall_and_is_not_cut() {
+    // Test 3: 0.3 x 0.3 m in the middle of the wall over its full height.
+    let lib = Library::new(&fixtures());
+    let (wo, so) = (template(&lib, "IfcWall"), column_object(&lib));
+    let w = wall(&lib, &wo);
+    let c = slab(
+        &lib,
+        &so,
+        rect([1.85, 2.15], [-0.15, 0.15]),
+        3.0,
+        &[(2.0, false), (1.26, false)],
+    );
+    let r = scene(&w, &[&c], &[]);
+    near(r.walls[0].body.volume(), 3.1296 - 0.234720);
+    near(element_volumes(&r, 0).iter().sum(), 0.09 * 3.26);
+}
+
+#[test]
+fn two_slabs_cut_by_core_before_finish_and_then_by_order() {
+    // Test 4: two slabs of 4 x 3 m with tops at z = 0 overlap in a strip of 1 x 3 m.
+    let lib = Library::new(&fixtures());
+    let (wo, so) = (template(&lib, "IfcWall"), template(&lib, "IfcSlab"));
+    let w = wall(&lib, &wo);
+    let first = slab(
+        &lib,
+        &so,
+        rect([0.0, 4.0], [1.0, 4.0]),
+        0.0,
+        &[(0.06, false), (0.2, true)],
+    );
+    let second = slab(&lib, &so, rect([3.0, 7.0], [1.0, 4.0]), 0.0, &[(0.2, true)]);
+    let r = scene(&w, &[&first, &second], &[]);
+    let (a, b) = (element_volumes(&r, 0), element_volumes(&r, 1));
+    near(a[0], 0.54);
+    near(a[1], 2.4);
+    near(b[0], 1.98);
+    // Passed the other way round: the screed still loses to a core, but between the two
+    // cores the one listed first now wins, so the first slab's concrete loses 0.14 x 3 m³.
+    let r = scene(&w, &[&second, &first], &[]);
+    let (b, a) = (element_volumes(&r, 0), element_volumes(&r, 1));
+    near(a[0], 0.54);
+    near(b[0], 2.4);
+    near(a[1], 2.4 - 0.14 * 3.0);
+}
+
+#[test]
+fn the_openings_of_a_wall_are_taken_out_of_its_cut_layers() {
+    use opo_engine::Placement;
+    let lib = Library::new(&fixtures());
+    let (wo, so, oo) = (
+        template(&lib, "IfcWall"),
+        template(&lib, "IfcSlab"),
+        template(&lib, "IfcOpeningElement"),
+    );
+    let w = wall(&lib, &wo);
+    let none = Map::new();
+    let o = oo
+        .evaluate(&lib, &none, &none, Some(&w.provides().unwrap()))
+        .unwrap();
+    let s = slab(
+        &lib,
+        &so,
+        rect([0.0, 4.0], [-0.12, 3.0]),
+        0.0,
+        &[(0.06, false), (0.2, true)],
+    );
+    let r = build_scene_with_elements(
+        &[&w],
+        &[Placement::new(&o, 0, 2.0)],
+        &[&s],
+        Lod::Medium,
+        &[],
+        &[],
+    )
+    .unwrap();
+    // The cut wall (3.0976 m³) less the opening, 1 m wide, 1 m high and through the wall's
+    // 0.24 m. (The wall's solid reads 0.02 m³ less: its void box is 0.26 m deep, and a
+    // difference counts the whole box.)
+    let layers: f64 = wall_volumes(&r).iter().sum();
+    near(layers, 3.0976 - 0.24);
+}
