@@ -80,7 +80,7 @@ fn prism(body: &Body) -> Option<(MultiPolygon<f64>, f64, f64)> {
 }
 
 /// A region extruded between two heights.
-fn extruded(region: &MultiPolygon<f64>, lo: f64, hi: f64) -> Option<Body> {
+pub(crate) fn extruded(region: &MultiPolygon<f64>, lo: f64, hi: f64) -> Option<Body> {
     Profile::polygons(region).extruded(opo_recipe::Plane::Xy, lo, hi)
 }
 
@@ -115,21 +115,56 @@ pub(crate) fn read(ev: &Evaluated<'_>, lod: opo_model::Lod) -> Result<Read, Erro
             .collect(),
         _ => vec![false; parts.len()],
     };
-    let prisms: Option<Vec<_>> = parts.iter().map(|p| prism(&p.body)).collect();
-    let (kind, layers) = match prisms {
-        Some(ps) if kind != Kind::Other => (
-            kind,
-            ps.into_iter()
-                .zip(&cores)
-                .map(|((region, bottom, top), core)| Layer {
+    // A layer is a vertical prism, or else straight-edged solids (a sloped slab, a roof).
+    let layers: Option<Vec<Layer>> = parts
+        .iter()
+        .zip(&cores)
+        .map(|(p, core)| {
+            if let Some((region, bottom, top)) = prism(&p.body) {
+                return Some(Layer {
                     region,
                     bottom,
                     top,
                     core: *core,
-                })
-                .collect(),
-        ),
-        // Not made of prisms: whole, and cutting nothing.
+                    solid: None,
+                });
+            }
+            let solid = opo_recipe::convex::from_body(&p.body)?;
+            let [mut lo, mut hi] = [[f64::INFINITY; 3], [f64::NEG_INFINITY; 3]];
+            let mut foot = MultiPolygon::<f64>(Vec::new());
+            for s in &solid {
+                let [a, b] = s.bounds();
+                for k in 0..3 {
+                    lo[k] = lo[k].min(a[k]);
+                    hi[k] = hi[k].max(b[k]);
+                }
+            }
+            let probe = Layer {
+                region: MultiPolygon(Vec::new()),
+                bottom: lo[2],
+                top: hi[2],
+                core: *core,
+                solid: Some(solid),
+            };
+            let cl = CutLayer {
+                pieces: Vec::new(),
+                volume: 0.0,
+                solids: probe.solid.clone(),
+                beaten_by: Vec::new(),
+            };
+            {
+                use opo_recipe::BooleanOps;
+                foot = foot.union(&cl.footprint());
+            }
+            Some(Layer {
+                region: foot,
+                ..probe
+            })
+        })
+        .collect();
+    let (kind, layers) = match layers {
+        Some(ls) if kind != Kind::Other => (kind, ls),
+        // Not made of straight-edged solids: whole, and cutting nothing.
         _ => (Kind::Other, Vec::new()),
     };
     Ok(Read {
@@ -195,6 +230,40 @@ pub(crate) fn solid(pieces: &[Piece]) -> Body {
     Body::Union { of }
 }
 
+/// A layer's solid less the layers that took space from it. The volume of the layer is in
+/// [`CutPart::volume`]: the cutting layers can overlap each other, which `Body::volume` does
+/// not allow for.
+pub(crate) fn difference(
+    from: &Body,
+    by: &[(usize, usize)],
+    bodies: &dyn Fn((usize, usize)) -> Option<Body>,
+) -> Body {
+    let minus: Vec<Body> = by.iter().filter_map(|k| bodies(*k)).collect();
+    if minus.is_empty() {
+        from.clone()
+    } else {
+        Body::Difference {
+            from: Box::new(from.clone()),
+            minus,
+        }
+    }
+}
+
+/// The plan footprint of a cut layer, as a profile.
+pub(crate) fn footprint_of(c: &CutLayer) -> Profile {
+    match &c.solids {
+        None => footprint(&c.pieces),
+        Some(_) => {
+            let foot = c.footprint();
+            if foot.0.is_empty() {
+                Profile::Union { of: Vec::new() }
+            } else {
+                Profile::polygons(&foot)
+            }
+        }
+    }
+}
+
 /// The plan footprint of pieces.
 pub(crate) fn footprint(pieces: &[Piece]) -> Profile {
     use opo_recipe::BooleanOps;
@@ -244,7 +313,11 @@ pub(crate) fn whole(layer: &Layer) -> Vec<Piece> {
 }
 
 /// Build the result for an element that is not a wall.
-pub(crate) fn result(r: &Read, cuts: &[CutLayer]) -> SceneElement {
+pub(crate) fn result(
+    r: &Read,
+    cuts: &[CutLayer],
+    bodies: &dyn Fn((usize, usize)) -> Option<Body>,
+) -> SceneElement {
     let mut layers = Vec::new();
     if r.kind == Kind::Other {
         for (b, m) in r.original.iter().zip(&r.materials) {
@@ -264,14 +337,28 @@ pub(crate) fn result(r: &Read, cuts: &[CutLayer]) -> SceneElement {
             .zip(&r.original)
             .zip(&r.materials)
         {
-            // A layer that lost nothing keeps its exact solid.
-            let uncut = c.pieces.len() == 1
-                && (c.volume - volume(&whole(l))).abs() <= 1e-12 * c.volume.abs().max(1.0);
+            let (body, whole_volume) = if l.solid.is_some() || c.solids.is_some() {
+                (
+                    difference(b, &c.beaten_by, bodies),
+                    l.solid
+                        .as_ref()
+                        .map_or_else(|| volume(&whole(l)), |s| s.iter().map(|c| c.volume()).sum()),
+                )
+            } else {
+                // A layer that lost nothing keeps its exact solid.
+                let uncut = c.pieces.len() == 1
+                    && (c.volume - volume(&whole(l))).abs() <= 1e-12 * c.volume.abs().max(1.0);
+                (
+                    if uncut { b.clone() } else { solid(&c.pieces) },
+                    volume(&whole(l)),
+                )
+            };
+            let _ = whole_volume;
             layers.push(CutPart {
                 material: m.clone(),
-                body: if uncut { b.clone() } else { solid(&c.pieces) },
+                body,
                 volume: c.volume,
-                footprint: footprint(&c.pieces),
+                footprint: footprint_of(c),
             });
         }
     }
