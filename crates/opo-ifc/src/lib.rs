@@ -29,7 +29,11 @@
 //! - quantities listed under `from_geometry` that exact solids give: gross and net volume, and
 //!   weight (where every part's material has a density).
 //!
-//! Not yet written: the other measured quantities (areas, lengths).
+//! - attribute-level properties (`bsi::ifc::prop::OverallHeight`, `OverallWidth`,
+//!   `OperationType`/`PartitioningType`) as the attributes of doors, windows and their types.
+//!
+//! Not yet written: the other measured quantities (areas, lengths), the other attribute-level
+//! properties (lining and panel properties of doors and windows).
 //!
 //! The same scene, options and seed always give the same file: GlobalIds are derived from
 //! the seed and each entity's place in the scene.
@@ -927,6 +931,33 @@ impl Writer {
         ))
     }
 
+    /// An attribute-level property (`bsi::ifc::prop::<name>` in `opo::ifc.properties`) of the
+    /// object as a STEP value: a length as a real, an enumeration as `.NAME.`; `$` when the
+    /// object gives none or its value does not fit.
+    fn attribute(&self, ev: &Evaluated<'_>, name: &str, kind: AttrKind) -> String {
+        let key = format!("bsi::ifc::prop::{name}");
+        let value = ev
+            .object()
+            .definition()
+            .ifc
+            .properties
+            .iter()
+            .flatten()
+            .find(|(k, _)| **k == key)
+            .and_then(|(_, e)| feel(ev, e));
+        match (kind, value) {
+            (AttrKind::Length, Some(v)) => v.as_f64().map_or("$".into(), real),
+            (AttrKind::Enum, Some(Json::String(s)))
+                if !s.is_empty()
+                    && s.chars()
+                        .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_') =>
+            {
+                format!(".{s}.")
+            }
+            _ => "$".into(),
+        }
+    }
+
     /// An element of the object's IFC class.
     fn element(
         &mut self,
@@ -964,8 +995,16 @@ impl Writer {
         let shape = shape.unwrap_or("$");
         let head = format!("{gid},$,{name},{description},{object_type},{placement},{shape},{tag}");
         Ok(self.add(match class.as_str() {
-            // Overall height and width, predefined type, operation type, user-defined one.
-            "IFCDOOR" | "IFCWINDOW" => format!("{class}({head},$,$,{predefined},$,$)"),
+            // Overall height and width, predefined type, operation type (partitioning type
+            // for a window), user-defined one.
+            "IFCDOOR" | "IFCWINDOW" => {
+                let (height, width) = (
+                    self.attribute(ev, "OverallHeight", AttrKind::Length),
+                    self.attribute(ev, "OverallWidth", AttrKind::Length),
+                );
+                let operation = self.attribute(ev, operation_name(&class), AttrKind::Enum);
+                format!("{class}({head},{height},{width},{predefined},{operation},$)")
+            }
             // Assembly place, predefined type.
             "IFCELEMENTASSEMBLY" => format!("{class}({head},$,{predefined})"),
             _ => format!("{class}({head},{predefined})"),
@@ -978,16 +1017,20 @@ impl Writer {
     /// it does not change when elements are added or removed.
     fn types(&mut self, project: &str, occurrences: &[(&Evaluated<'_>, String)]) {
         // Variants in order of first use; the key is the object's name and its parameter values.
-        let mut variants: Vec<(String, &Evaluated<'_>, Vec<String>)> = Vec::new();
+        let mut variants: Vec<(String, &Evaluated<'_>, Vec<String>, Vec<&Evaluated<'_>>)> =
+            Vec::new();
         for (ev, id) in occurrences {
             let key = variant_key(ev);
             match variants.iter_mut().find(|(k, ..)| *k == key) {
-                Some((.., ids)) => ids.push(id.clone()),
-                None => variants.push((key, *ev, vec![id.clone()])),
+                Some((_, _, ids, evs)) => {
+                    ids.push(id.clone());
+                    evs.push(*ev);
+                }
+                None => variants.push((key, *ev, vec![id.clone()], vec![*ev])),
             }
         }
         let mut declared = Vec::new();
-        for (key, ev, ids) in variants {
+        for (key, ev, ids, evs) in variants {
             let def = ev.object().definition();
             let class = format!("{}TYPE", def.ifc.class.to_uppercase());
             let predefined = def
@@ -1005,7 +1048,16 @@ impl Writer {
                 // Predefined type, operation or partitioning type, parameter takes
                 // precedence, user-defined one.
                 "IFCDOORTYPE" | "IFCWINDOWTYPE" => {
-                    format!("{class}({head},{predefined},.NOTDEFINED.,$,$)")
+                    // The operation type of the type only where its occurrences agree.
+                    let all: Vec<String> = evs
+                        .iter()
+                        .map(|e| self.attribute(e, operation_name(&class), AttrKind::Enum))
+                        .collect();
+                    let operation = match all.first() {
+                        Some(o) if o != "$" && all.iter().all(|x| x == o) => o.clone(),
+                        _ => ".NOTDEFINED.".to_string(),
+                    };
+                    format!("{class}({head},{predefined},{operation},$,$)")
                 }
                 _ => format!("{class}({head},{predefined})"),
             });
@@ -1354,6 +1406,24 @@ impl Measured {
             "NetWeight" => self.net_weight,
             _ => None,
         }
+    }
+}
+
+/// How an attribute-level property is written.
+#[derive(Clone, Copy)]
+enum AttrKind {
+    /// A number in metres.
+    Length,
+    /// An enumeration literal.
+    Enum,
+}
+
+/// The enumeration attribute that follows the predefined type of a door or window type.
+fn operation_name(class: &str) -> &'static str {
+    if class.starts_with("IFCDOOR") {
+        "OperationType"
+    } else {
+        "PartitioningType"
     }
 }
 

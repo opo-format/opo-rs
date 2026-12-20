@@ -84,7 +84,10 @@ fn a_room_is_written_with_its_walls_doors_and_openings() {
     assert_eq!(count(&f, "IFCRELVOIDSELEMENT"), 2);
     assert_eq!(count(&f, "IFCRELFILLSELEMENT"), 2);
     assert_eq!(count(&f, "IFCRELCONTAINEDINSPATIALSTRUCTURE"), 1);
-    assert!(f.contains(",.DOOR.,$,$);"), "the door's predefined type");
+    assert!(
+        f.contains(",.DOOR.,.SINGLE_SWING_LEFT.,$);"),
+        "the door's predefined type"
+    );
     // One type object for the four walls (same variant), one for the two doors, each related
     // to all its occurrences, and both declared by the project.
     assert_eq!(count(&f, "IFCWALLTYPE"), 1);
@@ -92,6 +95,7 @@ fn a_room_is_written_with_its_walls_doors_and_openings() {
     assert_eq!(count(&f, "IFCRELDEFINESBYTYPE"), 2);
     assert_eq!(count(&f, "IFCRELDECLARES"), 1);
     assert!(f.contains("IFCDOORTYPE(") && f.contains(",.DOOR.,.NOTDEFINED.,$,$);"));
+    // The two doors turn the other way, so their type does not say which.
     let mut related: Vec<usize> = f
         .lines()
         .filter(|l| l.contains("=IFCRELDEFINESBYTYPE("))
@@ -131,4 +135,35 @@ fn a_room_is_written_with_its_walls_doors_and_openings() {
     .0;
     assert_ne!(f, other);
     assert_eq!(f.lines().count(), other.lines().count());
+}
+
+#[test]
+fn a_door_has_its_overall_size_and_operation_type() {
+    let (f, _) = room(&opo_ifc::Options::default());
+    // The door's `frame_height`/`frame_width` and its flip-dependent operation type.
+    let doors: Vec<&str> = f.lines().filter(|l| l.contains("=IFCDOOR(")).collect();
+    assert_eq!(doors.len(), 2);
+    assert!(
+        doors.iter().all(|l| !l.contains(",$,$,.DOOR.,")),
+        "no door is left without its size: {doors:?}"
+    );
+    assert!(
+        doors[0].contains(",.DOOR.,.SINGLE_SWING_LEFT.,$);"),
+        "{}",
+        doors[0]
+    );
+    assert!(
+        doors[1].contains(",.DOOR.,.SINGLE_SWING_RIGHT.,$);"),
+        "{}",
+        doors[1]
+    );
+    let size: Vec<f64> = doors[0]
+        .rsplit_once(",.DOOR.")
+        .and_then(|(head, _)| {
+            let parts: Vec<&str> = head.rsplit(',').take(2).collect();
+            parts.iter().map(|p| p.parse().ok()).collect()
+        })
+        .unwrap();
+    assert!(size.iter().all(|v| *v > 0.5 && *v < 3.0), "{size:?}");
+    assert!(f.contains("IFCDOORTYPE(") && f.contains(",.DOOR.,.NOTDEFINED.,$,$);"));
 }
