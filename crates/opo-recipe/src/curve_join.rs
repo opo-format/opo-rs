@@ -18,6 +18,8 @@
 //! A wall's path may have kinks (a line meeting an arc at an angle, or two arcs): the faces are
 //! cut where they cross, a mitre as for a polyline.
 //!
+//! Butt joins are cut in [`join_tees`] too.
+//!
 //! Not yet (the engine refuses them, with a message): three walls at one corner, tight arcs,
 //! and walls of different heights that meet.
 
@@ -858,10 +860,16 @@ pub fn join_arcs(
         });
         match c.kind {
             JoinKind::None => continue,
-            JoinKind::Butt => {
-                return Err(Error::Op(
-                    "a butt join with a wall along an arc is not supported yet".into(),
-                ));
+            // A butt join (proposal 0009) is cut by `join_tees`, from walls with square ends.
+            JoinKind::Butt
+                if cross(
+                    tee::into_dir(wa.end_dir(c.ea), c.ea),
+                    tee::into_dir(wb.end_dir(c.eb), c.eb),
+                )
+                .abs()
+                    > 1e-9 =>
+            {
+                continue;
             }
             _ => {}
         }

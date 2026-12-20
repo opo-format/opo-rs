@@ -24,6 +24,8 @@ struct State {
     zones: [MultiPolygon<f64>; 3],
     original: [MultiPolygon<f64>; 3],
     layer_zone: Vec<usize>,
+    /// Material a butt join adds to each layer: the layer run on past its path end.
+    extra: Vec<MultiPolygon<f64>>,
     touched: bool,
 }
 
@@ -180,8 +182,25 @@ fn tangent_near(seg: &Seg, p: P2) -> P2 {
     }
 }
 
-/// Where the walls' paths meet other than end to end.
+/// The direction into a wall from its path end, given the direction of travel there.
+pub(super) fn into_dir(travel: P2, end: WallEnd) -> P2 {
+    if end == WallEnd::Start {
+        travel
+    } else {
+        [-travel[0], -travel[1]]
+    }
+}
+
+/// Where the walls' paths meet other than end to end (and the butt joins, which are cut here).
 enum Meets {
+    /// A butt join (proposal 0009) of the path ends `ea` of `a` and `eb` of `b` (`a` < `b`):
+    /// `a` runs through.
+    Butt {
+        a: usize,
+        ea: WallEnd,
+        b: usize,
+        eb: WallEnd,
+    },
     /// The path end `end` of `stem` meets the path of `through` away from its ends.
     Tee {
         stem: usize,
@@ -213,6 +232,20 @@ fn crossing_of(a: &Geo, b: &Geo) -> Option<(P2, usize, usize)> {
         }
     }
     None
+}
+
+fn end_dir(g: &Geo, end: WallEnd) -> P2 {
+    match end {
+        WallEnd::Start => g.segs[0].dir_start(),
+        WallEnd::End => g.segs[g.segs.len() - 1].dir_end(),
+    }
+}
+
+fn end_seg(g: &Geo, end: WallEnd) -> &Seg {
+    match end {
+        WallEnd::Start => &g.segs[0],
+        WallEnd::End => &g.segs[g.segs.len() - 1],
+    }
 }
 
 /// Join the walls that meet other than end to end, where a wall along an arc is involved. `joined`
@@ -259,11 +292,28 @@ pub fn join_tees(
                 }
             };
             let (ea, eb) = (ends(ga), ends(gb));
-            // Path ends that meet are joined end to end (`join_arcs`).
-            if ea
-                .iter()
-                .any(|(_, p)| eb.iter().any(|(_, q)| dist(*p, *q) <= MEET))
-            {
+            // Path ends that meet are joined end to end (`join_arcs`); a butt join is cut here.
+            let mut linked = false;
+            for &(end_a, p) in &ea {
+                for &(end_b, q) in &eb {
+                    if dist(p, q) > MEET {
+                        continue;
+                    }
+                    linked = true;
+                    let kind = kind_at(a, end_a).or(kind_at(b, end_b)).unwrap_or_default();
+                    let (da, db) = (end_dir(ga, end_a), end_dir(gb, end_b));
+                    let (ia, ib) = (into_dir(da, end_a), into_dir(db, end_b));
+                    if kind == JoinKind::Butt && cross(ia, ib).abs() > 1e-9 {
+                        meets.push(Meets::Butt {
+                            a,
+                            ea: end_a,
+                            b,
+                            eb: end_b,
+                        });
+                    }
+                }
+            }
+            if linked {
                 continue;
             }
             let mut found = false;
@@ -317,6 +367,10 @@ pub fn join_tees(
                 involved[first] = true;
                 involved[second] = true;
             }
+            Meets::Butt { a, b, .. } => {
+                involved[a] = true;
+                involved[b] = true;
+            }
         }
     }
     for i in (0..n).filter(|i| involved[*i]) {
@@ -342,12 +396,18 @@ pub fn join_tees(
         states[i] = Some(State {
             original: zones.clone(),
             zones,
+            extra: vec![empty(); layer_zone.len()],
             layer_zone,
             touched: false,
         });
     }
     let geo = |i: usize| geos[i].as_ref().expect("a wall with a path");
-    // T joins first, then crossings, as for straight walls.
+    // Butt joins, then T joins, then crossings, as for straight walls.
+    for m in &meets {
+        if let Meets::Butt { a, ea, b, eb } = *m {
+            butt(&mut states, plans, geo(a), geo(b), a, ea, b, eb)?;
+        }
+    }
     for m in &meets {
         if let Meets::Tee { stem, end, through } = *m {
             let kind = kind_at(stem, end).unwrap_or_default();
@@ -396,19 +456,20 @@ pub fn join_tees(
         if !st.touched {
             continue;
         }
-        let mut removed = empty();
+        let (mut removed, mut added) = (empty(), empty());
         for z in 0..3 {
             removed = removed.union(&st.original[z].difference(&st.zones[z]));
+            added = added.union(&st.zones[z].difference(&st.original[z]));
         }
         let j = &mut joined[i];
-        j.shape = prune(j.shape.difference(&removed));
-        for (lo_hi, shape) in j.pieces.iter_mut().map(|(a, b, s)| ((*a, *b), s)) {
-            let _ = lo_hi;
-            *shape = prune(shape.difference(&removed));
+        j.shape = prune(j.shape.difference(&removed).union(&added));
+        for (_, _, shape) in j.pieces.iter_mut() {
+            *shape = prune(shape.difference(&removed).union(&added));
         }
-        for ((layer, _, _), z) in j.layers.iter_mut().zip(&st.layer_zone) {
+        for (k, ((layer, _, _), z)) in j.layers.iter_mut().zip(&st.layer_zone).enumerate() {
             let lost = st.original[*z].difference(&st.zones[*z]);
-            *layer = prune(layer.difference(&lost));
+            let gained = st.extra[k].intersection(&st.zones[*z]);
+            *layer = prune(layer.difference(&lost).union(&gained));
         }
         if let Some(a) = arcs[i].as_mut() {
             a.outline = Profile::polygons(&j.shape);
@@ -528,6 +589,91 @@ fn tee(
     let near = if near_front { 0 } else { 2 };
     st.zones[near] = st.zones[near].difference(&cut);
     st.touched = true;
+    Ok(())
+}
+
+/// A butt join (proposal 0009): `a`, placed first, runs through. Its zone `k` (from the outside
+/// of the corner) runs on to the outer face of `b`'s zone `k`, and `b`'s zone `k` starts at the
+/// inner face of `a`'s zone `k`. Both walls start from their square ends.
+#[allow(clippy::too_many_arguments)]
+fn butt(
+    states: &mut [Option<State>],
+    plans: &[WallPlan],
+    ga: &Geo,
+    gb: &Geo,
+    a: usize,
+    ea: WallEnd,
+    b: usize,
+    eb: WallEnd,
+) -> Result<(), Error> {
+    let seg_a = end_seg(ga, ea);
+    let seg_b = end_seg(gb, eb);
+    let c = match ea {
+        WallEnd::Start => seg_a.start(),
+        WallEnd::End => seg_a.end(),
+    };
+    let (da, db) = (end_dir(ga, ea), end_dir(gb, eb));
+    let (ia, ib) = (into_dir(da, ea), into_dir(db, eb));
+    // From the outside of the corner to the inside.
+    let order = |d: P2, other_into: P2| -> [usize; 4] {
+        let left = [-d[1], d[0]];
+        if dot(left, other_into) > 0.0 {
+            [3, 2, 1, 0]
+        } else {
+            [0, 1, 2, 3]
+        }
+    };
+    let (oa, ob) = (order(da, ib), order(db, ia));
+    let both = plans[a].thickness + plans[b].thickness;
+    let reach = 4.0 * both;
+    let big = 2.0 * reach;
+    let sq = square(c, reach);
+    let far = |into: P2, t: f64| {
+        [
+            c[0] + into[0] * (4.0 * both + t),
+            c[1] + into[1] * (4.0 * both + t),
+        ]
+    };
+    // The zone of a wall between two of its offsets, run on past the path end by `reach`.
+    let strip = |travel: P2, into: P2, o1: f64, o2: f64| {
+        if (o1 - o2).abs() < 1e-12 {
+            return empty();
+        }
+        let nl = [-travel[1], travel[0]];
+        let out = [-into[0] * reach, -into[1] * reach];
+        poly(&[
+            [c[0] + nl[0] * o1, c[1] + nl[1] * o1],
+            [c[0] + nl[0] * o2, c[1] + nl[1] * o2],
+            [c[0] + nl[0] * o2 + out[0], c[1] + nl[1] * o2 + out[1]],
+            [c[0] + nl[0] * o1 + out[0], c[1] + nl[1] * o1 + out[1]],
+        ])
+    };
+    for k in 0..3 {
+        let (za, zb) = (oa[k].min(oa[k + 1]), ob[k].min(ob[k + 1]));
+        let face_b = seg_b.offset(gb.offs[ob[k]])?;
+        let face_a = seg_a.offset(ga.offs[oa[k + 1]])?;
+        let keep_a = side_region(&face_b, c, far(ia, plans[a].thickness), big, 0.0);
+        let keep_b = side_region(&face_a, c, far(ib, plans[b].thickness), big, 0.0);
+        for (w, travel, into) in [(a, da, ia), (b, db, ib)] {
+            let zone = if w == a { za } else { zb };
+            let st = states[w].as_mut().expect("involved");
+            for (idx, (start, t, _, _)) in plans[w].layers.iter().enumerate() {
+                if st.layer_zone[idx] == zone {
+                    let (l, r) = (plans[w].left - start, plans[w].left - start - t);
+                    let ext = strip(travel, into, l, r);
+                    st.extra[idx] = st.extra[idx].union(&ext);
+                }
+            }
+        }
+        let sa = states[a].as_mut().expect("involved");
+        let ext = strip(da, ia, ga.offs[za], ga.offs[za + 1]);
+        sa.zones[za] = sa.zones[za].union(&ext).difference(&sq.difference(&keep_a));
+        sa.touched = true;
+        let sb = states[b].as_mut().expect("involved");
+        let ext = strip(db, ib, gb.offs[zb], gb.offs[zb + 1]);
+        sb.zones[zb] = sb.zones[zb].union(&ext).difference(&sq.difference(&keep_b));
+        sb.touched = true;
+    }
     Ok(())
 }
 
