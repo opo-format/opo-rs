@@ -55,7 +55,6 @@ fn layer_area(scene: &opo_engine::Scene, wall: usize) -> f64 {
 }
 
 /// Simpson's rule for `f` from `a` to `b`.
-#[allow(dead_code)]
 fn integrate(a: f64, b: f64, f: impl Fn(f64) -> f64) -> f64 {
     let n = 2000;
     let h = (b - a) / n as f64;
@@ -109,4 +108,118 @@ fn a_door_in_a_curved_wall_that_is_joined_cuts_the_layers_on_the_chord() {
         scene.walls[0].body,
         opo_engine::Body::Difference { .. }
     ));
+}
+
+/// Tolerance of areas where a wall has been cut against a face tessellated at 10 µm.
+const TOL: f64 = 1e-5;
+
+#[test]
+fn a_straight_wall_ends_on_a_wall_along_an_arc_as_a_t() {
+    // Proposal 0013 §5, T join. A straight stem leaves the back of the arc (R = 4 m) at 45°
+    // along the radius. Its finishes stop at the arc's back face (r = 4.15), its core at the
+    // core face (r = 4.05), and its core interrupts the arc's back finish.
+    let lib = Library::new(&fixtures());
+    let wall = load(&lib);
+    let arc = quarter(&lib, &wall, 4.0);
+    let c = 4.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let k = 8.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let stem = wall_along(&lib, &wall, json!([[k, k], [c, c]]));
+    let scene = build_scene(&[&arc, &stem], &[], Lod::Medium).unwrap();
+    // Along the radius: the stem runs from r = 8 in, a layer between lateral offsets y0 and y1
+    // starts where the face of radius `r` is: x = sqrt(r² - y²).
+    let band = |y0: f64, y1: f64, r: f64| integrate(y0, y1, |y| 8.0 - (r * r - y * y).sqrt());
+    let stem_area = 2.0 * band(0.05, 0.15, 4.15) + band(-0.05, 0.05, 4.05);
+    let lost = integrate(-0.05, 0.05, |y| {
+        (4.15f64 * 4.15 - y * y).sqrt() - (4.05f64 * 4.05 - y * y).sqrt()
+    });
+    let (got_arc, got_stem) = (layer_area(&scene, 0), layer_area(&scene, 1));
+    assert!(
+        (got_stem - stem_area).abs() < TOL,
+        "{got_stem} vs {stem_area}"
+    );
+    assert!(
+        (got_arc - (1.884956 - lost)).abs() < TOL,
+        "{got_arc} vs {}",
+        1.884956 - lost
+    );
+    let height = 3.0;
+    for (i, a) in [(0, got_arc), (1, got_stem)] {
+        let v = scene.walls[i].body.volume();
+        assert!(
+            (v - a * height).abs() < 1e-4,
+            "wall {i}: {v} vs {}",
+            a * height
+        );
+    }
+    // `none` leaves both whole.
+    let unjoined = opo_engine::build_scene_with_joins(
+        &[&arc, &stem],
+        &[],
+        Lod::Medium,
+        &[opo_recipe::joins::JoinOverride {
+            wall: 1,
+            end: opo_recipe::joins::WallEnd::End,
+            kind: opo_recipe::joins::JoinKind::None,
+        }],
+    )
+    .unwrap();
+    assert!((layer_area(&unjoined, 0) - 1.884956).abs() < 1e-6);
+}
+
+#[test]
+fn a_wall_along_an_arc_ends_on_a_straight_wall_as_a_t() {
+    // The arc (R = 4 m) leaves the front of a straight wall along the x axis at (4, 0), going
+    // up. Its finishes stop at the wall's front face (y = 0.15), its core at the core face
+    // (y = 0.05), and its core interrupts the wall's front finish.
+    let lib = Library::new(&fixtures());
+    let wall = load(&lib);
+    let arc = quarter(&lib, &wall, 4.0);
+    let line = wall_along(&lib, &wall, json!([[0, 0], [8, 0]]));
+    let scene = build_scene(&[&arc, &line], &[], Lod::Medium).unwrap();
+    let from = |r1: f64, r2: f64, y: f64| {
+        integrate(r1, r2, |r| {
+            r * (std::f64::consts::FRAC_PI_2 - (y / r).asin())
+        })
+    };
+    let expect_arc = from(3.85, 3.95, 0.15) + from(3.95, 4.05, 0.05) + from(4.05, 4.15, 0.15);
+    let lost = integrate(0.05, 0.15, |y| {
+        (4.05f64 * 4.05 - y * y).sqrt() - (3.95f64 * 3.95 - y * y).sqrt()
+    });
+    let (got_arc, got_line) = (layer_area(&scene, 0), layer_area(&scene, 1));
+    assert!(
+        (got_arc - expect_arc).abs() < TOL,
+        "{got_arc} vs {expect_arc}"
+    );
+    assert!(
+        (got_line - (2.4 - lost)).abs() < TOL,
+        "{got_line} vs {}",
+        2.4 - lost
+    );
+}
+
+#[test]
+fn a_straight_wall_crosses_a_wall_along_an_arc() {
+    // The arc is listed first and keeps its core whole; the straight wall's core runs to it.
+    // Nothing is lost and nothing doubled: the two walls together cover what the plain walls
+    // cover.
+    let lib = Library::new(&fixtures());
+    let wall = load(&lib);
+    let arc = quarter(&lib, &wall, 4.0);
+    let line = wall_along(&lib, &wall, json!([[2, 2], [8, 2]]));
+    let scene = build_scene(&[&arc, &line], &[], Lod::Medium).unwrap();
+    let overlap = integrate(1.85, 2.15, |y| {
+        (4.15f64 * 4.15 - y * y).sqrt() - (3.85f64 * 3.85 - y * y).sqrt()
+    });
+    let union = 1.884956 + 1.8 - overlap;
+    let got = layer_area(&scene, 0) + layer_area(&scene, 1);
+    assert!((got - union).abs() < TOL, "{got} vs {union}");
+    // The arc's core is whole: 0.1 m of the 0.3 m, a third of the plain arc.
+    let core = scene.walls[0].layers[1].0.area();
+    assert!((core - 1.884956 / 3.0 * 1.0).abs() < 1e-3, "{core}");
+    // Listed the other way round the straight wall's core is whole instead.
+    let scene = build_scene(&[&line, &arc], &[], Lod::Medium).unwrap();
+    let got = layer_area(&scene, 0) + layer_area(&scene, 1);
+    assert!((got - union).abs() < TOL, "{got} vs {union}");
+    let core = scene.walls[0].layers[1].0.area();
+    assert!((core - 0.6).abs() < 1e-6, "{core}");
 }
