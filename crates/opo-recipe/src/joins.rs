@@ -131,9 +131,59 @@ impl WallPlan {
     }
 }
 
+/// How the walls meet at one wall end (proposal 0009).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum JoinKind {
+    /// What the engine does under proposals 0006 and 0007; the default.
+    #[default]
+    Automatic,
+    /// Not joined: each wall keeps the shape it would have alone, ends square on its path end,
+    /// and the two may overlap.
+    None,
+    /// At an L, the zones meet on the lines of proposal 0007. At a T or a crossing the same as
+    /// [`JoinKind::Automatic`].
+    Mitre,
+    /// At an L, the wall placed first runs through and the other stops against it, zone by
+    /// zone, core to core. At a T or a crossing the same as [`JoinKind::Automatic`].
+    Butt,
+}
+
+/// An end of a wall's path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WallEnd {
+    /// The first point of the path.
+    Start,
+    /// The last point of the path.
+    End,
+}
+
+/// The application's choice of [`JoinKind`] for one wall end (proposal 0009).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JoinOverride {
+    /// The wall's position in the list given to [`join_with`].
+    pub wall: usize,
+    /// Which end of its path.
+    pub end: WallEnd,
+    /// How the walls meet there.
+    pub kind: JoinKind,
+}
+
+/// A meeting found at a wall's path end: reported also when the kind is [`JoinKind::None`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Meeting {
+    /// The end of this wall's path that meets.
+    pub end: WallEnd,
+    /// The wall it meets (its position in the list).
+    pub other: usize,
+    /// The kind applied (an override, or [`JoinKind::Automatic`]).
+    pub kind: JoinKind,
+}
+
 /// One wall after joining: its share of the plan, and its layer bands inside it.
 #[derive(Debug, Clone)]
 pub struct JoinedWall {
+    /// The meetings at this wall's path ends, in the order found.
+    pub meetings: Vec<Meeting>,
     /// The wall's plan shape after the joins.
     pub shape: MultiPolygon<f64>,
     /// Each layer's band inside the shape, with material key and function.
@@ -437,6 +487,14 @@ fn clip_near(
     shape.difference(&square(c, r).difference(keep))
 }
 
+/// An L corner found: (wall, other wall, corner point, direction into the wall, kind).
+type Corner = (usize, usize, [f64; 2], [f64; 2], JoinKind);
+
+/// Whether two directions into walls lie along one line (walls end to end, straight).
+fn in_line(a: [f64; 2], b: [f64; 2]) -> bool {
+    (a[0] * b[1] - a[1] * b[0]).abs() < 1e-9
+}
+
 /// Tolerance for a path end to meet another wall's path (1 mm).
 pub const MEET: f64 = 1e-3;
 
@@ -498,9 +556,16 @@ fn shared_corners(walls: &[WallPlan]) -> Vec<WallPlan> {
 /// walls of different storeys that cross in plan are not cut from each other, and a wall
 /// taller than its neighbour keeps its full shape above it ([`JoinedWall::pieces`]).
 pub fn join(walls: &[WallPlan]) -> Vec<JoinedWall> {
+    join_with(walls, &[])
+}
+
+/// [`join`] with the application's choice of how walls meet at some wall ends (proposal 0009).
+/// An end without an override is [`JoinKind::Automatic`]; an override on an end that meets
+/// nothing is ignored. The wall placed first in `walls` runs through at a butt.
+pub fn join_with(walls: &[WallPlan], overrides: &[JoinOverride]) -> Vec<JoinedWall> {
     let walls = shared_corners(walls);
     let n = walls.len();
-    let mut out = join_active(&walls, &vec![true; n]);
+    let mut out = join_active(&walls, &vec![true; n], overrides);
     // Heights where the set of walls present changes.
     let mut zs: Vec<f64> = walls
         .iter()
@@ -538,7 +603,7 @@ pub fn join(walls: &[WallPlan]) -> Vec<JoinedWall> {
                 let k = match cache.iter().position(|(a, _)| *a == active) {
                     Some(k) => k,
                     None => {
-                        cache.push((active.clone(), join_active(&walls, &active)));
+                        cache.push((active.clone(), join_active(&walls, &active, overrides)));
                         cache.len() - 1
                     }
                 };
@@ -555,13 +620,22 @@ pub fn join(walls: &[WallPlan]) -> Vec<JoinedWall> {
 }
 
 /// Join the walls marked active, where they share height; the others are left empty.
-fn join_active(walls: &[WallPlan], active: &[bool]) -> Vec<JoinedWall> {
+fn join_active(walls: &[WallPlan], active: &[bool], overrides: &[JoinOverride]) -> Vec<JoinedWall> {
     let meet = |a: usize, b: usize| active[a] && active[b] && walls[a].meets_in_height(&walls[b]);
     let n = walls.len();
     // Extend each wall's path at ends that meet another wall, so the walls overlap there.
     let mut paths: Vec<Vec<[f64; 2]>> = walls.iter().map(|w| w.path.clone()).collect();
     // (wall, other, corner, direction into the wall from the corner) for L joins.
-    let mut corners: Vec<(usize, usize, [f64; 2], [f64; 2])> = Vec::new();
+    let mut corners: Vec<Corner> = Vec::new();
+    // Pairs that meet but are not joined (kind `none`).
+    let mut unjoined: Vec<(usize, usize)> = Vec::new();
+    let mut meetings: Vec<Vec<Meeting>> = vec![Vec::new(); n];
+    let kind_at = |wall: usize, end: WallEnd| {
+        overrides
+            .iter()
+            .find(|o| o.wall == wall && o.end == end)
+            .map(|o| o.kind)
+    };
     // (stem wall, through wall) for T joins.
     let mut tees: Vec<(usize, usize)> = Vec::new();
     for a in 0..n {
@@ -576,8 +650,8 @@ fn join_active(walls: &[WallPlan], active: &[bool]) -> Vec<JoinedWall> {
                     continue;
                 }
                 let pb = &walls[b].path;
-                let (dist, _) = nearest(p, pb);
-                if dist > MEET {
+                let (gap, _) = nearest(p, pb);
+                if gap > MEET {
                     continue;
                 }
                 let into = unit(sub(pa[inner], p));
@@ -600,14 +674,53 @@ fn join_active(walls: &[WallPlan], active: &[bool]) -> Vec<JoinedWall> {
                 if overlaps {
                     continue;
                 }
-                let ext = walls[b].thickness + walls[a].thickness;
-                let q = [p[0] - into[0] * ext, p[1] - into[1] * ext];
-                paths[a][end] = q;
                 let at_end = [pb[0], pb[pb.len() - 1]]
                     .iter()
                     .any(|e| ((e[0] - p[0]).powi(2) + (e[1] - p[1]).powi(2)).sqrt() <= MEET);
+                let this = if end == 0 {
+                    WallEnd::Start
+                } else {
+                    WallEnd::End
+                };
+                // The kind: at an L, the override of the wall placed first that has one; at a T,
+                // the override on the meeting wall's end (proposal 0009).
+                let kind = if at_end {
+                    let other_end = if dist(pb[0], p) <= dist(pb[pb.len() - 1], p) {
+                        WallEnd::Start
+                    } else {
+                        WallEnd::End
+                    };
+                    let mine = kind_at(a, this).map(|k| (a, k));
+                    let theirs = kind_at(b, other_end).map(|k| (b, k));
+                    match (mine, theirs) {
+                        (Some(m), Some(t)) => {
+                            if m.0 < t.0 {
+                                m.1
+                            } else {
+                                t.1
+                            }
+                        }
+                        (Some(m), None) => m.1,
+                        (None, Some(t)) => t.1,
+                        (None, None) => JoinKind::Automatic,
+                    }
+                } else {
+                    kind_at(a, this).unwrap_or_default()
+                };
+                meetings[a].push(Meeting {
+                    end: this,
+                    other: b,
+                    kind,
+                });
+                if kind == JoinKind::None {
+                    unjoined.push((a, b));
+                    continue;
+                }
+                let ext = walls[b].thickness + walls[a].thickness;
+                let q = [p[0] - into[0] * ext, p[1] - into[1] * ext];
+                paths[a][end] = q;
                 if at_end {
-                    corners.push((a, b, p, into));
+                    corners.push((a, b, p, into, kind));
                 } else {
                     tees.push((a, b));
                 }
@@ -674,11 +787,11 @@ fn join_active(walls: &[WallPlan], active: &[bool]) -> Vec<JoinedWall> {
             .find(|t| t.0 == b && t.1 == a && dist(t.2, c) <= 2.0 * MEET)
             .copied()
     };
-    for &(a, b, c, into_a) in &corners {
+    for &(a, b, c, into_a, kind) in &corners {
         if a > b && partner(a, b, c).is_some() {
             continue; // each corner once
         }
-        let Some((_, _, _, into_b)) = partner(a, b, c) else {
+        let Some((_, _, _, into_b, _)) = partner(a, b, c) else {
             continue;
         };
         let reach = 3.0 * (walls[a].thickness + walls[b].thickness);
@@ -709,6 +822,23 @@ fn join_active(walls: &[WallPlan], active: &[bool]) -> Vec<JoinedWall> {
             .fold(reach, f64::max);
         for k in 0..3 {
             let (za, zb) = (oa[k].min(oa[k + 1]), ob[k].min(ob[k + 1]));
+            if kind == JoinKind::Butt && !in_line(into_a, into_b) {
+                // Butt (proposal 0009): A, placed first, runs through. Its zone k runs on to
+                // the outer face of B's zone k; B's zone k starts at the inner face of A's.
+                let (bp, bd) = boundary(b, sb, ob[k]);
+                let (ap, ad) = boundary(a, sa, oa[k + 1]);
+                lines.add(bp, bd);
+                lines.add(ap, ad);
+                let far = |into: [f64; 2], i: usize| {
+                    let r = 4.0 * (walls[a].thickness + walls[b].thickness) + walls[i].thickness;
+                    [c[0] + into[0] * r, c[1] + into[1] * r]
+                };
+                let keep_a = half_plane(bp, bd, far(into_a, a), big, 0.0);
+                let keep_b = half_plane(ap, ad, far(into_b, b), big, 0.0);
+                zones[a][za] = clip_near(&zones[a][za], c, reach, &keep_a);
+                zones[b][zb] = clip_near(&zones[b][zb], c, reach, &keep_b);
+                continue;
+            }
             let (line_at, line) = match (points[k], points[k + 1]) {
                 (Some(p), Some(q)) if dist(p, q) > 1e-9 => (p, sub(q, p)),
                 // Walls in line, or a zone of no thickness on both: square across.
@@ -777,6 +907,8 @@ fn join_active(walls: &[WallPlan], active: &[bool]) -> Vec<JoinedWall> {
                 || tees.contains(&(a, b))
                 || tees.contains(&(b, a))
                 || corners.iter().any(|c| c.0 == a && c.1 == b)
+                || unjoined.contains(&(a, b))
+                || unjoined.contains(&(b, a))
             {
                 continue;
             }
@@ -955,12 +1087,14 @@ fn join_active(walls: &[WallPlan], active: &[bool]) -> Vec<JoinedWall> {
                 .collect();
             if !active[i] {
                 return JoinedWall {
+                    meetings: Vec::new(),
                     shape: MultiPolygon(Vec::new()),
                     layers: Vec::new(),
                     pieces: Vec::new(),
                 };
             }
             JoinedWall {
+                meetings: meetings[i].clone(),
                 shape: lines.snapped(&shapes[i], tol),
                 layers,
                 pieces: Vec::new(),
@@ -1501,5 +1635,186 @@ mod tests {
             }
         }
         assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    // Proposal 0009: how walls meet.
+    fn three(path: Vec<[f64; 2]>, t: f64) -> WallPlan {
+        let f = t / 3.0;
+        WallPlan {
+            path,
+            left: t / 2.0,
+            thickness: t,
+            layers: vec![
+                (0.0, f, Some("a".into()), Some("finish".into())),
+                (f, f, Some("b".into()), Some("structure".into())),
+                (2.0 * f, f, Some("c".into()), Some("finish".into())),
+            ],
+            bottom: 0.0,
+            top: 3.0,
+        }
+    }
+    const A: [[f64; 2]; 2] = [[0.0, 0.0], [5.0, 0.0]];
+    const B: [[f64; 2]; 2] = [[0.0, 0.0], [0.0, 4.0]];
+    fn ov(wall: usize, end: WallEnd, kind: JoinKind) -> JoinOverride {
+        JoinOverride { wall, end, kind }
+    }
+    fn close(a: f64, b: f64) {
+        assert!((a - b).abs() < 1e-9, "{a} vs {b}");
+    }
+
+    #[test]
+    fn one_layer_walls_meet_as_the_proposal_tables_say() {
+        let w = [wall(A.to_vec(), 0.3), wall(B.to_vec(), 0.3)];
+        // (kind at B's start, A first?) -> areas of A, B and the shared area.
+        let cases = [
+            (JoinKind::Mitre, false, 1.5, 1.2, 0.0),
+            (JoinKind::Butt, false, 1.545, 1.155, 0.0),
+            (JoinKind::None, false, 1.5, 1.2, 0.0225),
+            (JoinKind::Butt, true, 1.455, 1.245, 0.0),
+        ];
+        for (kind, swap, area_a, area_b, shared) in cases {
+            let (list, o) = if swap {
+                ([w[1].clone(), w[0].clone()], ov(0, WallEnd::Start, kind))
+            } else {
+                ([w[0].clone(), w[1].clone()], ov(0, WallEnd::Start, kind))
+            };
+            let o = if kind == JoinKind::Butt && !swap {
+                ov(1, WallEnd::Start, kind)
+            } else {
+                o
+            };
+            let j = join_with(&list, &[o]);
+            let (ia, ib) = if swap { (1, 0) } else { (0, 1) };
+            close(j[ia].shape.unsigned_area(), area_a);
+            close(j[ib].shape.unsigned_area(), area_b);
+            close(j[0].shape.intersection(&j[1].shape).unsigned_area(), shared);
+        }
+    }
+
+    #[test]
+    fn a_butt_runs_layer_group_by_layer_group() {
+        let w = [three(A.to_vec(), 0.3), three(B.to_vec(), 0.3)];
+        let o = [ov(0, WallEnd::Start, JoinKind::Butt)];
+        let j = join_with(&w, &o);
+        let want_a = [0.495, 0.505, 0.515]; // A lists its inner finish first
+        let want_b = [0.405, 0.395, 0.385];
+        for k in 0..3 {
+            close(j[0].layers[k].0.unsigned_area(), want_a[k]);
+            close(j[1].layers[k].0.unsigned_area(), want_b[k]);
+        }
+        close(j[0].shape.unsigned_area(), 1.515);
+        close(j[1].shape.unsigned_area(), 1.185);
+        // No two layers share space.
+        let all: Vec<&MultiPolygon<f64>> = j
+            .iter()
+            .flat_map(|x| x.layers.iter().map(|l| &l.0))
+            .collect();
+        for x in 0..all.len() {
+            for y in 0..x {
+                assert!(all[x].intersection(all[y]).unsigned_area() < 1e-9);
+            }
+        }
+        // The list order swapped: B runs through, the mirror result.
+        let w = [three(B.to_vec(), 0.3), three(A.to_vec(), 0.3)];
+        let j = join_with(&w, &o);
+        close(j[0].shape.unsigned_area(), 1.215);
+        close(j[1].shape.unsigned_area(), 1.485);
+    }
+
+    #[test]
+    fn a_butt_between_a_thick_and_a_thin_wall_leaves_no_gap_or_overlap() {
+        let w = [three(A.to_vec(), 0.3), three(B.to_vec(), 0.1)];
+        let j = join_with(&w, &[ov(1, WallEnd::Start, JoinKind::Butt)]);
+        close(j[0].shape.intersection(&j[1].shape).unsigned_area(), 0.0);
+        // The union is the two walls' own area plus A's overhang past B, minus nothing else.
+        let union = j[0].shape.union(&j[1].shape).unsigned_area();
+        let outline = 5.05 * 0.3 + 3.85 * 0.1;
+        assert!((union - outline).abs() < 1e-6, "{union} vs {outline}");
+    }
+
+    #[test]
+    fn a_layer_without_a_match_ends_at_the_first_boundary() {
+        // A has only a core; B has finish, core, finish.
+        let w = [wall(A.to_vec(), 0.3), three(B.to_vec(), 0.3)];
+        let j = join_with(&w, &[ov(1, WallEnd::Start, JoinKind::Butt)]);
+        close(j[0].shape.intersection(&j[1].shape).unsigned_area(), 0.0);
+        assert!(j[1].shape.unsigned_area() > 1.1);
+    }
+
+    #[test]
+    fn each_end_of_a_wall_has_its_own_kind() {
+        // A rectangle's two corners on wall 0: a mitre at its start, a butt at its end.
+        let w = [
+            wall(vec![[0.0, 0.0], [5.0, 0.0]], 0.3),
+            wall(vec![[0.0, 0.0], [0.0, 4.0]], 0.3),
+            wall(vec![[5.0, 0.0], [5.0, 4.0]], 0.3),
+        ];
+        let j = join_with(&w, &[ov(0, WallEnd::End, JoinKind::Butt)]);
+        // Wall 0 runs through at its end: 0.15 past x = 5, and a mitre at x = 0.
+        close(j[0].shape.unsigned_area(), 1.5 + 0.045);
+        let none = join(&w);
+        close(none[0].shape.unsigned_area(), 1.5 + 0.0);
+        assert_ne!(
+            j[0].shape.unsigned_area().to_bits(),
+            none[0].shape.unsigned_area().to_bits()
+        );
+    }
+
+    #[test]
+    fn at_an_l_the_first_walls_override_counts() {
+        let w = [wall(A.to_vec(), 0.3), wall(B.to_vec(), 0.3)];
+        let j = join_with(
+            &w,
+            &[
+                ov(1, WallEnd::Start, JoinKind::None),
+                ov(0, WallEnd::Start, JoinKind::Butt),
+            ],
+        );
+        close(j[0].shape.unsigned_area(), 1.545);
+        close(j[1].shape.unsigned_area(), 1.155);
+    }
+
+    #[test]
+    fn none_at_a_t_keeps_both_shapes_and_still_reports_the_meeting() {
+        let w = [
+            wall(vec![[-2.0, 0.0], [2.0, 0.0]], 0.3),
+            wall(vec![[0.0, 0.0], [0.0, 3.0]], 0.2),
+        ];
+        let j = join_with(&w, &[ov(1, WallEnd::Start, JoinKind::None)]);
+        close(j[0].shape.unsigned_area(), 1.2);
+        close(j[1].shape.unsigned_area(), 0.6);
+        assert_eq!(
+            j[1].meetings,
+            vec![Meeting {
+                end: WallEnd::Start,
+                other: 0,
+                kind: JoinKind::None
+            }]
+        );
+    }
+
+    #[test]
+    fn mitre_and_butt_at_a_t_are_the_same_as_automatic() {
+        let w = [
+            wall(vec![[-2.0, 0.0], [2.0, 0.0]], 0.3),
+            wall(vec![[0.0, 0.0], [0.0, 3.0]], 0.2),
+        ];
+        let base = join(&w);
+        for kind in [JoinKind::Mitre, JoinKind::Butt] {
+            let j = join_with(&w, &[ov(1, WallEnd::Start, kind)]);
+            for i in 0..2 {
+                close(j[i].shape.unsigned_area(), base[i].shape.unsigned_area());
+            }
+        }
+    }
+
+    #[test]
+    fn an_override_on_an_end_that_meets_nothing_is_ignored() {
+        let w = [wall(A.to_vec(), 0.3), wall(B.to_vec(), 0.3)];
+        let base = join(&w);
+        let j = join_with(&w, &[ov(0, WallEnd::End, JoinKind::None)]);
+        for i in 0..2 {
+            close(j[i].shape.unsigned_area(), base[i].shape.unsigned_area());
+        }
     }
 }
