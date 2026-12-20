@@ -2,7 +2,8 @@
 //! checks, IFC properties, quantities, ports, and the solid count and volume of every item of
 //! `model.medium`, `model.high` and `void`, and expressions over data steps (`steps`). A case may
 //! expect a refusal (`expected.error`), a geometry item may ask for the volume of the exact solid
-//! (`exact: true`) or count the exact curves of a curve item (`exact_curves`).
+//! (`exact: true`), count the exact curves of a curve item (`exact_curves`) or give the exact areas
+//! of a region item (`areas`).
 
 use std::path::{Path, PathBuf};
 
@@ -160,6 +161,32 @@ fn check_case(def: &TypeDefinition, ev: &Evaluation, expected: &Json, out: &mut 
                 let got = serde_json::json!({"line": count(1), "arc": count(2)});
                 if &got != want {
                     out.push(format!("{rep} {step}: exact curves {got}, want {want}"));
+                }
+                continue;
+            }
+            // `areas`: the exact area of each region of a region item, in order (proposal 0013).
+            if let Some(Json::Array(want)) = item.get("areas") {
+                let got: Vec<f64> = match ev.items(step) {
+                    Ok(g) => g
+                        .into_iter()
+                        .filter_map(|g| match g.exact {
+                            Some(opo_recipe::exact::Exact::Profile { profile, .. }) => {
+                                Some(profile.area())
+                            }
+                            _ => None,
+                        })
+                        .collect(),
+                    Err(e) => {
+                        out.push(format!("{rep} {step}: {e}"));
+                        continue;
+                    }
+                };
+                let ok = got.len() == want.len()
+                    && got.iter().zip(want).all(|(g, w)| {
+                        (g - w.as_f64().unwrap()).abs() <= 1e-9 * w.as_f64().unwrap().abs().max(1.0)
+                    });
+                if !ok {
+                    out.push(format!("{rep} {step}: areas {got:?}, want {want:?}"));
                 }
                 continue;
             }

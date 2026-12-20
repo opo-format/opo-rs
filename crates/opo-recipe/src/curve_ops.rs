@@ -29,6 +29,11 @@ pub(crate) fn is_curve_context(v: &Value) -> bool {
     matches!(v, Value::Context(_))
 }
 
+/// Whether a curve value has only straight pieces (it is then an ordinary polyline).
+pub(crate) fn is_straight(v: &Value) -> bool {
+    Curve::from_value(v, false).is_ok_and(|c| c.straight())
+}
+
 /// Read a curve value, naming the argument in the error.
 pub(crate) fn read(what: &str, v: &Value, closed: bool) -> Result<Curve, Error> {
     Curve::from_value(v, closed).map_err(|e| Error::Op(format!("{what}: {e}")))
@@ -315,6 +320,272 @@ pub(crate) fn sweep(profile: &Value, path: &Value, roll: f64) -> Result<Value, E
     Ok(list_value(out))
 }
 
+/// One piece of an offset: a line or an arc, in plan.
+enum Off {
+    Line(V3, V3),
+    Arc(Arc),
+}
+
+impl Off {
+    fn start(&self) -> V3 {
+        match self {
+            Off::Line(a, _) => *a,
+            Off::Arc(a) => a.at_angle(0.0),
+        }
+    }
+    fn end(&self) -> V3 {
+        match self {
+            Off::Line(_, b) => *b,
+            Off::Arc(a) => a.at_angle(a.sweep),
+        }
+    }
+    fn reversed(&self) -> Off {
+        match self {
+            Off::Line(a, b) => Off::Line(*b, *a),
+            Off::Arc(a) => {
+                let e = a.at_angle(a.sweep);
+                let e1 = unit(sub(e, a.c));
+                // Turning the other way: the normal flips, so e2 = n × e1 flips with it.
+                let n = cross(a.e1, a.e2);
+                let n = [-n[0], -n[1], -n[2]];
+                Off::Arc(Arc {
+                    c: a.c,
+                    e1,
+                    e2: cross(n, e1),
+                    r: a.r,
+                    sweep: a.sweep,
+                })
+            }
+        }
+    }
+    fn nurbs(&self) -> NurbsCurve {
+        match self {
+            Off::Line(a, b) => NurbsCurve::line(*a, *b),
+            Off::Arc(a) => arc_nurbs(a),
+        }
+    }
+    fn tessellate(&self, sag: f64) -> Vec<V3> {
+        match self {
+            Off::Line(a, b) => vec![*a, *b],
+            Off::Arc(a) => Piece::Arc(a.clone()).tessellate(sag),
+        }
+    }
+}
+
+/// The piece's unit tangent at its start and at its end.
+fn end_tangents(p: &Piece) -> (V3, V3) {
+    match p {
+        Piece::Line { a, b } => {
+            let t = unit(sub(*b, *a));
+            (t, t)
+        }
+        Piece::Arc(a) => {
+            let (n, f) = (cross(a.e1, a.e2), |th: f64| {
+                let (s, c) = th.sin_cos();
+                add(scale(a.e1, -s), scale(a.e2, c))
+            });
+            let _ = n;
+            (f(0.0), f(a.sweep))
+        }
+        Piece::Spline(_) => ([0.0; 3], [0.0; 3]),
+    }
+}
+
+/// `band(path, left, right)` for a path with arcs (proposal 0013, first slice): the region between
+/// the offsets of `left` and `right` metres to the left of the direction of travel (negative:
+/// to the right). A line offsets to a line and an arc to an arc about the same centre, so the
+/// region is bounded by true lines and arcs. The chain must be smooth (each piece starts in the
+/// direction the one before ends), or a closed circle: corners between arcs need mitres of arcs,
+/// which come with the joins. An offset that passes the centre of an arc leaves no radius: the
+/// region closes on the centre (a pie wedge), as for a tight arc.
+pub(crate) fn band(plane: Plane, path: &Value, left: f64, right: f64) -> Result<Value, Error> {
+    let curve = read("band: path", path, false)?;
+    if !curve.plan {
+        return Err(Error::Op(
+            "band: the path must be flat: use [x, y] points".into(),
+        ));
+    }
+    if curve.pieces.iter().any(|p| matches!(p, Piece::Spline(_))) {
+        return Err(Error::Op(
+            "band: splines are not offset yet (proposal 0013, slice 2)".into(),
+        ));
+    }
+    for w in curve.pieces.windows(2) {
+        let ((_, t0), (t1, _)) = (end_tangents(&w[0]), end_tangents(&w[1]));
+        if dot(t0, t1) < 1.0 - 1e-9 {
+            return Err(Error::Op(
+                "band: a path with a corner next to an arc is not supported yet (the pieces of a curved wall must run smoothly into each other)".into(),
+            ));
+        }
+    }
+    // The offset of every piece by `d` to the left.
+    let offset = |d: f64| -> Vec<Off> {
+        curve
+            .pieces
+            .iter()
+            .map(|p| match p {
+                Piece::Line { a, b } => {
+                    let t = unit(sub(*b, *a));
+                    let n = [-t[1] * d, t[0] * d, 0.0];
+                    Off::Line(add(*a, n), add(*b, n))
+                }
+                Piece::Arc(a) => {
+                    let ccw = cross(a.e1, a.e2)[2] > 0.0;
+                    // To the left of a counter-clockwise arc is towards its centre.
+                    let r = if ccw { a.r - d } else { a.r + d };
+                    Off::Arc(Arc {
+                        r: r.max(0.0),
+                        ..a.clone()
+                    })
+                }
+                Piece::Spline(_) => unreachable!("splines are refused above"),
+            })
+            .collect()
+    };
+    let (lo, ro) = (offset(left), offset(right));
+    let empty = |o: &[Off]| o.iter().any(|p| matches!(p, Off::Arc(a) if a.r < 1e-9));
+    let one_piece = curve.pieces.len() == 1;
+    // The pieces of the loop, round the region once.
+    let mut loops: Vec<Vec<Off>> = Vec::new();
+    let mut outer: Vec<Off>;
+    if curve.closed {
+        // A closed path: two loops, the faces (the one with no radius left is no hole).
+        if !(one_piece && matches!(curve.pieces[0], Piece::Arc(_))) {
+            return Err(Error::Op(
+                "band: closed paths other than a circle are not supported yet".into(),
+            ));
+        }
+        let (a, b) = (&lo[0], &ro[0]);
+        let radius = |o: &Off| match o {
+            Off::Arc(a) => a.r,
+            Off::Line(..) => 0.0,
+        };
+        let (big, small) = if radius(a) >= radius(b) {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        outer = vec![match big {
+            Off::Arc(a) => Off::Arc(a.clone()),
+            Off::Line(p, q) => Off::Line(*p, *q),
+        }];
+        if radius(small) >= 1e-9 {
+            loops.push(vec![match small {
+                Off::Arc(a) => Off::Arc(a.clone()).reversed(),
+                Off::Line(p, q) => Off::Line(*q, *p),
+            }]);
+        }
+    } else {
+        // Left side forwards, a cap, the right side backwards, a cap.
+        if (empty(&lo) || empty(&ro)) && !one_piece {
+            return Err(Error::Op(
+                "band: an offset past the centre of an arc is supported for a path of one arc only"
+                    .into(),
+            ));
+        }
+        let mut ring: Vec<Off> = Vec::new();
+        // Where the loop is now, and where it began.
+        let mut pos: Option<V3> = None;
+        let mut origin: Option<V3> = None;
+        let mut visit = |ring: &mut Vec<Off>, pos: &mut Option<V3>, piece: Option<Off>, at: V3| {
+            if let Some(p) = *pos {
+                if dist2(p, at) > 1e-18 {
+                    ring.push(Off::Line(p, at));
+                }
+            }
+            origin.get_or_insert(at);
+            *pos = Some(at);
+            if let Some(piece) = piece {
+                *pos = Some(piece.end());
+                ring.push(piece);
+            }
+        };
+        for p in &lo {
+            match p {
+                Off::Arc(a) if a.r < 1e-9 => visit(&mut ring, &mut pos, None, a.c),
+                _ => visit(
+                    &mut ring,
+                    &mut pos,
+                    Some(match p {
+                        Off::Line(a, b) => Off::Line(*a, *b),
+                        Off::Arc(a) => Off::Arc(a.clone()),
+                    }),
+                    p.start(),
+                ),
+            }
+        }
+        for p in ro.iter().rev() {
+            match p {
+                Off::Arc(a) if a.r < 1e-9 => visit(&mut ring, &mut pos, None, a.c),
+                _ => {
+                    let q = p.reversed();
+                    let at = q.start();
+                    visit(&mut ring, &mut pos, Some(q), at);
+                }
+            }
+        }
+        if let (Some(p), Some(o)) = (pos, origin) {
+            if dist2(p, o) > 1e-18 {
+                ring.push(Off::Line(p, o));
+            }
+        }
+        outer = ring;
+    }
+    // Counter-clockwise outer loop; a hole clockwise.
+    let area = |ring: &[Off]| -> f64 {
+        ring.iter()
+            .map(|p| match p {
+                Off::Line(a, b) => (a[0] * b[1] - b[0] * a[1]) / 2.0,
+                Off::Arc(a) => Piece::Arc(a.clone()).plan_area_term(),
+            })
+            .sum()
+    };
+    let flip = |ring: Vec<Off>| -> Vec<Off> { ring.iter().rev().map(Off::reversed).collect() };
+    if area(&outer) < 0.0 {
+        outer = flip(outer);
+    }
+    loops = loops
+        .into_iter()
+        .map(|l| if area(&l) > 0.0 { flip(l) } else { l })
+        .collect();
+    // The mesh polygon, from chords no more than the sag from the true edges.
+    let to_ring = |ring: &[Off]| -> Vec<[f64; 2]> {
+        let mut pts: Vec<[f64; 2]> = Vec::new();
+        for p in ring {
+            for q in p.tessellate(PLAN_SAG).into_iter().skip(1) {
+                pts.push([q[0], q[1]]);
+            }
+        }
+        pts
+    };
+    let exterior = to_ring(&outer);
+    let mut polys = vec![polygon(&exterior)];
+    let shape = if loops.is_empty() {
+        crate::ops::normalise(&polys)
+    } else {
+        // Hole loops: remove them from the outer polygon.
+        use geo::BooleanOps;
+        let holes: Vec<Polygon<f64>> = loops.iter().map(|l| polygon(&to_ring(l))).collect();
+        let base = MultiPolygon(std::mem::take(&mut polys));
+        base.difference(&MultiPolygon(holes))
+    };
+    let profile = Profile::Area {
+        outer: Loop(outer.iter().map(Off::nurbs).collect()),
+        holes: loops
+            .iter()
+            .map(|l| Loop(l.iter().map(Off::nurbs).collect()))
+            .collect(),
+    };
+    Ok(Geometry::new(Shape::Region { plane, shape })
+        .with_exact(Some(Exact::Profile { plane, profile }))
+        .into_value())
+}
+
+fn dist2(a: V3, b: V3) -> f64 {
+    let d = sub(a, b);
+    dot(d, d)
+}
+
 /// The region of a closed curve as a plain polygon (mesh only), for operations that have no
 /// exact form of their own.
 #[allow(dead_code)]
@@ -410,6 +681,96 @@ mod tests {
             region(Plane::Xy, &Value::List(vec![])).unwrap(),
             Value::List(vec![])
         );
+    }
+
+    fn band_area(v: &Value) -> f64 {
+        region_area(v)
+    }
+
+    const QUARTER: &str = "{type: \"path\", segments: [{arc: {start: [4, 0], end: [0, 4], center: [0, 0], ccw: true}}]}";
+
+    #[test]
+    fn a_wall_on_a_quarter_circle_has_faces_that_are_arcs() {
+        // Proposal 0013: R = 4 m, 0.3 m thick, centred on the path: faces at 3.85 and 4.15 m.
+        let b = band(Plane::Xy, &val(QUARTER), 0.15, -0.15).unwrap();
+        let want = 0.5 * std::f64::consts::FRAC_PI_2 * (4.15f64.powi(2) - 3.85f64.powi(2));
+        assert!((band_area(&b) - want).abs() < 1e-12, "{}", band_area(&b));
+        assert!((want - 1.884956).abs() < 1e-6);
+        // Every face is a line or an arc, never a chain of short lines: two arcs, two ends.
+        let g = flatten(&b).unwrap();
+        let Some(Exact::Profile {
+            profile: Profile::Area { outer, .. },
+            ..
+        }) = &g[0].exact
+        else {
+            panic!()
+        };
+        assert_eq!(outer.0.iter().filter(|c| c.degree == 2).count(), 2);
+        assert_eq!(outer.0.iter().filter(|c| c.degree == 1).count(), 2);
+        // The three layers of 0.1 m, from the left (inside) to the right: 0.612611, 0.628319, 0.644026.
+        let layers = [(0.15, 0.05), (0.05, -0.05), (-0.05, -0.15)];
+        let areas = [0.612611, 0.628319, 0.644026];
+        for ((l, r), a) in layers.iter().zip(areas) {
+            let b = band(Plane::Xy, &val(QUARTER), *l, *r).unwrap();
+            assert!((band_area(&b) - a).abs() < 1e-6, "{} vs {a}", band_area(&b));
+        }
+    }
+
+    #[test]
+    fn a_wall_on_a_clockwise_arc_has_its_left_on_the_outside() {
+        let cw = "{type: \"path\", segments: [{arc: {start: [0, 4], end: [4, 0], center: [0, 0], ccw: false}}]}";
+        let a = band(Plane::Xy, &val(cw), 0.15, -0.15).unwrap();
+        let b = band(Plane::Xy, &val(QUARTER), 0.15, -0.15).unwrap();
+        assert!((band_area(&a) - band_area(&b)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn a_line_running_into_an_arc_has_no_gap_at_the_joint() {
+        // 3 m straight, then a quarter circle of radius 4 turning left, 0.3 m thick.
+        let p = "{type: \"path\", segments: [{line: {start: [0, 0], end: [3, 0]}}, {arc: {start: [3, 0], end: [7, 4], center: [3, 4], ccw: true}}]}";
+        let b = band(Plane::Xy, &val(p), 0.15, -0.15).unwrap();
+        let want = 0.3 * (3.0 + 2.0 * std::f64::consts::PI);
+        assert!(
+            (band_area(&b) - want).abs() < 1e-12,
+            "{} vs {want}",
+            band_area(&b)
+        );
+    }
+
+    #[test]
+    fn a_circular_wall_is_an_annulus() {
+        let c = "{type: \"path\", closed: true, segments: [{arc: {start: [4, 0], end: [4, 0], center: [0, 0], ccw: true}}]}";
+        let b = band(Plane::Xy, &val(c), 0.15, -0.15).unwrap();
+        let want = std::f64::consts::PI * (4.15f64.powi(2) - 3.85f64.powi(2));
+        assert!((band_area(&b) - want).abs() < 1e-12);
+        assert!((want - 7.539822).abs() < 1e-6);
+        // A circle whose inner face has no radius left is a disc.
+        let small = "{type: \"path\", closed: true, segments: [{arc: {start: [0.1, 0], end: [0.1, 0], center: [0, 0], ccw: true}}]}";
+        let d = band(Plane::Xy, &val(small), 0.15, -0.15).unwrap();
+        assert!((band_area(&d) - std::f64::consts::PI * 0.25f64.powi(2)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn a_tight_arc_closes_on_its_centre() {
+        // R = 0.1 m, 0.3 m thick: the inner face has no radius left; the plan is a pie wedge of
+        // radius 0.25 m (a quarter of a disc here).
+        let t = "{type: \"path\", segments: [{arc: {start: [0.1, 0], end: [0, 0.1], center: [0, 0], ccw: true}}]}";
+        let b = band(Plane::Xy, &val(t), 0.15, -0.15).unwrap();
+        let want = 0.25 * std::f64::consts::PI * 0.25f64.powi(2);
+        assert!((band_area(&b) - want).abs() < 1e-12, "{}", band_area(&b));
+        let g = flatten(&b).unwrap();
+        let Shape::Region { shape, .. } = &g[0].shape else {
+            panic!()
+        };
+        use geo::Area;
+        assert!((shape.unsigned_area() - want).abs() < 1e-4);
+    }
+
+    #[test]
+    fn a_corner_next_to_an_arc_is_refused_in_this_slice() {
+        let kink = "{type: \"path\", segments: [{line: {start: [0, 0], end: [3, 0]}}, {arc: {start: [3, 0], end: [3, 2], center: [3, 1], ccw: false}}]}";
+        let e = band(Plane::Xy, &val(kink), 0.15, -0.15).unwrap_err();
+        assert!(e.to_string().contains("corner next to an arc"), "{e}");
     }
 
     #[test]
