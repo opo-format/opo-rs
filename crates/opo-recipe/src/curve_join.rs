@@ -13,9 +13,14 @@
 //! (lines and arcs), and also polygons (tessellated finely, exact for straight walls) so the
 //! rest of the engine can treat a straight wall as before.
 //!
-//! Not yet (the engine refuses them, with a message): T joins and crossings with a wall in such
-//! a group, walls of several straight pieces, kinks next to arcs, three walls at one corner,
-//! butt joins, tight arcs, and walls of different heights that meet.
+//! T joins and crossings are in [`join_tees`], which works on the polygons.
+//!
+//! Not yet (the engine refuses them, with a message): walls of several straight pieces, kinks
+//! next to arcs, three walls at one corner, butt joins, tight arcs, and walls of different
+//! heights that meet.
+
+mod tee;
+pub use tee::join_tees;
 
 use std::f64::consts::{PI, TAU};
 
@@ -778,8 +783,8 @@ pub fn join_arcs(
             }
         }
     }
-    // Every other way a wall of the group, or a wall along an arc, comes near another wall is
-    // not supported yet.
+    // A wall along an arc that meets another wall other than end to end (a T, a crossing) is
+    // made here with square ends; `join_tees` then cuts it against the other wall.
     let linked = |a: usize, b: usize| {
         corners
             .iter()
@@ -787,18 +792,16 @@ pub fn join_arcs(
     };
     for a in 0..n {
         for b in a + 1..n {
-            if !(in_group[a] || in_group[b] || curved(a) || curved(b))
-                || !plans[a].meets_in_height(&plans[b])
-                || linked(a, b)
-            {
+            if !(curved(a) || curved(b)) || !plans[a].meets_in_height(&plans[b]) || linked(a, b) {
                 continue;
             }
             let reach = (plans[a].thickness + plans[b].thickness) / 2.0 + MEET;
             if polylines_within(&plans[a].path, &plans[b].path, reach) {
-                let (x, y) = if curved(a) { (a, b) } else { (b, a) };
-                return Err(Error::Op(format!(
-                    "wall {x} runs along an arc and meets wall {y} other than end to end: T joins and crossings with a wall along an arc come in a later slice of proposal 0013 (joins with a wall along an arc)"
-                )));
+                for w in [a, b] {
+                    if curved(w) {
+                        in_group[w] = true;
+                    }
+                }
             }
         }
     }
