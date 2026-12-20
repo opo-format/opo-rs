@@ -31,6 +31,10 @@
 //!
 //! - attribute-level properties (`bsi::ifc::prop::OverallHeight`, `OverallWidth`,
 //!   `OperationType`/`PartitioningType`) as the attributes of doors, windows and their types.
+//! - parts below an element that names a decomposition: the members and panels of an
+//!   `IfcCurtainWall`, the flights, landings and handrail of an `IfcStair` (see `decompose`),
+//!   related by `IfcRelAggregates`; the element keeps the plan, its parts the solids. Only for
+//!   objects that stand on their own ([`Free`]).
 //!
 //! Not yet written: the other measured quantities (areas, lengths), the other attribute-level
 //! properties (lining and panel properties of doors and windows).
@@ -462,13 +466,33 @@ pub fn write_all(
                 ..d
             })
             .collect();
-        let shape = w.shape_with_plan(&body_ctx, &bodies, &symbol_items(&symbols))?;
+        // An object that names a decomposition has its parts below it: the element keeps the
+        // plan, its parts the solids.
+        let groups = decompose(f.object, &parts);
+        let shape = if groups.is_empty() {
+            w.shape_with_plan(&body_ctx, &bodies, &symbol_items(&symbols))?
+        } else {
+            w.shape_with_plan(&body_ctx, &[], &symbol_items(&symbols))?
+        };
         let storey_pl = &storey_ids[f.storey].1;
         let pl = w.add(format!("IFCLOCALPLACEMENT({storey_pl},{wcs})"));
         let path = element_path("free", i, &f.info);
         let id = w.element(&path, f.object, &f.info, i, &pl, shape.as_deref())?;
         w.psets(&path, f.object, &id, &Measured::of_parts(f.object, &parts))?;
         w.material(&path, f.object, &id, &parts)?;
+        let mut below = Vec::new();
+        for (g, group) in groups.iter().enumerate() {
+            let solids: Vec<Body> = group
+                .parts
+                .iter()
+                .map(|k| parts[*k].body.mapped(&place))
+                .collect();
+            let shape = w.shape(&body_ctx, &solids)?;
+            below.push(w.part(&format!("{path}/part/{g}"), group, &pl, shape.as_deref()));
+        }
+        if !below.is_empty() {
+            w.relate(&format!("{path}/parts"), "IFCRELAGGREGATES", &id, &below);
+        }
         contained[f.storey].push(id.clone());
         occurrences.push((f.object, id));
     }
@@ -958,6 +982,26 @@ impl Writer {
         }
     }
 
+    /// A part of an element: an element of the group's class in the element's place, named
+    /// by the group, with its predefined type.
+    fn part(&mut self, path: &str, group: &Group, placement: &str, shape: Option<&str>) -> String {
+        let gid = self.gid(path);
+        let shape = shape.unwrap_or("$");
+        let class = group.class;
+        let predefined = format!(".{}.", group.predefined);
+        // A stair flight has its number of risers and treads, riser height and tread length
+        // first (not known here).
+        let tail = if class == "IFCSTAIRFLIGHT" {
+            format!("$,$,$,$,{predefined}")
+        } else {
+            predefined
+        };
+        self.add(format!(
+            "{class}({gid},$,{},$,$,{placement},{shape},$,{tail})",
+            text(&group.name)
+        ))
+    }
+
     /// An element of the object's IFC class.
     fn element(
         &mut self,
@@ -1425,6 +1469,113 @@ fn operation_name(class: &str) -> &'static str {
     } else {
         "PartitioningType"
     }
+}
+
+/// Some of an element's parts that make one element below it.
+struct Group {
+    /// The IFC class, in capitals.
+    class: &'static str,
+    /// Its predefined type, in capitals.
+    predefined: &'static str,
+    /// Its name.
+    name: String,
+    /// The places of its parts in the element's parts.
+    parts: Vec<usize>,
+}
+
+/// The parts below an element that names a decomposition (`opo::ifc.decomposition`), by the
+/// element's class and the names of its parts:
+/// - `IfcCurtainWall`: each part named `Panel…` is an `IfcPlate` (`CURTAIN_PANEL`), every
+///   other one an `IfcMember` (`MULLION`);
+/// - `IfcStair`: each part named `Landing…` is an `IfcSlab` (`LANDING`), parts named `…rail…`
+///   make one `IfcRailing` (`HANDRAIL`), the rest one `IfcStairFlight`, whose type follows the
+///   stair's predefined type (`STRAIGHT`, `SPIRAL`, `CURVED`, else `NOTDEFINED`);
+/// - any other class: no parts below it.
+///
+/// Empty when the object names no decomposition or has nothing to decompose.
+fn decompose(ev: &Evaluated<'_>, parts: &[Part]) -> Vec<Group> {
+    let def = ev.object().definition();
+    if !def.ifc.extra.contains_key("decomposition") {
+        return Vec::new();
+    }
+    let named = |p: &Part| p.part.clone().unwrap_or_default();
+    let mut groups: Vec<Group> = Vec::new();
+    match def.ifc.class.to_uppercase().as_str() {
+        "IFCCURTAINWALL" => {
+            for (k, p) in parts.iter().enumerate() {
+                let name = named(p);
+                let panel = name.to_lowercase().starts_with("panel");
+                let (class, predefined) = match panel {
+                    true => ("IFCPLATE", "CURTAIN_PANEL"),
+                    false => ("IFCMEMBER", "MULLION"),
+                };
+                let n = groups.iter().filter(|g| g.class == class).count() + 1;
+                let base = if name.is_empty() {
+                    if panel { "Panel" } else { "Member" }.to_string()
+                } else {
+                    name
+                };
+                groups.push(Group {
+                    class,
+                    predefined,
+                    name: format!("{base} {n}"),
+                    parts: vec![k],
+                });
+            }
+        }
+        "IFCSTAIR" => {
+            let flight = def
+                .ifc
+                .predefined_type
+                .as_ref()
+                .and_then(|e| enum_value(ev, e))
+                .map_or("NOTDEFINED", |p| match p.trim_matches('.') {
+                    "STRAIGHT_RUN_STAIR" => "STRAIGHT",
+                    "SPIRAL_STAIR" => "SPIRAL",
+                    "CURVED_RUN_STAIR" => "CURVED",
+                    _ => "NOTDEFINED",
+                });
+            let (mut flights, mut rails) = (Vec::new(), Vec::new());
+            for (k, p) in parts.iter().enumerate() {
+                let name = named(p);
+                let lower = name.to_lowercase();
+                if lower.starts_with("landing") {
+                    let n = groups.iter().filter(|g| g.class == "IFCSLAB").count() + 1;
+                    groups.push(Group {
+                        class: "IFCSLAB",
+                        predefined: "LANDING",
+                        name: format!("Landing {n}"),
+                        parts: vec![k],
+                    });
+                } else if lower.contains("rail") {
+                    rails.push(k);
+                } else {
+                    flights.push(k);
+                }
+            }
+            if !flights.is_empty() {
+                groups.insert(
+                    0,
+                    Group {
+                        class: "IFCSTAIRFLIGHT",
+                        predefined: flight,
+                        name: "Flight 1".into(),
+                        parts: flights,
+                    },
+                );
+            }
+            if !rails.is_empty() {
+                groups.push(Group {
+                    class: "IFCRAILING",
+                    predefined: "HANDRAIL",
+                    name: "Handrail".into(),
+                    parts: rails,
+                });
+            }
+        }
+        _ => {}
+    }
+    groups
 }
 
 /// Something drawn in a plan.
