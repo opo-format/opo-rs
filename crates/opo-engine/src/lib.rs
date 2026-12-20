@@ -676,12 +676,24 @@ pub fn build_scene(
     objects: &[Placement<'_, '_>],
     lod: Lod,
 ) -> Result<Scene, Error> {
+    build_scene_with_joins(walls, objects, lod, &[])
+}
+
+/// [`build_scene`] with the application's choice of how walls meet at some wall ends
+/// (proposal 0009): `none`, `mitre` or `butt`. The wall placed first in `walls` runs through
+/// at a butt.
+pub fn build_scene_with_joins(
+    walls: &[&Evaluated<'_>],
+    objects: &[Placement<'_, '_>],
+    lod: Lod,
+    joins: &[opo_recipe::joins::JoinOverride],
+) -> Result<Scene, Error> {
     let plans = walls
         .iter()
         .map(|w| opo_recipe::joins::WallPlan::from_evaluation(&w.ev))
         .collect::<Result<Vec<_>, _>>()
         .map_err(err)?;
-    let joined = opo_recipe::joins::join(&plans);
+    let joined = opo_recipe::joins::join_with(&plans, joins);
     let num = |w: &Evaluated<'_>, k: &str| -> Result<f64, Error> {
         w.value(k)?
             .as_f64()
