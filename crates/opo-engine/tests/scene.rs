@@ -502,3 +502,40 @@ fn a_round_slab_keeps_its_arcs_in_the_exact_solids() {
     let want = (std::f64::consts::PI * (9.0 - 0.25)) * 0.29;
     assert!((volume - want).abs() < 1e-9, "{volume} vs {want}");
 }
+
+#[test]
+fn the_application_chooses_how_walls_meet() {
+    use opo_engine::build_scene_with_joins;
+    use opo_recipe::joins::{JoinKind, JoinOverride, WallEnd};
+    let lib = Library::new(&fixtures());
+    let wall = lib
+        .load(&fixtures().join("library/templates/IfcWall"))
+        .unwrap();
+    let none = Map::new();
+    let a = wall
+        .evaluate(&lib, &none, &path(json!([[0, 0], [5, 0]])), None)
+        .unwrap();
+    let b = wall
+        .evaluate(&lib, &none, &path(json!([[0, 0], [0, 4]])), None)
+        .unwrap();
+    let scene = |kind: Option<JoinKind>| {
+        let o: Vec<JoinOverride> = kind
+            .map(|kind| JoinOverride {
+                wall: 1,
+                end: WallEnd::Start,
+                kind,
+            })
+            .into_iter()
+            .collect();
+        build_scene_with_joins(&[&a, &b], &[], Lod::Medium, &o).unwrap()
+    };
+    let automatic = scene(None);
+    assert_eq!(automatic, build_scene(&[&a, &b], &[], Lod::Medium).unwrap());
+    assert_eq!(
+        automatic,
+        scene(Some(JoinKind::Mitre)),
+        "an L: mitre is automatic"
+    );
+    assert_ne!(automatic, scene(Some(JoinKind::Butt)));
+    assert_ne!(automatic, scene(Some(JoinKind::None)));
+}
