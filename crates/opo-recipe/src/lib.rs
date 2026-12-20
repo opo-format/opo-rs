@@ -11,6 +11,7 @@
 //! = 48 is a 48-gon) but every region also keeps its exact form, with true arcs. Drawn inputs may
 //! be curve values of lines, arcs and splines (`region`, `polyline`, `sweep`; proposal 0012).
 
+pub mod chord;
 mod curve_ops;
 pub mod derive;
 pub mod exact;
