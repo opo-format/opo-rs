@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use opo_engine::{Context, Library, Object};
-use opo_ifc::Free;
+use opo_ifc::{Free, Info};
 use serde_json::{Map, Value, json};
 
 fn fixtures() -> PathBuf {
@@ -38,6 +38,11 @@ fn count(f: &str, entity: &str) -> usize {
 
 /// A slab of 6 × 4 m and 0.2 m, a column of 0.3 × 0.3 m and 2.8 m, and a stair.
 fn written() -> String {
+    written_with(opo_ifc::Options::default(), Info::default())
+}
+
+/// The same, with options and the column's name, description and tag.
+fn written_with(options: opo_ifc::Options, column_info: Info) -> String {
     let lib = Library::new(&fixtures());
     let ctx = Context::default();
     let (slab_t, column_t, stair_t) = (
@@ -68,14 +73,17 @@ fn written() -> String {
         .unwrap();
     let free: Vec<Free<'_, '_>> = vec![
         Free::new(&slab, [0.0, 0.0]),
-        Free::new(&column, [1.0, 1.0]),
+        Free {
+            info: column_info,
+            ..Free::new(&column, [1.0, 1.0])
+        },
         Free {
             rotation: 90.0,
             ..Free::new(&stair, [2.0, 0.5])
         },
     ];
     let walls: Vec<opo_ifc::Wall<'_, '_>> = Vec::new();
-    opo_ifc::write_all(&walls, &[], &free, &opo_ifc::Options::default()).unwrap()
+    opo_ifc::write_all(&walls, &[], &free, &options).unwrap()
 }
 
 #[test]
@@ -103,4 +111,49 @@ fn a_slab_a_column_and_a_stair_are_written_as_elements_of_their_classes() {
 #[test]
 fn free_objects_are_written_the_same_every_time() {
     assert_eq!(written(), written());
+}
+
+#[test]
+fn names_descriptions_and_tags_come_from_the_application() {
+    let options = opo_ifc::Options {
+        site: "Plot 12".into(),
+        building: "House \u{c4}".into(),
+        ..Default::default()
+    };
+    let info = Info {
+        name: Some("C1".into()),
+        description: Some("Concrete column, grid B/2".into()),
+        tag: Some("17".into()),
+    };
+    let f = written_with(options, info);
+    let column = f
+        .lines()
+        .find(|l| l.contains("=IFCCOLUMN("))
+        .expect("a column");
+    assert!(
+        column.contains(",'C1','Concrete column, grid B/2',"),
+        "{column}"
+    );
+    assert!(column.contains(",'17',"), "{column}");
+    // The others keep the default name, an empty description and no tag.
+    let slab = f.lines().find(|l| l.contains("=IFCSLAB(")).unwrap();
+    assert!(slab.contains(",'Slab (class template) 1',$,"), "{slab}");
+    assert!(f.contains("=IFCSITE(") && f.contains(",'Plot 12',"));
+    assert!(f.contains(",'House \\X2\\00C4\\X0\\',"));
+}
+
+#[test]
+fn a_name_does_not_change_the_global_id() {
+    let id = |f: &str| {
+        let line = f.lines().find(|l| l.contains("=IFCCOLUMN(")).unwrap();
+        line.split('\'').nth(1).unwrap().to_string()
+    };
+    let named = Info {
+        name: Some("C1".into()),
+        ..Info::default()
+    };
+    assert_eq!(
+        id(&written()),
+        id(&written_with(opo_ifc::Options::default(), named))
+    );
 }

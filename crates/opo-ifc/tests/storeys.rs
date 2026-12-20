@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use opo_engine::{Context, Library, Placement};
-use opo_ifc::{Free, Options, Storey, Wall};
+use opo_ifc::{Free, Hosted, Options, Storey, Wall};
 use serde_json::{Map, Value, json};
 
 fn fixtures() -> PathBuf {
@@ -99,11 +99,14 @@ fn written() -> String {
     let walls: Vec<Wall<'_, '_>> = wall_ev
         .iter()
         .enumerate()
-        .map(|(storey, w)| Wall { object: w, storey })
+        .map(|(storey, w)| Wall {
+            storey,
+            ..Wall::new(w)
+        })
         .collect();
     let objects = [
-        Placement::new(&doors[0], 0, 2.0),
-        Placement::new(&doors[1], 1, 2.0),
+        Hosted::new(Placement::new(&doors[0], 0, 2.0)),
+        Hosted::new(Placement::new(&doors[1], 1, 2.0)),
     ];
     let mut free = Vec::new();
     for storey in 0..2 {
