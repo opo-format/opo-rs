@@ -87,6 +87,17 @@ impl Convex {
         v / 6.0
     }
 
+    /// The faces as triangles, counter-clockwise seen from outside.
+    pub fn triangles(&self) -> Vec<[V; 3]> {
+        let mut out = Vec::new();
+        for f in &self.faces {
+            for i in 1..f.len().saturating_sub(1) {
+                out.push([f[0], f[i], f[i + 1]]);
+            }
+        }
+        out
+    }
+
     /// Lowest and highest corner, and the box in plan: `[min, max]`.
     pub fn bounds(&self) -> [V; 2] {
         let mut lo = [f64::INFINITY; 3];
