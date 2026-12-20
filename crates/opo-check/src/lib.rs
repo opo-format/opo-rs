@@ -125,6 +125,20 @@ fn sample_arch() -> Json {
     Json::Array(p)
 }
 
+/// A sample custom outline for closed-curve slots that start empty: the same arched opening,
+/// its top a true arc (proposal 0012).
+fn sample_arch_curve() -> Json {
+    serde_json::json!({
+        "start": [-0.5, 0.9],
+        "segments": [
+            {"line": {"to": [0.5, 0.9]}},
+            {"line": {"to": [0.5, 1.9]}},
+            {"arc": {"through": [0.0, 2.4], "to": [-0.5, 1.9]}}
+        ],
+        "closed": true
+    })
+}
+
 /// Check an unpacked object folder (see the crate documentation).
 pub fn check_dir(dir: &Path, opts: &Options) -> Report {
     let mut r = Report {
@@ -649,6 +663,8 @@ fn evaluation(
     for s in def.slots.iter().flatten() {
         if s.default.is_none() && s.kind == opo_model::SlotType::Polygon {
             sample.insert(s.name.clone(), sample_arch());
+        } else if s.default.is_none() && s.kind == opo_model::SlotType::CurveLoop {
+            sample.insert(s.name.clone(), sample_arch_curve());
         }
     }
     let qsets = def.ifc.quantity_sets().unwrap_or_default();
@@ -838,6 +854,13 @@ mod tests {
         assert!(t.has("IfcWall", "Pset_WallCommon", "IsExternal"));
         assert!(!t.has("IfcWall", "Pset_WallCommon", "Colour"));
         assert!(!t.has("IfcSlab", "Pset_WallCommon", "IsExternal"));
+    }
+
+    #[test]
+    fn sample_arch_curve_is_a_closed_curve_with_an_arc() {
+        let a = sample_arch_curve();
+        assert_eq!(a["segments"].as_array().unwrap().len(), 3);
+        assert_eq!(a["closed"], json!(true));
     }
 
     #[test]
