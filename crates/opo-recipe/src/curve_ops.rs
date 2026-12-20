@@ -396,7 +396,7 @@ impl Off {
                 let d = unit(sub(*b, *a));
                 let q = add(*a, scale(d, dot(sub(p, *a), d)));
                 if dot(sub(q, *a), d) < 1e-9 {
-                    return Err(Error::Op("band: a corner cuts a piece away".into()));
+                    return Err(Error::Op("band: a corner next to an arc cuts a piece away (the piece is shorter than the mitre)".into()));
                 }
                 Ok(Off::Line(*a, q))
             }
@@ -406,7 +406,7 @@ impl Off {
                     (Self::turn_of(a, p) - a.sweep + pi).rem_euclid(std::f64::consts::TAU) - pi;
                 let sweep = a.sweep + delta;
                 if sweep < 1e-9 {
-                    return Err(Error::Op("band: a corner cuts a piece away".into()));
+                    return Err(Error::Op("band: a corner next to an arc cuts a piece away (the piece is shorter than the mitre)".into()));
                 }
                 Ok(Off::Arc(Arc { sweep, ..a.clone() }))
             }
@@ -419,7 +419,7 @@ impl Off {
                 let d = unit(sub(*b, *a));
                 let q = add(*a, scale(d, dot(sub(p, *a), d)));
                 if dot(sub(*b, q), d) < 1e-9 {
-                    return Err(Error::Op("band: a corner cuts a piece away".into()));
+                    return Err(Error::Op("band: a corner next to an arc cuts a piece away (the piece is shorter than the mitre)".into()));
                 }
                 Ok(Off::Line(q, *b))
             }
@@ -428,7 +428,7 @@ impl Off {
                 let delta = (Self::turn_of(a, p) + pi).rem_euclid(std::f64::consts::TAU) - pi;
                 let sweep = a.sweep - delta;
                 if sweep < 1e-9 {
-                    return Err(Error::Op("band: a corner cuts a piece away".into()));
+                    return Err(Error::Op("band: a corner next to an arc cuts a piece away (the piece is shorter than the mitre)".into()));
                 }
                 let (s, c) = delta.sin_cos();
                 Ok(Off::Arc(Arc {
@@ -454,7 +454,7 @@ fn mitre(side: &mut [Off], i: usize) -> Result<(), Error> {
     let p = nearest_to(cross_points(&side[i].under(), &side[i + 1].under()), near).ok_or_else(
         || {
             Error::Op(
-                "band: the faces of two pieces of the path do not meet at their corner".into(),
+                "band: a corner next to an arc where the faces of the two pieces do not meet (the path turns back on itself) is not supported".into(),
             )
         },
     )?;
