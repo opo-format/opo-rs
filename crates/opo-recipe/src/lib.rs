@@ -23,6 +23,7 @@ mod mesh;
 mod ops;
 mod run;
 mod slot_check;
+pub mod wrap;
 
 use std::fmt;
 
