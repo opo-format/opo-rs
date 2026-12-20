@@ -693,16 +693,17 @@ impl SceneWall {
             .voids
             .iter()
             .filter(|(a, _)| a[0] < at && at < a[1])
-            .map(|(_, v)| *v)
+            .map(|(_, v)| v.clone())
             .collect();
         let layers: Vec<_> = s.layers.iter().map(|(l, _)| *l).collect();
-        opo_recipe::wrap::section_areas(
+        opo_recipe::wrap::section_areas_at(
             &layers,
             s.left,
             s.thickness,
             s.heights[0],
             s.heights[1],
             &voids,
+            Some(at),
         )
         .into_iter()
         .zip(&s.layers)
@@ -948,6 +949,10 @@ pub fn build_scene_with_elements(
             ))
         })?;
         let host = wall.provides()?;
+        let (wall_front, wall_back) = (
+            plans[p.wall].left,
+            plans[p.wall].left - plans[p.wall].thickness,
+        );
         let lift = num(wall, "bottom")? + p.height;
         let raw_void = p.object.void()?;
         // In a wall along an arc the opening is a chord (proposal 0013 §4).
@@ -1081,6 +1086,23 @@ pub fn build_scene_with_elements(
             .iter()
             .map(|q| p.at + (q[0] - o[0]) * d[0] + (q[1] - o[1]) * d[1])
             .collect();
+            // How far across the wall the void reaches (offsets from the path, to the left) and
+            // its outline in the plane of the wall (an arched head is not a box).
+            let n = [-d[1], d[0]];
+            let across: Vec<f64> = [
+                [lo[0], lo[1]],
+                [lo[0], hi[1]],
+                [hi[0], lo[1]],
+                [hi[0], hi[1]],
+            ]
+            .iter()
+            .map(|q| (q[0] - o[0]) * n[0] + (q[1] - o[1]) * n[1])
+            .collect();
+            let across = [
+                across.iter().copied().fold(f64::INFINITY, f64::min),
+                across.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+            ];
+            let through = across[0] <= wall_back + 1e-6 && across[1] >= wall_front - 1e-6;
             section_voids[p.wall].push((
                 [
                     along.iter().copied().fold(f64::INFINITY, f64::min),
@@ -1089,6 +1111,11 @@ pub fn build_scene_with_elements(
                 opo_recipe::wrap::SectionVoid {
                     z: [lo[2], hi[2]],
                     frame,
+                    across: (!through).then_some(across),
+                    outline: placed_void
+                        .as_ref()
+                        .map(|v| opo_recipe::wrap::void_outline(v, o, d, p.at))
+                        .unwrap_or_default(),
                 },
             ));
         }

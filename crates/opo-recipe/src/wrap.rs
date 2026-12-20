@@ -225,17 +225,42 @@ pub fn wrap_at_opening(
     dir: [f64; 2],
     frame: Option<[f64; 2]>,
 ) {
-    // The extent of each part of the opening along the wall.
-    let ranges: Vec<[f64; 2]> = foot
-        .0
-        .iter()
-        .map(|p| {
-            p.exterior().coords().fold([f64::MAX, f64::MIN], |r, c| {
-                let a = (c.x - origin[0]) * dir[0] + (c.y - origin[1]) * dir[1];
-                [r[0].min(a), r[1].max(a)]
-            })
-        })
-        .collect();
+    // The extent of each part of the opening along the wall and across it.
+    let n = [-dir[1], dir[0]];
+    let (front, back) = (left, left - thickness);
+    let tol = 1e-6;
+    let mut ranges: Vec<[f64; 2]> = Vec::new();
+    // Parts that do not reach the far face (niches): along range, across range.
+    let mut niches: Vec<([f64; 2], [f64; 2])> = Vec::new();
+    for p in &foot.0 {
+        let (mut al, mut ac) = ([f64::MAX, f64::MIN], [f64::MAX, f64::MIN]);
+        for c in p.exterior().coords() {
+            let a = (c.x - origin[0]) * dir[0] + (c.y - origin[1]) * dir[1];
+            let v = (c.x - origin[0]) * n[0] + (c.y - origin[1]) * n[1];
+            al = [al[0].min(a), al[1].max(a)];
+            ac = [ac[0].min(v), ac[1].max(v)];
+        }
+        if ac[0] <= back + tol && ac[1] >= front - tol {
+            ranges.push(al);
+        } else {
+            niches.push((al, ac));
+        }
+    }
+    for (al, ac) in niches {
+        wrap_niche(
+            areas,
+            layers,
+            left,
+            thickness,
+            (origin, dir),
+            &[al[0], al[1]],
+            ac,
+            [false, false],
+        );
+    }
+    if ranges.is_empty() {
+        return;
+    }
     wrap_strips(
         areas,
         layers,
@@ -251,6 +276,105 @@ pub fn wrap_at_opening(
                 .collect()
         },
     );
+}
+
+/// Wrap the layers round a niche: a void that opens on one face of the wall and stops inside
+/// it. The layers on the open face that wrap at openings have a return along the sides of the
+/// niche and across its back, as wide as the layer is thick; the layers inside lose it.
+/// Layers on the other face are not exposed and do not wrap. The niche runs `along` the wall
+/// from `frame.0` (direction `frame.1`) and `across` it (offsets from the path); `closed` says
+/// whether the strip beyond the low and the high end of `along` is not wanted (a sill or head
+/// that is not there, in a section).
+#[allow(clippy::too_many_arguments)]
+fn wrap_niche(
+    areas: &mut [MultiPolygon<f64>],
+    layers: &[WrapLayer],
+    left: f64,
+    thickness: f64,
+    frame: ([f64; 2], [f64; 2]),
+    along: &[f64; 2],
+    across: [f64; 2],
+    closed: [bool; 2],
+) {
+    let (o, d) = frame;
+    let (front, back) = (left, left - thickness);
+    let tol = 1e-6;
+    // The face the niche opens on.
+    let opens_front = across[1] >= front - tol;
+    if !opens_front && across[0] > back + tol {
+        return; // inside the wall: no face sees it
+    }
+    let n = [-d[1], d[0]];
+    for (i, l) in layers.iter().enumerate() {
+        if !l.wrap.at_openings() || l.thickness <= 0.0 || i >= areas.len() {
+            continue;
+        }
+        let mid = front - l.start - l.thickness / 2.0;
+        let on_front = (front - mid) <= (mid - back);
+        if on_front != opens_front {
+            continue;
+        }
+        let t = l.thickness;
+        let (lo, hi) = (
+            along[0] - if closed[0] { 0.0 } else { t },
+            along[1] + if closed[1] { 0.0 } else { t },
+        );
+        // The ring: a band of width t round the niche on the sides and the back.
+        let (c0, c1) = if opens_front {
+            (across[0] - t, front + 1.0)
+        } else {
+            (back - 1.0, across[1] + t)
+        };
+        let ring = rect(o, d, [lo, hi], [c0, c1]).difference(&rect(
+            o,
+            d,
+            [along[0], along[1]],
+            if opens_front {
+                [across[0], front + 1.0]
+            } else {
+                [back - 1.0, across[1]]
+            },
+        ));
+        let group: Vec<usize> = (0..layers.len().min(areas.len()))
+            .filter(|&j| {
+                j == i
+                    || if opens_front {
+                        layers[j].start >= l.start + l.thickness - 1e-12
+                    } else {
+                        layers[j].start + layers[j].thickness <= l.start + 1e-12
+                    }
+            })
+            .collect();
+        let mut cover = MultiPolygon::<f64>(Vec::new());
+        for &j in &group {
+            cover = cover.union(&areas[j]);
+        }
+        let ret = ring.intersection(&cover);
+        if ret.unsigned_area() < 1e-14 {
+            continue;
+        }
+        for &j in &group {
+            if j != i {
+                areas[j] = areas[j].difference(&ret);
+            }
+        }
+        areas[i] = areas[i].union(&ret);
+        let mut lines = Lines::default();
+        for m in layers {
+            for off in [front - m.start, front - m.start - m.thickness] {
+                lines.add([o[0] + n[0] * off, o[1] + n[1] * off], d);
+            }
+        }
+        for off in [across[0], across[1], across[0] - t, across[1] + t] {
+            lines.add([o[0] + n[0] * off, o[1] + n[1] * off], d);
+        }
+        for a in [lo, along[0], along[1], hi] {
+            lines.add([o[0] + d[0] * a, o[1] + d[1] * a], n);
+        }
+        for &j in &group {
+            areas[j] = lines.snapped(&areas[j], 1e-7);
+        }
+    }
 }
 
 /// Wrap the layers round a free end of the wall: the end is at `point`, the wall travels along
@@ -279,12 +403,146 @@ pub fn wrap_at_end(
 
 /// One void as a wall section sees it: its height range and the range of its frame across the
 /// wall, if the hosted object has one.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SectionVoid {
     /// Height of the sill and of the head, from the same zero as the wall's bottom and top.
     pub z: [f64; 2],
     /// Offsets from the wall's path (positive to the left) of the frame's two faces.
     pub frame: Option<[f64; 2]>,
+    /// Offsets from the wall's path (positive to the left) of the void's two faces, if it does
+    /// not run right through the wall (a niche).
+    pub across: Option<[f64; 2]>,
+    /// The void's outline in the plane of the wall, as polygons of (distance along the wall,
+    /// height), for a head or sill that is not flat (an arch). Empty: the box `z` over the
+    /// void's whole range.
+    pub outline: Vec<Vec<[f64; 2]>>,
+}
+
+impl SectionVoid {
+    /// A void with a flat head and sill that runs through the wall.
+    pub fn flat(z: [f64; 2], frame: Option<[f64; 2]>) -> SectionVoid {
+        SectionVoid {
+            z,
+            frame,
+            across: None,
+            outline: Vec::new(),
+        }
+    }
+
+    /// The void's height range at distance `at` along the wall: from the outline if it has
+    /// one (an arched head is lower at its sides), else the box `z`. `None` where the
+    /// outline does not reach `at`.
+    pub fn z_at(&self, at: f64) -> Option<[f64; 2]> {
+        if self.outline.is_empty() {
+            return Some(self.z);
+        }
+        let mut range: Option<[f64; 2]> = None;
+        for poly in &self.outline {
+            for i in 0..poly.len() {
+                let (a, b) = (poly[i], poly[(i + 1) % poly.len()]);
+                let (lo, hi) = (a[0].min(b[0]), a[0].max(b[0]));
+                if at < lo - 1e-12 || at > hi + 1e-12 {
+                    continue;
+                }
+                let zs = if (b[0] - a[0]).abs() < 1e-12 {
+                    [a[1], b[1]]
+                } else {
+                    let z = a[1] + (b[1] - a[1]) * (at - a[0]) / (b[0] - a[0]);
+                    [z, z]
+                };
+                for z in zs {
+                    range = Some(match range {
+                        Some(r) => [r[0].min(z), r[1].max(z)],
+                        None => [z, z],
+                    });
+                }
+            }
+        }
+        range.filter(|r| r[1] - r[0] > 1e-9)
+    }
+}
+
+/// The outline of a void in the plane of the wall: polygons of (distance along the wall,
+/// height). `body` is the void in world coordinates, `origin` and `dir` the wall's point and
+/// direction at distance `at` along its path. Curves are sampled finely (the head of an arch
+/// is within 10 µm of the true arc). An extrusion whose direction runs across the wall gives
+/// its loop as it is; one that does not gives the hull of the loop and the loop moved by the
+/// direction.
+pub fn void_outline(
+    body: &crate::exact::Body,
+    origin: [f64; 2],
+    dir: [f64; 2],
+    at: f64,
+) -> Vec<Vec<[f64; 2]>> {
+    use crate::exact::{Body, Loop};
+    fn sample(l: &Loop) -> Vec<[f64; 3]> {
+        let mut pts = Vec::new();
+        for c in &l.0 {
+            let s = opo_feel::curve::Spline {
+                degree: c.degree,
+                knots: c.knots.clone(),
+                hom: c
+                    .points
+                    .iter()
+                    .zip(&c.weights)
+                    .map(|(p, w)| [p[0] * w, p[1] * w, p[2] * w, *w])
+                    .collect(),
+            };
+            let (t0, t1) = (c.knots[0], c.knots[c.knots.len() - 1]);
+            let n = if c.degree == 1 { 1 } else { 256 };
+            for k in 0..n {
+                pts.push(s.point(t0 + (t1 - t0) * k as f64 / n as f64));
+            }
+        }
+        pts
+    }
+    let mut out = Vec::new();
+    let walk = |b: &Body, out: &mut Vec<Vec<[f64; 2]>>| {
+        fn go(b: &Body, origin: [f64; 2], dir: [f64; 2], at: f64, out: &mut Vec<Vec<[f64; 2]>>) {
+            match b {
+                Body::Extrusion {
+                    outer, direction, ..
+                } => {
+                    let pr = |q: [f64; 3]| {
+                        [
+                            at + (q[0] - origin[0]) * dir[0] + (q[1] - origin[1]) * dir[1],
+                            q[2],
+                        ]
+                    };
+                    let pts = sample(outer);
+                    let shift = pr([
+                        origin[0] + direction[0],
+                        origin[1] + direction[1],
+                        direction[2],
+                    ]);
+                    let shift = [shift[0] - at, shift[1]];
+                    let poly: Vec<[f64; 2]> = pts.iter().map(|q| pr(*q)).collect();
+                    if shift[0].abs() < 1e-9 && shift[1].abs() < 1e-9 || poly.len() < 3 {
+                        out.push(poly);
+                        return;
+                    }
+                    if poly.len() >= 3 {
+                        use geo::ConvexHull;
+                        let all: Vec<geo::Point<f64>> = poly
+                            .iter()
+                            .flat_map(|q| [*q, [q[0] + shift[0], q[1] + shift[1]]])
+                            .map(|q| geo::Point::new(q[0], q[1]))
+                            .collect();
+                        let hull = geo::MultiPoint::from(all).convex_hull();
+                        let mut h: Vec<[f64; 2]> =
+                            hull.exterior().coords().map(|c| [c.x, c.y]).collect();
+                        h.pop();
+                        out.push(h);
+                    }
+                }
+                Body::Union { of } => of.iter().for_each(|x| go(x, origin, dir, at, out)),
+                Body::Difference { from, .. } => go(from, origin, dir, at, out),
+            }
+        }
+        go(b, origin, dir, at, out)
+    };
+    walk(body, &mut out);
+    out
 }
 
 /// The layers of a wall in a vertical section across it (proposal 0010): areas in the plane
@@ -300,6 +558,32 @@ pub fn section_areas(
     top: f64,
     voids: &[SectionVoid],
 ) -> Vec<MultiPolygon<f64>> {
+    section_areas_at(layers, left, thickness, bottom, top, voids, None)
+}
+
+/// [`section_areas`] for a section at distance `at` along the wall: the height range of each
+/// void is taken at `at` (an arched head is lower towards its sides), and voids that do not
+/// reach `at` are left out. Without `at` the box of each void is used.
+pub fn section_areas_at(
+    layers: &[WrapLayer],
+    left: f64,
+    thickness: f64,
+    bottom: f64,
+    top: f64,
+    voids: &[SectionVoid],
+    at: Option<f64>,
+) -> Vec<MultiPolygon<f64>> {
+    let voids: Vec<SectionVoid> = voids
+        .iter()
+        .filter_map(|v| {
+            let z = match at {
+                Some(a) => v.z_at(a)?,
+                None => v.z,
+            };
+            Some(SectionVoid { z, ..v.clone() })
+        })
+        .collect();
+    let voids = &voids[..];
     let front = left;
     let mut areas: Vec<MultiPolygon<f64>> = layers
         .iter()
@@ -315,7 +599,20 @@ pub fn section_areas(
                     [0.0, 0.0],
                     [1.0, 0.0],
                     v.z,
-                    [left - thickness - 1.0, left + 1.0],
+                    v.across.map_or([left - thickness - 1.0, left + 1.0], |c| {
+                        [
+                            if c[0] <= left - thickness + 1e-6 {
+                                left - thickness - 1.0
+                            } else {
+                                c[0]
+                            },
+                            if c[1] >= left - 1e-6 {
+                                left + 1.0
+                            } else {
+                                c[1]
+                            },
+                        ]
+                    }),
                 ))
             })
         })
@@ -338,6 +635,22 @@ pub fn section_areas(
     }
     for v in voids {
         let (sill, head) = (v.z[0] > bottom + 1e-9, v.z[1] < top - 1e-9);
+        let niche = v
+            .across
+            .is_some_and(|c| !(c[0] <= left - thickness + 1e-6 && c[1] >= left - 1e-6));
+        if let (true, Some(c)) = (niche, v.across) {
+            wrap_niche(
+                &mut areas,
+                layers,
+                left,
+                thickness,
+                ([0.0, 0.0], [1.0, 0.0]),
+                &v.z,
+                c,
+                [!sill, !head],
+            );
+            continue;
+        }
         wrap_strips(
             &mut areas,
             layers,
@@ -393,7 +706,7 @@ mod tests {
     }
 
     fn void(z: [f64; 2], frame: Option<[f64; 2]>) -> SectionVoid {
-        SectionVoid { z, frame }
+        SectionVoid::flat(z, frame)
     }
 
     #[test]
@@ -433,5 +746,130 @@ mod tests {
         let a = areas(Wrap::Openings, &v);
         let all = areas(Wrap::None, &v);
         assert!((a.iter().sum::<f64>() - all.iter().sum::<f64>()).abs() < 1e-9);
+    }
+
+    fn rect_mp(x: [f64; 2], y: [f64; 2]) -> MultiPolygon<f64> {
+        rect([0.0, 0.0], [1.0, 0.0], x, y)
+    }
+
+    /// The three layers of `layers` as plan areas of a wall 4 m long along x, y from -0.115 to
+    /// 0.115 (front, to the left, at y = 0.115).
+    fn plan(front: Wrap) -> (Vec<WrapLayer>, Vec<MultiPolygon<f64>>) {
+        let l = layers(front);
+        let a = l
+            .iter()
+            .map(|m| rect_mp([0.0, 4.0], [0.115 - m.start - m.thickness, 0.115 - m.start]))
+            .collect();
+        (l, a)
+    }
+
+    #[test]
+    fn a_niche_in_plan_wraps_its_sides_and_back_with_the_front_finish() {
+        // A niche 0.6 wide, from the front face (y = 0.115) back to y = 0.0.
+        let (l, mut a) = plan(Wrap::Openings);
+        let foot = rect_mp([1.7, 2.3], [0.0, 0.2]);
+        for x in &mut a {
+            *x = x.difference(&foot);
+        }
+        let before: Vec<f64> = a.iter().map(|x| x.unsigned_area()).collect();
+        wrap_at_opening(&mut a, &l, 0.115, 0.23, &foot, [0.0, 0.0], [1.0, 0.0], None);
+        let after: Vec<f64> = a.iter().map(|x| x.unsigned_area()).collect();
+        // The return: two sides 0.015 wide from y = 0 up to the front finish's inner face
+        // (0.1), and a back 0.6 + 2 × 0.015 wide, 0.015 deep, all taken from the core.
+        let sides = 2.0 * 0.015 * (0.1 - 0.0);
+        let back = (0.6 + 2.0 * 0.015) * 0.015;
+        // The front finish gains the strip beside the niche only where it is not already.
+        assert!(
+            (after[0] - before[0] - (sides + back)).abs() < 1e-7,
+            "{after:?} {before:?}"
+        );
+        assert!((before[1] - after[1] - (sides + back)).abs() < 1e-7);
+        // The back finish and the total are unchanged.
+        assert!((after[2] - before[2]).abs() < 1e-7);
+        assert!((after.iter().sum::<f64>() - before.iter().sum::<f64>()).abs() < 1e-7);
+    }
+
+    #[test]
+    fn a_niche_does_not_wrap_for_a_finish_on_the_other_face() {
+        // The niche opens on the front; only a wrapping back finish: nothing changes.
+        let mut l = layers(Wrap::None);
+        l[2].wrap = Wrap::Openings;
+        let a: Vec<_> = l
+            .iter()
+            .map(|m| rect_mp([0.0, 4.0], [0.115 - m.start - m.thickness, 0.115 - m.start]))
+            .collect();
+        let foot = rect_mp([1.7, 2.3], [0.0, 0.2]);
+        let mut b: Vec<_> = a.iter().map(|x| x.difference(&foot)).collect();
+        let c = b.clone();
+        wrap_at_opening(&mut b, &l, 0.115, 0.23, &foot, [0.0, 0.0], [1.0, 0.0], None);
+        for (x, y) in b.iter().zip(&c) {
+            assert!((x.unsigned_area() - y.unsigned_area()).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn a_niche_in_a_section_wraps_its_head_sill_and_back() {
+        let l = layers(Wrap::Openings);
+        // Niche from z 0.9 to 2.1, open on the front (y 0.115), 0.115 deep.
+        let niche = SectionVoid {
+            z: [0.9, 2.1],
+            frame: None,
+            across: Some([0.0, 0.115]),
+            outline: Vec::new(),
+        };
+        let wrapped = section_areas(&l, 0.115, 0.23, 0.0, 3.0, std::slice::from_ref(&niche));
+        let plain = section_areas(&layers(Wrap::None), 0.115, 0.23, 0.0, 3.0, &[niche]);
+        let gain = wrapped[0].unsigned_area() - plain[0].unsigned_area();
+        // Sill and head returns 0.015 high from y = 0 (the back of the niche, less 0.015) to the
+        // front finish, and the back return 0.015 deep over the height of the niche.
+        let expect = 2.0 * 0.015 * (0.1 - 0.0) + (1.2 + 2.0 * 0.015) * 0.015;
+        assert!((gain - expect).abs() < 1e-7, "{gain} {expect}");
+        // The far half of the wall is untouched.
+        assert!((wrapped[2].unsigned_area() - plain[2].unsigned_area()).abs() < 1e-9);
+        // Total area is conserved: returns only move area between layers.
+        let (w, p): (f64, f64) = (
+            wrapped.iter().map(|x| x.unsigned_area()).sum(),
+            plain.iter().map(|x| x.unsigned_area()).sum(),
+        );
+        assert!((w - p).abs() < 1e-7);
+    }
+
+    #[test]
+    fn an_arched_head_is_lower_towards_its_sides() {
+        // A half-round head: sill 0, springing 2.0, radius 0.5 centred at (2.0, 2.0).
+        let outline: Vec<[f64; 2]> = (0..=64)
+            .map(|k| {
+                let a = std::f64::consts::PI * k as f64 / 64.0;
+                [2.0 + 0.5 * a.cos(), 2.0 + 0.5 * a.sin()]
+            })
+            .chain([[1.5, 0.0], [2.5, 0.0]].map(|[x, z]| [x, z]))
+            .collect();
+        let v = SectionVoid {
+            z: [0.0, 2.5],
+            frame: None,
+            across: None,
+            outline: vec![outline],
+        };
+        let mid = v.z_at(2.0).unwrap();
+        assert!((mid[1] - 2.5).abs() < 1e-3, "{mid:?}");
+        let near_side = v.z_at(2.4).unwrap();
+        // 2.0 + sqrt(0.25 - 0.16) = 2.3
+        assert!((near_side[1] - 2.3).abs() < 1e-2, "{near_side:?}");
+        assert!(v.z_at(2.6).is_none());
+        // The wall in section at 2.4 has its head at 2.3, not 2.5.
+        let a = section_areas_at(
+            &layers(Wrap::None),
+            0.115,
+            0.23,
+            0.0,
+            3.0,
+            std::slice::from_ref(&v),
+            Some(2.4),
+        );
+        let core = a[1].unsigned_area();
+        assert!(
+            (core - 0.2 * (3.0 - 2.3)).abs() < 3e-3 + 0.2 * 0.0,
+            "{core}"
+        );
     }
 }

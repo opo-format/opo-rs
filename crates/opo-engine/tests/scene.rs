@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use opo_engine::{Body, Context, Library, Placement, build_scene};
 use opo_model::Lod;
-use serde_json::{Map, json};
+use serde_json::{Map, Value, json};
 
 fn fixtures() -> PathBuf {
     std::env::var_os("OPO_SPEC_DIR")
@@ -1175,4 +1175,139 @@ fn a_straight_wall_that_runs_on_into_an_arc_meets_it_square() {
     let scene = build_scene(&[&arc, &line], &[], Lod::Medium).unwrap();
     assert!((layer_area(&scene, 0) - 1.884956).abs() < 1e-6);
     assert!((layer_area(&scene, 1) - 0.9).abs() < 1e-6);
+}
+
+/// A 5 m wall (layers 15, 200 and 15 mm; the front finish wraps at openings if `wrap`) with an
+/// opening 2.5 m along it, given its parameters: the plan area of each layer, and the scene.
+fn wall_with_opening(wrap: bool, params: Value) -> (Vec<f64>, opo_engine::Scene) {
+    let lib = Library::new(&fixtures());
+    let wall = lib
+        .load(&fixtures().join("library/templates/IfcWall"))
+        .unwrap();
+    let opening = lib
+        .load(&fixtures().join("library/templates/IfcOpeningElement"))
+        .unwrap();
+    let mut values = Map::new();
+    values.insert(
+        "layers".into(),
+        json!([
+            {"material": "plaster", "thickness": 0.015, "function": "finish",
+             "wrap": if wrap { "openings" } else { "none" }},
+            {"material": "concrete_block", "thickness": 0.2, "function": "structure", "core": true},
+            {"material": "plaster", "thickness": 0.015, "function": "finish"},
+        ]),
+    );
+    let w = wall
+        .evaluate(&lib, &values, &path(json!([[0, 0], [5, 0]])), None)
+        .unwrap();
+    let o = opening
+        .evaluate(
+            &lib,
+            params.as_object().unwrap(),
+            &Map::new(),
+            Some(&w.provides().unwrap()),
+        )
+        .unwrap();
+    let scene = opo_engine::build_scene(&[&w], &[Placement::new(&o, 0, 2.5)], Lod::Medium).unwrap();
+    (
+        scene.walls[0].layers.iter().map(|(p, _)| area(p)).collect(),
+        scene,
+    )
+}
+
+#[test]
+fn a_niche_wraps_its_sides_and_back_in_plan() {
+    let recess = json!({"predefined_type": "RECESS", "recess_side": "front", "recess_depth": 0.1});
+    let (plain, _) = wall_with_opening(false, recess.clone());
+    let (wrapped, _) = wall_with_opening(true, recess);
+    // The niche (1 m wide) is cut 0.1 m deep from the front face: 0.015 of finish and 0.085
+    // of core.
+    assert!((plain[0] - (0.075 - 0.015)).abs() < 1e-9, "{plain:?}");
+    assert!(
+        (plain[1] - (1.0 - 0.085)).abs() < 1e-9 || plain[1] > 0.9,
+        "{plain:?}"
+    );
+    // The finish turns in along both sides (0.085 deep, 0.015 wide) and across the back
+    // (1.03 wide, 0.015 deep): taken from the core, nothing from the back finish.
+    let gain = 2.0 * 0.015 * 0.085 + 1.03 * 0.015;
+    assert!(
+        (wrapped[0] - plain[0] - gain).abs() < 1e-9,
+        "{wrapped:?} {plain:?}"
+    );
+    assert!((plain[1] - wrapped[1] - gain).abs() < 1e-9);
+    assert!((wrapped[2] - plain[2]).abs() < 1e-9);
+}
+
+#[test]
+fn a_niche_in_a_section_wraps_head_sill_and_back() {
+    let recess = json!({"predefined_type": "RECESS", "recess_side": "front", "recess_depth": 0.1});
+    let section = |wrap: bool| -> Vec<f64> {
+        let (_, scene) = wall_with_opening(wrap, recess.clone());
+        scene.walls[0]
+            .section(2.5)
+            .iter()
+            .map(|(p, _)| area(p))
+            .collect()
+    };
+    let (plain, wrapped) = (section(false), section(true));
+    // The niche's height is 1 m, its sill 0.9 m up. Returns: head and sill 0.015 high, from
+    // the back of the niche to the front finish (0.085), and the back 0.015 deep over 1.03 m.
+    let gain = 2.0 * 0.015 * 0.085 + 1.03 * 0.015;
+    assert!(
+        (wrapped[0] - plain[0] - gain).abs() < 1e-9,
+        "{wrapped:?} {plain:?}"
+    );
+    assert!((wrapped[2] - plain[2]).abs() < 1e-9);
+    // Only the front 0.1 m is cut: the core keeps its full depth behind the niche.
+    assert!(plain[1] > 0.2 * 3.0 - 1.0 * 0.085 - 1e-9);
+}
+
+#[test]
+fn an_arched_head_is_lower_at_the_side_in_a_section() {
+    // A custom outline: 1 m wide, sill 0, straight sides to 2.0 m, a half-round head of radius
+    // 0.5 m (a 32-gon). In a section 0.4 m from the middle the head is at 2.0 + sqrt(0.25 -
+    // 0.16) = 2.3 m, not 2.5 m.
+    let n = 32;
+    let mut pts = vec![json!([-0.5, 0.0]), json!([0.5, 0.0])];
+    for k in 0..=n {
+        let a = std::f64::consts::PI * k as f64 / n as f64;
+        pts.push(json!([0.5 * a.cos(), 2.0 + 0.5 * a.sin()]));
+    }
+    let lib = Library::new(&fixtures());
+    let wall = lib
+        .load(&fixtures().join("library/templates/IfcWall"))
+        .unwrap();
+    let opening = lib
+        .load(&fixtures().join("library/templates/IfcOpeningElement"))
+        .unwrap();
+    let w = wall
+        .evaluate(&lib, &Map::new(), &path(json!([[0, 0], [5, 0]])), None)
+        .unwrap();
+    let o = opening
+        .evaluate(
+            &lib,
+            json!({"outline_mode": "custom", "sill_height": 0.0})
+                .as_object()
+                .unwrap(),
+            json!({"outline": pts}).as_object().unwrap(),
+            Some(&w.provides().unwrap()),
+        )
+        .unwrap();
+    let scene = opo_engine::build_scene(&[&w], &[Placement::new(&o, 0, 2.5)], Lod::Medium).unwrap();
+    let section = |at: f64| -> f64 {
+        scene.walls[0]
+            .section(at)
+            .iter()
+            .map(|(p, _)| area(p))
+            .sum()
+    };
+    let full = section(1.0); // away from the opening: the whole wall
+    // The area taken from the section: the opening's height at that distance, over the
+    // wall's thickness.
+    let t = full - section(2.5);
+    assert!((t / 0.23 - 2.5).abs() < 0.01, "{t}");
+    let t = full - section(2.9);
+    assert!((t / 0.23 - 2.3).abs() < 0.01, "{t}");
+    // Past the side of the opening: nothing.
+    assert!((full - section(3.1)).abs() < 1e-9);
 }
