@@ -102,6 +102,12 @@ fn a_room_is_written_with_its_walls_doors_and_openings() {
         .collect();
     related.sort();
     assert_eq!(related, [2, 4], "doors and walls related to their types");
+    // The walls' quantities (`opo::ifc.quantities`): length, width and height of each.
+    assert_eq!(count(&f, "IFCELEMENTQUANTITY"), 4);
+    assert!(f.contains("=IFCQUANTITYLENGTH('Length',$,$,5.0,$);"));
+    assert!(f.contains("=IFCQUANTITYLENGTH('Length',$,$,4.0,$);"));
+    assert!(f.contains("=IFCQUANTITYLENGTH('Height',$,$,3.0,$);"));
+    assert!(f.contains("'Qto_WallBaseQuantities',$,$,("));
     assert!(f.contains("IFCBUILDINGSTOREY(") && f.contains(",.ELEMENT.,3.0);"));
     assert!(
         f.contains("'OPO_Parameters'"),
