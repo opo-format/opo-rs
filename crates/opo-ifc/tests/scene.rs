@@ -85,6 +85,23 @@ fn a_room_is_written_with_its_walls_doors_and_openings() {
     assert_eq!(count(&f, "IFCRELFILLSELEMENT"), 2);
     assert_eq!(count(&f, "IFCRELCONTAINEDINSPATIALSTRUCTURE"), 1);
     assert!(f.contains(",.DOOR.,$,$);"), "the door's predefined type");
+    // One type object for the four walls (same variant), one for the two doors, each related
+    // to all its occurrences, and both declared by the project.
+    assert_eq!(count(&f, "IFCWALLTYPE"), 1);
+    assert_eq!(count(&f, "IFCDOORTYPE"), 1);
+    assert_eq!(count(&f, "IFCRELDEFINESBYTYPE"), 2);
+    assert_eq!(count(&f, "IFCRELDECLARES"), 1);
+    assert!(f.contains("IFCDOORTYPE(") && f.contains(",.DOOR.,.NOTDEFINED.,$,$);"));
+    let mut related: Vec<usize> = f
+        .lines()
+        .filter(|l| l.contains("=IFCRELDEFINESBYTYPE("))
+        .map(|l| {
+            let list = l.split(",(").nth(1).and_then(|r| r.split(')').next());
+            list.map_or(0, |r| r.split(',').count())
+        })
+        .collect();
+    related.sort();
+    assert_eq!(related, [2, 4], "doors and walls related to their types");
     assert!(f.contains("IFCBUILDINGSTOREY(") && f.contains(",.ELEMENT.,3.0);"));
     assert!(
         f.contains("'OPO_Parameters'"),

@@ -13,7 +13,10 @@
 //! - parameters in the type's parameter property set (`opo::ifc.parameter_pset`), and the
 //!   properties of `opo::ifc.property_sets` and `opo::ifc.properties`.
 //!
-//! Not yet written: type objects, plan representations, materials and quantities.
+//! - one type object per object type and variant (`IfcDoorType`, `IfcWallType`…), declared by
+//!   the project and related to its occurrences by `IfcRelDefinesByType`.
+//!
+//! Not yet written: plan representations, materials and quantities.
 //!
 //! The same scene, options and seed always give the same file: GlobalIds are derived from
 //! the seed and each entity's place in the scene.
@@ -147,6 +150,8 @@ pub fn write(
     );
 
     let mut contained = Vec::new();
+    // Every element with its evaluated object, for the type objects.
+    let mut occurrences: Vec<(&Evaluated<'_>, String)> = Vec::new();
 
     // Walls, their own solids before openings are cut (the openings are their own elements).
     let mut wall_ids = Vec::new();
@@ -160,6 +165,7 @@ pub fn write(
         let id = w.element(&format!("wall/{i}"), wall, i, &pl, shape.as_deref())?;
         w.psets(&format!("wall/{i}"), wall, &id)?;
         contained.push(id.clone());
+        occurrences.push((*wall, id.clone()));
         wall_ids.push((id, pl));
     }
 
@@ -172,6 +178,7 @@ pub fn write(
         let id = w.element(&format!("object/{i}"), p.object, i, &pl, shape.as_deref())?;
         w.psets(&format!("object/{i}"), p.object, &id)?;
         contained.push(id.clone());
+        occurrences.push((p.object, id.clone()));
         if let Some(void) = &so.void {
             let shape = w.shape(&body_ctx, std::slice::from_ref(void))?;
             let opening_pl = w.add(format!("IFCLOCALPLACEMENT({wall_pl},{wcs})"));
@@ -189,6 +196,7 @@ pub fn write(
         }
     }
 
+    w.types(&project, &occurrences);
     if !contained.is_empty() {
         let gid = w.gid("storey/contains");
         w.add(format!(
@@ -509,6 +517,59 @@ impl Writer {
         }))
     }
 
+    /// The type objects of the elements: one per object type and variant (the same object
+    /// type with the same parameter values), declared by the project and related to its
+    /// occurrences. A type's GlobalId comes from its key, not from its place in the list, so
+    /// it does not change when elements are added or removed.
+    fn types(&mut self, project: &str, occurrences: &[(&Evaluated<'_>, String)]) {
+        // Variants in order of first use; the key is the object's name and its parameter values.
+        let mut variants: Vec<(String, &Evaluated<'_>, Vec<String>)> = Vec::new();
+        for (ev, id) in occurrences {
+            let key = variant_key(ev);
+            match variants.iter_mut().find(|(k, ..)| *k == key) {
+                Some((.., ids)) => ids.push(id.clone()),
+                None => variants.push((key, *ev, vec![id.clone()])),
+            }
+        }
+        let mut declared = Vec::new();
+        for (key, ev, ids) in variants {
+            let def = ev.object().definition();
+            let class = format!("{}TYPE", def.ifc.class.to_uppercase());
+            let predefined = def
+                .ifc
+                .predefined_type
+                .as_ref()
+                .and_then(|e| enum_value(ev, e))
+                .unwrap_or_else(|| "$".into());
+            let gid = self.gid(&format!("type/{key}"));
+            let name = text(&def.object.name);
+            // Owner, name, description, applicable occurrence, property sets, representation
+            // maps, tag, element type.
+            let head = format!("{gid},$,{name},$,$,$,$,$,$");
+            let ty = self.add(match class.as_str() {
+                // Predefined type, operation or partitioning type, parameter takes
+                // precedence, user-defined one.
+                "IFCDOORTYPE" | "IFCWINDOWTYPE" => {
+                    format!("{class}({head},{predefined},.NOTDEFINED.,$,$)")
+                }
+                _ => format!("{class}({head},{predefined})"),
+            });
+            let gid = self.gid(&format!("type/{key}/rel"));
+            self.add(format!(
+                "IFCRELDEFINESBYTYPE({gid},$,$,$,({}),{ty})",
+                ids.join(",")
+            ));
+            declared.push(ty);
+        }
+        if !declared.is_empty() {
+            let gid = self.gid("project/declares");
+            self.add(format!(
+                "IFCRELDECLARES({gid},$,$,$,{project},({}))",
+                declared.join(",")
+            ));
+        }
+    }
+
     /// The object's property sets: its parameters and `opo::ifc` properties.
     fn psets(&mut self, path: &str, ev: &Evaluated<'_>, element: &str) -> Result<(), Error> {
         let object = ev.object();
@@ -670,6 +731,21 @@ fn circular(p0: [f64; 3], p1: [f64; 3], p2: [f64; 3], w: f64) -> bool {
         return false;
     }
     (la - lb).abs() < 1e-9 * la.max(1.0) && (dot(a, chord) / (la * lc) - w).abs() < 1e-9
+}
+
+/// What makes two elements the same variant of a type: the object's name and the values of
+/// all its parameters.
+fn variant_key(ev: &Evaluated<'_>) -> String {
+    let object = ev.object();
+    let values: Vec<String> = object
+        .parameters()
+        .iter()
+        .map(|p| {
+            let v = ev.value(&p.name).unwrap_or(Json::Null);
+            format!("{}={v}", p.name)
+        })
+        .collect();
+    format!("{}|{}", object.definition().object.name, values.join(";"))
 }
 
 /// A FEEL expression of `opo::ifc` evaluated (a non-string is a literal).
