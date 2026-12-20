@@ -14,6 +14,7 @@
 use std::path::Path;
 
 use opo_model::{Lod, PartCategory, TypeDefinition};
+pub use opo_recipe::cuts;
 use opo_recipe::exact::Exact;
 pub use opo_recipe::exact::{Body, Loop, NurbsCurve, Profile};
 use serde::{Deserialize, Serialize};

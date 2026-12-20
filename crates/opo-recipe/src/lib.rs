@@ -13,6 +13,7 @@
 
 pub mod chord;
 mod curve_ops;
+pub mod cuts;
 pub mod derive;
 pub mod exact;
 mod geometry;
