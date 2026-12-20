@@ -748,13 +748,13 @@ fn door_wrapped(framed: bool) -> Vec<f64> {
 }
 
 #[test]
-fn a_door_without_a_frame_part_is_an_empty_opening_and_one_with_a_frame_is_left_square() {
+fn a_door_without_a_frame_part_is_an_empty_opening_and_the_return_stops_on_a_frame() {
     // No part of category `frame`: the finish wraps as at an empty opening.
     let open = door_wrapped(false);
     assert!(open[0] > 0.0615 + 1e-6, "{open:?}");
-    // A frame part: the return would stop at the frame, which is not implemented yet, so the
-    // opening is cut square (the finish is as it is without `wrap`).
     let framed = door_wrapped(true);
+    // The example door's frame (0.25 m deep) is deeper than the wall (0.23 m): its front face
+    // lies beyond the wall's front face, so the return stops there and is empty.
     assert!((framed[0] - 0.0615).abs() < 1e-6, "{framed:?}");
 }
 
@@ -965,4 +965,77 @@ fn a_door_in_a_curved_wall_cuts_the_layers_with_parallel_sides() {
         .unwrap();
     let e = build_scene(&[&ev, &other], &[], Lod::Medium).unwrap_err();
     assert!(e.0.contains("joins with a wall along an arc"), "{e}");
+}
+
+/// The section across a 5 m wall (layers 15, 200 and 15 mm, the front finish wrapping at
+/// openings) through an empty opening 2.5 m along it, as areas of each layer.
+fn section_of(wrap: &str, at: f64, height: f64) -> Vec<f64> {
+    let lib = Library::new(&fixtures());
+    let wall = lib
+        .load(&fixtures().join("library/templates/IfcWall"))
+        .unwrap();
+    let opening = lib
+        .load(&fixtures().join("library/templates/IfcOpeningElement"))
+        .unwrap();
+    let mut values = Map::new();
+    values.insert(
+        "layers".into(),
+        json!([
+            {"material": "plaster", "thickness": 0.015, "function": "finish", "wrap": wrap},
+            {"material": "concrete_block", "thickness": 0.2, "function": "structure", "core": true},
+            {"material": "plaster", "thickness": 0.015, "function": "finish"},
+        ]),
+    );
+    let none = Map::new();
+    let w = wall
+        .evaluate(&lib, &values, &path(json!([[0, 0], [5, 0]])), None)
+        .unwrap();
+    let o = opening
+        .evaluate(&lib, &none, &none, Some(&w.provides().unwrap()))
+        .unwrap();
+    let mut place = Placement::new(&o, 0, 2.5);
+    place.height = height;
+    let scene = build_scene(&[&w], &[place], Lod::Medium).unwrap();
+    scene.walls[0]
+        .section(at)
+        .iter()
+        .map(|(p, _)| area(p))
+        .collect()
+}
+
+#[test]
+fn a_section_through_an_opening_wraps_under_the_head_and_over_the_sill() {
+    let none = section_of("none", 2.5, 0.9);
+    let wrapped = section_of("openings", 2.5, 0.9);
+    // The whole is the same; the front finish gains what the others lose.
+    let sum = |v: &[f64]| v.iter().sum::<f64>();
+    assert!(
+        (sum(&none) - sum(&wrapped)).abs() < 1e-9,
+        "{none:?} {wrapped:?}"
+    );
+    assert!(wrapped[0] > none[0] + 1e-6, "{none:?} {wrapped:?}");
+    assert!(wrapped[1] < none[1] - 1e-6, "{none:?} {wrapped:?}");
+    // Head and sill: two returns of 15 mm by 215 mm, besides the side returns that a section
+    // does not cut.
+    assert!(
+        (wrapped[0] - none[0] - 2.0 * 0.015 * 0.215).abs() < 1e-9,
+        "{none:?} {wrapped:?}"
+    );
+    // A section where the opening is not: no change.
+    let away = section_of("openings", 1.0, 0.9);
+    assert!(
+        (away[0] - away[2]).abs() < 1e-9 || away[0] > 0.0,
+        "{away:?}"
+    );
+    let plain = section_of("none", 1.0, 0.9);
+    for (a, b) in away.iter().zip(&plain) {
+        assert!((a - b).abs() < 1e-9, "{away:?} {plain:?}");
+    }
+    // An opening that reaches the floor (the default one stands 0.9 m up) has no sill return: one return only.
+    let floor_none = section_of("none", 2.5, -0.9);
+    let floor = section_of("openings", 2.5, -0.9);
+    assert!(
+        (floor[0] - floor_none[0] - 0.015 * 0.215).abs() < 1e-9,
+        "{floor_none:?} {floor:?}"
+    );
 }
