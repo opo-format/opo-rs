@@ -661,6 +661,9 @@ pub struct SceneWall {
     /// What a vertical section across the wall needs (see [`SceneWall::section`]); `None` for
     /// a wall along an arc.
     pub section: Option<WallSection>,
+    /// What the engine did that the user should know: a top line it could not use, an opening
+    /// cut off by the top line (proposal 0019). Empty when there is nothing to say.
+    pub notes: Vec<String>,
 }
 
 /// The layers of a wall and its voids, as a vertical section across the wall needs them
@@ -677,6 +680,10 @@ pub struct WallSection {
     pub heights: [f64; 2],
     /// Its voids: the range along the path, as a distance from its start, and the void.
     pub voids: Vec<([f64; 2], opo_recipe::wrap::SectionVoid)>,
+    /// The top line (proposal 0019): points `[distance along the path, height above the
+    /// wall's bottom]`. Empty: the top is flat at `heights[1]`. `heights[1]` is then the
+    /// highest point.
+    pub top_line: Vec<[f64; 2]>,
 }
 
 impl SceneWall {
@@ -696,12 +703,22 @@ impl SceneWall {
             .map(|(_, v)| v.clone())
             .collect();
         let layers: Vec<_> = s.layers.iter().map(|(l, _)| *l).collect();
+        // Under a top line the section is as high as the line is where it is cut (a step:
+        // the higher side).
+        let top = if s.top_line.len() >= 2 {
+            let line = opo_recipe::top_line::TopLine {
+                points: s.top_line.clone(),
+            };
+            s.heights[0] + line.at_right(at).max(line.at_left(at))
+        } else {
+            s.heights[1]
+        };
         opo_recipe::wrap::section_areas_at(
             &layers,
             s.left,
             s.thickness,
             s.heights[0],
-            s.heights[1],
+            top,
             &voids,
             Some(at),
         )
@@ -778,6 +795,154 @@ impl<'a, 'b> Placement<'a, 'b> {
     }
 }
 
+/// The wall's shape under its top line (proposal 0019): for each piece of its joined plan
+/// shape, the wall's outline in elevation (under the line, level beyond the ends of the path)
+/// pulled across the wall, less what lies outside the plan shape.
+fn top_line_body(
+    plan: &opo_recipe::joins::WallPlan,
+    line: &opo_recipe::top_line::TopLine,
+    base: f64,
+    pieces: &[(f64, f64, opo_recipe::MultiPolygon<f64>)],
+) -> Result<Body, Error> {
+    let p0 = plan.path[0];
+    let u = opo_recipe::joins::point_at(&plan.path, 0.0).1;
+    let n = [-u[1], u[0]];
+    let world = |s: f64, t: f64| [p0[0] + u[0] * s + n[0] * t, p0[1] + u[1] * s + n[1] * t];
+    let mut bodies = Vec::new();
+    for (lo, hi, shape) in pieces.iter().filter(|(_, _, s)| !s.0.is_empty()) {
+        let mut b = [
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ];
+        for poly in &shape.0 {
+            for c in poly.exterior().coords() {
+                let (dx, dy) = (c.x - p0[0], c.y - p0[1]);
+                let (s, t) = (dx * u[0] + dy * u[1], dx * n[0] + dy * n[1]);
+                b = [b[0].min(s), b[1].max(s), b[2].min(t), b[3].max(t)];
+            }
+        }
+        let mut outline = vec![[b[0], base], [b[1], base]];
+        outline.extend(
+            line.top_between(b[0], b[1])
+                .into_iter()
+                .rev()
+                .map(|q| [q[0], base + q[1]]),
+        );
+        let outline = opo_recipe::top_line::clip_heights(&outline, *lo, *hi);
+        if outline.len() < 3 {
+            continue;
+        }
+        let points: Vec<[f64; 3]> = outline
+            .iter()
+            .map(|q| {
+                let w = world(q[0], b[2]);
+                [w[0], w[1], q[1]]
+            })
+            .collect();
+        let across = b[3] - b[2];
+        let solid = Body::Extrusion {
+            outer: opo_recipe::exact::Loop::polygon(&points),
+            holes: Vec::new(),
+            direction: [n[0] * across, n[1] * across, 0.0],
+        };
+        // The box of the elevation in plan, less the plan shape.
+        let corners = [
+            (b[0], b[2]),
+            (b[1], b[2]),
+            (b[1], b[3]),
+            (b[0], b[3]),
+            (b[0], b[2]),
+        ];
+        let boxed = opo_recipe::MultiPolygon(vec![opo_recipe::Polygon::new(
+            opo_recipe::LineString::from(
+                corners
+                    .iter()
+                    .map(|(s, t)| {
+                        let w = world(*s, *t);
+                        (w[0], w[1])
+                    })
+                    .collect::<Vec<_>>(),
+            ),
+            vec![],
+        )]);
+        let outside = opo_recipe::joins::difference_exact(&boxed, shape);
+        let body = if outside.0.is_empty() {
+            solid
+        } else {
+            let cutter = Profile::polygons(&outside)
+                .extruded(opo_recipe::Plane::Xy, base - 1.0, base + line.max() + 1.0)
+                .ok_or_else(|| Error("a wall could not be extruded".into()))?;
+            Body::Difference {
+                from: Box::new(solid),
+                minus: vec![cutter],
+            }
+        };
+        bodies.push(body);
+    }
+    Ok(match bodies.len() {
+        1 => bodies.pop().expect("one"),
+        _ => Body::Union { of: bodies },
+    })
+}
+
+/// The parts of the plan, along the wall, where its top line is not above `level` (from the
+/// wall's base): strips across the wall to take from its layers when it is cut at that height.
+fn top_line_gaps(
+    plan: &opo_recipe::joins::WallPlan,
+    line: &opo_recipe::top_line::TopLine,
+    level: f64,
+    shape: &opo_recipe::MultiPolygon<f64>,
+) -> opo_recipe::MultiPolygon<f64> {
+    let p0 = plan.path[0];
+    let u = opo_recipe::joins::point_at(&plan.path, 0.0).1;
+    let n = [-u[1], u[0]];
+    let (mut s0, mut s1, mut across) = (f64::INFINITY, f64::NEG_INFINITY, 0.0f64);
+    for poly in &shape.0 {
+        for c in poly.exterior().coords() {
+            let (dx, dy) = (c.x - p0[0], c.y - p0[1]);
+            let (s, t) = (dx * u[0] + dy * u[1], dx * n[0] + dy * n[1]);
+            s0 = s0.min(s);
+            s1 = s1.max(s);
+            across = across.max(t.abs());
+        }
+    }
+    let above = line.above(level, s0, s1);
+    let mut gaps = Vec::new();
+    let mut at = s0;
+    for [a, b] in above.iter().copied().chain([[s1, s1]]) {
+        if a - at > 1e-9 {
+            gaps.push([at, a]);
+        }
+        at = b;
+    }
+    let across = across + 1.0;
+    let world = |s: f64, t: f64| {
+        let q = [p0[0] + u[0] * s + n[0] * t, p0[1] + u[1] * s + n[1] * t];
+        (q[0], q[1])
+    };
+    opo_recipe::MultiPolygon(
+        gaps.iter()
+            .map(|[a, b]| {
+                // A gap that reaches the end of the shape runs on past it, so no sliver stays.
+                let a = if (a - s0).abs() < 1e-12 { a - 1.0 } else { *a };
+                let b = if (b - s1).abs() < 1e-12 { b + 1.0 } else { *b };
+                opo_recipe::Polygon::new(
+                    opo_recipe::LineString::from(vec![
+                        world(a, -across),
+                        world(b, -across),
+                        world(b, across),
+                        world(a, across),
+                        world(a, -across),
+                    ]),
+                    vec![],
+                )
+            })
+            .collect(),
+    )
+}
+
 /// Join walls and place objects in them: walls are joined in plan (proposal 0006), each made
 /// one solid from its base to its top, each object's opening is cut out of its wall, and each
 /// object's parts, plan symbols and plan cut (at `lod`) are placed in the world. Heights
@@ -821,11 +986,25 @@ pub fn build_scene_with_elements(
     joins: &[opo_recipe::joins::JoinOverride],
     whole: &[(usize, usize)],
 ) -> Result<Scene, Error> {
-    let plans = walls
+    let mut plans = walls
         .iter()
         .map(|w| opo_recipe::joins::WallPlan::from_evaluation(&w.ev))
         .collect::<Result<Vec<_>, _>>()
         .map_err(err)?;
+    // Top lines (proposal 0019). For the joins a wall with one is as high as its highest
+    // point.
+    let mut top_lines: Vec<Option<opo_recipe::top_line::TopLine>> = vec![None; walls.len()];
+    let mut notes: Vec<Vec<String>> = vec![Vec::new(); walls.len()];
+    for (i, w) in walls.iter().enumerate() {
+        match opo_recipe::top_line::TopLine::from_evaluation(&w.ev, &plans[i]) {
+            Ok(Some(t)) if plans[i].bottom.is_finite() => {
+                plans[i].top = plans[i].bottom + t.max();
+                top_lines[i] = Some(t);
+            }
+            Ok(_) => {}
+            Err(note) => notes[i].push(note),
+        }
+    }
     // Walls joined end to end where a wall runs along an arc (proposal 0013 §5): exact lines and
     // arcs. Any other meeting with a wall along an arc is refused. The other walls are joined
     // among themselves.
@@ -887,6 +1066,7 @@ pub fn build_scene_with_elements(
                 layers: Vec::new(),
                 cut: Vec::new(),
                 section: None,
+                notes: std::mem::take(&mut notes[wi]),
             });
             layer_areas.push(Vec::new());
             continue;
@@ -903,9 +1083,17 @@ pub fn build_scene_with_elements(
             .filter(|(_, _, shape)| !shape.0.is_empty())
             .map(|(lo, hi, shape)| extrude(shape, *lo, *hi))
             .collect::<Result<Vec<_>, _>>()?;
-        let body = match bodies.len() {
-            0 => extrude(&j.shape, bottom, top)?,
-            1 => bodies.pop().expect("one"),
+        let body = match (&top_lines[wi], bodies.len()) {
+            (Some(t), _) => {
+                let pieces: Vec<_> = if j.pieces.is_empty() {
+                    vec![(bottom, plans[wi].top, j.shape.clone())]
+                } else {
+                    j.pieces.clone()
+                };
+                top_line_body(&plans[wi], t, bottom, &pieces)?
+            }
+            (None, 0) => extrude(&j.shape, bottom, top)?,
+            (None, 1) => bodies.pop().expect("one"),
             _ => Body::Union { of: bodies },
         };
         scene_walls.push(SceneWall {
@@ -913,13 +1101,24 @@ pub fn build_scene_with_elements(
             layers: Vec::new(),
             cut: Vec::new(),
             section: None,
+            notes: std::mem::take(&mut notes[wi]),
         });
-        layer_areas.push(
-            j.layers
-                .iter()
-                .map(|(s, m, _)| (s.clone(), m.clone()))
-                .collect::<Vec<_>>(),
-        );
+        let mut areas: Vec<_> = j
+            .layers
+            .iter()
+            .map(|(s, m, _)| (s.clone(), m.clone()))
+            .collect();
+        // A plan cut at z shows the wall only where its top line is above z (proposal 0019).
+        if let Some(t) = &top_lines[wi] {
+            let level = opo_recipe::derive::cut_height(&w.ev) - bottom;
+            let cut_away = top_line_gaps(&plans[wi], t, level, &j.shape);
+            if !cut_away.0.is_empty() {
+                for (a, _) in &mut areas {
+                    *a = opo_recipe::joins::difference_exact(a, &cut_away);
+                }
+            }
+        }
+        layer_areas.push(areas);
     }
     // Openings that layers may wrap round (proposal 0010): wall, footprint, origin and direction
     // of the wall there, and the range across the wall of the object's frame, if it has one
@@ -997,6 +1196,26 @@ pub fn build_scene_with_elements(
             Some(c) => opo_recipe::chord::extend_along_y(v, c.sagitta.abs() + 0.01).mapped(&place),
             None => v.mapped(&place),
         });
+        // An opening that reaches past the top line is cut off there (proposal 0019).
+        if let (Some(t), Some(void)) = (&top_lines[p.wall], &placed_void)
+            && chord.is_none()
+            && let Some((lo, hi)) = opo_recipe::chord::bounds(void)
+        {
+            let along = [lo[0], hi[0]]
+                .iter()
+                .flat_map(|x| [lo[1], hi[1]].map(|y| p.at + (x - o[0]) * d[0] + (y - o[1]) * d[1]))
+                .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), v| {
+                    (a.min(v), b.max(v))
+                });
+            let base = num(wall, "bottom")?;
+            let line = base + t.min_between(along.0, along.1);
+            if hi[2] > line + 1e-9 {
+                scene_walls[p.wall].notes.push(format!(
+                    "an opening between {:.3} m and {:.3} m along the wall reaches {:.3} m, past the top line ({:.3} m at its lowest there): it is cut off at the line",
+                    along.0, along.1, hi[2], line
+                ));
+            }
+        }
         if let Some(void) = placed_void.clone() {
             let w = &mut scene_walls[p.wall];
             w.body = match std::mem::replace(&mut w.body, Body::Union { of: Vec::new() }) {
@@ -1298,6 +1517,10 @@ pub fn build_scene_with_elements(
             thickness: plan.thickness,
             heights: [plan.bottom, plan.top],
             voids: std::mem::take(&mut section_voids[i]),
+            top_line: top_lines[i]
+                .as_ref()
+                .map(|t| t.points.clone())
+                .unwrap_or_default(),
         });
         w.layers = areas
             .into_iter()

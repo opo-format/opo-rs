@@ -1,0 +1,207 @@
+//! The wall top line (proposal 0019): the conformance cases of `joins/top-line.json`, and the
+//! plan, section and join behaviour that follows from it.
+
+use std::path::PathBuf;
+
+use opo_engine::{Context, Library, Placement, build_scene};
+use opo_model::Lod;
+use serde_json::{Map, Value, json};
+
+fn spec() -> PathBuf {
+    std::env::var_os("OPO_SPEC_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../opo-spec"))
+}
+
+fn object(m: &Value) -> Map<String, Value> {
+    m.as_object().cloned().unwrap_or_default()
+}
+
+#[test]
+fn top_line_follows_the_conformance_cases() {
+    let file = spec().join("conformance/joins/top-line.json");
+    let doc: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    let tol = doc["tolerance"].as_f64().unwrap();
+    let dir = file.parent().unwrap();
+    let lib = Library::new(&spec().join("conformance/fixtures"));
+    let wall = lib.load(&dir.join(doc["wall"].as_str().unwrap())).unwrap();
+    let opening = lib
+        .load(&dir.join(doc["opening"].as_str().unwrap()))
+        .unwrap();
+    for case in doc["cases"].as_array().unwrap() {
+        let id = case["id"].as_str().unwrap();
+        let ctx = Context::default();
+        let walls: Vec<_> = case["walls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|w| {
+                let inputs = object(&json!({"path": w["path"], "top_line": w["top_line"]}));
+                wall.evaluate_in(&lib, &object(&w["values"]), &inputs, None, &ctx)
+                    .unwrap_or_else(|e| panic!("{id}: {e}"))
+            })
+            .collect();
+        let hosted: Vec<_> = case["openings"]
+            .as_array()
+            .map(|a| a.as_slice())
+            .unwrap_or_default()
+            .iter()
+            .map(|o| {
+                let w = o["wall"].as_u64().unwrap() as usize;
+                let values = object(&json!({
+                    "width": o["width"], "height": o["height"], "sill_height": o["sill"]
+                }));
+                let ev = opening
+                    .evaluate_in(
+                        &lib,
+                        &values,
+                        &Map::new(),
+                        Some(&walls[w].provides().unwrap()),
+                        &ctx,
+                    )
+                    .unwrap_or_else(|e| panic!("{id}: {e}"));
+                (
+                    ev,
+                    w,
+                    o["at"].as_f64().unwrap(),
+                    o["sill"].as_f64().unwrap(),
+                )
+            })
+            .collect();
+        let placements: Vec<_> = hosted
+            .iter()
+            .map(|(ev, w, at, _)| Placement::new(ev, *w, *at))
+            .collect();
+        let refs: Vec<_> = walls.iter().collect();
+        let scene =
+            build_scene(&refs, &placements, Lod::Medium).unwrap_or_else(|e| panic!("{id}: {e}"));
+        let want = case["expected"]["volume"].as_array().unwrap();
+        for (i, (w, got)) in want.iter().zip(&scene.walls).enumerate() {
+            let v = got
+                .body
+                .exact_volume()
+                .unwrap_or_else(|e| panic!("{id}: {e}"));
+            assert!((v - w.as_f64().unwrap()).abs() < tol, "{id} wall {i}: {v}");
+        }
+        for (i, (notes, got)) in case["expected"]["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip(&scene.walls)
+            .enumerate()
+        {
+            let notes = notes.as_array().unwrap();
+            assert_eq!(
+                notes.is_empty(),
+                got.notes.is_empty(),
+                "{id} wall {i}: {:?}",
+                got.notes
+            );
+            for n in notes {
+                assert!(
+                    got.notes.iter().any(|g| g.contains(n.as_str().unwrap())),
+                    "{id} wall {i}: {:?}",
+                    got.notes
+                );
+            }
+        }
+    }
+}
+
+fn gable_wall<'a>(
+    lib: &Library,
+    wall: &'a opo_engine::Object,
+    ctx: &Context,
+) -> opo_engine::Evaluated<'a> {
+    let inputs = object(&json!({
+        "path": [[0, 0], [6, 0]],
+        "top_line": [[0, 3], [3, 4.5], [6, 3]]
+    }));
+    wall.evaluate_in(lib, &Map::new(), &inputs, None, ctx)
+        .unwrap()
+}
+
+fn load() -> (Library, opo_engine::Object) {
+    let lib = Library::new(&spec().join("conformance/fixtures"));
+    let wall = lib
+        .load(&spec().join("conformance/fixtures/examples/walls/top-line-wall"))
+        .unwrap();
+    (lib, wall)
+}
+
+#[test]
+fn a_plan_cut_shows_the_wall_only_where_the_line_is_above_it() {
+    let (lib, wall) = load();
+    // Cut at 3.75 m: the gable is above it from 1.5 m to 4.5 m along the wall.
+    let ctx = Context {
+        cut_height: 3.75,
+        ..Context::default()
+    };
+    let w = gable_wall(&lib, &wall, &ctx);
+    let scene = build_scene(&[&w], &[], Lod::Medium).unwrap();
+    let total: f64 = scene.walls[0].layers.iter().map(|(p, _)| p.area()).sum();
+    assert!((total - 3.0 * 0.23).abs() < 1e-9, "{total}");
+    // Cut above the highest point: nothing of the wall is cut.
+    let ctx = Context {
+        cut_height: 4.6,
+        ..Context::default()
+    };
+    let w = gable_wall(&lib, &wall, &ctx);
+    let scene = build_scene(&[&w], &[], Lod::Medium).unwrap();
+    let total: f64 = scene.walls[0].layers.iter().map(|(p, _)| p.area()).sum();
+    assert!(total.abs() < 1e-9, "{total}");
+    // Cut below the lowest point: the whole plan.
+    let w = gable_wall(&lib, &wall, &Context::default());
+    let scene = build_scene(&[&w], &[], Lod::Medium).unwrap();
+    let total: f64 = scene.walls[0].layers.iter().map(|(p, _)| p.area()).sum();
+    assert!((total - 6.0 * 0.23).abs() < 1e-9, "{total}");
+}
+
+#[test]
+fn a_section_is_as_high_as_the_line_where_it_is_cut() {
+    let (lib, wall) = load();
+    let w = gable_wall(&lib, &wall, &Context::default());
+    let scene = build_scene(&[&w], &[], Lod::Medium).unwrap();
+    let height = |at: f64| -> f64 {
+        // Area of the section across the wall over its thickness: the height.
+        scene.walls[0]
+            .section(at)
+            .iter()
+            .map(|(p, _)| p.area())
+            .sum::<f64>()
+            / 0.23
+    };
+    assert!((height(0.0) - 3.0).abs() < 1e-9);
+    assert!((height(1.5) - 3.75).abs() < 1e-9);
+    assert!((height(3.0) - 4.5).abs() < 1e-9);
+    assert!((height(4.5) - 3.75).abs() < 1e-9);
+}
+
+#[test]
+fn each_sloping_edge_of_the_gable_is_as_long_as_the_line() {
+    let (lib, wall) = load();
+    let w = gable_wall(&lib, &wall, &Context::default());
+    let scene = build_scene(&[&w], &[], Lod::Medium).unwrap();
+    let section = scene.walls[0].section.as_ref().unwrap();
+    assert_eq!(section.top_line.len(), 3);
+    let edge = |a: [f64; 2], b: [f64; 2]| ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt();
+    for k in 0..2 {
+        let l = edge(section.top_line[k], section.top_line[k + 1]);
+        assert!((l - 3.354102).abs() < 1e-6, "{l}");
+        // The top face of that slope has the area of the edge times the thickness.
+        assert!((l * 0.23 - 0.771443).abs() < 1e-5);
+    }
+}
+
+#[test]
+fn a_wall_without_a_top_line_is_as_before() {
+    let (lib, wall) = load();
+    let inputs = object(&json!({"path": [[0, 0], [6, 0]]}));
+    let w = wall
+        .evaluate_in(&lib, &Map::new(), &inputs, None, &Context::default())
+        .unwrap();
+    let scene = build_scene(&[&w], &[], Lod::Medium).unwrap();
+    assert!(scene.walls[0].notes.is_empty());
+    assert!(scene.walls[0].section.as_ref().unwrap().top_line.is_empty());
+    assert!((scene.walls[0].body.volume() - 4.14).abs() < 1e-9);
+}
