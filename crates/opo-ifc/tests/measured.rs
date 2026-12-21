@@ -81,9 +81,125 @@ fn volumes_and_weights_come_from_the_exact_solids() {
     let weight = quantity(&f, "IFCQUANTITYWEIGHT", "GrossWeight");
     assert_eq!(
         weight.len(),
-        1,
-        "only the slab has densities for all its parts"
+        2,
+        "the wall and the slab have densities for all their parts, the door not: {weight:?}"
     );
-    assert!((weight[0] - 12000.0).abs() < 1e-6, "{weight:?}");
-    assert_eq!(weight, quantity(&f, "IFCQUANTITYWEIGHT", "NetWeight"));
+    // The wall: 3 m³ of concrete at 2500 kg/m³; the slab as above.
+    assert!(
+        weight.iter().any(|w| (w - 7500.0).abs() < 1e-6),
+        "{weight:?}"
+    );
+    assert!(
+        weight.iter().any(|w| (w - 12000.0).abs() < 1e-6),
+        "{weight:?}"
+    );
+    assert_eq!(
+        weight.len(),
+        quantity(&f, "IFCQUANTITYWEIGHT", "NetWeight").len()
+    );
+}
+
+#[test]
+fn a_walls_lengths_and_areas_come_from_its_solid() {
+    let lib = Library::new(&fixtures());
+    let ctx = Context::default();
+    let none = Map::new();
+    let wall_t = lib
+        .load(&fixtures().join("library/templates/IfcWall"))
+        .unwrap();
+    let door_t = lib
+        .load(&fixtures().join("examples/door/single-swing-door"))
+        .unwrap();
+    let wall = wall_t
+        .evaluate_in(
+            &lib,
+            &map(json!({"layers": [{"material": "reinforced_concrete", "thickness": 0.2}]})),
+            &map(json!({"path": [[0, 0], [5, 0]]})),
+            None,
+            &ctx,
+        )
+        .unwrap();
+    let door = door_t
+        .evaluate_in(&lib, &none, &none, Some(&wall.provides().unwrap()), &ctx)
+        .unwrap();
+    let walls = [Wall::new(&wall)];
+    let opts = opo_ifc::Options::default();
+    let one = |f: &str, class: &str, name: &str| {
+        let v = quantity(f, class, name);
+        assert_eq!(v.len(), 1, "{name}: {v:?}");
+        v[0]
+    };
+
+    // Without an opening: 5 m long, 3 m high, 0.2 m thick.
+    let f = opo_ifc::write_all(&walls, &[], &[], &opts).unwrap();
+    assert!((one(&f, "IFCQUANTITYLENGTH", "Length") - 5.0).abs() < 1e-9);
+    assert!((one(&f, "IFCQUANTITYAREA", "GrossFootPrintArea") - 1.0).abs() < 1e-9);
+    assert!((one(&f, "IFCQUANTITYAREA", "NetFootPrintArea") - 1.0).abs() < 1e-9);
+    assert!((one(&f, "IFCQUANTITYAREA", "GrossSideArea") - 15.0).abs() < 1e-9);
+    assert!((one(&f, "IFCQUANTITYAREA", "NetSideArea") - 15.0).abs() < 1e-9);
+    assert!((one(&f, "IFCQUANTITYWEIGHT", "GrossWeight") - 7500.0).abs() < 1e-6);
+
+    // A door reaches the foot of the wall: the side area shrinks by its opening, the net
+    // footprint is not written (the opening's footprint is not measured), the rest stays.
+    let hosted = [Hosted::new(Placement::new(&door, 0, 1.5))];
+    let f = opo_ifc::write_all(&walls, &hosted, &[], &opts).unwrap();
+    assert!((one(&f, "IFCQUANTITYLENGTH", "Length") - 5.0).abs() < 1e-9);
+    assert!((one(&f, "IFCQUANTITYAREA", "GrossSideArea") - 15.0).abs() < 1e-9);
+    let net_side = one(&f, "IFCQUANTITYAREA", "NetSideArea");
+    assert!(net_side < 15.0 - 1.0 && net_side > 10.0, "{net_side}");
+    assert!(quantity(&f, "IFCQUANTITYAREA", "NetFootPrintArea").is_empty());
+    let net_weight = one(&f, "IFCQUANTITYWEIGHT", "NetWeight");
+    assert!((net_weight - net_side * 0.2 * 2500.0).abs() < 1e-6);
+}
+
+#[test]
+fn lining_and_panel_properties_of_a_door_are_property_sets() {
+    let lib = Library::new(&fixtures());
+    let ctx = Context::default();
+    let none = Map::new();
+    let wall_t = lib
+        .load(&fixtures().join("library/templates/IfcWall"))
+        .unwrap();
+    let door_t = lib
+        .load(&fixtures().join("examples/door/single-swing-door"))
+        .unwrap();
+    let wall = wall_t
+        .evaluate_in(
+            &lib,
+            &none,
+            &map(json!({"path": [[0, 0], [5, 0]]})),
+            None,
+            &ctx,
+        )
+        .unwrap();
+    let door = door_t
+        .evaluate_in(&lib, &none, &none, Some(&wall.provides().unwrap()), &ctx)
+        .unwrap();
+    let walls = [Wall::new(&wall)];
+    let hosted = [Hosted::new(Placement::new(&door, 0, 1.5))];
+    let f = opo_ifc::write_all(&walls, &hosted, &[], &opo_ifc::Options::default()).unwrap();
+    let line = |entity: &str| {
+        f.lines()
+            .find(|l| l.contains(&format!("={entity}(")))
+            .unwrap_or_else(|| panic!("no {entity}"))
+            .to_string()
+    };
+    // LiningDepth, LiningThickness, threshold depth (not given), threshold thickness, then
+    // the casing at its place (the door's formulas give the sizes).
+    let lining = line("IFCDOORLININGPROPERTIES");
+    assert!(
+        lining.contains(",'Lining',$,0.23000000000000004,0.017,$,0.0,$,$,$,$,0.06,0.01,$,$,$);"),
+        "{lining}"
+    );
+    // PanelDepth, PanelOperation, PanelWidth, PanelPosition.
+    let panel = line("IFCDOORPANELPROPERTIES");
+    assert!(
+        panel.contains(",'Panel',$,0.04,.SWINGING.,1.0,.MIDDLE.,$);"),
+        "{panel}"
+    );
+    assert_eq!(f.matches("IFCDOORLININGPROPERTIES(").count(), 1);
+    // Each set defines the door.
+    assert!(f.contains("IFCRELDEFINESBYPROPERTIES("));
+    // A wall has none.
+    assert!(!f.contains("IFCWINDOW"));
 }
