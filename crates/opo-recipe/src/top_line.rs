@@ -29,7 +29,26 @@ impl TopLine {
         ev: &crate::run::Evaluation,
         plan: &WallPlan,
     ) -> Result<Option<TopLine>, String> {
-        let Ok(Value::List(items)) = ev.eval("top_line") else {
+        Self::read(ev, plan, "top_line", "top", "top")
+    }
+
+    /// Read the bottom line of a wall (proposal 0024), by the name `bottom_line`: the same as
+    /// the top line, for the underside. `Err(note)`: the wall keeps its flat bottom.
+    pub fn bottom_from_evaluation(
+        ev: &crate::run::Evaluation,
+        plan: &WallPlan,
+    ) -> Result<Option<TopLine>, String> {
+        Self::read(ev, plan, "bottom_line", "bottom line", "bottom")
+    }
+
+    fn read(
+        ev: &crate::run::Evaluation,
+        plan: &WallPlan,
+        name: &str,
+        what: &str,
+        flat: &str,
+    ) -> Result<Option<TopLine>, String> {
+        let Ok(Value::List(items)) = ev.eval(name) else {
             return Ok(None);
         };
         if items.len() < 2 {
@@ -42,14 +61,46 @@ impl TopLine {
                 _ => None,
             })
             .collect::<Option<Vec<_>>>()
-            .ok_or("the top line is not a list of points [distance, height]")?;
+            .ok_or_else(|| format!("the {what} is not a list of points [distance, height]"))?;
         if plan.path.len() != 2 || plan.curve.is_some() {
-            return Err("the top line is for a wall with a straight path (one segment); the wall keeps its flat top".into());
+            return Err(format!(
+                "the {what} is for a wall with a straight path (one segment); the wall keeps its flat {flat}"
+            ));
         }
         if points.windows(2).any(|w| w[1][0] < w[0][0]) {
-            return Err("the points of the top line must follow along the wall; the wall keeps its flat top".into());
+            return Err(format!(
+                "the points of the {what} must follow along the wall; the wall keeps its flat {flat}"
+            ));
         }
         Ok(Some(TopLine { points }))
+    }
+
+    /// The lowest point of the line.
+    pub fn min(&self) -> f64 {
+        self.points.iter().map(|p| p[1]).fold(f64::MAX, f64::min)
+    }
+
+    /// A line level at `height`.
+    pub fn flat(height: f64) -> TopLine {
+        TopLine {
+            points: vec![[0.0, height], [1.0, height]],
+        }
+    }
+
+    /// Whether `self`, as a bottom line, lies above `top` anywhere (proposal 0024): compared at
+    /// every point of both lines, taking the lowest side of a step of the top and the highest of
+    /// the bottom.
+    pub fn rises_above(&self, top: &TopLine) -> bool {
+        let at = |s: f64| {
+            (
+                self.at_left(s).max(self.at_right(s)),
+                top.at_left(s).min(top.at_right(s)),
+            )
+        };
+        self.points.iter().chain(&top.points).any(|p| {
+            let (b, t) = at(p[0]);
+            b > t + 1e-9
+        })
     }
 
     /// The highest point of the line.
@@ -94,6 +145,19 @@ impl TopLine {
         for p in &self.points {
             if p[0] > a && p[0] < b {
                 m = m.min(p[1]);
+            }
+        }
+        m
+    }
+
+    /// The highest the line is anywhere between two distances.
+    pub fn max_between(&self, a: f64, b: f64) -> f64 {
+        let (a, b) = (a.min(b), a.max(b));
+        let mut m = self.at_right(a).max(self.at_left(a));
+        m = m.max(self.at_right(b)).max(self.at_left(b));
+        for p in &self.points {
+            if p[0] > a && p[0] < b {
+                m = m.max(p[1]);
             }
         }
         m
@@ -145,6 +209,54 @@ impl TopLine {
     }
 }
 
+/// The plane that cuts the top of a wall with a straight path (proposal 0024): its height
+/// above the wall's base on the path at distance 0, and its slopes in degrees along the path
+/// (positive rises with the distance) and across it (positive rises towards the left).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Face {
+    /// Height above the wall's base, on the path at distance 0.
+    pub height: f64,
+    /// Slope along the path, degrees.
+    pub slope_along: f64,
+    /// Slope across the path, degrees; positive rises towards the left.
+    pub slope_across: f64,
+}
+
+impl Face {
+    /// Read the face of a wall from its evaluation, by the name `top_face`: `Ok(None)` when
+    /// there is none (null), `Err(note)` when the engine cannot use it (a bent path, or a
+    /// slope of 80 degrees or more); the wall then keeps its flat top.
+    pub fn from_evaluation(
+        ev: &crate::run::Evaluation,
+        plan: &WallPlan,
+    ) -> Result<Option<Face>, String> {
+        let Ok(Value::Context(c)) = ev.eval("top_face") else {
+            return Ok(None);
+        };
+        let get = |k: &str| c.get(k).and_then(num).unwrap_or(0.0);
+        let face = Face {
+            height: get("height"),
+            slope_along: get("slope_along"),
+            slope_across: get("slope_across"),
+        };
+        if plan.path.len() != 2 || plan.curve.is_some() {
+            return Err("the top face is for a wall with a straight path (one segment); the wall keeps its flat top".into());
+        }
+        if face.slope_along.abs() >= 80.0 || face.slope_across.abs() >= 80.0 {
+            return Err("the slopes of the top face must be less than 80 degrees; the wall keeps its flat top".into());
+        }
+        Ok(Some(face))
+    }
+
+    /// Height above the wall's base at distance `s` along the path and `n` across it (positive
+    /// to the left).
+    pub fn at(&self, s: f64, n: f64) -> f64 {
+        self.height
+            + s * self.slope_along.to_radians().tan()
+            + n * self.slope_across.to_radians().tan()
+    }
+}
+
 /// Keep the part of an elevation polygon with `lo <= z <= hi` (Sutherland–Hodgman on a polygon
 /// of points `[distance, z]`).
 pub fn clip_heights(poly: &[[f64; 2]], lo: f64, hi: f64) -> Vec<[f64; 2]> {
@@ -191,6 +303,30 @@ mod tests {
         assert!((s.at_left(2.0) - 2.0).abs() < 1e-12);
         assert!((s.at_right(2.0) - 3.0).abs() < 1e-12);
         assert!((s.min_between(1.0, 3.0) - 2.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn a_bottom_line_above_the_top_is_found() {
+        let top = TopLine::flat(3.0);
+        let up = |h: f64| TopLine {
+            points: vec![[0.0, 0.0], [6.0, h]],
+        };
+        assert!(!up(1.0).rises_above(&top));
+        assert!(!up(3.0).rises_above(&top));
+        assert!(up(3.5).rises_above(&top));
+        assert!((up(1.0).min() - 0.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn a_face_is_a_plane() {
+        let f = Face {
+            height: 3.0,
+            slope_along: 45.0,
+            slope_across: 30.0,
+        };
+        assert!((f.at(0.0, 0.0) - 3.0).abs() < 1e-12);
+        assert!((f.at(4.0, 0.0) - 7.0).abs() < 1e-12);
+        assert!((f.at(0.0, 0.1) - (3.0 + 0.1 * 30f64.to_radians().tan())).abs() < 1e-12);
     }
 
     #[test]
