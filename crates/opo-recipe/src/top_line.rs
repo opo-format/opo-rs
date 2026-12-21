@@ -62,7 +62,14 @@ impl TopLine {
             })
             .collect::<Option<Vec<_>>>()
             .ok_or_else(|| format!("the {what} is not a list of points [distance, height]"))?;
-        if plan.path.len() != 2 || plan.curve.is_some() {
+        // The top line may follow a bent path (proposal 0024); the bottom line, not yet.
+        let bent_ok = name == "top_line" && plan.curve.is_none() && plan.path.len() >= 2;
+        if !bent_ok && (plan.path.len() != 2 || plan.curve.is_some()) {
+            return Err(format!(
+                "the {what} is for a wall with a straight path (one segment); the wall keeps its flat {flat}"
+            ));
+        }
+        if plan.curve.is_some() {
             return Err(format!(
                 "the {what} is for a wall with a straight path (one segment); the wall keeps its flat {flat}"
             ));
@@ -72,7 +79,50 @@ impl TopLine {
                 "the points of the {what} must follow along the wall; the wall keeps its flat {flat}"
             ));
         }
-        Ok(Some(TopLine { points }))
+        let line = TopLine { points };
+        if plan.path.len() > 2 && !line.level_at_bends(plan) {
+            return Err(format!(
+                "the {what} is not level over a bend of the path (from the bend's distance less to plus the half-width of its mitre); the wall keeps its flat {flat}"
+            ));
+        }
+        Ok(Some(line))
+    }
+
+    /// The line with every distance moved by `by`: a line along a leg of a bent path, measured
+    /// from the start of the leg (`by` is minus the distance of the start of the leg).
+    pub fn shifted(&self, by: f64) -> TopLine {
+        TopLine {
+            points: self.points.iter().map(|p| [p[0] + by, p[1]]).collect(),
+        }
+    }
+
+    /// Whether the line is level over the zone of every bend of the wall's path (proposal
+    /// 0024): the distances from *d* − *e* to *d* + *e*, *d* the distance of the bend, *e* =
+    /// *f* · tan(*θ* / 2), *f* the distance from the path to the farthest face and *θ* the
+    /// angle the path turns. A slope, or a step inside the zone, is not level.
+    pub fn level_at_bends(&self, plan: &WallPlan) -> bool {
+        let f = plan.left.abs().max((plan.left - plan.thickness).abs());
+        let mut at = 0.0;
+        for w in plan.path.windows(3) {
+            let d1 = [w[1][0] - w[0][0], w[1][1] - w[0][1]];
+            let d2 = [w[2][0] - w[1][0], w[2][1] - w[1][1]];
+            let (l1, l2) = (d1[0].hypot(d1[1]), d2[0].hypot(d2[1]));
+            at += l1;
+            let cross = d1[0] * d2[1] - d1[1] * d2[0];
+            let denom = l1 * l2 + d1[0] * d2[0] + d1[1] * d2[1];
+            let e = if denom < 1e-9 {
+                1e6
+            } else {
+                f * cross.abs() / denom
+            };
+            let (a, b) = (at - e, at + e);
+            if self.points.windows(2).any(|q| {
+                (q[1][1] - q[0][1]).abs() > 1e-9 && q[0][0] < b - 1e-9 && q[1][0] > a + 1e-9
+            }) {
+                return false;
+            }
+        }
+        true
     }
 
     /// The lowest point of the line.
@@ -207,6 +257,124 @@ impl TopLine {
         }
         out
     }
+}
+
+/// One straight leg of a bent wall path (proposal 0024): where it starts along the path, its
+/// two ends, and the region of the plan that belongs to it, bounded by the mitre line at each
+/// bend (the first and the last leg run on past the ends of the path).
+#[derive(Debug, Clone)]
+pub struct Leg {
+    /// Distance along the path of the start of the leg.
+    pub start: f64,
+    /// The ends of the leg.
+    pub path: [[f64; 2]; 2],
+    /// The part of the plan that belongs to the leg.
+    pub region: crate::MultiPolygon<f64>,
+}
+
+/// Keep the part of a convex polygon on the side of the line through `p` with normal `n` that
+/// `n` points to (Sutherland–Hodgman).
+fn clip_half_plane(poly: &[[f64; 2]], p: [f64; 2], n: [f64; 2]) -> Vec<[f64; 2]> {
+    let f = |q: [f64; 2]| (q[0] - p[0]) * n[0] + (q[1] - p[1]) * n[1];
+    let mut out = Vec::new();
+    for i in 0..poly.len() {
+        let (a, b) = (poly[i], poly[(i + 1) % poly.len()]);
+        let (fa, fb) = (f(a), f(b));
+        if fa >= 0.0 {
+            out.push(a);
+        }
+        if (fa >= 0.0) != (fb >= 0.0) {
+            let t = fa / (fa - fb);
+            out.push([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]);
+        }
+    }
+    out
+}
+
+/// The legs of a bent path, in order. A wall's plan shape is cut along the mitre line of each
+/// bend: the `region` of each leg lies between the lines through its two ends along the sum of
+/// the left normals of the two legs that meet there, and the strip along the leg, as wide as
+/// the wall (`left` and `thickness`, as in a [`WallPlan`]) and as much again on each side, so a
+/// part of the wall that comes back near another leg is not taken for this one. The first and
+/// the last leg are not bounded at the ends of the path.
+pub fn legs(path: &[[f64; 2]], left: f64, thickness: f64) -> Vec<Leg> {
+    let unit = |a: [f64; 2], b: [f64; 2]| {
+        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+        let l = dx.hypot(dy).max(1e-12);
+        ([dx / l, dy / l], l)
+    };
+    let normal = |u: [f64; 2]| [-u[1], u[0]];
+    let n_legs = path.len().saturating_sub(1);
+    let total: f64 = path
+        .windows(2)
+        .map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]))
+        .sum();
+    let big = 4.0 * total + 20.0;
+    let c = path[0];
+    let square = [
+        [c[0] - big, c[1] - big],
+        [c[0] + big, c[1] - big],
+        [c[0] + big, c[1] + big],
+        [c[0] - big, c[1] + big],
+    ];
+    // The mitre line at the vertex between leg `v - 1` and leg `v`: its direction.
+    let mitre = |v: usize| -> [f64; 2] {
+        let n1 = normal(unit(path[v - 1], path[v]).0);
+        let n2 = normal(unit(path[v], path[v + 1]).0);
+        let m = [n1[0] + n2[0], n1[1] + n2[1]];
+        let l = m[0].hypot(m[1]);
+        if l < 1e-9 { n2 } else { [m[0] / l, m[1] / l] }
+    };
+    let mut out = Vec::new();
+    let mut start = 0.0;
+    for k in 0..n_legs {
+        let (u, len) = unit(path[k], path[k + 1]);
+        let mut ring = square.to_vec();
+        // The strip along the leg: offsets from `left + thickness` down to `left - 2 * thickness`.
+        let nu = normal(u);
+        ring = clip_half_plane(
+            &ring,
+            [
+                path[k][0] + nu[0] * (left + thickness),
+                path[k][1] + nu[1] * (left + thickness),
+            ],
+            [-nu[0], -nu[1]],
+        );
+        ring = clip_half_plane(
+            &ring,
+            [
+                path[k][0] + nu[0] * (left - 2.0 * thickness),
+                path[k][1] + nu[1] * (left - 2.0 * thickness),
+            ],
+            nu,
+        );
+        for (v, towards) in [(k, 1.0), (k + 1, -1.0)] {
+            if v == 0 || v == n_legs {
+                continue;
+            }
+            let m = mitre(v);
+            let mut n = normal(m);
+            // Keep the side the leg lies on.
+            if (n[0] * u[0] + n[1] * u[1]) * towards < 0.0 {
+                n = [-n[0], -n[1]];
+            }
+            ring = clip_half_plane(&ring, path[v], n);
+        }
+        let mut pts: Vec<(f64, f64)> = ring.iter().map(|q| (q[0], q[1])).collect();
+        if let Some(first) = pts.first().copied() {
+            pts.push(first);
+        }
+        out.push(Leg {
+            start,
+            path: [path[k], path[k + 1]],
+            region: crate::MultiPolygon(vec![crate::Polygon::new(
+                crate::LineString::from(pts),
+                vec![],
+            )]),
+        });
+        start += len;
+    }
+    out
 }
 
 /// The plane that cuts the top of a wall with a straight path (proposal 0024): its height
@@ -348,5 +516,62 @@ mod tests {
             .sum::<f64>()
             / 2.0;
         assert!((area.abs() - 8.0).abs() < 1e-12);
+    }
+
+    fn bent_plan() -> WallPlan {
+        WallPlan {
+            path: vec![[0.0, 0.0], [4.0, 0.0], [4.0, 3.0]],
+            left: 0.1,
+            thickness: 0.2,
+            layers: Vec::new(),
+            bottom: 0.0,
+            top: 3.0,
+            curve: None,
+            top_line: None,
+        }
+    }
+
+    #[test]
+    fn a_line_is_level_over_a_bend_or_not() {
+        let plan = bent_plan();
+        let line = |p: Vec<[f64; 2]>| TopLine { points: p };
+        // The zone of the bend at 4 m is from 3.9 m to 4.1 m (e = 0.1 x tan 45).
+        assert!(line(vec![[0.0, 2.0], [3.5, 3.0], [4.5, 3.0], [7.0, 4.0]]).level_at_bends(&plan));
+        assert!(line(vec![[0.0, 3.0], [3.9, 3.0], [3.9, 4.0], [7.0, 4.0]]).level_at_bends(&plan));
+        assert!(!line(vec![[0.0, 2.0], [7.0, 4.0]]).level_at_bends(&plan));
+        assert!(!line(vec![[0.0, 3.0], [4.0, 3.0], [4.0, 4.0], [7.0, 4.0]]).level_at_bends(&plan));
+    }
+
+    #[test]
+    fn the_legs_of_a_bent_path_split_it_along_the_mitre() {
+        use geo::Area;
+        let legs = legs(&bent_plan().path, 0.1, 0.2);
+        assert_eq!(legs.len(), 2);
+        assert!((legs[0].start - 0.0).abs() < 1e-12);
+        assert!((legs[1].start - 4.0).abs() < 1e-12);
+        // The mitred wall (0.2 m thick) cut along the mitre line gives each leg its own part.
+        let wall = |pts: &[(f64, f64)]| {
+            crate::MultiPolygon(vec![crate::Polygon::new(
+                crate::LineString::from(pts.to_vec()),
+                vec![],
+            )])
+        };
+        let l = wall(&[
+            (0.0, -0.1),
+            (4.1, -0.1),
+            (4.1, 3.0),
+            (3.9, 3.0),
+            (3.9, 0.1),
+            (0.0, 0.1),
+            (0.0, -0.1),
+        ]);
+        let part = |k: usize| {
+            let outside = crate::joins::difference_exact(&l, &legs[k].region);
+            crate::joins::difference_exact(&l, &outside).unsigned_area()
+        };
+        // Leg 1: 4 m x 0.2 m (the mitre gives and takes the same triangle); leg 2: 3 m x 0.2 m.
+        assert!((part(0) - 0.8).abs() < 1e-9, "{}", part(0));
+        assert!((part(1) - 0.6).abs() < 1e-9, "{}", part(1));
+        assert!((part(0) + part(1) - 1.4).abs() < 1e-9);
     }
 }

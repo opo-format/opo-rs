@@ -340,6 +340,45 @@ fn a_section_is_as_high_as_the_face_on_the_path() {
 }
 
 #[test]
+fn a_section_under_a_face_is_sloped_across_the_wall() {
+    let (lib, wall) = load();
+    let w = face_wall(
+        &lib,
+        &wall,
+        json!({"top_face_slope_across": 30}),
+        &Context::default(),
+    );
+    let scene = build_scene(&[&w], &[], Lod::Medium).unwrap();
+    // The wall is 0.2 m thick, centred on its path; the face is 3 m high on the path and rises
+    // towards the left (positive offsets).
+    let t = 30f64.to_radians().tan();
+    let section = scene.walls[0].section(2.0);
+    let total: f64 = section.iter().map(|(p, _)| p.area()).sum();
+    assert!((total - 0.2 * 3.0).abs() < 1e-9, "{total}");
+    let mut pts: Vec<[f64; 3]> = Vec::new();
+    for (p, _) in &section {
+        if let opo_engine::Profile::Area { outer, .. } = p {
+            pts.extend(outer.0.iter().flat_map(|c| c.points.iter().copied()));
+        }
+    }
+    let (xs, ys): (Vec<f64>, Vec<f64>) = pts.iter().map(|q| (q[0], q[1])).unzip();
+    let high = xs
+        .iter()
+        .zip(&ys)
+        .filter(|(_, y)| (**y - 0.1).abs() < 1e-9)
+        .map(|(x, _)| *x)
+        .fold(f64::MIN, f64::max);
+    let low = xs
+        .iter()
+        .zip(&ys)
+        .filter(|(_, y)| (**y + 0.1).abs() < 1e-9)
+        .map(|(x, _)| *x)
+        .fold(f64::MIN, f64::max);
+    assert!((high - (3.0 + 0.1 * t)).abs() < 1e-9, "{high}");
+    assert!((low - (3.0 - 0.1 * t)).abs() < 1e-9, "{low}");
+}
+
+#[test]
 fn a_bottom_line_with_a_top_line_gives_a_body_of_the_true_shape() {
     let (lib, wall) = load();
     let inputs = object(&json!({
@@ -357,4 +396,162 @@ fn a_bottom_line_with_a_top_line_gives_a_body_of_the_true_shape() {
     assert_eq!(section.top_line.len(), 3);
     assert_eq!(section.bottom_line.len(), 2);
     assert!(section.face.is_none());
+}
+
+// The top line on a bent path (proposal 0024).
+
+fn bent_wall<'a>(
+    lib: &Library,
+    wall: &'a opo_engine::Object,
+    ctx: &Context,
+) -> opo_engine::Evaluated<'a> {
+    let inputs = object(&json!({
+        "path": [[0, 0], [4, 0], [4, 3]],
+        "top_line": [[0, 2], [3.5, 3], [4.5, 3], [7, 4]]
+    }));
+    wall.evaluate_in(
+        lib,
+        &object(&json!({"layers": one_layer()})),
+        &inputs,
+        None,
+        ctx,
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_bent_wall_is_one_solid_under_its_line() {
+    let (lib, wall) = load();
+    let w = bent_wall(&lib, &wall, &Context::default());
+    let scene = build_scene(&[&w], &[], Lod::Medium).unwrap();
+    assert!(
+        scene.walls[0].notes.is_empty(),
+        "{:?}",
+        scene.walls[0].notes
+    );
+    let v = scene.walls[0].body.exact_volume().unwrap();
+    assert!((v - 4.1).abs() < 1e-9, "{v}");
+    let section = scene.walls[0].section.as_ref().unwrap();
+    assert_eq!(section.top_line.len(), 4);
+}
+
+#[test]
+fn a_plan_cut_of_a_bent_wall_shows_it_only_where_the_line_is_above_the_cut() {
+    let (lib, wall) = load();
+    // Cut at 2.5 m: the line is below it for the first 1.75 m of the first leg.
+    let ctx = Context {
+        cut_height: 2.5,
+        ..Context::default()
+    };
+    let w = bent_wall(&lib, &wall, &ctx);
+    let scene = build_scene(&[&w], &[], Lod::Medium).unwrap();
+    let total: f64 = scene.walls[0].layers.iter().map(|(p, _)| p.area()).sum();
+    assert!((total - (1.4 - 0.2 * 1.75)).abs() < 1e-9, "{total}");
+    // Cut at 3.5 m: it is above it from 5.75 m to 7.0 m along the path (the second leg ends at 7).
+    let ctx = Context {
+        cut_height: 3.5,
+        ..Context::default()
+    };
+    let w = bent_wall(&lib, &wall, &ctx);
+    let scene = build_scene(&[&w], &[], Lod::Medium).unwrap();
+    let total: f64 = scene.walls[0].layers.iter().map(|(p, _)| p.area()).sum();
+    assert!((total - 0.2 * 1.25).abs() < 1e-9, "{total}");
+}
+
+#[test]
+fn a_section_of_a_bent_wall_is_as_high_as_the_line_where_it_is_cut() {
+    let (lib, wall) = load();
+    let w = bent_wall(&lib, &wall, &Context::default());
+    let scene = build_scene(&[&w], &[], Lod::Medium).unwrap();
+    let height = |at: f64| -> f64 {
+        scene.walls[0]
+            .section(at)
+            .iter()
+            .map(|(p, _)| p.area())
+            .sum::<f64>()
+            / 0.2
+    };
+    assert!((height(1.75) - 2.5).abs() < 1e-9);
+    assert!((height(4.0) - 3.0).abs() < 1e-9);
+    assert!((height(5.75) - 3.5).abs() < 1e-9);
+}
+
+#[test]
+fn an_opening_in_the_second_leg_is_cut_off_at_the_line() {
+    let (lib, wall) = load();
+    let opening = lib
+        .load(&spec().join("conformance/fixtures/library/templates/IfcOpeningElement"))
+        .unwrap();
+    let ctx = Context::default();
+    let w = bent_wall(&lib, &wall, &ctx);
+    let values = object(&json!({"width": 1.0, "height": 3.5, "sill_height": 0.0}));
+    let ev = opening
+        .evaluate_in(
+            &lib,
+            &values,
+            &Map::new(),
+            Some(&w.provides().unwrap()),
+            &ctx,
+        )
+        .unwrap();
+    let placements = [Placement::new(&ev, 0, 5.5)];
+    let scene = build_scene(&[&w], &placements, Lod::Medium).unwrap();
+    assert!(
+        scene.walls[0].notes.iter().any(|n| n.contains("top line")),
+        "{:?}",
+        scene.walls[0].notes
+    );
+    // The opening takes the wall under the line, up to 3.5 m: 0.2 x (6.7 / 2 x 0.75 + 0.25 x 3.5).
+    let v = scene.walls[0].body.exact_volume().unwrap();
+    assert!(
+        (v - (4.1 - 0.2 * (3.35 * 0.75 + 0.875))).abs() < 1e-9,
+        "{v}"
+    );
+}
+
+#[test]
+fn a_line_that_climbs_through_a_bend_leaves_the_flat_top_and_says_so() {
+    let (lib, wall) = load();
+    let inputs = object(&json!({"path": [[0, 0], [4, 0], [4, 3]], "top_line": [[0, 2], [7, 4]]}));
+    let w = wall
+        .evaluate_in(
+            &lib,
+            &object(&json!({"layers": one_layer()})),
+            &inputs,
+            None,
+            &Context::default(),
+        )
+        .unwrap();
+    let scene = build_scene(&[&w], &[], Lod::Medium).unwrap();
+    assert!(
+        scene.walls[0].notes.iter().any(|n| n.contains("level")),
+        "{:?}",
+        scene.walls[0].notes
+    );
+    let v = scene.walls[0].body.exact_volume().unwrap();
+    assert!((v - 4.2).abs() < 1e-9, "{v}");
+}
+
+#[test]
+fn a_step_inside_a_bend_is_not_level_but_one_at_its_edge_is() {
+    let (lib, wall) = load();
+    let run = |line: Value| {
+        let inputs = object(&json!({"path": [[0, 0], [4, 0], [4, 3]], "top_line": line}));
+        let w = wall
+            .evaluate_in(
+                &lib,
+                &object(&json!({"layers": one_layer()})),
+                &inputs,
+                None,
+                &Context::default(),
+            )
+            .unwrap();
+        build_scene(&[&w], &[], Lod::Medium).unwrap().walls[0]
+            .notes
+            .clone()
+    };
+    // The zone is from 3.9 m to 4.1 m.
+    assert!(!run(json!([[0, 3], [4, 3], [4, 4], [7, 4]])).is_empty());
+    assert!(run(json!([[0, 3], [4.1, 3], [4.1, 4], [7, 4]])).is_empty());
+    assert!(run(json!([[0, 3], [3.9, 3], [3.9, 4], [7, 4]])).is_empty());
 }
