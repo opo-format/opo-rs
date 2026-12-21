@@ -1049,7 +1049,7 @@ fn sweep(profile: &Value, path: &[V3], roll: f64, ends: &Ends) -> Result<Value, 
             add(scale(across, -sr), scale(vert, cr)),
         );
         let place = |p: V3| add(p0, add(scale(a2, p[0]), scale(v2, p[1])));
-        // A square end keeps the exact extrusion; a cut end is a mesh only.
+        // A square end is one extrusion; a cut end is an extrusion less cutters.
         let cut = start.1.is_some() || end.1.is_some();
         for (poly, exact) in &polys {
             let t = triangulate(poly)?;
@@ -1075,13 +1075,64 @@ fn sweep(profile: &Value, path: &[V3], roll: f64, ends: &Ends) -> Result<Value, 
                 (base, top)
             };
             let solid = Solid::new([base, top].concat(), prism_faces(&t));
-            let exact = exact.as_ref().filter(|_| !cut).map(|p| Exact::Body {
-                body: p.pulled(&place, seg),
+            let exact = exact.as_ref().map(|p| Exact::Body {
+                body: if cut {
+                    cut_body(p, &t.verts, &place, d, l, (&start, &end))
+                } else {
+                    p.pulled(&place, seg)
+                },
             });
             out.push(Geometry::new(Shape::Solid(solid)).with_exact(exact));
         }
     }
     Ok(list_value(out))
+}
+
+/// The exact body of a piece of a sweep with a cut end (proposal 0008): the profile pulled
+/// past both cut planes, less one cutter at each cut end. A cutter is the profile projected
+/// along the piece onto the cut plane (an ellipse for a round section) and pulled out of the
+/// piece, so a round rail keeps its true elliptical faces. `place` puts the profile at the
+/// start of the piece, `d` is its unit direction and `l` its length. A cutter may reach past
+/// the pulled body; it never touches what is kept.
+fn cut_body(
+    profile: &Profile,
+    verts: &[[f64; 2]],
+    place: &impl Fn(V3) -> V3,
+    d: V3,
+    l: f64,
+    (start, end): (&CutPlane, &CutPlane),
+) -> Body {
+    // A margin for the sampled profile, so the cut planes always clear the pulled body.
+    const M: f64 = 0.01;
+    let base: Vec<V3> = verts.iter().map(|[u, v]| place([*u, *v, 0.0])).collect();
+    let top: Vec<V3> = base.iter().map(|b| add(*b, scale(d, l))).collect();
+    let range = |t: Vec<f64>| {
+        t.iter()
+            .fold([f64::MAX, f64::MIN], |r, x| [r[0].min(*x), r[1].max(*x)])
+    };
+    let (rs, re) = (range(slides(&base, d, start)), range(slides(&top, d, end)));
+    let from_s = if start.1.is_some() { rs[0] - M } else { 0.0 };
+    let from_e = l + if end.1.is_some() { re[1] + M } else { 0.0 };
+    let shifted = |p: V3| add(place(p), scale(d, from_s));
+    let body = profile.pulled(&shifted, scale(d, from_e - from_s));
+    // Each cutter: the profile slid to the plane, pulled out of the piece by `sign`.
+    let mut minus = Vec::new();
+    let mut cutter = |plane: &CutPlane, lift: f64, range: [f64; 2], sign: f64| {
+        let Some(n) = plane.1 else { return };
+        let at = plane.0;
+        let onto = |p: V3| {
+            let q = add(place(p), scale(d, lift));
+            add(q, scale(d, dot(n, sub(at, q)) / dot(n, d)))
+        };
+        let len = range[1] - range[0] + M;
+        minus.push(profile.pulled(&onto, scale(d, sign * len)));
+    };
+    cutter(start, 0.0, rs, -1.0);
+    cutter(end, l, re, 1.0);
+    Body::Difference {
+        from: Box::new(body),
+        minus,
+    }
 }
 
 /// How the first or the last end of a swept member is cut (proposal 0008).
@@ -1877,7 +1928,10 @@ mod tests {
         let s = cut_sweep(&[[0.0; 3], [4.0, 0.0, 0.0]], cuts).unwrap();
         assert!((volume(&s) - 0.16).abs() < 1e-12);
         let g = &flatten(&s).unwrap()[0];
-        assert!(g.exact.is_none(), "a cut end has no exact solid");
+        let Some(Exact::Body { body }) = &g.exact else {
+            panic!("a cut end has an exact solid");
+        };
+        assert!((body.volume() - 0.16).abs() < 1e-9, "{}", body.volume());
         let pts = &g.solid().unwrap().points;
         let at_end = |z: f64| {
             pts.iter()
@@ -1885,6 +1939,40 @@ mod tests {
         };
         assert!(at_end(0.1).all(|p| (p[0] - 3.9).abs() < 1e-12));
         assert!(at_end(-0.1).all(|p| (p[0] - 4.1).abs() < 1e-12));
+    }
+
+    #[test]
+    fn a_round_section_mitred_at_a_bend_is_exact() {
+        let disc = apply(
+            Op::Circle,
+            Plane::Profile,
+            &[pt(&[0.0, 0.0]), Value::Number(0.05), Value::Null],
+        )
+        .unwrap();
+        let path = V::List(
+            [[0.0; 3], [2.0, 0.0, 0.0], [2.0, 2.0, 0.0]]
+                .iter()
+                .map(|p| pt(p))
+                .collect(),
+        );
+        let s = apply(Op::Sweep, Plane::Xy, &[disc, path]).unwrap();
+        let g = flatten(&s).unwrap();
+        assert_eq!(g.len(), 2);
+        let mut total = 0.0;
+        for p in &g {
+            let Some(Exact::Body { body }) = &p.exact else {
+                panic!("a mitred round piece has an exact body");
+            };
+            assert!(matches!(body, Body::Difference { .. }));
+            // The exact volume agrees with the mesh (a polygon of the circle) within the
+            // chord error.
+            let (e, m) = (body.volume(), p.solid().unwrap().volume());
+            assert!((e - m).abs() < 5e-3 * e, "{e} {m}");
+            total += e;
+        }
+        // The mitre loses and gains the same wedge: pi r^2 times the centre-line length.
+        let want = std::f64::consts::PI * 0.05 * 0.05 * 4.0;
+        assert!((total - want).abs() < 1e-4 * want, "{total} {want}");
     }
 
     #[test]
