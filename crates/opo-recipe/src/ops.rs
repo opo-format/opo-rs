@@ -182,7 +182,7 @@ fn exact_profiles(v: &Value) -> Result<Option<Vec<Profile>>, Error> {
 }
 
 /// Whether every curve of a profile is straight.
-fn polygonal(p: &Profile) -> bool {
+pub(crate) fn polygonal(p: &Profile) -> bool {
     match p {
         Profile::Area { outer, holes } => std::iter::once(outer)
             .chain(holes)
@@ -498,9 +498,12 @@ pub(crate) fn apply(op: Op, plane: Plane, a: &[Value]) -> Result<Value, Error> {
             .into_value()
         }
         Op::Extrude => extrude(arg(0), num(op, "from", arg(1))?, num(op, "to", arg(2))?)?,
-        Op::Sweep if crate::curve_ops::is_curve_context(arg(1)) => {
-            crate::curve_ops::sweep(arg(0), arg(1), opt_num(op, "roll", a.get(2), 0.0)?)?
-        }
+        Op::Sweep if crate::curve_ops::is_curve_context(arg(1)) => crate::curve_ops::sweep(
+            arg(0),
+            arg(1),
+            opt_num(op, "roll", a.get(2), 0.0)?,
+            &Ends::read(op, &a[2.min(a.len())..])?,
+        )?,
         Op::Sweep => sweep(
             arg(0),
             &points3(op, "path", arg(1))?,
@@ -1152,12 +1155,12 @@ pub(crate) enum EndCut {
 /// The cuts at the two ends of a swept member.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Ends {
-    start: EndCut,
-    end: EndCut,
+    pub(crate) start: EndCut,
+    pub(crate) end: EndCut,
 }
 
 /// The plane of a cut: a point on it and its outward normal, `None` where the cut is square.
-type CutPlane = (V3, Option<V3>);
+pub(crate) type CutPlane = (V3, Option<V3>);
 
 impl EndCut {
     /// Read `name` and its normal; `kind` and `normal` are the argument values (missing = square).
@@ -1198,7 +1201,7 @@ impl EndCut {
     }
 
     /// The plane of this cut at `p`, where the path leaves the member in direction `out`.
-    fn plane(&self, p: V3, out: V3, which: &str) -> Result<CutPlane, Error> {
+    pub(crate) fn plane(&self, p: V3, out: V3, which: &str) -> Result<CutPlane, Error> {
         let n = match self {
             EndCut::Square => return Ok((p, None)),
             EndCut::Vertical => {
@@ -1221,7 +1224,7 @@ impl EndCut {
             EndCut::Plane(n) => *n,
         };
         // More than 80 degrees from the direction of the path: the cut runs nearly along it.
-        if dot(n, out) < 80f64.to_radians().cos() {
+        if dot(n, out) < 80f64.to_radians().cos() - 1e-12 {
             return Err(Error::Op(format!(
                 "sweep: the {which} cut normal is more than 80 degrees from the path"
             )));
@@ -1233,7 +1236,7 @@ impl EndCut {
 impl Ends {
     /// Read the cut arguments from the optional arguments after `profile` and `path`:
     /// `roll`, `start_cut`, `end_cut`, `start_cut_normal`, `end_cut_normal`.
-    fn read(op: Op, rest: &[Value]) -> Result<Self, Error> {
+    pub(crate) fn read(op: Op, rest: &[Value]) -> Result<Self, Error> {
         let g = |i: usize| rest.get(i);
         Ok(Ends {
             start: EndCut::read(op, "start_cut", g(1), g(3))?,
