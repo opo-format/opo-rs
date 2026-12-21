@@ -43,6 +43,9 @@ pub struct WallPlan {
     /// The true path when it has arcs (proposal 0013); `path` is then its polyline, fine
     /// enough to find where walls meet. `None` for a path of straight segments.
     pub curve: Option<opo_feel::curve::Curve>,
+    /// The top line of a wall with a straight path (proposal 0019); `top` is then its highest
+    /// point. Walls join over the part where both are high enough.
+    pub top_line: Option<crate::top_line::TopLine>,
 }
 
 impl WallPlan {
@@ -65,6 +68,78 @@ impl WallPlan {
     /// Whether two walls share some height, so they can join.
     pub fn meets_in_height(&self, other: &WallPlan) -> bool {
         self.top.min(other.top) - self.bottom.max(other.bottom) > 1e-9
+    }
+
+    /// Whether the wall is higher than `level` where a point `p` in plan meets its path. A wall
+    /// without a top line is as high everywhere as its `top`; with one, the height there is the
+    /// lowest of the two sides of a step. Beyond the ends of the path the line is level.
+    pub fn high_at(&self, p: [f64; 2], level: f64) -> bool {
+        let Some(line) = &self.top_line else {
+            return self.top > level + 1e-9;
+        };
+        let (a, b) = (self.path[0], self.path[self.path.len() - 1]);
+        let d = [b[0] - a[0], b[1] - a[1]];
+        let len = (d[0] * d[0] + d[1] * d[1]).sqrt().max(1e-12);
+        let s = ((p[0] - a[0]) * d[0] + (p[1] - a[1]) * d[1]) / len;
+        self.bottom + line.at_left(s).min(line.at_right(s)) > level + 1e-9
+    }
+
+    /// The strips across a wall with a top line (as wide as the plan can be) where its line is
+    /// higher than `level`; `None` for a wall without one (proposal 0019).
+    fn high_strips(&self, level: f64) -> Option<MultiPolygon<f64>> {
+        let line = self.top_line.as_ref()?;
+        let p0 = self.path[0];
+        let p1 = self.path[self.path.len() - 1];
+        let (dx, dy) = (p1[0] - p0[0], p1[1] - p0[1]);
+        let len = (dx * dx + dy * dy).sqrt().max(1e-12);
+        let (u, n) = ([dx / len, dy / len], [-dy / len, dx / len]);
+        let (reach, across) = (len + 1e4, 1e4);
+        let world = |s: f64, t: f64| (p0[0] + u[0] * s + n[0] * t, p0[1] + u[1] * s + n[1] * t);
+        Some(MultiPolygon(
+            line.above(level - self.bottom, -reach, reach)
+                .into_iter()
+                .map(|[a, b]| {
+                    Polygon::new(
+                        LineString::from(vec![
+                            world(a, -across),
+                            world(b, -across),
+                            world(b, across),
+                            world(a, across),
+                            world(a, -across),
+                        ]),
+                        vec![],
+                    )
+                })
+                .collect(),
+        ))
+    }
+
+    /// The heights at which a wall with a top line changes where it meets the ends of other
+    /// walls: its own height there, from the base up (proposal 0019).
+    fn heights_at_meetings(&self, others: &[WallPlan], me: usize) -> Vec<f64> {
+        let Some(line) = &self.top_line else {
+            return Vec::new();
+        };
+        let (a, b) = (self.path[0], self.path[self.path.len() - 1]);
+        let d = [b[0] - a[0], b[1] - a[1]];
+        let len = (d[0] * d[0] + d[1] * d[1]).sqrt().max(1e-12);
+        let mut out = Vec::new();
+        for o in others
+            .iter()
+            .enumerate()
+            .filter(|(k, _)| *k != me)
+            .map(|(_, o)| o)
+        {
+            for p in [o.path[0], o.path[o.path.len().saturating_sub(1)]] {
+                if o.path.len() < 2 || nearest(p, &self.path).0 > MEET {
+                    continue;
+                }
+                let s = ((p[0] - a[0]) * d[0] + (p[1] - a[1]) * d[1]) / len;
+                out.push(self.bottom + line.at_left(s));
+                out.push(self.bottom + line.at_right(s));
+            }
+        }
+        out
     }
 }
 
@@ -156,6 +231,7 @@ impl WallPlan {
             bottom: height("bottom", f64::NEG_INFINITY),
             top: height("top", f64::INFINITY),
             curve,
+            top_line: None,
         })
     }
 }
@@ -601,16 +677,24 @@ pub fn join(walls: &[WallPlan]) -> Vec<JoinedWall> {
 pub fn join_with(walls: &[WallPlan], overrides: &[JoinOverride]) -> Vec<JoinedWall> {
     let walls = shared_corners(walls);
     let n = walls.len();
-    let mut out = join_active(&walls, &vec![true; n], overrides);
+    let mut out = join_active(&walls, &vec![true; n], overrides, None);
     // Heights where the set of walls present changes.
     let mut zs: Vec<f64> = walls
         .iter()
         .flat_map(|w| [w.bottom, w.top])
         .filter(|z| z.is_finite())
         .collect();
+    for (i, w) in walls.iter().enumerate() {
+        zs.extend(
+            w.heights_at_meetings(&walls, i)
+                .into_iter()
+                .filter(|z| z.is_finite()),
+        );
+    }
     zs.sort_by(f64::total_cmp);
     zs.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
-    let mut cache: Vec<(Vec<bool>, Vec<JoinedWall>)> = Vec::new();
+    let lined = walls.iter().any(|w| w.top_line.is_some());
+    let mut cache: Vec<(Vec<bool>, u64, Vec<JoinedWall>)> = Vec::new();
     for (i, w) in walls.iter().enumerate() {
         let mut cuts: Vec<f64> = std::iter::once(w.bottom)
             .chain(
@@ -633,17 +717,24 @@ pub fn join_with(walls: &[WallPlan], overrides: &[JoinOverride]) -> Vec<JoinedWa
                 .iter()
                 .map(|o| o.bottom < mid && mid < o.top)
                 .collect();
-            let shape = if active.iter().all(|a| *a) {
+            let shape = if !lined && active.iter().all(|a| *a) {
                 out[i].shape.clone()
             } else {
-                let k = match cache.iter().position(|(a, _)| *a == active) {
+                // Walls with top lines join differently at each height (proposal 0019).
+                let level = lined.then_some(mid);
+                let key = level.map_or(0, f64::to_bits);
+                let k = match cache.iter().position(|(a, l, _)| *a == active && *l == key) {
                     Some(k) => k,
                     None => {
-                        cache.push((active.clone(), join_active(&walls, &active, overrides)));
+                        cache.push((
+                            active.clone(),
+                            key,
+                            join_active(&walls, &active, overrides, level),
+                        ));
                         cache.len() - 1
                     }
                 };
-                cache[k].1[i].shape.clone()
+                cache[k].2[i].shape.clone()
             };
             match pieces.last_mut() {
                 Some(last) if last.2 == shape => last.1 = z[1],
@@ -656,8 +747,19 @@ pub fn join_with(walls: &[WallPlan], overrides: &[JoinOverride]) -> Vec<JoinedWa
 }
 
 /// Join the walls marked active, where they share height; the others are left empty.
-fn join_active(walls: &[WallPlan], active: &[bool], overrides: &[JoinOverride]) -> Vec<JoinedWall> {
+///
+/// With a `level`, walls with top lines meet only where both are higher than it at the joint
+/// (proposal 0019).
+fn join_active(
+    walls: &[WallPlan],
+    active: &[bool],
+    overrides: &[JoinOverride],
+    level: Option<f64>,
+) -> Vec<JoinedWall> {
     let meet = |a: usize, b: usize| active[a] && active[b] && walls[a].meets_in_height(&walls[b]);
+    let high = |a: usize, b: usize, p: [f64; 2]| {
+        level.is_none_or(|z| walls[a].high_at(p, z) && walls[b].high_at(p, z))
+    };
     let n = walls.len();
     // Extend each wall's path at ends that meet another wall, so the walls overlap there.
     let mut paths: Vec<Vec<[f64; 2]>> = walls.iter().map(|w| w.path.clone()).collect();
@@ -684,7 +786,7 @@ fn join_active(walls: &[WallPlan], active: &[bool], overrides: &[JoinOverride]) 
         for (end, inner) in [(0usize, 1usize), (pa.len() - 1, pa.len() - 2)] {
             let p = pa[end];
             for b in 0..n {
-                if a == b || walls[b].path.len() < 2 || !meet(a, b) {
+                if a == b || walls[b].path.len() < 2 || !meet(a, b) || !high(a, b, p) {
                     continue;
                 }
                 let pb = &walls[b].path;
@@ -1036,7 +1138,15 @@ fn join_active(walls: &[WallPlan], active: &[bool], overrides: &[JoinOverride]) 
                     }
                 }
                 None => {
-                    let whole_b = zones[b].iter().fold(empty(), |acc, z| acc.union(z));
+                    let mut whole_b = zones[b].iter().fold(empty(), |acc, z| acc.union(z));
+                    // Under top lines, walls overlap only where both are higher than the level.
+                    if let Some(z) = level {
+                        for w in [a, b] {
+                            if let Some(high) = walls[w].high_strips(z) {
+                                whole_b = whole_b.intersection(&high);
+                            }
+                        }
+                    }
                     for zone in zones[a].iter_mut() {
                         *zone = zone.difference(&whole_b);
                     }
@@ -1174,6 +1284,7 @@ mod tests {
             bottom: 0.0,
             top: 3.0,
             curve: None,
+            top_line: None,
         }
     }
 
@@ -1228,6 +1339,7 @@ mod tests {
             bottom: 0.0,
             top: 3.0,
             curve: None,
+            top_line: None,
         };
         let j = join(&[
             w(vec![[0.0, 0.0], [5.0, 0.0]]),
@@ -1317,6 +1429,34 @@ mod tests {
     }
 
     #[test]
+    fn a_stem_is_not_cut_above_the_top_line_it_meets() {
+        // Proposal 0019: a T under a through wall whose line steps from 2 m to 4 m.
+        let mk = |path: Vec<[f64; 2]>, line: Option<Vec<[f64; 2]>>| WallPlan {
+            top: 4.0,
+            top_line: line.map(|points| crate::top_line::TopLine { points }),
+            ..wall(path, 0.2)
+        };
+        let j = join(&[
+            mk(
+                vec![[0.0, 0.0], [6.0, 0.0]],
+                Some(vec![[0.0, 2.0], [3.0, 2.0], [3.0, 4.0], [6.0, 4.0]]),
+            ),
+            mk(vec![[1.5, 3.0], [1.5, 0.0]], None),
+        ]);
+        let p = &j[1].pieces;
+        assert_eq!(p.len(), 2, "{p:?}");
+        assert_eq!((p[0].0, p[0].1, p[1].0, p[1].1), (0.0, 2.0, 2.0, 4.0));
+        assert!(
+            (p[0].2.unsigned_area() - 0.2 * 2.9).abs() < 1e-6,
+            "cut at the face"
+        );
+        assert!(
+            (p[1].2.unsigned_area() - 0.2 * 3.0).abs() < 1e-6,
+            "runs to the axis"
+        );
+    }
+
+    #[test]
     fn walls_join_only_where_they_share_height() {
         let at = |path: Vec<[f64; 2]>, bottom: f64, top: f64| WallPlan {
             bottom,
@@ -1370,6 +1510,7 @@ mod tests {
             bottom: 0.0,
             top: 3.0,
             curve: None,
+            top_line: None,
         }
     }
 
@@ -1574,6 +1715,7 @@ mod tests {
             bottom: 0.0,
             top: 3.0,
             curve: None,
+            top_line: None,
         }
     }
 
@@ -1637,6 +1779,7 @@ mod tests {
             bottom: 0.0,
             top: 3.0,
             curve: None,
+            top_line: None,
         };
         let star = |a: f64| {
             let a = a.to_radians();
@@ -1734,6 +1877,7 @@ mod tests {
             bottom: 0.0,
             top: 3.0,
             curve: None,
+            top_line: None,
         }
     }
     const A: [[f64; 2]; 2] = [[0.0, 0.0], [5.0, 0.0]];

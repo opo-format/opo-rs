@@ -999,6 +999,7 @@ pub fn build_scene_with_elements(
         match opo_recipe::top_line::TopLine::from_evaluation(&w.ev, &plans[i]) {
             Ok(Some(t)) if plans[i].bottom.is_finite() => {
                 plans[i].top = plans[i].bottom + t.max();
+                plans[i].top_line = Some(t.clone());
                 top_lines[i] = Some(t);
             }
             Ok(_) => {}
