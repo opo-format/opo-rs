@@ -635,6 +635,9 @@ impl Body {
         let Body::Difference { from, minus } = self else {
             return Ok(self.volume());
         };
+        if matches!(**from, Body::Revolution { .. }) {
+            return crate::arc_cut::revolution_minus_volume(from, minus);
+        }
         let Some(pieces) = crate::convex::from_body(from) else {
             return Err("the body cut from has curved edges or is itself a difference".into());
         };
