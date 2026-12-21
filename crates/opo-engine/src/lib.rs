@@ -691,6 +691,9 @@ pub struct WallSection {
     /// 0, and its slopes along and across the wall in degrees. A section is cut by the face
     /// where it is cut, sloped across the wall.
     pub face: Option<[f64; 3]>,
+    /// The path of the wall, for a face on a bent path (the face is one plane in the frame of
+    /// the first leg; a section across a later leg sees it turned).
+    pub path: Vec<[f64; 2]>,
 }
 
 impl SceneWall {
@@ -741,8 +744,17 @@ impl SceneWall {
         // wall (proposal 0024): the area above the line `x = c + k * y` goes (`x` the height, `y`
         // the offset from the path).
         if let Some([h, along, across]) = s.face {
-            let c = s.heights[0] + h + at * along.to_radians().tan();
-            let k = across.to_radians().tan();
+            // The plane in the frame of the first leg: gradient (kx, ky) along and across it.
+            let (kx, ky) = (along.to_radians().tan(), across.to_radians().tan());
+            let u0 = opo_recipe::joins::point_at(&s.path, 0.0).1;
+            let (pt, d) = opo_recipe::joins::point_at(&s.path, at);
+            let p0 = s.path[0];
+            let (dx, dy) = (pt[0] - p0[0], pt[1] - p0[1]);
+            let (ps, pn) = (dx * u0[0] + dy * u0[1], -dx * u0[1] + dy * u0[0]);
+            // The section's own directions in that frame.
+            let (ds, dn) = (d[0] * u0[0] + d[1] * u0[1], -d[0] * u0[1] + d[1] * u0[0]);
+            let c = s.heights[0] + h + ps * kx + pn * ky;
+            let k = kx * (-dn) + ky * ds;
             let (y0, y1) = (s.left - s.thickness - 1.0, s.left + 1.0);
             let ring = [
                 (c + k * y0, y0),
@@ -980,6 +992,7 @@ fn legs_of(
 fn bent_body(
     plan: &opo_recipe::joins::WallPlan,
     line: &opo_recipe::top_line::TopLine,
+    under: Option<&opo_recipe::top_line::TopLine>,
     base: f64,
     pieces: &[(f64, f64, opo_recipe::MultiPolygon<f64>)],
 ) -> Result<Body, Error> {
@@ -1003,7 +1016,8 @@ fn bent_body(
         if leg_pieces.iter().all(|(_, _, s)| s.0.is_empty()) {
             continue;
         }
-        match top_line_body(&p, &leg_line, None, base, &leg_pieces)? {
+        let leg_under = under.map(|u| u.shifted(-leg.start));
+        match top_line_body(&p, &leg_line, leg_under.as_ref(), base, &leg_pieces)? {
             Body::Union { of } if of.is_empty() => {}
             body => bodies.push(body),
         }
@@ -1125,6 +1139,15 @@ fn bottom_line_gaps(
 ) -> opo_recipe::MultiPolygon<f64> {
     let (s0, s1, _) = shape_extent(plan, shape);
     strips(plan, &line.above(level, s0, s1), shape)
+}
+
+/// The height of the top face above the wall's base at a point of the plan. The face is one
+/// plane, in the frame of the first leg of the path (proposal 0024).
+fn face_at_point(path: &[[f64; 2]], face: &opo_recipe::top_line::Face, at: [f64; 2]) -> f64 {
+    let p0 = path[0];
+    let u = opo_recipe::joins::point_at(path, 0.0).1;
+    let (dx, dy) = (at[0] - p0[0], at[1] - p0[1]);
+    face.at(dx * u[0] + dy * u[1], -dx * u[1] + dy * u[0])
 }
 
 /// The part of the plan where the top face is not above `level` (from the wall's base): a half
@@ -1406,7 +1429,13 @@ pub fn build_scene_with_elements(
                     .clone()
                     .unwrap_or_else(|| opo_recipe::top_line::TopLine::flat(plans[wi].top - bottom));
                 if plans[wi].path.len() > 2 {
-                    bent_body(&plans[wi], &line, bottom, &pieces)?
+                    bent_body(
+                        &plans[wi],
+                        &line,
+                        bottom_lines[wi].as_ref(),
+                        bottom,
+                        &pieces,
+                    )?
                 } else {
                     top_line_body(
                         &plans[wi],
@@ -1459,9 +1488,17 @@ pub fn build_scene_with_elements(
             }
         }
         if let Some(b) = &bottom_lines[wi] {
-            cut_away
-                .0
-                .extend(bottom_line_gaps(&plans[wi], b, level, &j.shape).0);
+            if plans[wi].path.len() > 2 {
+                for (leg_plan, leg_line, shape) in legs_of(&plans[wi], b, &j.shape) {
+                    cut_away
+                        .0
+                        .extend(bottom_line_gaps(&leg_plan, &leg_line, level, &shape).0);
+                }
+            } else {
+                cut_away
+                    .0
+                    .extend(bottom_line_gaps(&plans[wi], b, level, &j.shape).0);
+            }
         }
         if let Some(f) = &faces[wi] {
             cut_away.0.extend(face_gaps(&plans[wi], f, level).0);
@@ -1593,7 +1630,13 @@ pub fn build_scene_with_elements(
                 );
                 let low = [along.0, along.1]
                     .iter()
-                    .flat_map(|s| [left, right].map(|n| base + f.at(*s, n)))
+                    .flat_map(|s| {
+                        let (pt, dir) = opo_recipe::joins::point_at(&plans[p.wall].path, *s);
+                        [left, right].map(|n| {
+                            let at = [pt[0] - dir[1] * n, pt[1] + dir[0] * n];
+                            base + face_at_point(&plans[p.wall].path, f, at)
+                        })
+                    })
                     .fold(f64::INFINITY, f64::min);
                 if hi[2] > low + 1e-9 {
                     scene_walls[p.wall].notes.push(format!(
@@ -1918,6 +1961,7 @@ pub fn build_scene_with_elements(
             face: faces[i]
                 .as_ref()
                 .map(|f| [f.height, f.slope_along, f.slope_across]),
+            path: plan.path.clone(),
         });
         w.layers = areas
             .into_iter()
