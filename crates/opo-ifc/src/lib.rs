@@ -43,8 +43,12 @@
 //!   `Panel…`) as `IfcDoorLiningProperties`, `IfcDoorPanelProperties` and their window
 //!   counterparts.
 //!
-//! Not yet written: areas and lengths of objects other than walls, a plan `FootPrint` for
-//! free objects without symbols.
+//! - objects other than walls: `GrossFootPrintArea` and `NetFootPrintArea` of an object with
+//!   one part that is a vertical extrusion; a free object without plan symbols gets the
+//!   outlines of its vertical extrusions as its `FootPrint`.
+//!
+//! Not yet written: other areas and lengths of objects other than walls (surface areas,
+//! `Length`).
 //!
 //! The same scene, options and seed always give the same file: GlobalIds are derived from
 //! the seed and each entity's place in the scene.
@@ -472,10 +476,15 @@ pub fn write_all(
         // An object that names a decomposition has its parts below it: the element keeps the
         // plan, its parts the solids.
         let groups = decompose(f.object, &parts);
+        // Without plan symbols the plan shows the solids' outlines as the `FootPrint`.
+        let mut plan = symbol_items(&symbols);
+        if plan.is_empty() {
+            plan = bodies.iter().flat_map(body_outlines).collect();
+        }
         let shape = if groups.is_empty() {
-            w.shape_with_plan(&body_ctx, &bodies, &symbol_items(&symbols))?
+            w.shape_with_plan(&body_ctx, &bodies, &plan)?
         } else {
-            w.shape_with_plan(&body_ctx, &[], &symbol_items(&symbols))?
+            w.shape_with_plan(&body_ctx, &[], &plan)?
         };
         let storey_pl = &storey_ids[f.storey].1;
         let pl = w.add(format!("IFCLOCALPLACEMENT({storey_pl},{wcs})"));
@@ -1535,11 +1544,19 @@ impl Measured {
                 _ => None,
             };
         }
+        // The footprint is exact for one part only; the plan areas of several parts may
+        // overlap, and the sum would count the overlap twice.
+        let footprint = match parts {
+            [only] => footprint_area(&only.body),
+            _ => None,
+        };
         Measured {
             gross_volume: Some(volume),
             net_volume: Some(volume),
             gross_weight: weight,
             net_weight: weight,
+            gross_footprint_area: footprint,
+            net_footprint_area: footprint,
             ..Measured::default()
         }
     }
@@ -1801,6 +1818,24 @@ fn outlines(p: &Profile) -> Vec<PlanItem> {
             .collect(),
         Profile::Union { of } => of.iter().flat_map(outlines).collect(),
         Profile::Difference { from, .. } => outlines(from),
+    }
+}
+
+/// The outlines seen from above of a solid made of vertical extrusions: the outer loop and
+/// the holes of each. A difference gives its first part's outlines. Other solids give none.
+fn body_outlines(b: &Body) -> Vec<PlanItem> {
+    match b {
+        Body::Extrusion {
+            outer,
+            holes,
+            direction,
+        } if direction[0].abs() < 1e-9 && direction[1].abs() < 1e-9 => std::iter::once(outer)
+            .chain(holes)
+            .map(|l| PlanItem::Outline(l.clone()))
+            .collect(),
+        Body::Union { of } => of.iter().flat_map(body_outlines).collect(),
+        Body::Difference { from, .. } => body_outlines(from),
+        _ => Vec::new(),
     }
 }
 
