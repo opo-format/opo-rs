@@ -586,9 +586,13 @@ impl Body {
                 angle.to_radians().abs() * (m(outer) - holes.iter().map(m).sum::<f64>())
             }
             Body::Union { of } => of.iter().map(Body::volume).sum(),
-            Body::Difference { from, minus } => self
-                .exact_volume()
-                .unwrap_or_else(|_| from.volume() - minus.iter().map(Body::volume).sum::<f64>()),
+            // Not measurable exactly (curved edges): the straight-edged body with 512 chords
+            // to a curve, within a few parts in a million, else the plain difference.
+            Body::Difference { from, minus } => self.exact_volume().unwrap_or_else(|_| {
+                self.faceted(512)
+                    .exact_volume()
+                    .unwrap_or_else(|_| from.volume() - minus.iter().map(Body::volume).sum::<f64>())
+            }),
         }
     }
 
