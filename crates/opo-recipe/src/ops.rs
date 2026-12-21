@@ -505,6 +505,7 @@ pub(crate) fn apply(op: Op, plane: Plane, a: &[Value]) -> Result<Value, Error> {
             arg(0),
             &points3(op, "path", arg(1))?,
             opt_num(op, "roll", a.get(2), 0.0)?,
+            &Ends::read(op, &a[2.min(a.len())..])?,
         )?,
         Op::Loft => {
             let list = arg(0).as_list().ok_or_else(|| {
@@ -548,7 +549,7 @@ pub(crate) fn apply(op: Op, plane: Plane, a: &[Value]) -> Result<Value, Error> {
                     Value::Number(segments),
                 ],
             )?;
-            let swept = flatten(&sweep(&disc, &[s, e], 0.0)?)?;
+            let swept = flatten(&sweep(&disc, &[s, e], 0.0, &Ends::default())?)?;
             let body = Body::cylinder(s, e, r);
             list_value(
                 swept
@@ -996,7 +997,7 @@ fn frame(d: V3) -> (V3, V3, V3) {
     (d, across, cross(d, across))
 }
 
-fn sweep(profile: &Value, path: &[V3], roll: f64) -> Result<Value, Error> {
+fn sweep(profile: &Value, path: &[V3], roll: f64, ends: &Ends) -> Result<Value, Error> {
     let mut out = Vec::new();
     let mut polys: Vec<(Polygon<f64>, Option<Profile>)> = Vec::new();
     for g in flatten(profile)? {
@@ -1013,30 +1014,208 @@ fn sweep(profile: &Value, path: &[V3], roll: f64) -> Result<Value, Error> {
         polys.extend(exact_parts(shape, whole));
     }
     let (cr, sr) = (roll.to_radians().cos(), roll.to_radians().sin());
-    for w in path.windows(2) {
-        let seg = sub(w[1], w[0]);
-        let l = norm(seg);
-        if l < 1e-9 {
-            continue;
-        }
+    // Pieces of the path with their directions; zero-length pieces are skipped.
+    let pieces: Vec<(V3, V3, f64)> = path
+        .windows(2)
+        .filter_map(|w| {
+            let l = norm(sub(w[1], w[0]));
+            (l >= 1e-9).then(|| (w[0], unit(sub(w[1], w[0])), l))
+        })
+        .collect();
+    let path_end: Vec<V3> = path
+        .windows(2)
+        .filter(|w| norm(sub(w[1], w[0])) >= 1e-9)
+        .map(|w| w[1])
+        .collect();
+    let last = pieces.len().saturating_sub(1);
+    for (i, &(p0, d, l)) in pieces.iter().enumerate() {
+        let p1 = path_end[i];
+        // The cut plane (point and outward normal) at each end of this piece.
+        let start = if i == 0 {
+            ends.start.plane(p0, scale(d, -1.0), "start")?
+        } else {
+            let prev = pieces[i - 1].1;
+            (p0, bisector(prev, d)?.map(|n| scale(n, -1.0)))
+        };
+        let end = if i == last {
+            ends.end.plane(p1, d, "end")?
+        } else {
+            (p1, bisector(d, pieces[i + 1].1)?)
+        };
+        let seg = sub(p1, p0);
         let (d, across, vert) = frame(seg);
         let (a2, v2) = (
             add(scale(across, cr), scale(vert, sr)),
             add(scale(across, -sr), scale(vert, cr)),
         );
-        let place = |p: V3| add(w[0], add(scale(a2, p[0]), scale(v2, p[1])));
+        let place = |p: V3| add(p0, add(scale(a2, p[0]), scale(v2, p[1])));
+        // A square end keeps the exact extrusion; a cut end is a mesh only.
+        let cut = start.1.is_some() || end.1.is_some();
         for (poly, exact) in &polys {
             let t = triangulate(poly)?;
             let base: Vec<V3> = t.verts.iter().map(|[u, v]| place([*u, *v, 0.0])).collect();
             let top: Vec<V3> = base.iter().map(|b| add(*b, scale(d, l))).collect();
+            let (base, top) = if cut {
+                let (ts, te) = (slides(&base, d, &start), slides(&top, d, &end));
+                // Each line of the member must keep some length after both cuts.
+                if ts.iter().zip(&te).any(|(s, e)| l + e - s < 1e-9) {
+                    return Err(Error::Op(format!(
+                        "sweep: the cuts leave no length on piece {} of the path",
+                        i + 1
+                    )));
+                }
+                let moved = |pts: &[V3], t: &[f64]| -> Vec<V3> {
+                    pts.iter()
+                        .zip(t)
+                        .map(|(p, t)| add(*p, scale(d, *t)))
+                        .collect()
+                };
+                (moved(&base, &ts), moved(&top, &te))
+            } else {
+                (base, top)
+            };
             let solid = Solid::new([base, top].concat(), prism_faces(&t));
-            let exact = exact.as_ref().map(|p| Exact::Body {
+            let exact = exact.as_ref().filter(|_| !cut).map(|p| Exact::Body {
                 body: p.pulled(&place, seg),
             });
             out.push(Geometry::new(Shape::Solid(solid)).with_exact(exact));
         }
     }
     Ok(list_value(out))
+}
+
+/// How the first or the last end of a swept member is cut (proposal 0008).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub(crate) enum EndCut {
+    /// Square to the path.
+    #[default]
+    Square,
+    /// A plumb end: the plane holds the up direction.
+    Vertical,
+    /// A level end.
+    Horizontal,
+    /// A plane with this normal, pointing out of the member.
+    Plane(V3),
+}
+
+/// The cuts at the two ends of a swept member.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Ends {
+    start: EndCut,
+    end: EndCut,
+}
+
+/// The plane of a cut: a point on it and its outward normal, `None` where the cut is square.
+type CutPlane = (V3, Option<V3>);
+
+impl EndCut {
+    /// Read `name` and its normal; `kind` and `normal` are the argument values (missing = square).
+    fn read(
+        op: Op,
+        name: &str,
+        kind: Option<&Value>,
+        normal: Option<&Value>,
+    ) -> Result<Self, Error> {
+        match kind {
+            None | Some(Value::Null) => Ok(EndCut::Square),
+            Some(Value::String(s)) => match s.as_str() {
+                "square" => Ok(EndCut::Square),
+                "vertical" => Ok(EndCut::Vertical),
+                "horizontal" => Ok(EndCut::Horizontal),
+                "plane" => {
+                    let n = match normal {
+                        None | Some(Value::Null) => {
+                            return Err(Error::Op(format!(
+                                "sweep: '{name}' is plane but '{name}_normal' is missing"
+                            )));
+                        }
+                        Some(v) => p3(op, &format!("{name}_normal"), v)?,
+                    };
+                    if norm(n) < 1e-12 {
+                        return Err(Error::Op(format!("sweep: '{name}_normal' is zero")));
+                    }
+                    Ok(EndCut::Plane(unit(n)))
+                }
+                other => Err(Error::Op(format!(
+                    "sweep: '{name}' must be square, vertical, horizontal or plane, got {other:?}"
+                ))),
+            },
+            Some(v) => Err(Error::Op(format!(
+                "sweep: '{name}' must be text, got {v:?}"
+            ))),
+        }
+    }
+
+    /// The plane of this cut at `p`, where the path leaves the member in direction `out`.
+    fn plane(&self, p: V3, out: V3, which: &str) -> Result<CutPlane, Error> {
+        let n = match self {
+            EndCut::Square => return Ok((p, None)),
+            EndCut::Vertical => {
+                let h = [out[0], out[1], 0.0];
+                if norm(h) < 1e-9 {
+                    return Err(Error::Op(format!(
+                        "sweep: a vertical {which} cut on a vertical path"
+                    )));
+                }
+                unit(h)
+            }
+            EndCut::Horizontal => {
+                if out[2].abs() < 1e-9 {
+                    return Err(Error::Op(format!(
+                        "sweep: a horizontal {which} cut on a path with no rise"
+                    )));
+                }
+                [0.0, 0.0, out[2].signum()]
+            }
+            EndCut::Plane(n) => *n,
+        };
+        // More than 80 degrees from the direction of the path: the cut runs nearly along it.
+        if dot(n, out) < 80f64.to_radians().cos() {
+            return Err(Error::Op(format!(
+                "sweep: the {which} cut normal is more than 80 degrees from the path"
+            )));
+        }
+        Ok((p, Some(n)))
+    }
+}
+
+impl Ends {
+    /// Read the cut arguments from the optional arguments after `profile` and `path`:
+    /// `roll`, `start_cut`, `end_cut`, `start_cut_normal`, `end_cut_normal`.
+    fn read(op: Op, rest: &[Value]) -> Result<Self, Error> {
+        let g = |i: usize| rest.get(i);
+        Ok(Ends {
+            start: EndCut::read(op, "start_cut", g(1), g(3))?,
+            end: EndCut::read(op, "end_cut", g(2), g(4))?,
+        })
+    }
+}
+
+/// The normal of the plane through the bend between two pieces, pointing along `a` (out of
+/// the piece that arrives): `None` where the pieces run on straight. A bend sharper than 150
+/// degrees is refused.
+fn bisector(a: V3, b: V3) -> Result<Option<V3>, Error> {
+    if norm(cross(a, b)) < 1e-12 && dot(a, b) > 0.0 {
+        return Ok(None);
+    }
+    if dot(a, b) < 150f64.to_radians().cos() {
+        return Err(Error::Op(
+            "sweep: a bend sharper than 150 degrees between the directions".into(),
+        ));
+    }
+    Ok(Some(unit(add(a, b))))
+}
+
+/// How far each point of an end face moves along `d` to reach the cut plane (zero for a
+/// square end).
+fn slides(pts: &[V3], d: V3, plane: &CutPlane) -> Vec<f64> {
+    match plane.1 {
+        None => vec![0.0; pts.len()],
+        Some(n) => pts
+            .iter()
+            .map(|&p| dot(n, sub(plane.0, p)) / dot(n, d))
+            .collect(),
+    }
 }
 
 /// A solid through closed 3D sections (proposal 0003): point `i` of each section joins point
@@ -1663,6 +1842,138 @@ mod tests {
         .unwrap();
         let e = cut(&odd, &b).unwrap_err().to_string();
         assert!(e.contains("difference") && e.contains("exact"), "{e}");
+    }
+
+    /// A 0.2 m square profile, a path and the cut arguments `[start_cut, end_cut, start_n, end_n]`.
+    fn cut_sweep(path: &[[f64; 3]], cuts: [Value; 4]) -> Result<Value, Error> {
+        let sq = apply(
+            Op::Rectangle,
+            Plane::Profile,
+            &[pt(&[-0.1, -0.1]), pt(&[0.1, 0.1])],
+        )
+        .unwrap();
+        let path = V::List(path.iter().map(|p| pt(p)).collect());
+        let [sc, ec, sn, en] = cuts;
+        apply(
+            Op::Sweep,
+            Plane::Xy,
+            &[sq, path, Value::Number(0.0), sc, ec, sn, en],
+        )
+    }
+
+    fn text(s: &str) -> Value {
+        Value::String(s.into())
+    }
+
+    fn none() -> [Value; 4] {
+        [Value::Null, Value::Null, Value::Null, Value::Null]
+    }
+
+    #[test]
+    fn a_plane_cut_end_slides_the_faces_onto_the_plane() {
+        let mut cuts = none();
+        cuts[1] = text("plane");
+        cuts[3] = pt(&[1.0, 0.0, 1.0]);
+        let s = cut_sweep(&[[0.0; 3], [4.0, 0.0, 0.0]], cuts).unwrap();
+        assert!((volume(&s) - 0.16).abs() < 1e-12);
+        let g = &flatten(&s).unwrap()[0];
+        assert!(g.exact.is_none(), "a cut end has no exact solid");
+        let pts = &g.solid().unwrap().points;
+        let at_end = |z: f64| {
+            pts.iter()
+                .filter(move |p| (p[2] - z).abs() < 1e-12 && p[0] > 2.0)
+        };
+        assert!(at_end(0.1).all(|p| (p[0] - 3.9).abs() < 1e-12));
+        assert!(at_end(-0.1).all(|p| (p[0] - 4.1).abs() < 1e-12));
+    }
+
+    #[test]
+    fn vertical_and_horizontal_ends_lie_on_their_planes() {
+        let path = [[0.0; 3], [3.4641016151377544, 0.0, 2.0]];
+        let mut cuts = none();
+        cuts[1] = text("vertical");
+        let g = &flatten(&cut_sweep(&path, cuts).unwrap()).unwrap()[0];
+        let pts = &g.solid().unwrap().points;
+        assert!(
+            pts[4..]
+                .iter()
+                .all(|p| (p[0] - 3.4641016151377544).abs() < 1e-9)
+        );
+        let mut cuts = none();
+        cuts[1] = text("horizontal");
+        let g = &flatten(&cut_sweep(&path, cuts).unwrap()).unwrap()[0];
+        let pts = &g.solid().unwrap().points;
+        assert!(pts[4..].iter().all(|p| (p[2] - 2.0).abs() < 1e-9));
+        // A start cut by `horizontal` is the plane z = 0.
+        let mut cuts = none();
+        cuts[0] = text("horizontal");
+        let g = &flatten(&cut_sweep(&path, cuts).unwrap()).unwrap()[0];
+        assert!(
+            g.solid().unwrap().points[..4]
+                .iter()
+                .all(|p| p[2].abs() < 1e-9)
+        );
+    }
+
+    #[test]
+    fn a_bend_is_mitred_without_overlap_or_gap() {
+        let s = cut_sweep(&[[0.0; 3], [2.0, 0.0, 0.0], [2.0, 2.0, 0.0]], none()).unwrap();
+        assert!((volume(&s) - 0.16).abs() < 1e-12, "{}", volume(&s));
+        let g = flatten(&s).unwrap();
+        let (a, b) = (g[0].solid().unwrap(), g[1].solid().unwrap());
+        // The end of the first piece is the start of the second, point for point, on the
+        // plane through the bend whose normal bisects the two directions.
+        let n = unit([1.0, 1.0, 0.0]);
+        let mut first: Vec<V3> = a.points[4..].to_vec();
+        let mut second: Vec<V3> = b.points[..4].to_vec();
+        for p in first.iter().chain(&second) {
+            assert!(dot(n, sub(*p, [2.0, 0.0, 0.0])).abs() < 1e-12);
+        }
+        let key = |p: &V3| {
+            (p[0] * 1e6).round() as i64 * 1_000_000_000
+                + (p[1] * 1e6).round() as i64 * 1000
+                + (p[2] * 1e6).round() as i64
+        };
+        first.sort_by_key(key);
+        second.sort_by_key(key);
+        for (p, q) in first.iter().zip(&second) {
+            assert!(norm(sub(*p, *q)) < 1e-12, "{p:?} {q:?}");
+        }
+    }
+
+    #[test]
+    fn steep_cuts_and_sharp_bends_are_refused() {
+        let mut cuts = none();
+        cuts[1] = text("plane");
+        // 85 degrees from the path.
+        cuts[3] = pt(&[0.0871557427476582, 0.0, 0.9961946980917455]);
+        let e = cut_sweep(&[[0.0; 3], [4.0, 0.0, 0.0]], cuts).unwrap_err();
+        assert!(e.to_string().contains("80 degrees"), "{e}");
+        // Exactly 79 degrees is allowed.
+        let mut cuts = none();
+        cuts[1] = text("plane");
+        cuts[3] = pt(&[0.19080899537654492, 0.0, 0.981627183447664]);
+        assert!(cut_sweep(&[[0.0; 3], [4.0, 0.0, 0.0]], cuts).is_ok());
+        let e = cut_sweep(&[[0.0; 3], [2.0, 0.0, 0.0], [0.134, 0.5, 0.0]], none()).unwrap_err();
+        assert!(e.to_string().contains("150 degrees"), "{e}");
+        let mut cuts = none();
+        cuts[1] = text("horizontal");
+        assert!(cut_sweep(&[[0.0; 3], [4.0, 0.0, 0.0]], cuts).is_err());
+        let mut cuts = none();
+        cuts[1] = text("plane");
+        assert!(
+            cut_sweep(&[[0.0; 3], [4.0, 0.0, 0.0]], cuts).is_err(),
+            "normal missing"
+        );
+        // Two cuts that cross inside a short piece leave no length.
+        let cuts = [
+            text("plane"),
+            text("plane"),
+            pt(&[-1.0, 0.0, -1.0]),
+            pt(&[1.0, 0.0, -1.0]),
+        ];
+        let e = cut_sweep(&[[0.0; 3], [0.05, 0.0, 0.0]], cuts).unwrap_err();
+        assert!(e.to_string().contains("no length"), "{e}");
     }
 
     #[test]
