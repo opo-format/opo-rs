@@ -36,7 +36,10 @@ fn top_line_follows_the_conformance_cases() {
             .unwrap()
             .iter()
             .map(|w| {
-                let inputs = object(&json!({"path": w["path"], "top_line": w["top_line"]}));
+                let mut inputs = object(&json!({"path": w["path"], "top_line": w["top_line"]}));
+                if let Some(b) = w.get("bottom_line") {
+                    inputs.insert("bottom_line".into(), b.clone());
+                }
                 wall.evaluate_in(&lib, &object(&w["values"]), &inputs, None, &ctx)
                     .unwrap_or_else(|e| panic!("{id}: {e}"))
             })
@@ -204,4 +207,154 @@ fn a_wall_without_a_top_line_is_as_before() {
     assert!(scene.walls[0].notes.is_empty());
     assert!(scene.walls[0].section.as_ref().unwrap().top_line.is_empty());
     assert!((scene.walls[0].body.volume() - 4.14).abs() < 1e-9);
+}
+
+// Bottom lines and top faces (proposal 0024).
+
+fn one_layer() -> Value {
+    json!([{"material": "concrete_block", "thickness": 0.2, "function": "structure", "core": true}])
+}
+
+fn ramp_wall<'a>(
+    lib: &Library,
+    wall: &'a opo_engine::Object,
+    ctx: &Context,
+) -> opo_engine::Evaluated<'a> {
+    let inputs = object(&json!({
+        "path": [[0, 0], [6, 0]],
+        "bottom_line": [[0, 0], [6, 2]]
+    }));
+    wall.evaluate_in(
+        lib,
+        &object(&json!({"layers": one_layer()})),
+        &inputs,
+        None,
+        ctx,
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_plan_cut_shows_the_wall_only_where_the_bottom_line_is_below_it() {
+    let (lib, wall) = load();
+    // Cut at 1.2 m: the underside of the ramp reaches 1.2 m at 3.6 m along the wall.
+    let ctx = Context {
+        cut_height: 1.2,
+        ..Context::default()
+    };
+    let w = ramp_wall(&lib, &wall, &ctx);
+    let scene = build_scene(&[&w], &[], Lod::Medium).unwrap();
+    let total: f64 = scene.walls[0].layers.iter().map(|(p, _)| p.area()).sum();
+    assert!((total - 3.6 * 0.2).abs() < 1e-9, "{total}");
+    // Cut above the whole underside (2 m): the whole plan, up to the top at 3 m.
+    let ctx = Context {
+        cut_height: 2.5,
+        ..Context::default()
+    };
+    let w = ramp_wall(&lib, &wall, &ctx);
+    let scene = build_scene(&[&w], &[], Lod::Medium).unwrap();
+    let total: f64 = scene.walls[0].layers.iter().map(|(p, _)| p.area()).sum();
+    assert!((total - 6.0 * 0.2).abs() < 1e-9, "{total}");
+}
+
+#[test]
+fn a_section_starts_at_the_bottom_line_where_it_is_cut() {
+    let (lib, wall) = load();
+    let w = ramp_wall(&lib, &wall, &Context::default());
+    let scene = build_scene(&[&w], &[], Lod::Medium).unwrap();
+    let height = |at: f64| -> f64 {
+        scene.walls[0]
+            .section(at)
+            .iter()
+            .map(|(p, _)| p.area())
+            .sum::<f64>()
+            / 0.2
+    };
+    assert!((height(0.0) - 3.0).abs() < 1e-9);
+    assert!((height(3.0) - 2.0).abs() < 1e-9);
+    assert!((height(6.0) - 1.0).abs() < 1e-9);
+    assert_eq!(
+        scene.walls[0].section.as_ref().unwrap().bottom_line.len(),
+        2
+    );
+}
+
+fn face_wall<'a>(
+    lib: &Library,
+    wall: &'a opo_engine::Object,
+    values: Value,
+    ctx: &Context,
+) -> opo_engine::Evaluated<'a> {
+    let mut v = object(&json!({
+        "layers": one_layer(), "top_mode": "unconnected", "unconnected_height": 8,
+        "top_face_on": true, "top_face_height": 3
+    }));
+    v.extend(object(&values));
+    wall.evaluate_in(
+        lib,
+        &v,
+        &object(&json!({"path": [[0, 0], [5, 0]]})),
+        None,
+        ctx,
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_plan_cut_shows_the_wall_only_where_the_face_is_above_it() {
+    let (lib, wall) = load();
+    // The face rises to the left (30 degrees), 3 m on the path: a cut at 3 m shows the left
+    // half of the wall only.
+    let ctx = Context {
+        cut_height: 3.0,
+        ..Context::default()
+    };
+    let w = face_wall(&lib, &wall, json!({"top_face_slope_across": 30}), &ctx);
+    let scene = build_scene(&[&w], &[], Lod::Medium).unwrap();
+    let total: f64 = scene.walls[0].layers.iter().map(|(p, _)| p.area()).sum();
+    assert!((total - 5.0 * 0.1).abs() < 1e-9, "{total}");
+}
+
+#[test]
+fn a_section_is_as_high_as_the_face_on_the_path() {
+    let (lib, wall) = load();
+    let w = face_wall(
+        &lib,
+        &wall,
+        json!({"top_face_slope_along": 45}),
+        &Context::default(),
+    );
+    let scene = build_scene(&[&w], &[], Lod::Medium).unwrap();
+    let height = |at: f64| -> f64 {
+        scene.walls[0]
+            .section(at)
+            .iter()
+            .map(|(p, _)| p.area())
+            .sum::<f64>()
+            / 0.2
+    };
+    assert!((height(0.0) - 3.0).abs() < 1e-9);
+    assert!((height(2.0) - 5.0).abs() < 1e-9);
+    // A wall under a face still has every layer and a body.
+    assert!((scene.walls[0].body.exact_volume().unwrap() - 0.2 * 5.0 * 5.5).abs() < 1e-9);
+}
+
+#[test]
+fn a_bottom_line_with_a_top_line_gives_a_body_of_the_true_shape() {
+    let (lib, wall) = load();
+    let inputs = object(&json!({
+        "path": [[0, 0], [6, 0]],
+        "top_line": [[0, 3], [3, 4.5], [6, 3]],
+        "bottom_line": [[0, 0], [6, 1]]
+    }));
+    let w = wall
+        .evaluate_in(&lib, &Map::new(), &inputs, None, &Context::default())
+        .unwrap();
+    let scene = build_scene(&[&w], &[], Lod::Medium).unwrap();
+    assert!(scene.walls[0].notes.is_empty());
+    assert!((scene.walls[0].body.exact_volume().unwrap() - 4.485).abs() < 1e-9);
+    let section = scene.walls[0].section.as_ref().unwrap();
+    assert_eq!(section.top_line.len(), 3);
+    assert_eq!(section.bottom_line.len(), 2);
+    assert!(section.face.is_none());
 }
