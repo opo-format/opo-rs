@@ -564,6 +564,8 @@ fn join_active(walls: &[WallPlan], active: &[bool]) -> Vec<JoinedWall> {
     let mut corners: Vec<(usize, usize, [f64; 2], [f64; 2])> = Vec::new();
     // (stem wall, through wall) for T joins.
     let mut tees: Vec<(usize, usize)> = Vec::new();
+    // (a, b) where wall a doubles back along wall b from its end: the later one runs behind.
+    let mut doubled: Vec<(usize, usize)> = Vec::new();
     for a in 0..n {
         let pa = &walls[a].path;
         if pa.len() < 2 {
@@ -595,9 +597,17 @@ fn join_active(walls: &[WallPlan], active: &[bool]) -> Vec<JoinedWall> {
                 } else {
                     None
                 };
-                let overlaps = cross.abs() < 1e-9
+                // Nearly along the other (a few degrees, within a wall's thickness over its length)
+                // is an overlap too: a run that doubles back at a sharp corner is.
+                let far = |e: [f64; 2]| ((p[0] - e[0]).powi(2) + (p[1] - e[1]).powi(2)).sqrt();
+                let len = far(pb[0]).max(far(pb[pb.len() - 1]));
+                let thick = walls[a].thickness.max(walls[b].thickness);
+                let overlaps = (cross.abs() < 1e-9 || (cross.abs() < 0.05 && cross.abs() * len <= thick))
                     && away.is_none_or(|w| into[0] * w[0] + into[1] * w[1] > 0.0);
                 if overlaps {
+                    if away.is_some_and(|w| into[0] * w[0] + into[1] * w[1] > 0.0) {
+                        doubled.push((a, b));
+                    }
                     continue;
                 }
                 let ext = walls[b].thickness + walls[a].thickness;
@@ -773,6 +783,13 @@ fn join_active(walls: &[WallPlan], active: &[bool]) -> Vec<JoinedWall> {
     // finishes of the two meet in each corner of the crossing.
     for a in 0..n {
         for b in 0..a {
+            if doubled.iter().any(|&(x, y)| (x == a && y == b) || (x == b && y == a)) {
+                // Doubled back along the other: the later wall is behind it, and gives up its zones.
+                for layer in zones[a].iter_mut() {
+                    *layer = MultiPolygon::new(vec![]);
+                }
+                continue;
+            }
             if !meet(a, b)
                 || tees.contains(&(a, b))
                 || tees.contains(&(b, a))
@@ -983,6 +1000,18 @@ mod tests {
             bottom: 0.0,
             top: 3.0,
         }
+    }
+
+    #[test]
+    fn a_run_that_doubles_back_at_a_sharp_corner_lets_the_first_run_through() {
+        // Curva's Wall preview: a run that doubles back at its middle point, about 180 degrees,
+        // 2.3 mrad off the line it doubles back along. The first wall keeps its solid.
+        let j = join(&[
+            wall(vec![[0.0, 0.0], [3.0, 0.0]], 0.3),
+            wall(vec![[3.0, 0.0], [0.003, 0.007]], 0.3),
+        ]);
+        assert!((j[0].shape.unsigned_area() - 0.9).abs() < 1e-6, "{}", j[0].shape.unsigned_area());
+        assert!(j[1].shape.unsigned_area() < 1e-9, "{}", j[1].shape.unsigned_area());
     }
 
     #[test]
