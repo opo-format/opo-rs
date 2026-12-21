@@ -62,16 +62,10 @@ impl TopLine {
             })
             .collect::<Option<Vec<_>>>()
             .ok_or_else(|| format!("the {what} is not a list of points [distance, height]"))?;
-        // The top line may follow a bent path (proposal 0024); the bottom line, not yet.
-        let bent_ok = name == "top_line" && plan.curve.is_none() && plan.path.len() >= 2;
-        if !bent_ok && (plan.path.len() != 2 || plan.curve.is_some()) {
+        // The line may follow a bent path (proposal 0024), but not a curve.
+        if plan.curve.is_some() || plan.path.len() < 2 {
             return Err(format!(
-                "the {what} is for a wall with a straight path (one segment); the wall keeps its flat {flat}"
-            ));
-        }
-        if plan.curve.is_some() {
-            return Err(format!(
-                "the {what} is for a wall with a straight path (one segment); the wall keeps its flat {flat}"
+                "the {what} is for a wall with a path of straight segments; the wall keeps its flat {flat}"
             ));
         }
         if points.windows(2).any(|w| w[1][0] < w[0][0]) {
@@ -392,8 +386,9 @@ pub struct Face {
 
 impl Face {
     /// Read the face of a wall from its evaluation, by the name `top_face`: `Ok(None)` when
-    /// there is none (null), `Err(note)` when the engine cannot use it (a bent path, or a
-    /// slope of 80 degrees or more); the wall then keeps its flat top.
+    /// there is none (null), `Err(note)` when the engine cannot use it (a wall along an arc, or
+    /// a slope of 80 degrees or more); the wall then keeps its flat top. On a bent path the face
+    /// is one plane in plan, in the frame of the first leg.
     pub fn from_evaluation(
         ev: &crate::run::Evaluation,
         plan: &WallPlan,
@@ -407,8 +402,8 @@ impl Face {
             slope_along: get("slope_along"),
             slope_across: get("slope_across"),
         };
-        if plan.path.len() != 2 || plan.curve.is_some() {
-            return Err("the top face is for a wall with a straight path (one segment); the wall keeps its flat top".into());
+        if plan.curve.is_some() || plan.path.len() < 2 {
+            return Err("the top face is for a wall with a path of straight segments; the wall keeps its flat top".into());
         }
         if face.slope_along.abs() >= 80.0 || face.slope_across.abs() >= 80.0 {
             return Err("the slopes of the top face must be less than 80 degrees; the wall keeps its flat top".into());

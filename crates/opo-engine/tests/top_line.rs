@@ -555,3 +555,178 @@ fn a_step_inside_a_bend_is_not_level_but_one_at_its_edge_is() {
     assert!(run(json!([[0, 3], [4.1, 3], [4.1, 4], [7, 4]])).is_empty());
     assert!(run(json!([[0, 3], [3.9, 3], [3.9, 4], [7, 4]])).is_empty());
 }
+
+// The bottom line and the top face on a bent path (proposal 0024).
+
+fn bent_values<'a>(
+    lib: &Library,
+    wall: &'a opo_engine::Object,
+    values: Value,
+    inputs: Value,
+    ctx: &Context,
+) -> opo_engine::Evaluated<'a> {
+    let mut v =
+        object(&json!({"layers": one_layer(), "top_mode": "unconnected", "unconnected_height": 8}));
+    v.extend(object(&values));
+    let mut i = object(&json!({"path": [[0, 0], [4, 0], [4, 3]]}));
+    i.extend(object(&inputs));
+    wall.evaluate_in(lib, &v, &i, None, ctx).unwrap()
+}
+
+fn area_over_thickness(scene: &opo_engine::Scene, at: f64) -> f64 {
+    scene.walls[0]
+        .section(at)
+        .iter()
+        .map(|(p, _)| p.area())
+        .sum::<f64>()
+        / 0.2
+}
+
+#[test]
+fn a_bent_wall_stands_on_its_bottom_line() {
+    let (lib, wall) = load();
+    let ctx = Context {
+        cut_height: 1.5,
+        ..Context::default()
+    };
+    let w = bent_values(
+        &lib,
+        &wall,
+        json!({"unconnected_height": 3}),
+        json!({"bottom_line": [[0, 0], [3.5, 1], [4.5, 1], [7, 2]]}),
+        &ctx,
+    );
+    let scene = build_scene(&[&w], &[], Lod::Medium).unwrap();
+    assert!(
+        scene.walls[0].notes.is_empty(),
+        "{:?}",
+        scene.walls[0].notes
+    );
+    // 0.2 x (21 - 6.5) m3 (proposal 0024, part 2).
+    let v = scene.walls[0].body.exact_volume().unwrap();
+    assert!((v - 2.9).abs() < 1e-9, "{v}");
+    // A plan cut at 1.5 m: the bottom line is above it from 5.75 m along the path.
+    let total: f64 = scene.walls[0].layers.iter().map(|(p, _)| p.area()).sum();
+    assert!((total - 0.2 * 5.75).abs() < 1e-9, "{total}");
+    // A section across the second leg starts at the line.
+    assert!((area_over_thickness(&scene, 5.75) - 1.5).abs() < 1e-9);
+    assert!((area_over_thickness(&scene, 4.0) - 2.0).abs() < 1e-9);
+}
+
+#[test]
+fn a_bottom_line_that_climbs_through_a_bend_leaves_the_flat_bottom_and_says_so() {
+    let (lib, wall) = load();
+    let w = bent_values(
+        &lib,
+        &wall,
+        json!({"unconnected_height": 3}),
+        json!({"bottom_line": [[0, 0], [7, 2]]}),
+        &Context::default(),
+    );
+    let scene = build_scene(&[&w], &[], Lod::Medium).unwrap();
+    assert!(
+        scene.walls[0].notes.iter().any(|n| n.contains("level")),
+        "{:?}",
+        scene.walls[0].notes
+    );
+    let v = scene.walls[0].body.exact_volume().unwrap();
+    assert!((v - 4.2).abs() < 1e-9, "{v}");
+}
+
+#[test]
+fn a_bent_wall_under_a_face_is_cut_by_one_plane() {
+    let (lib, wall) = load();
+    // z = 3 + y in the frame of the first leg: 1.4 x 3 + 0.899 m3.
+    let w = bent_values(
+        &lib,
+        &wall,
+        json!({"top_face_on": true, "top_face_height": 3, "top_face_slope_across": 45}),
+        json!({}),
+        &Context {
+            cut_height: 4.0,
+            ..Context::default()
+        },
+    );
+    let scene = build_scene(&[&w], &[], Lod::Medium).unwrap();
+    assert!(
+        scene.walls[0].notes.is_empty(),
+        "{:?}",
+        scene.walls[0].notes
+    );
+    let v = scene.walls[0].body.exact_volume().unwrap();
+    assert!((v - 5.099).abs() < 1e-9, "{v}");
+    // A plan cut at 4 m: the face is above it only where y > 1 (a strip of the second leg).
+    let total: f64 = scene.walls[0].layers.iter().map(|(p, _)| p.area()).sum();
+    assert!((total - 0.2 * 2.0).abs() < 1e-9, "{total}");
+    // A section across the second leg (at (4, 1.5)) is 3 + 1.5 high, level across the wall.
+    assert!((area_over_thickness(&scene, 5.5) - 4.5).abs() < 1e-9);
+}
+
+#[test]
+fn a_section_across_a_later_leg_sees_the_plane_turned() {
+    let (lib, wall) = load();
+    let w = bent_values(
+        &lib,
+        &wall,
+        json!({"top_face_on": true, "top_face_height": 3, "top_face_slope_along": 45, "unconnected_height": 9}),
+        json!({}),
+        &Context::default(),
+    );
+    let scene = build_scene(&[&w], &[], Lod::Medium).unwrap();
+    // z = 3 + x: across the second leg (x = 4 +- 0.1) the section is 7 m high on average,
+    // sloped across the wall.
+    assert!((area_over_thickness(&scene, 5.5) - 7.0).abs() < 1e-9);
+    let mut ys: Vec<(f64, f64)> = Vec::new();
+    for (p, _) in &scene.walls[0].section(5.5) {
+        if let opo_engine::Profile::Area { outer, .. } = p {
+            ys.extend(
+                outer
+                    .0
+                    .iter()
+                    .flat_map(|c| c.points.iter().map(|q| (q[0], q[1]))),
+            );
+        }
+    }
+    let top_at = |y: f64| {
+        ys.iter()
+            .filter(|(_, v)| (v - y).abs() < 1e-9)
+            .map(|(x, _)| *x)
+            .fold(f64::MIN, f64::max)
+    };
+    // Left of the second leg (direction +y) is -x: lower x, lower plane.
+    assert!((top_at(0.1) - 6.9).abs() < 1e-9, "{}", top_at(0.1));
+    assert!((top_at(-0.1) - 7.1).abs() < 1e-9, "{}", top_at(-0.1));
+}
+
+#[test]
+fn an_opening_in_the_second_leg_is_cut_off_at_the_face() {
+    let (lib, wall) = load();
+    let opening = lib
+        .load(&spec().join("conformance/fixtures/library/templates/IfcOpeningElement"))
+        .unwrap();
+    let notes = |height: f64| {
+        let ctx = Context::default();
+        let w = bent_values(
+            &lib,
+            &wall,
+            json!({"top_face_on": true, "top_face_height": 3, "top_face_slope_across": 45}),
+            json!({}),
+            &ctx,
+        );
+        let ev = opening
+            .evaluate_in(
+                &lib,
+                &object(&json!({"width": 1.0, "height": height, "sill_height": 0.0})),
+                &Map::new(),
+                Some(&w.provides().unwrap()),
+                &ctx,
+            )
+            .unwrap();
+        let placements = [Placement::new(&ev, 0, 5.5)];
+        let scene = build_scene(&[&w], &placements, Lod::Medium).unwrap();
+        scene.walls[0].notes.clone()
+    };
+    // The face is 4 m high where the opening starts (y = 1) and 5 m where it ends.
+    assert!(notes(3.5).is_empty());
+    assert!(notes(4.5).iter().any(|n| n.contains("top face")));
+}
