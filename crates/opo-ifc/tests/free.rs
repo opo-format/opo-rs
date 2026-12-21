@@ -158,3 +158,48 @@ fn a_name_does_not_change_the_global_id() {
         id(&written_with(opo_ifc::Options::default(), named))
     );
 }
+
+/// A column without plan symbols is drawn in plan by the outline of its solid (`FootPrint`),
+/// and its footprint area is measured when its template lists it under `from_geometry`.
+#[test]
+fn a_column_without_symbols_gets_a_plan_footprint_and_its_area() {
+    let lib = Library::new(&fixtures());
+    let path = fixtures().join("library/templates/IfcBeam/object.ifcx");
+    let text = std::fs::read_to_string(path)
+        .unwrap()
+        .replace("\"class\": \"IfcBeam\"", "\"class\": \"IfcColumn\"")
+        .replacen(
+            "\"OuterSurfaceArea\",",
+            "\"GrossFootPrintArea\",\n\"NetFootPrintArea\",",
+            1,
+        );
+    assert!(text.contains("\"GrossFootPrintArea\""));
+    let column_t = lib.load_bytes("column", text.as_bytes()).unwrap();
+    let column = column_t
+        .evaluate_in(
+            &lib,
+            &map(json!({"width": 0.3, "depth": 0.5})),
+            &map(json!({"path": [[0.0, 0.0, 0.0], [0.0, 0.0, 2.8]]})),
+            None,
+            &Context::default(),
+        )
+        .unwrap();
+    assert!(
+        column
+            .plan_symbols(opo_ifc::Options::default().lod)
+            .unwrap()
+            .is_empty()
+    );
+    let free = [Free::new(&column, [1.0, 1.0])];
+    let f = opo_ifc::write_all(&[], &[], &free, &opo_ifc::Options::default()).unwrap();
+    assert!(f.contains("'FootPrint','Curve2D'"), "{f}");
+    assert_eq!(count(&f, "IFCGEOMETRICREPRESENTATIONSUBCONTEXT"), 3);
+    for name in ["GrossFootPrintArea", "NetFootPrintArea"] {
+        let head = format!("IFCQUANTITYAREA('{name}',$,$,");
+        let v: f64 = f
+            .split_once(&head)
+            .and_then(|(_, r)| r.split(',').next()?.parse().ok())
+            .unwrap_or_else(|| panic!("{name} missing:\n{f}"));
+        assert!((v - 0.15).abs() < 1e-9, "{name} = {v}");
+    }
+}
