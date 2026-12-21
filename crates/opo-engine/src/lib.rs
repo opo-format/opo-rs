@@ -688,8 +688,8 @@ pub struct WallSection {
     /// wall's bottom]`. Empty: the underside is flat at `heights[0]`.
     pub bottom_line: Vec<[f64; 2]>,
     /// The top face (proposal 0024): its height above the wall's bottom on the path at distance
-    /// 0, and its slopes along and across the wall in degrees. A section is drawn up to the
-    /// face where it is cut, on the path of the wall.
+    /// 0, and its slopes along and across the wall in degrees. A section is cut by the face
+    /// where it is cut, sloped across the wall.
     pub face: Option<[f64; 3]>,
 }
 
@@ -720,18 +720,6 @@ impl SceneWall {
         } else {
             s.heights[1]
         };
-        let top = match s.face {
-            Some([h, along, across]) => top.min(
-                s.heights[0]
-                    + opo_recipe::top_line::Face {
-                        height: h,
-                        slope_along: along,
-                        slope_across: across,
-                    }
-                    .at(at, 0.0),
-            ),
-            None => top,
-        };
         let bottom = if s.bottom_line.len() >= 2 {
             let line = opo_recipe::top_line::TopLine {
                 points: s.bottom_line.clone(),
@@ -740,7 +728,7 @@ impl SceneWall {
         } else {
             s.heights[0]
         };
-        opo_recipe::wrap::section_areas_at(
+        let mut areas = opo_recipe::wrap::section_areas_at(
             &layers,
             s.left,
             s.thickness,
@@ -748,18 +736,43 @@ impl SceneWall {
             top,
             &voids,
             Some(at),
-        )
-        .into_iter()
-        .zip(&s.layers)
-        .map(|(a, (_, m))| {
-            let profile = if a.0.is_empty() {
-                Profile::Union { of: Vec::new() }
-            } else {
-                Profile::polygons(&a)
-            };
-            (profile, m.clone())
-        })
-        .collect()
+        );
+        // Under a top face the section is cut by the plane where it is cut, sloped across the
+        // wall (proposal 0024): the area above the line `x = c + k * y` goes (`x` the height, `y`
+        // the offset from the path).
+        if let Some([h, along, across]) = s.face {
+            let c = s.heights[0] + h + at * along.to_radians().tan();
+            let k = across.to_radians().tan();
+            let (y0, y1) = (s.left - s.thickness - 1.0, s.left + 1.0);
+            let ring = [
+                (c + k * y0, y0),
+                (c + k * y1, y1),
+                (c + k * y1 + 1000.0, y1),
+                (c + k * y0 + 1000.0, y0),
+                (c + k * y0, y0),
+            ];
+            let above = opo_recipe::MultiPolygon(vec![opo_recipe::Polygon::new(
+                opo_recipe::LineString::from(ring.to_vec()),
+                vec![],
+            )]);
+            for a in &mut areas {
+                if !a.0.is_empty() {
+                    *a = opo_recipe::joins::difference_exact(a, &above);
+                }
+            }
+        }
+        areas
+            .into_iter()
+            .zip(&s.layers)
+            .map(|(a, (_, m))| {
+                let profile = if a.0.is_empty() {
+                    Profile::Union { of: Vec::new() }
+                } else {
+                    Profile::polygons(&a)
+                };
+                (profile, m.clone())
+            })
+            .collect()
     }
 }
 
@@ -933,6 +946,74 @@ fn top_line_body(
     })
 }
 
+/// The legs of a wall with a bent path (proposal 0024), each as a wall with a straight path of
+/// its own: its plan, its top line measured from the start of the leg and the part of `shape`
+/// that belongs to it. A leg that has nothing of the shape is left out.
+fn legs_of(
+    plan: &opo_recipe::joins::WallPlan,
+    line: &opo_recipe::top_line::TopLine,
+    shape: &opo_recipe::MultiPolygon<f64>,
+) -> Vec<(
+    opo_recipe::joins::WallPlan,
+    opo_recipe::top_line::TopLine,
+    opo_recipe::MultiPolygon<f64>,
+)> {
+    opo_recipe::top_line::legs(&plan.path, plan.left, plan.thickness)
+        .into_iter()
+        .filter_map(|leg| {
+            let outside = opo_recipe::joins::difference_exact(shape, &leg.region);
+            let part = opo_recipe::joins::difference_exact(shape, &outside);
+            if part.0.is_empty() {
+                return None;
+            }
+            let mut p = plan.clone();
+            p.path = leg.path.to_vec();
+            p.top_line = None;
+            Some((p, line.shifted(-leg.start), part))
+        })
+        .collect()
+}
+
+/// The shape of a wall with a bent path under its top line (proposal 0024): one solid for each
+/// leg, as for a straight wall, over the part of the joined plan shape that belongs to the leg.
+/// The line is level over the bends, so the legs meet exactly along their mitre lines.
+fn bent_body(
+    plan: &opo_recipe::joins::WallPlan,
+    line: &opo_recipe::top_line::TopLine,
+    base: f64,
+    pieces: &[(f64, f64, opo_recipe::MultiPolygon<f64>)],
+) -> Result<Body, Error> {
+    let mut bodies = Vec::new();
+    for leg in &opo_recipe::top_line::legs(&plan.path, plan.left, plan.thickness) {
+        let mut p = plan.clone();
+        p.path = leg.path.to_vec();
+        p.top_line = None;
+        let leg_line = line.shifted(-leg.start);
+        let leg_pieces: Vec<_> = pieces
+            .iter()
+            .map(|(lo, hi, shape)| {
+                let outside = opo_recipe::joins::difference_exact(shape, &leg.region);
+                (
+                    *lo,
+                    *hi,
+                    opo_recipe::joins::difference_exact(shape, &outside),
+                )
+            })
+            .collect();
+        if leg_pieces.iter().all(|(_, _, s)| s.0.is_empty()) {
+            continue;
+        }
+        match top_line_body(&p, &leg_line, None, base, &leg_pieces)? {
+            Body::Union { of } if of.is_empty() => {}
+            body => bodies.push(body),
+        }
+    }
+    Ok(match bodies.len() {
+        1 => bodies.pop().expect("one"),
+        _ => Body::Union { of: bodies },
+    })
+}
+
 /// The solid above the top face of a wall (proposal 0024), to be cut from the wall: a prism that
 /// covers the wall's plan shape, its underside the plane, its top higher than the wall can be.
 /// `base` is the wall's base, `reach` the height above it of the highest point the wall can
@@ -990,12 +1071,21 @@ fn face_cutter(
     })
 }
 
-/// `body` less `cutter`: a difference joins the cutter to those it has.
+/// `body` less `cutter`: a difference joins the cutter to those it has; a union of
+/// differences (the legs of a bent wall under its top line) is cut part by part.
 fn cut_from(body: Body, cutter: Body) -> Body {
     match body {
         Body::Difference { from, mut minus } => {
             minus.push(cutter);
             Body::Difference { from, minus }
+        }
+        Body::Union { of } if of.iter().any(|b| matches!(b, Body::Difference { .. })) => {
+            Body::Union {
+                of: of
+                    .into_iter()
+                    .map(|b| cut_from(b, cutter.clone()))
+                    .collect(),
+            }
         }
         other => Body::Difference {
             from: Box::new(other),
@@ -1194,7 +1284,11 @@ pub fn build_scene_with_elements(
         match opo_recipe::top_line::TopLine::from_evaluation(&w.ev, &plans[i]) {
             Ok(Some(t)) if plans[i].bottom.is_finite() => {
                 plans[i].top = plans[i].bottom + t.max();
-                plans[i].top_line = Some(t.clone());
+                // The joins read a line along one straight segment; a bent wall joins as high
+                // as its highest point.
+                if plans[i].path.len() == 2 {
+                    plans[i].top_line = Some(t.clone());
+                }
                 top_lines[i] = Some(t);
             }
             Ok(_) => {}
@@ -1311,13 +1405,17 @@ pub fn build_scene_with_elements(
                 let line = top_lines[wi]
                     .clone()
                     .unwrap_or_else(|| opo_recipe::top_line::TopLine::flat(plans[wi].top - bottom));
-                top_line_body(
-                    &plans[wi],
-                    &line,
-                    bottom_lines[wi].as_ref(),
-                    bottom,
-                    &pieces,
-                )?
+                if plans[wi].path.len() > 2 {
+                    bent_body(&plans[wi], &line, bottom, &pieces)?
+                } else {
+                    top_line_body(
+                        &plans[wi],
+                        &line,
+                        bottom_lines[wi].as_ref(),
+                        bottom,
+                        &pieces,
+                    )?
+                }
             }
             (false, 0) => extrude(&j.shape, bottom, top)?,
             (false, 1) => bodies.pop().expect("one"),
@@ -1348,9 +1446,17 @@ pub fn build_scene_with_elements(
         let level = opo_recipe::derive::cut_height(&w.ev) - bottom;
         let mut cut_away = opo_recipe::MultiPolygon(Vec::new());
         if let Some(t) = &top_lines[wi] {
-            cut_away
-                .0
-                .extend(top_line_gaps(&plans[wi], t, level, &j.shape).0);
+            if plans[wi].path.len() > 2 {
+                for (leg_plan, leg_line, shape) in legs_of(&plans[wi], t, &j.shape) {
+                    cut_away
+                        .0
+                        .extend(top_line_gaps(&leg_plan, &leg_line, level, &shape).0);
+                }
+            } else {
+                cut_away
+                    .0
+                    .extend(top_line_gaps(&plans[wi], t, level, &j.shape).0);
+            }
         }
         if let Some(b) = &bottom_lines[wi] {
             cut_away
@@ -1508,16 +1614,10 @@ pub fn build_scene_with_elements(
         }
         if let Some(void) = placed_void.clone() {
             let w = &mut scene_walls[p.wall];
-            w.body = match std::mem::replace(&mut w.body, Body::Union { of: Vec::new() }) {
-                Body::Difference { from, mut minus } => {
-                    minus.push(void);
-                    Body::Difference { from, minus }
-                }
-                b => Body::Difference {
-                    from: Box::new(b),
-                    minus: vec![void],
-                },
-            };
+            w.body = cut_from(
+                std::mem::replace(&mut w.body, Body::Union { of: Vec::new() }),
+                void,
+            );
             let h = opo_recipe::derive::cut_height(&wall.ev) - lift;
             if let Some(c) = &chord {
                 // The opening in the layer areas, if the void reaches the plan cut.
