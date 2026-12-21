@@ -41,6 +41,52 @@ fn corners(l: &Loop) -> Option<Vec<V3>> {
         .collect()
 }
 
+/// A loop as its corners, or as a circle (centre and radius in space).
+type RawLoop = (Option<Vec<V3>>, Option<(V3, f64)>);
+
+/// A loop of the profile in (radius, along the axis): straight edges, or one circle.
+enum Shape {
+    Poly(Vec<P2>, f64),
+    Circle { c: P2, r: f64 },
+}
+
+/// The circle a loop of arcs makes (centre and radius in space), if it is one.
+fn circle_of(l: &Loop) -> Option<(V3, f64)> {
+    let mut pts = Vec::new();
+    for c in &l.0 {
+        if c.degree != 2 {
+            return None;
+        }
+        let (t0, t1) = (c.knots[0], c.knots[c.knots.len() - 1]);
+        for k in 0..=8 {
+            pts.push(c.point_at(t0 + (t1 - t0) * k as f64 / 8.0));
+        }
+    }
+    let (a, b, d) = (pts[0], pts[pts.len() / 3], pts[2 * pts.len() / 3]);
+    // Circumcentre of three points.
+    let (u, v) = (sub(b, a), sub(d, a));
+    let w = cross(u, v);
+    let w2 = dot(w, w);
+    if w2 < 1e-24 {
+        return None;
+    }
+    let off = scale(
+        add3(scale(cross(w, u), dot(v, v)), scale(cross(v, w), dot(u, u))),
+        1.0 / (2.0 * w2),
+    );
+    let c = add3(a, off);
+    let r = dot(off, off).sqrt();
+    pts.iter()
+        .all(|p| {
+            let q = sub(*p, c);
+            dot(q, w).abs() < 1e-9 * w2.sqrt() && (dot(q, q).sqrt() - r).abs() < 1e-9 * r.max(1.0)
+        })
+        .then_some((c, r))
+}
+fn add3(a: V3, b: V3) -> V3 {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
 /// The faces of a convex prism square to its base: `n·x <= c` for each, `n` a unit vector.
 fn prism_planes(b: &Body) -> Result<Vec<(V3, f64)>, String> {
     let Body::Extrusion {
@@ -143,6 +189,47 @@ fn gauss(n: usize) -> Vec<(f64, f64)> {
         .collect()
 }
 
+/// The moment about the axis of the part of a circle (centre `cc` in radius and along the
+/// axis, radius `r`) inside a convex cutter given by its half-planes `a·radius + b·along <= k`:
+/// exact when the cutter has one plane that cuts the circle (the others contain it or miss it).
+fn circle_in_prism(
+    cc: P2,
+    r: f64,
+    planes: impl Iterator<Item = (f64, f64, f64)>,
+) -> Result<f64, String> {
+    let mut cutting = None;
+    for (a, b, k) in planes {
+        let h = a.hypot(b);
+        if h < 1e-12 {
+            if k < 0.0 {
+                return Ok(0.0);
+            }
+            continue;
+        }
+        // The signed distance from the centre to the plane, positive on the cutter side.
+        let s = (k - a * cc[0] - b * cc[1]) / h;
+        if s >= r {
+            continue;
+        }
+        if s <= -r {
+            return Ok(0.0);
+        }
+        if cutting.replace((a / h, s)).is_some() {
+            return Err(
+                "a cutter with more than one plane across a round profile has no exact result"
+                    .into(),
+            );
+        }
+    }
+    Ok(match cutting {
+        None => cc[0] * std::f64::consts::PI * r * r,
+        Some((mr, s)) => {
+            let area = r * r * (-s / r).acos() + s * (r * r - s * s).sqrt();
+            cc[0] * area - mr * (2.0 / 3.0) * (r * r - s * s).powf(1.5)
+        }
+    })
+}
+
 /// The volume of the revolution `from` less the union of the prisms `minus` (which must not
 /// overlap each other), or why it cannot be given.
 pub(crate) fn revolution_minus_volume(from: &Body, minus: &[Body]) -> Result<f64, String> {
@@ -161,16 +248,23 @@ pub(crate) fn revolution_minus_volume(from: &Body, minus: &[Body]) -> Result<f64
         return Err("a revolution with rise has no exact result with a cutter".into());
     }
     let curved = || "a profile with curved edges has no exact result with a cutter".to_string();
-    let loops: Vec<Vec<V3>> = std::iter::once(outer)
-        .chain(holes)
-        .map(|l| corners(l).ok_or_else(curved))
-        .collect::<Result<_, _>>()?;
     let (c, ax) = (*center, unit(*axis));
+    // Each loop as its corners, or as a circle (centre and radius in space).
+    let raw: Vec<RawLoop> = std::iter::once(outer)
+        .chain(holes)
+        .map(|l| match corners(l) {
+            Some(p) => Ok((Some(p), None)),
+            None => circle_of(l).map(|cr| (None, Some(cr))).ok_or_else(curved),
+        })
+        .collect::<Result<_, _>>()?;
     // The radial direction: the in-plane direction away from the axis.
     let mut er = None;
     let mut far = 0.0;
-    for p in loops.iter().flatten() {
-        let d = sub(*p, c);
+    for p in raw
+        .iter()
+        .flat_map(|(p, c)| p.iter().flatten().copied().chain(c.map(|c| c.0)))
+    {
+        let d = sub(p, c);
         let perp = sub(d, scale(ax, dot(d, ax)));
         let r = dot(perp, perp).sqrt();
         if r > far {
@@ -180,22 +274,29 @@ pub(crate) fn revolution_minus_volume(from: &Body, minus: &[Body]) -> Result<f64
     }
     let er = er.ok_or("the profile lies on the axis")?;
     let e2 = cross(ax, er);
-    let flat: Vec<Vec<P2>> = loops
+    let place = |p: &V3| -> Result<P2, String> {
+        let d = sub(*p, c);
+        let perp = sub(d, scale(ax, dot(d, ax)));
+        if dot(perp, e2).abs() > 1e-9 || dot(d, er) < -1e-9 {
+            return Err("the profile is not in one plane through the axis".to_string());
+        }
+        Ok([dot(d, er).max(0.0), dot(d, ax)])
+    };
+    let flat: Vec<Shape> = raw
         .iter()
-        .map(|l| {
-            l.iter()
-                .map(|p| {
-                    let d = sub(*p, c);
-                    let perp = sub(d, scale(ax, dot(d, ax)));
-                    if dot(perp, e2).abs() > 1e-9 || dot(d, er) < -1e-9 {
-                        return Err("the profile is not in one plane through the axis".to_string());
-                    }
-                    Ok([dot(d, er).max(0.0), dot(d, ax)])
-                })
-                .collect::<Result<Vec<P2>, String>>()
+        .map(|(p, circ)| match (p, circ) {
+            (Some(p), _) => {
+                let poly = p.iter().map(&place).collect::<Result<Vec<P2>, String>>()?;
+                let sign = area2(&poly).signum();
+                Ok(Shape::Poly(poly, sign))
+            }
+            (_, Some((cc, r))) => Ok(Shape::Circle {
+                c: place(cc)?,
+                r: *r,
+            }),
+            _ => Err(curved()),
         })
-        .collect::<Result<_, _>>()?;
-    let sign: Vec<f64> = flat.iter().map(|p| area2(p).signum()).collect();
+        .collect::<Result<_, String>>()?;
     let mut cutters: Vec<Vec<(V3, f64)>> = Vec::new();
     for m in minus {
         cutters.push(prism_planes(m)?);
@@ -205,25 +306,37 @@ pub(crate) fn revolution_minus_volume(from: &Body, minus: &[Body]) -> Result<f64
         let a = dot(*n, er) * t.cos() + dot(*n, e2) * t.sin();
         (a, dot(*n, ax), k - dot(*n, c))
     };
-    let slice = |t: f64| -> f64 {
+    let slice = |t: f64| -> Result<f64, String> {
         let mut total = 0.0;
-        for (i, poly) in flat.iter().enumerate() {
-            let mut m = sign[i] * moment(poly);
-            for planes in &cutters {
-                let mut part = poly.clone();
-                for pl in planes {
-                    if part.len() < 3 {
-                        break;
+        for (i, shape) in flat.iter().enumerate() {
+            let m = match shape {
+                Shape::Poly(poly, sign) => {
+                    let mut m = sign * moment(poly);
+                    for planes in &cutters {
+                        let mut part = poly.clone();
+                        for pl in planes {
+                            if part.len() < 3 {
+                                break;
+                            }
+                            part = clip(&part, in_slice(pl, t));
+                        }
+                        if part.len() >= 3 {
+                            m -= sign * moment(&part);
+                        }
                     }
-                    part = clip(&part, in_slice(pl, t));
+                    m
                 }
-                if part.len() >= 3 {
-                    m -= sign[i] * moment(&part);
+                Shape::Circle { c: cc, r } => {
+                    let mut m = cc[0] * std::f64::consts::PI * r * r;
+                    for planes in &cutters {
+                        m -= circle_in_prism(*cc, *r, planes.iter().map(|p| in_slice(p, t)))?;
+                    }
+                    m
                 }
-            }
+            };
             total += if i == 0 { m } else { -m };
         }
-        total
+        Ok(total)
     };
     let (t0, t1) = {
         let a = angle.to_radians();
@@ -231,7 +344,10 @@ pub(crate) fn revolution_minus_volume(from: &Body, minus: &[Body]) -> Result<f64
     };
     // Turns where a plane of a cutter passes a corner of the profile.
     let mut cuts = vec![t0, t1];
-    for poly in &flat {
+    for poly in flat.iter().filter_map(|s| match s {
+        Shape::Poly(p, _) => Some(p),
+        _ => None,
+    }) {
         for p in poly {
             for planes in &cutters {
                 for (n, k) in planes {
@@ -255,6 +371,45 @@ pub(crate) fn revolution_minus_volume(from: &Body, minus: &[Body]) -> Result<f64
             }
         }
     }
+    // Turns where a plane of a cutter touches a circle of the profile (the distance from the
+    // centre to the line equals the radius): found by bisection on a fine sampling.
+    for (cc, r) in flat.iter().filter_map(|s| match s {
+        Shape::Circle { c, r } => Some((*c, *r)),
+        _ => None,
+    }) {
+        for planes in &cutters {
+            for pl in planes {
+                for sgn in [-1.0, 1.0] {
+                    let g = |t: f64| {
+                        let (a, b, k) = in_slice(pl, t);
+                        let h = a.hypot(b);
+                        if h < 1e-12 {
+                            return 1.0;
+                        }
+                        (k - a * cc[0] - b * cc[1]) / h + sgn * r
+                    };
+                    let steps = 720;
+                    let dt = (t1 - t0) / steps as f64;
+                    for i in 0..steps {
+                        let (mut lo, mut hi) = (t0 + dt * i as f64, t0 + dt * (i + 1) as f64);
+                        let (glo, ghi) = (g(lo), g(hi));
+                        if glo == 0.0 || glo.signum() == ghi.signum() {
+                            continue;
+                        }
+                        for _ in 0..80 {
+                            let mid = (lo + hi) / 2.0;
+                            if g(mid).signum() == glo.signum() {
+                                lo = mid;
+                            } else {
+                                hi = mid;
+                            }
+                        }
+                        cuts.push((lo + hi) / 2.0);
+                    }
+                }
+            }
+        }
+    }
     cuts.sort_by(f64::total_cmp);
     cuts.dedup_by(|a, b| (*a - *b).abs() < 1e-12);
     let nodes = gauss(10);
@@ -267,8 +422,8 @@ pub(crate) fn revolution_minus_volume(from: &Body, minus: &[Body]) -> Result<f64
             let (mid, half) = ((lo + hi) / 2.0, (hi - lo) / 2.0);
             v += nodes
                 .iter()
-                .map(|(x, wt)| wt * half * slice(mid + x * half))
-                .sum::<f64>();
+                .map(|(x, wt)| slice(mid + x * half).map(|y| wt * half * y))
+                .sum::<Result<f64, String>>()?;
         }
     }
     Ok(v.abs())
@@ -297,7 +452,12 @@ mod tests {
     }
 
     fn slab(at: V3, n: V3) -> Body {
-        let u = unit(cross(n, [0.0, 0.0, 1.0]));
+        let up = if n[2].abs() > 0.999 {
+            [1.0, 0.0, 0.0]
+        } else {
+            [0.0, 0.0, 1.0]
+        };
+        let u = unit(cross(n, up));
         let v = cross(n, u);
         let at = |a: f64, b: f64| {
             [
@@ -360,5 +520,89 @@ mod tests {
             (v - 0.08 * 4.0 * std::f64::consts::FRAC_PI_4).abs() < 1e-9,
             "{v}"
         );
+    }
+
+    /// A quarter of a round section (radius 0.1) about radius 4, as a circle or as an
+    /// `n`-gon with the same area, so the two can be compared.
+    fn round(n: Option<usize>) -> Body {
+        let outer = match n {
+            None => Loop(vec![crate::exact::NurbsCurve::arc(
+                [0.0, 0.0],
+                0.1,
+                0.0,
+                std::f64::consts::TAU,
+                0.0,
+            )])
+            .mapped(&|p| [4.0 + p[0], 0.0, p[1]]),
+            Some(n) => {
+                // Same area as the circle: the polygon's circumradius is larger.
+                let rr = 0.1
+                    * (std::f64::consts::TAU
+                        / (n as f64 * (std::f64::consts::TAU / n as f64).sin()))
+                    .sqrt();
+                let pts: Vec<V3> = (0..n)
+                    .map(|k| {
+                        let a = std::f64::consts::TAU * k as f64 / n as f64;
+                        [4.0 + rr * a.cos(), 0.0, rr * a.sin()]
+                    })
+                    .collect();
+                Loop::polygon(&pts)
+            }
+        };
+        Body::Revolution {
+            outer,
+            holes: vec![],
+            center: [0.0; 3],
+            axis: [0.0, 0.0, 1.0],
+            angle: 90.0,
+            rise: 0.0,
+        }
+    }
+
+    #[test]
+    fn a_round_section_is_the_theorem_of_pappus() {
+        let v = revolution_minus_volume(&round(None), &[]).unwrap();
+        let want = std::f64::consts::PI * 0.01 * 4.0 * std::f64::consts::FRAC_PI_2;
+        assert!((v - want).abs() < 1e-9, "{v} vs {want}");
+    }
+
+    #[test]
+    fn a_round_section_cut_square_through_the_axis_is_halved() {
+        let s = 0.5_f64.sqrt();
+        let cut = slab([0.0, 0.0, 0.0], [-s, s, 0.0]);
+        let v = revolution_minus_volume(&round(None), &[cut]).unwrap();
+        let want = std::f64::consts::PI * 0.01 * 4.0 * std::f64::consts::FRAC_PI_4;
+        assert!((v - want).abs() < 1e-9, "{v} vs {want}");
+    }
+
+    #[test]
+    fn a_round_section_cut_by_a_tilted_plane_matches_a_fine_polygon() {
+        // The plane through (0.5, 3.9, 0.02) tilted off the radial plane: the section is
+        // cut across, tangent to nothing, so the round and the 300-gon agree.
+        let n = unit([-0.6, 0.3, 0.7]);
+        let cut = slab([3.0, 2.6, 0.02], n);
+        let round_v = revolution_minus_volume(&round(None), &[cut]).unwrap();
+        let cut = slab([3.0, 2.6, 0.02], n);
+        let poly_v = revolution_minus_volume(&round(Some(300)), &[cut]).unwrap();
+        assert!((round_v - poly_v).abs() < 2e-7, "{round_v} vs {poly_v}");
+        let full = std::f64::consts::PI * 0.01 * 4.0 * std::f64::consts::FRAC_PI_2;
+        assert!(
+            round_v < full - 1e-4,
+            "the plane must cut something: {round_v}"
+        );
+    }
+
+    #[test]
+    fn a_plane_that_touches_the_round_section_is_found_exactly() {
+        // A level plane z = 0.05 cuts the whole section; z = 0.1 only touches it.
+        let top = slab([0.0, 0.0, 0.1], [0.0, 0.0, 1.0]);
+        let v = revolution_minus_volume(&round(None), &[top]).unwrap();
+        let full = std::f64::consts::PI * 0.01 * 4.0 * std::f64::consts::FRAC_PI_2;
+        assert!((v - full).abs() < 1e-9, "{v}");
+        let low = slab([0.0, 0.0, 0.05], [0.0, 0.0, 1.0]);
+        let round_v = revolution_minus_volume(&round(None), &[low]).unwrap();
+        let low = slab([0.0, 0.0, 0.05], [0.0, 0.0, 1.0]);
+        let poly_v = revolution_minus_volume(&round(Some(300)), &[low]).unwrap();
+        assert!((round_v - poly_v).abs() < 2e-7, "{round_v} vs {poly_v}");
     }
 }

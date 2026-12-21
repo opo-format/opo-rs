@@ -325,15 +325,17 @@ pub(crate) fn sweep(profile: &Value, path: &Value, roll: f64, ends: &Ends) -> Re
                 start += m;
             }
         }
-        if cuts.is_some()
-            && exact_profile
-                .as_ref()
-                .is_some_and(|p| !crate::ops::polygonal(p))
-        {
-            return Err(Error::Op(
-                "sweep: an end cut on a path of lines and arcs needs a profile with straight edges (no exact geometry yet)"
-                    .into(),
-            ));
+        if let (Some(cuts), Some(p)) = (&cuts, &exact_profile) {
+            // A round profile is exact only where the cut end piece is an arc (a revolution).
+            if !crate::ops::polygonal(p)
+                && ((cuts.0.1.is_some() && !matches!(curve.pieces.first(), Some(Piece::Arc(_))))
+                    || (cuts.1.1.is_some() && !matches!(curve.pieces.last(), Some(Piece::Arc(_)))))
+            {
+                return Err(Error::Op(
+                    "sweep: an end cut on a straight end piece needs a profile with straight edges (no exact geometry yet)"
+                        .into(),
+                ));
+            }
         }
         if let Some(cuts) = &cuts {
             for k in 0..n {
@@ -1685,5 +1687,41 @@ mod tests {
         let cut = cut_beam(path, EndCut::Plane([-s, 0.0, -s]), EndCut::Vertical).unwrap();
         let (a, b) = (exact_volume(&plain).unwrap(), exact_volume(&cut).unwrap());
         assert!((a - b).abs() < 1e-9, "{a} vs {b}");
+    }
+
+    /// A round section (radius 0.1) on `path`, with the cuts given.
+    fn cut_round(path: &str, start: EndCut, end: EndCut) -> Result<Value, Error> {
+        let profile = crate::ops::apply(
+            opo_model::Op::Circle,
+            Plane::Profile,
+            &[val("[0, 0]"), val("0.1")],
+        )
+        .unwrap();
+        sweep(&profile, &val(path), 0.0, &Ends { start, end })
+    }
+
+    #[test]
+    fn a_round_section_takes_an_end_cut_on_an_arc_exactly() {
+        // A plane through the radial line changes the volume of a round section by nothing.
+        let s = std::f64::consts::FRAC_1_SQRT_2;
+        let want = std::f64::consts::PI * 0.01 * 4.0 * std::f64::consts::FRAC_PI_2;
+        let b = cut_round(QUARTER_ARC, EndCut::Square, EndCut::Plane([-s, 0.0, s])).unwrap();
+        let v = exact_volume(&b).unwrap();
+        assert!((v - want).abs() < 1e-9, "{v} vs {want}");
+        // A plane that is not through the radial line changes it, and the change is exact:
+        // the arch of case 6 with a round section, cut level at its springing.
+        let path = "{start: [3.4641016151377544, 0, 2], segments: [{arc: {through: [2.0000000000000004, 0, 3.4641016151377544], to: [0, 0, 4]}}]}";
+        let plain = cut_round(path, EndCut::Square, EndCut::Square).unwrap();
+        let cut = cut_round(path, EndCut::Horizontal, EndCut::Square).unwrap();
+        let (a, c) = (exact_volume(&plain).unwrap(), exact_volume(&cut).unwrap());
+        assert!((a - std::f64::consts::PI * 0.01 * 4.0 * std::f64::consts::FRAC_PI_3).abs() < 1e-9);
+        assert!(c < a && a - c < 1e-5, "{a} vs {c}");
+    }
+
+    #[test]
+    fn a_round_section_with_a_cut_on_a_straight_end_is_still_refused() {
+        let path = "{start: [0, 0, 0], segments: [{line: {to: [3, 0, 0]}}]}";
+        let err = cut_round(path, EndCut::Square, EndCut::Plane([1.0, 0.0, 1.0])).unwrap_err();
+        assert!(err.to_string().contains("straight"), "{err}");
     }
 }
