@@ -36,8 +36,15 @@
 //!   related by `IfcRelAggregates`; the element keeps the plan, its parts the solids. Only for
 //!   objects that stand on their own ([`Free`]).
 //!
-//! Not yet written: the other measured quantities (areas, lengths), the other attribute-level
-//! properties (lining and panel properties of doors and windows).
+//! - a wall's lengths and areas (`Length`, `GrossFootPrintArea`, `NetFootPrintArea`,
+//!   `GrossSideArea`, `NetSideArea`) and weights, from its solids and layers.
+//!
+//! - the lining and panel properties of doors and windows (`bsi::ifc::prop::Lining…`,
+//!   `Panel…`) as `IfcDoorLiningProperties`, `IfcDoorPanelProperties` and their window
+//!   counterparts.
+//!
+//! Not yet written: areas and lengths of objects other than walls, a plan `FootPrint` for
+//! free objects without symbols.
 //!
 //! The same scene, options and seed always give the same file: GlobalIds are derived from
 //! the seed and each entity's place in the scene.
@@ -393,11 +400,7 @@ pub fn write_all(
         let id = w.element(&path, wall, info, i, &pl, shape.as_deref())?;
         let net = sw.body.volume();
         let gross = solid.volume();
-        let measured = Measured {
-            gross_volume: Some(gross),
-            net_volume: Some(net),
-            ..Measured::default()
-        };
+        let measured = Measured::of_wall(wall, sw, solid, gross, net);
         w.psets(&path, wall, &id, &measured)?;
         w.material(&path, wall, &id, &[])?;
         contained[s].push(id.clone());
@@ -1329,7 +1332,101 @@ impl Writer {
                 "IFCRELDEFINESBYPROPERTIES({gid},$,$,$,({element}),{pset})"
             ));
         }
+        self.lining_and_panel(path, ev, element);
         self.quantities(path, ev, element, measured)
+    }
+
+    /// The lining and panel properties of a door or window (`bsi::ifc::prop::Lining…`,
+    /// `Panel…` in `opo::ifc.properties`), each as one predefined property set
+    /// (`IfcDoorLiningProperties`, `IfcDoorPanelProperties`, `IfcWindowLiningProperties`,
+    /// `IfcWindowPanelProperties`) that defines the element. A set is written only when the
+    /// object gives at least one of its properties; the others stay unset (`$`).
+    fn lining_and_panel(&mut self, path: &str, ev: &Evaluated<'_>, element: &str) {
+        use AttrKind::{Enum, Length};
+        let door = match ev.object().definition().ifc.class.as_str() {
+            "IfcDoor" => true,
+            "IfcWindow" => false,
+            _ => return,
+        };
+        // Name, entity and attributes in IFC order; `None` is an attribute that is not a
+        // property (the shape aspect style).
+        type Fields = [(&'static str, Option<AttrKind>)];
+        let door_lining: &Fields = &[
+            ("LiningDepth", Some(Length)),
+            ("LiningThickness", Some(Length)),
+            ("ThresholdDepth", Some(Length)),
+            ("ThresholdThickness", Some(Length)),
+            ("TransomThickness", Some(Length)),
+            ("TransomOffset", Some(Length)),
+            ("LiningOffset", Some(Length)),
+            ("ThresholdOffset", Some(Length)),
+            ("CasingThickness", Some(Length)),
+            ("CasingDepth", Some(Length)),
+            ("ShapeAspectStyle", None),
+            ("LiningToPanelOffsetX", Some(Length)),
+            ("LiningToPanelOffsetY", Some(Length)),
+        ];
+        let door_panel: &Fields = &[
+            ("PanelDepth", Some(Length)),
+            ("PanelOperation", Some(Enum)),
+            ("PanelWidth", Some(Length)),
+            ("PanelPosition", Some(Enum)),
+            ("ShapeAspectStyle", None),
+        ];
+        let window_lining: &Fields = &[
+            ("LiningDepth", Some(Length)),
+            ("LiningThickness", Some(Length)),
+            ("TransomThickness", Some(Length)),
+            ("MullionThickness", Some(Length)),
+            ("FirstTransomOffset", Some(Length)),
+            ("SecondTransomOffset", Some(Length)),
+            ("FirstMullionOffset", Some(Length)),
+            ("SecondMullionOffset", Some(Length)),
+            ("ShapeAspectStyle", None),
+            ("LiningOffset", Some(Length)),
+            ("LiningToPanelOffsetX", Some(Length)),
+            ("LiningToPanelOffsetY", Some(Length)),
+        ];
+        let window_panel: &Fields = &[
+            ("OperationType", Some(Enum)),
+            ("PanelPosition", Some(Enum)),
+            ("FrameDepth", Some(Length)),
+            ("FrameThickness", Some(Length)),
+            ("ShapeAspectStyle", None),
+        ];
+        let sets: [(&str, &str, &Fields); 2] = if door {
+            [
+                ("Lining", "IFCDOORLININGPROPERTIES", door_lining),
+                ("Panel", "IFCDOORPANELPROPERTIES", door_panel),
+            ]
+        } else {
+            [
+                ("Lining", "IFCWINDOWLININGPROPERTIES", window_lining),
+                ("Panel", "IFCWINDOWPANELPROPERTIES", window_panel),
+            ]
+        };
+        for (name, entity, fields) in sets {
+            let values: Vec<String> = fields
+                .iter()
+                .map(|(n, kind)| match kind {
+                    Some(k) => self.attribute(ev, n, *k),
+                    None => "$".into(),
+                })
+                .collect();
+            if values.iter().all(|v| v == "$") {
+                continue;
+            }
+            let gid = self.gid(&format!("{path}/{name}"));
+            let set = self.add(format!(
+                "{entity}({gid},$,{},$,{})",
+                text(name),
+                values.join(",")
+            ));
+            let gid = self.gid(&format!("{path}/{name}/rel"));
+            self.add(format!(
+                "IFCRELDEFINESBYPROPERTIES({gid},$,$,$,({element}),{set})"
+            ));
+        }
     }
 
     /// The object's quantity sets (`opo::ifc.quantities`): each quantity of `values` that
@@ -1413,6 +1510,11 @@ struct Measured {
     net_volume: Option<f64>,
     gross_weight: Option<f64>,
     net_weight: Option<f64>,
+    length: Option<f64>,
+    gross_footprint_area: Option<f64>,
+    net_footprint_area: Option<f64>,
+    gross_side_area: Option<f64>,
+    net_side_area: Option<f64>,
 }
 
 impl Measured {
@@ -1438,7 +1540,73 @@ impl Measured {
             net_volume: Some(volume),
             gross_weight: weight,
             net_weight: weight,
+            ..Measured::default()
         }
+    }
+
+    /// A wall's quantities (`Qto_WallBaseQuantities`). The wall has the thickness of its
+    /// layers all along, so its side areas are its volumes over the thickness, and its length
+    /// is its footprint over the thickness (the length of its centre line). The footprint is
+    /// measured from the uncut solid when that is made of vertical extrusions; the net
+    /// footprint is the same unless an opening reaches the foot of the wall (then it is not
+    /// written). Weights are the layers' shares of the volumes times their densities, where
+    /// every layer's material has one. Anything that cannot be measured stays `None`.
+    fn of_wall(
+        ev: &Evaluated<'_>,
+        sw: &opo_engine::SceneWall,
+        solid: &Body,
+        gross: f64,
+        net: f64,
+    ) -> Measured {
+        let mut m = Measured {
+            gross_volume: Some(gross),
+            net_volume: Some(net),
+            ..Measured::default()
+        };
+        let Some(section) = &sw.section else {
+            return m;
+        };
+        let t = section.thickness;
+        if t <= 0.0 {
+            return m;
+        }
+        m.gross_side_area = Some(gross / t);
+        m.net_side_area = Some(net / t);
+        if let Some(foot) = footprint_area(solid) {
+            m.gross_footprint_area = Some(foot);
+            m.length = Some(foot / t);
+            let cutters: &[Body] = match &sw.body {
+                Body::Difference { minus, .. } => minus,
+                _ => &[],
+            };
+            let base = lowest(solid);
+            let clear = cutters
+                .iter()
+                .all(|c| matches!((lowest(c), base), (Some(lo), Some(b)) if lo > b + 1e-9));
+            if clear {
+                m.net_footprint_area = Some(foot);
+            }
+        }
+        let materials = &ev.object().definition().materials;
+        let mut share = Some((0.0, 0.0));
+        for (layer, key) in &section.layers {
+            let density = key
+                .as_ref()
+                .and_then(|k| materials.iter().flatten().find(|(m, _)| m == k))
+                .and_then(|(_, m)| m.density);
+            share = match (share, density) {
+                (Some((g, n)), Some(d)) => {
+                    let f = layer.thickness / t * d;
+                    Some((g + gross * f, n + net * f))
+                }
+                _ => None,
+            };
+        }
+        if let Some((g, n)) = share {
+            m.gross_weight = Some(g);
+            m.net_weight = Some(n);
+        }
+        m
     }
 
     /// A quantity by its IFC name, if it was measured.
@@ -1448,8 +1616,46 @@ impl Measured {
             "NetVolume" => self.net_volume,
             "GrossWeight" => self.gross_weight,
             "NetWeight" => self.net_weight,
+            "Length" => self.length,
+            "GrossFootPrintArea" => self.gross_footprint_area,
+            "NetFootPrintArea" => self.net_footprint_area,
+            "GrossSideArea" => self.gross_side_area,
+            "NetSideArea" => self.net_side_area,
             _ => None,
         }
+    }
+}
+
+/// The area in plan of a solid made of vertical extrusions (its footprint), or `None`.
+fn footprint_area(body: &Body) -> Option<f64> {
+    match body {
+        Body::Extrusion {
+            outer,
+            holes,
+            direction,
+        } if direction[0].abs() < 1e-9 && direction[1].abs() < 1e-9 => {
+            let flat = |l: &Loop| l.vector_area()[2].abs();
+            Some(flat(outer) - holes.iter().map(flat).sum::<f64>())
+        }
+        Body::Union { of } => of.iter().map(footprint_area).sum(),
+        _ => None,
+    }
+}
+
+/// The lowest height of a solid made of extrusions (control points), or `None`.
+fn lowest(body: &Body) -> Option<f64> {
+    match body {
+        Body::Extrusion {
+            outer, direction, ..
+        } => outer
+            .0
+            .iter()
+            .flat_map(|c| &c.points)
+            .flat_map(|p| [p[2], p[2] + direction[2]])
+            .reduce(f64::min),
+        Body::Union { of } => of.iter().filter_map(lowest).reduce(f64::min),
+        Body::Difference { from, .. } => lowest(from),
+        Body::Revolution { .. } => None,
     }
 }
 

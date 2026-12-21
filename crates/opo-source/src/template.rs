@@ -244,10 +244,32 @@ pub fn generate(
                         .is_some_and(|(set, _)| class_sets.contains(&set))
             })
             .collect();
+    // Rules for the sets the class gets (`ifc.sets` of the archetype and the class entry): by set
+    // name, or a name ending in `*` for every set with that start, `omit` leaves the set out,
+    // `visible` (a formula) shows it only where it is true, `optional` overrides whether it may
+    // be left out. Without a rule a class gets every set IFC lists for it.
+    let rules = merge_named(ifc_in.get("sets"), class_ifc.get("sets"))
+        .and_then(|r| r.as_object().cloned())
+        .unwrap_or_default();
+    let rule_for = |set: &str| -> Option<&Json> {
+        rules
+            .iter()
+            .filter(|(k, _)| match k.strip_suffix('*') {
+                Some(prefix) => set.starts_with(prefix),
+                None => k.as_str() == set,
+            })
+            // The most specific rule: an exact name beats a prefix, a longer prefix a shorter.
+            .max_by_key(|(k, _)| (!k.ends_with('*'), k.len()))
+            .map(|(_, v)| v)
+    };
     let qto_formulas = merge_named_flat(ifc_in.get("quantities"), class_ifc.get("quantities"));
     let mut quantities = Map::new();
     for set in ifc.sets.get(class).into_iter().flatten() {
         let name = set["name"].as_str().unwrap_or_default();
+        let rule = rule_for(name);
+        if rule.is_some_and(|r| r["omit"].as_bool() == Some(true)) {
+            continue;
+        }
         let props: Vec<&Json> = set["props"].as_array().into_iter().flatten().collect();
         if set["kind"] == "qto" {
             let mut values = Map::new();
@@ -296,19 +318,29 @@ pub fn generate(
             ("label", json!(name)),
             ("group", json!("IFC data")),
             ("properties", Json::Array(list)),
-            ("optional", json!(set["generic"].as_bool().unwrap_or(false))),
+            (
+                "optional",
+                json!(
+                    rule.and_then(|r| r["optional"].as_bool())
+                        .unwrap_or_else(|| set["generic"].as_bool().unwrap_or(false))
+                ),
+            ),
         ] {
             par.insert(k.into(), v);
         }
+        let mut visible: Vec<String> = Vec::new();
         if let Some(at) = set["applies_to"].as_array().filter(|a| !a.is_empty()) {
             let items: Vec<String> = at.iter().map(|x| x.to_string()).collect();
-            par.insert(
-                "visible".into(),
-                json!(format!(
-                    "list_contains([{}], predefined_type)",
-                    items.join(", ")
-                )),
-            );
+            visible.push(format!(
+                "list_contains([{}], predefined_type)",
+                items.join(", ")
+            ));
+        }
+        if let Some(v) = rule.and_then(|r| r["visible"].as_str()) {
+            visible.push(format!("({v})"));
+        }
+        if !visible.is_empty() {
+            par.insert("visible".into(), json!(visible.join(" and ")));
         }
         params.insert(name.into(), Json::Object(par));
     }
@@ -329,10 +361,11 @@ pub fn generate(
     ifc_out.insert("parameter_pset".into(), json!("OPO_Parameters"));
     ifc_in.remove("properties");
     ifc_in.remove("quantities");
+    ifc_in.remove("sets");
     ifc_in.extend(
         class_ifc
             .into_iter()
-            .filter(|(k, _)| k != "properties" && k != "quantities"),
+            .filter(|(k, _)| k != "properties" && k != "quantities" && k != "sets"),
     );
     ifc_out.extend(ifc_in);
 
@@ -518,6 +551,52 @@ mod tests {
                 .get("Pset_WallCommon.IsExternal")
                 .is_none(),
             "IfcBoiler has no Pset_WallCommon"
+        );
+    }
+
+    #[test]
+    fn set_rules_leave_sets_out_or_show_them_conditionally() {
+        let (mut s, ifc) = fixture();
+        // The archetype shows every Pset_ set only where the boiler is "on"; the class entry
+        // leaves Pset_Steam out, makes the common set optional and has a prefix rule.
+        s.archetypes.get_mut("point").unwrap()["ifc"]["sets"] =
+            json!({"Pset_*": {"visible": "on"}, "Pset_BoilerTypeCommon": {"optional": true}});
+        let mut entry = s.classes["IfcBoiler"].clone();
+        entry["ifc"]["sets"] = json!({"Pset_Steam": {"omit": true}, "Pset_BoilerTypeCommon": null});
+        let make = |entry: &Json, s: &TemplateSources| {
+            generate("IfcBoiler", entry, s, &ifc, &GeneratorOptions::default())
+                .unwrap()
+                .0
+        };
+        let src = make(&entry, &s);
+        let p = src["parameters"].as_object().unwrap();
+        assert!(p.get("Pset_Steam").is_none(), "omitted by the class entry");
+        // A null in the class entry removes the archetype's rule for that name only; the
+        // prefix rule still applies.
+        assert_eq!(p["Pset_BoilerTypeCommon"]["visible"], json!("(on)"));
+        assert_eq!(p["Pset_BoilerTypeCommon"]["optional"], json!(false));
+        assert!(
+            src["ifc"].get("sets").is_none(),
+            "the rules are not written to the template"
+        );
+
+        // Without the class rule: the exact rule beats the prefix, the visible formula joins
+        // the one from the types, the set stays in.
+        let mut entry = s.classes["IfcBoiler"].clone();
+        entry["ifc"]["sets"] = json!({"Pset_Steam": {"visible": "pressure_known"}});
+        let src = make(&entry, &s);
+        let p = src["parameters"].as_object().unwrap();
+        assert_eq!(
+            p["Pset_Steam"]["visible"],
+            json!("list_contains([\"STEAM\"], predefined_type) and (pressure_known)")
+        );
+        assert_eq!(p["Pset_BoilerTypeCommon"]["optional"], json!(true));
+        s.archetypes.get_mut("point").unwrap()["ifc"]["sets"] = json!({});
+        let src = make(&s.classes["IfcBoiler"].clone(), &s);
+        assert!(
+            src["parameters"]["Pset_BoilerTypeCommon"]
+                .get("visible")
+                .is_none()
         );
     }
 
