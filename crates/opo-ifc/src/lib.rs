@@ -641,6 +641,7 @@ pub fn write_scene(
         let bodies: Vec<Body> = so.parts.iter().map(|part| part.body.clone()).collect();
         let plan = symbol_items(&so.symbols);
         let shape = w.shape_with_plan(&body_ctx, &bodies, &plan)?;
+        w.aspects(&body_ctx, shape.as_deref(), &so.parts);
         let pl = w.add(format!("IFCLOCALPLACEMENT({storey_pl},{wcs})"));
         let id = w.element(&path, p.object, info, i, &pl, shape.as_deref())?;
         w.psets(
@@ -730,7 +731,9 @@ pub fn write_scene(
             plan = bodies.iter().flat_map(body_outlines).collect();
         }
         let shape = if groups.is_empty() {
-            w.shape_with_plan(&body_ctx, &bodies, &plan)?
+            let shape = w.shape_with_plan(&body_ctx, &bodies, &plan)?;
+            w.aspects(&body_ctx, shape.as_deref(), &parts);
+            shape
         } else {
             w.shape_with_plan(&body_ctx, &[], &plan)?
         };
@@ -926,6 +929,10 @@ struct Writer {
     /// The largest distance, in metres, between a screw-shaped part and its B-spline
     /// approximation in the file (proposal 0054); `None` when every part is exact.
     approximation: Option<f64>,
+    /// The solids of the last `shape` call: index of the body, reference of its item.
+    last_items: Vec<(usize, String)>,
+    /// The kind of the last `Body` representation.
+    last_kind: String,
 }
 
 impl Writer {
@@ -938,6 +945,40 @@ impl Writer {
             materials: BTreeMap::new(),
             layer_sets: BTreeMap::new(),
             approximation: None,
+            last_items: Vec::new(),
+            last_kind: String::new(),
+        }
+    }
+
+    /// The shape aspects of an element whose solids belong to named parts: one aspect per
+    /// part, named like its material constituent, with a representation of its own that lists
+    /// the solids already in the element's `Body` (nothing is written twice). Needs the
+    /// solids of the last `shape` call to stand one for one with `parts`.
+    fn aspects(&mut self, ctx: &str, shape: Option<&str>, parts: &[Part]) {
+        let Some(shape) = shape else { return };
+        let mut groups: Vec<(String, Vec<String>)> = Vec::new();
+        for (n, item) in self.last_items.clone() {
+            let Some(part) = parts.get(n) else { return };
+            let Some(key) = &part.material else { continue };
+            let name = part.part.clone().unwrap_or_else(|| key.clone());
+            match groups.iter_mut().find(|g| g.0 == name) {
+                Some(g) => g.1.push(item),
+                None => groups.push((name, vec![item])),
+            }
+        }
+        if groups.len() < 2 {
+            return;
+        }
+        let kind = self.last_kind.clone();
+        for (name, refs) in groups {
+            let rep = self.add(format!(
+                "IFCSHAPEREPRESENTATION({ctx},'Body','{kind}',({}))",
+                refs.join(",")
+            ));
+            self.add(format!(
+                "IFCSHAPEASPECT(({rep}),{},$,.T.,{shape})",
+                text(&name)
+            ));
         }
     }
 
@@ -1052,12 +1093,15 @@ impl Writer {
         }
         let mut items = Vec::new();
         let mut swept = true;
-        for b in bodies {
+        let mut order = Vec::new();
+        for (n, b) in bodies.iter().enumerate() {
             if let Some((item, kind)) = self.solid(b)? {
                 swept &= kind == SolidKind::Swept;
                 items.push((item, kind));
+                order.push(n);
             }
         }
+        self.last_items.clear();
         if items.is_empty() {
             if reps.is_empty() {
                 return Ok(None);
@@ -1090,6 +1134,8 @@ impl Writer {
                 .collect();
             ("SolidModel", refs)
         };
+        self.last_items = order.into_iter().zip(refs.iter().cloned()).collect();
+        self.last_kind = kind.to_string();
         let rep = self.add(format!(
             "IFCSHAPEREPRESENTATION({ctx},'Body','{kind}',({}))",
             refs.join(",")
