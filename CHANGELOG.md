@@ -6,6 +6,10 @@ The rules for what is listed and when it may break are in [BREAKING-CHANGES.md](
 
 For a longer walk through a move, see [upgrading-the-engine.md](https://github.com/opo-format/opo/blob/main/docs/applications/upgrading-the-engine.md) in the standard.
 
+## Unreleased
+
+- `opo-ifc` (not the engine) writes IFC 4 as well as IFC 4.3: `opo_ifc::Options` has a new field `schema` (`Schema::Ifc4x3`, the default, or `Schema::Ifc4`), so end a struct literal with `..Default::default()`; `opo exact --schema ifc4`. The two files differ only in the schema name.
+
 ## 0.5.0 (breaking)
 
 ### Fault in 0.4.0, fixed here

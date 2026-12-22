@@ -1,5 +1,6 @@
-//! An example house in one IFC file: `house_ifc BUILD_DIR HOUSE.json OUT.ifc`, with BUILD_DIR
-//! the library's `build` folder and HOUSE.json the house (`examples/house/house.json`).
+//! An example house in one IFC file: `house_ifc BUILD_DIR HOUSE.json OUT.ifc [ifc4]`, with BUILD_DIR
+//! the library's `build` folder and HOUSE.json the house (`examples/house/house.json`). The
+//! file is IFC 4.3; a fourth argument `ifc4` writes IFC 4 instead.
 //!
 //! The house is a list of library objects, each at its own settings, and where each stands:
 //! layered walls (one solid each, their layers hatches: decisions 0028 and 0031), doors and
@@ -179,6 +180,11 @@ fn main() {
     let options = Options {
         project: house["name"].as_str().unwrap_or("House").into(),
         storeys,
+        schema: if a.get(3).is_some_and(|s| s == "ifc4") {
+            opo_ifc::Schema::Ifc4
+        } else {
+            opo_ifc::Schema::Ifc4x3
+        },
         ..Options::default()
     };
     let file = opo_ifc::write_scene(&wall_list, &hosted, &free, &rooms, &options).unwrap();

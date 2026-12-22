@@ -75,3 +75,6 @@ jobs:
           target/release/examples/house_ifc library/build crates/opo-ifc/examples/house/house.json house.ifc
           .venv/bin/python -I ci/validate_house_ifc.py house.ifc
           .venv/bin/python -I ci/overlaps_ifc.py house.ifc
+          # The same house in IFC 4: valid, and the same elements and quantities.
+          target/release/examples/house_ifc library/build crates/opo-ifc/examples/house/house.json house-ifc4.ifc ifc4
+          .venv/bin/python -I ci/compare_ifc_schemas.py house.ifc house-ifc4.ifc

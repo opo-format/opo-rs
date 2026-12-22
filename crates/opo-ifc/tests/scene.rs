@@ -167,3 +167,19 @@ fn a_door_has_its_overall_size_and_operation_type() {
     assert!(size.iter().all(|v| *v > 0.5 && *v < 3.0), "{size:?}");
     assert!(f.contains("IFCDOORTYPE(") && f.contains(",.DOOR.,.NOTDEFINED.,$,$);"));
 }
+
+#[test]
+fn an_ifc4_file_holds_the_same_content_as_the_ifc43_file() {
+    let (f43, _) = room(&opo_ifc::Options::default());
+    let (f4, _) = room(&opo_ifc::Options {
+        schema: opo_ifc::Schema::Ifc4,
+        ..Default::default()
+    });
+    assert!(f43.contains("FILE_SCHEMA(('IFC4X3_ADD2'));"));
+    assert!(f4.contains("FILE_SCHEMA(('IFC4'));"));
+    assert_eq!(
+        f43.replace("FILE_SCHEMA(('IFC4X3_ADD2'));", "FILE_SCHEMA(('IFC4'));"),
+        f4,
+        "only the schema name differs"
+    );
+}
