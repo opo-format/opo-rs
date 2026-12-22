@@ -4,10 +4,12 @@
 use crate::Error;
 use crate::value::{EPSILON, Value};
 
-const NAMES: [&str; 40] = [
+const NAMES: [&str; 42] = [
     "layout",
     "component_for",
     "cells_with_component",
+    "runs",
+    "pieces",
     "mm",
     "cm",
     "m",
@@ -157,6 +159,37 @@ pub(crate) fn call(name: &str, args: &[Value]) -> Result<Value, Error> {
                 },
                 _ => Value::Null,
             }
+        }
+        // Every run of every segment of a grid, with the data of its segment (proposal 0029 §2):
+        // `runs(g)`. A run replaces the segment's `start`, `end`, `path`, `length`, trims and
+        // end cuts and adds `from`, `to` and `run`.
+        "runs" => {
+            arity(name, args, |n| n == 1)?;
+            expand(&args[0], "segments", "runs", "run")
+        }
+        // Every piece of every cell of a grid that is not empty or subdivided, with the data of its cell:
+        // `pieces(g)`. A piece replaces the cell's `outline`, `panel_outline`, `insets` and
+        // `area` and adds `voids` and `piece`.
+        "pieces" => {
+            arity(name, args, |n| n == 1)?;
+            let cells = match &args[0] {
+                Value::Context(g) => g.get("cells").cloned(),
+                _ => None,
+            };
+            let kept = match cells {
+                Some(Value::List(l)) => Value::List(
+                    l.into_iter()
+                        .filter(|c| {
+                            !matches!(c, Value::Context(m) if matches!(m.get("empty"), Some(Value::Bool(true)))
+                                || matches!(m.get("subdivided"), Some(Value::Bool(true))))
+                        })
+                        .collect(),
+                ),
+                _ => return Ok(Value::Null),
+            };
+            let mut g = std::collections::BTreeMap::new();
+            g.insert("cells".to_string(), kept);
+            expand(&Value::Context(g), "cells", "pieces", "piece")
         }
         "mm" => return unary(name, args, |v| v / 1000.0),
         "cm" => return unary(name, args, |v| v / 100.0),
@@ -332,6 +365,40 @@ pub(crate) fn call(name: &str, args: &[Value]) -> Result<Value, Error> {
     })
 }
 
+/// The items of `list` in the context `g`, each one split over its own `inner` list: one item
+/// for every element, with the element's fields over the item's (proposal 0029). `index_name`
+/// is the position of the element in its list.
+fn expand(g: &Value, list: &str, inner: &str, index_name: &str) -> Value {
+    let Value::Context(g) = g else {
+        return Value::Null;
+    };
+    let Some(Value::List(items)) = g.get(list) else {
+        return Value::Null;
+    };
+    let mut out = Vec::new();
+    for item in items {
+        let Value::Context(base) = item else {
+            continue;
+        };
+        let Some(Value::List(parts)) = base.get(inner) else {
+            continue;
+        };
+        for (k, part) in parts.iter().enumerate() {
+            let Value::Context(over) = part else {
+                continue;
+            };
+            let mut m = base.clone();
+            m.remove(inner);
+            for (key, v) in over {
+                m.insert(key.clone(), v.clone());
+            }
+            m.insert(index_name.to_string(), Value::Number(k as f64));
+            out.push(Value::Context(m));
+        }
+    }
+    Value::List(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -391,6 +458,20 @@ mod tests {
     fn index_of_and_contains_use_number_tolerance() {
         assert_eq!(ev("index_of([0.3, 1], 0.1 + 0.2)"), ev("[1]"));
         assert_eq!(ev("list_contains([0.3], 0.1 + 0.2)"), Value::Bool(true));
+    }
+
+    #[test]
+    fn runs_and_pieces_split_a_grid_over_its_parts() {
+        let g = r#"{segments: [{id: "a", length: 2, runs: [{length: 1}, {length: 0.5}]}, {id: "b", length: 1, runs: []}],
+                    cells: [{id: "c", empty: false, area: 4, pieces: [{area: 3}, {area: 1}]}, {id: "d", empty: true, pieces: [{area: 9}]}]}"#;
+        assert_eq!(ev(&format!("count(runs({g}))")), ev("2"));
+        assert_eq!(ev(&format!("runs({g})[2].id")), ev(r#""a""#));
+        assert_eq!(ev(&format!("runs({g})[2].length")), ev("0.5"));
+        assert_eq!(ev(&format!("runs({g})[2].run")), ev("1"));
+        assert_eq!(ev(&format!("count(pieces({g}))")), ev("2"));
+        assert_eq!(ev(&format!("pieces({g})[1].area")), ev("3"));
+        assert_eq!(ev(&format!("pieces({g})[2].id")), ev(r#""c""#));
+        assert_eq!(ev("runs(1)"), Value::Null);
     }
 
     #[test]

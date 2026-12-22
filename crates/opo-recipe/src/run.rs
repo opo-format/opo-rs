@@ -527,6 +527,10 @@ impl Runner<'_> {
         if let Some(o) = arg("overrides") {
             g.apply_overrides(&senv.eval(o, &at("overrides"))?);
         }
+        // Holes are read after the edits, against the merged cells (proposal 0029 §3).
+        if let Some(h) = arg("holes") {
+            g.apply_holes(&senv.eval(h, &at("holes"))?);
+        }
         let join = match arg("join") {
             Some(j) => match senv.eval(j, &at("join"))? {
                 Value::String(s) => s,

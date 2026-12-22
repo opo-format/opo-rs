@@ -176,6 +176,8 @@ impl Grid {
                     values: Value::Null,
                     merged_into: None,
                     panel: None,
+                    open_area: 0.0,
+                    pieces: None,
                     shape: None,
                     edge_segs: (0..4).map(side).collect(),
                 });
