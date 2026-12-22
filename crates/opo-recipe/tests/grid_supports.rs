@@ -258,6 +258,25 @@ fn level_members() {
 }
 
 #[test]
+fn a_level_member_stops_short_of_the_ends_of_its_run() {
+    let g = grid(
+        straight(),
+        json!([with(level(), "inset", json!(0.4))]),
+        json!([]),
+    );
+    let s = list(&g, "supports");
+    near(&pt(field(&s[0], "path"), 0), &[0.4, 0.0, 1.1]);
+    near(&pt(field(&s[0], "path"), 1), &[5.6, 0.0, 1.1]);
+    near(&[num(field(&s[0], "length"))], &[5.2]);
+    let g = grid(
+        straight(),
+        json!([with(level(), "inset", json!(3.5))]),
+        json!([]),
+    );
+    assert!(list(&g, "supports").is_empty());
+}
+
+#[test]
 fn two_rules() {
     let g = grid(straight(), json!([upright(), level()]), json!([]));
     assert_eq!(ids(&g), ["s0.0", "s0.1", "s0.2", "s0.3", "s1.0", "s1.1"]);

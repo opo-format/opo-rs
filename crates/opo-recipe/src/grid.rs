@@ -918,6 +918,8 @@ impl Grid {
         let turn = number("turn", 0.0)?;
         let along = number("offset_along", 0.0)?;
         let across = number("offset_across", 0.0)?;
+        // A level member stops this far short of each end of its run (not used by upright members).
+        let inset = number("inset", 0.0)?;
         // `ends`: false, true (both), or "start" / "end" (only the line at that end).
         let (ends_start, ends_end) = match field(rule, "ends") {
             None => (false, false),
@@ -965,11 +967,14 @@ impl Grid {
                 let scaled = scale_within(layout, self.level_scale);
                 let heights = lines_of(height, &scaled)?;
                 for (k, run) in self.runs.iter().enumerate() {
+                    if run.length <= 2.0 * inset + EPSILON {
+                        continue;
+                    }
                     for &t in &heights {
                         if t < -EPSILON || t > height + EPSILON {
                             continue;
                         }
-                        at_run.push((k, t, run.at(0.0, t), run.at(run.length, t)));
+                        at_run.push((k, t, run.at(inset, t), run.at(run.length - inset, t)));
                     }
                 }
             }
