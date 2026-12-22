@@ -4,7 +4,7 @@
 
 use std::path::PathBuf;
 
-use opo_engine::{Evaluated, Library, Object, build_scene_with_elements};
+use opo_engine::{Body, Evaluated, Library, Object, build_scene, build_scene_with_elements};
 use opo_model::Lod;
 use serde_json::{Map, Value, json};
 
@@ -112,4 +112,22 @@ fn a_wall_under_a_roof_slope_follows_the_slope() {
     // Its solid agrees with its volume.
     let sections = r.walls[0].cut[1].trimmed.as_ref().unwrap();
     near(sections.iter().map(|c| c.volume()).sum::<f64>(), 0.2 * area);
+}
+
+#[test]
+fn a_walls_solid_keeps_its_top_face_for_a_reader_that_takes_the_solid_before_its_openings() {
+    let lib = Library::new(&fixtures());
+    let wo = template(&lib, "examples/walls/top-line-wall");
+    // A face rising 45 degrees to the left of the path: over the wall's thickness (0.24 m,
+    // its centre on the path) it averages the height on the path, 3 m.
+    let w = wall(
+        &lib,
+        &wo,
+        json!({"top_face_height": 3, "top_face_slope_across": 45}),
+    );
+    let scene = build_scene(&[&w], &[], Lod::Medium).unwrap();
+    let Body::Difference { from, .. } = &scene.walls[0].body else {
+        panic!("the wall's solid is a difference");
+    };
+    near(from.volume(), 0.24 * 4.0 * 3.0);
 }

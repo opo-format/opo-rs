@@ -1629,7 +1629,13 @@ pub fn build_scene_with_elements(
         // A top cut by a face (proposal 0024): the lower of the face and the top.
         let body = match &faces[wi] {
             Some(f) => match face_cutter(&plans[wi], f, &j.shape, bottom, plans[wi].top - bottom) {
-                Some(cutter) => cut_from(body, cutter),
+                // The face is part of the wall's own solid: it goes inside the `from` of the
+                // difference that the openings are added to later, so a reader that takes
+                // `from` as the wall before its openings still sees the face.
+                Some(cutter) => Body::Difference {
+                    from: Box::new(cut_from(body, cutter)),
+                    minus: Vec::new(),
+                },
                 None => body,
             },
             None => body,
