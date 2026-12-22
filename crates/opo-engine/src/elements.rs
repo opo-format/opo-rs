@@ -24,6 +24,10 @@ pub struct CutPart {
     pub volume: f64,
     /// Its footprint in plan after the cuts (an empty union if nothing).
     pub footprint: Profile,
+    /// The layer as straight-edged convex solids, when it follows a top line, a bottom line or
+    /// a top face and so is not an extrusion (for drawing sections); `None` otherwise.
+    #[serde(skip)]
+    pub trimmed: Option<Vec<opo_recipe::convex::Convex>>,
 }
 
 /// An element of a scene other than a wall (a slab, a column…) with its layers cut by the
@@ -416,6 +420,7 @@ pub(crate) fn result(
                 body: b.clone(),
                 volume: b.volume(),
                 footprint: Profile::Union { of: Vec::new() },
+                trimmed: None,
             });
         }
     } else {
@@ -449,6 +454,7 @@ pub(crate) fn result(
                 body,
                 volume: c.volume,
                 footprint: footprint_of(c),
+                trimmed: None,
             });
         }
     }
