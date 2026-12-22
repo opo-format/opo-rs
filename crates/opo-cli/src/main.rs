@@ -24,11 +24,11 @@ Usage:
   opo coverage --library ROOT --ifc DIR [-o FILE.md]
   opo compare FOLDER_A FOLDER_B [--ignore-generator]
   opo render FOLDER [--root DIR] [--view plan|model|elevation] [--representation ID]
-             [--scale N] [--values JSON] [--inputs JSON] [-o FILE.svg]
+             [--side front|back] [--scale N] [--values JSON] [--inputs JSON] [-o FILE.svg]
              [--in HOST_FOLDER [--at X] [--host-values JSON] [--host-inputs JSON]]
   opo scene SPEC.json [-o FILE.svg]
   opo exact SPEC.json [-o FILE.json|FILE.ifc]
-  opo audit [--plans] [--sizes] BUILT_ROOT [OBJECT...]
+  opo audit [--plans] [--sizes] [--scenes] BUILT_ROOT [OBJECT...]
 
 Commands:
   check   Validate unpacked object folders (object.ifcx + layers/): schema, names,
@@ -292,6 +292,7 @@ fn render(args: &[String]) -> Result<bool, String> {
     );
     let (mut host, mut host_values, mut host_inputs, mut at) =
         (None::<PathBuf>, None::<String>, None::<String>, 0.0);
+    let mut side = opo_render::Side::Front;
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         let mut next = |what: &str| it.next().cloned().ok_or(format!("{arg} needs {what}"));
@@ -299,6 +300,13 @@ fn render(args: &[String]) -> Result<bool, String> {
             "--root" => root = next("a folder")?.into(),
             "--view" => view = next("plan, model or elevation")?,
             "--representation" => rep = Some(next("an id")?),
+            "--side" => {
+                side = match next("front or back")?.as_str() {
+                    "front" => opo_render::Side::Front,
+                    "back" => opo_render::Side::Back,
+                    other => return Err(format!("--side must be front or back, not {other}")),
+                }
+            }
             "--scale" => {
                 scale = next("a number")?
                     .parse()
@@ -376,7 +384,7 @@ fn render(args: &[String]) -> Result<bool, String> {
                         ));
                     }
                 };
-                opo_render::hosted_view_svg(
+                opo_render::hosted_view_svg_side(
                     &hdef,
                     &hev,
                     "layer_solids",
@@ -386,6 +394,7 @@ fn render(args: &[String]) -> Result<bool, String> {
                     at,
                     kind,
                     scale,
+                    side,
                 )
             }
         }
@@ -399,7 +408,9 @@ fn render(args: &[String]) -> Result<bool, String> {
     let ev = opo_recipe::run(&def, &input, &resolver).map_err(|e| e.to_string())?;
     let svg = match view.as_str() {
         "plan" => opo_render::plan_svg(&def, &ev, rep.as_deref().unwrap_or("plan.medium"), scale),
-        "model" => opo_render::model_svg(&def, &ev, rep.as_deref().unwrap_or("model.medium")),
+        "model" => {
+            opo_render::model_svg_side(&def, &ev, rep.as_deref().unwrap_or("model.medium"), side)
+        }
         "elevation" => {
             // The 3D model seen from the front, with the first elevation representation that
             // has 2D items (opening symbols) drawn over it.
@@ -414,12 +425,13 @@ fn render(args: &[String]) -> Result<bool, String> {
                 def.representation(id)
                     .is_some_and(|r| r.items.as_ref().is_some_and(|i| !i.is_empty()))
             });
-            opo_render::elevation_svg(
+            opo_render::elevation_svg_side(
                 &def,
                 &ev,
                 rep.as_deref().unwrap_or("model.medium"),
                 overlay,
                 scale,
+                side,
             )
         }
         other => {
@@ -1047,17 +1059,18 @@ fn coverage(args: &[String]) -> Result<bool, String> {
     Ok(cov.unknown.is_empty())
 }
 
-/// `opo audit [--plans] [--sizes] BUILT_ROOT [OBJECT...]`: see [`audit::run`].
+/// `opo audit [--plans] [--sizes] [--scenes] BUILT_ROOT [OBJECT...]`: see [`audit::run`].
 fn audit(args: &[String]) -> Result<bool, String> {
     let plans = args.iter().any(|a| a == "--plans");
     let sizes = args.iter().any(|a| a == "--sizes");
+    let scenes = args.iter().any(|a| a == "--scenes");
     let args: Vec<String> = args
         .iter()
-        .filter(|a| *a != "--plans" && *a != "--sizes")
+        .filter(|a| *a != "--plans" && *a != "--sizes" && *a != "--scenes")
         .cloned()
         .collect();
     let root = args.first().ok_or("audit needs the built library folder")?;
-    audit::run(Path::new(root), &args[1..], plans, sizes)
+    audit::run(Path::new(root), &args[1..], plans, sizes, scenes)
 }
 
 fn main() -> ExitCode {

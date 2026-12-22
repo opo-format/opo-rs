@@ -5,7 +5,8 @@ use std::path::PathBuf;
 use opo_check::{DirResolver, load_type};
 use opo_recipe::{Input, run};
 use opo_render::{
-    elevation_svg, hosted_plan_svg, model_svg, plan_svg, solid_colour, walls_plan_svg,
+    Side, elevation_svg, elevation_svg_side, hosted_plan_svg, model_svg, model_svg_side, plan_svg,
+    solid_colour, walls_plan_svg,
 };
 
 fn spec_dir() -> PathBuf {
@@ -532,4 +533,26 @@ fn a_scene_places_doors_in_joined_walls() {
         ..placed[0]
     };
     assert!(opo_render::scene_plan_svg(&walls, &[missing], opo_model::Lod::Low, 50.0).is_err());
+}
+
+#[test]
+fn the_back_side_is_a_different_view_and_front_is_the_default() {
+    let spec = spec_dir().join("conformance/fixtures");
+    let resolver = DirResolver {
+        prefix: "opo-format.org/".into(),
+        root: spec.clone(),
+    };
+    let def = load_type(&spec.join("library/templates/IfcStair")).unwrap();
+    let ev = run(&def, &Input::default(), &resolver).unwrap();
+    let front = model_svg(&def, &ev, "model.medium").unwrap();
+    assert_eq!(
+        front,
+        model_svg_side(&def, &ev, "model.medium", Side::Front).unwrap()
+    );
+    let back = model_svg_side(&def, &ev, "model.medium", Side::Back).unwrap();
+    assert!(back.contains("<image"));
+    assert_ne!(front, back);
+    let e_front = elevation_svg(&def, &ev, "model.medium", None, 50.0).unwrap();
+    let e_back = elevation_svg_side(&def, &ev, "model.medium", None, 50.0, Side::Back).unwrap();
+    assert_ne!(e_front, e_back);
 }
