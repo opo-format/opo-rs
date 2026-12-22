@@ -328,7 +328,7 @@
    "name": "Bathroom window"
   },
   {
-   "folder": "library/objects/window-casement",
+   "folder": "library/objects/window-fixed",
    "wall": 2,
    "at": 2.013,
    "name": "Living room window"
@@ -465,11 +465,11 @@
       5.7
      ],
      [
-      0.25,
+      1.1,
       5.7
      ],
      [
-      0.25,
+      1.1,
       6.75
      ],
      [
@@ -482,7 +482,7 @@
    "name": "First floor slab",
    "opening": [
     [
-     0.25,
+     1.1,
      5.7
     ],
     [
@@ -494,7 +494,7 @@
      6.75
     ],
     [
-     0.25,
+     1.1,
      6.75
     ]
    ]
@@ -530,10 +530,10 @@
    "folder": "library/objects/stair-straight",
    "values": {
     "going_mode": "fixed",
-    "going": 0.26
+    "going": 0.22
    },
    "at": [
-    0.45,
+    1.21,
     6.2
    ],
    "storey": 0,
@@ -546,11 +546,11 @@
      "baseline": [
       [
        0.1,
-       0.3
+       0.25
       ],
       [
        0.1,
-       6.7
+       6.75
       ]
      ],
      "base": 0.03,
@@ -630,6 +630,30 @@
    "rotation": 180.0,
    "storey": 1,
    "name": "Bed"
+  },
+  {
+   "folder": "library/objects/railing-guard",
+   "name": "Guard, stair opening",
+   "storey": 1,
+   "inputs": {
+    "path": [
+     [
+      4.9,
+      5.66,
+      0.0
+     ],
+     [
+      1.06,
+      5.66,
+      0.0
+     ],
+     [
+      1.06,
+      6.7,
+      0.0
+     ]
+    ]
+   }
   }
  ],
  "rooms": [
@@ -773,7 +797,7 @@
    "holes": [
     [
      [
-      0.25,
+      1.1,
       5.7
      ],
      [
@@ -785,7 +809,7 @@
       6.75
      ],
      [
-      0.25,
+      1.1,
       6.75
      ]
     ]
