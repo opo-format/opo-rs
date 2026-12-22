@@ -36,7 +36,7 @@
 //!   related by `IfcRelAggregates`; the element keeps the plan, its parts the solids. Only for
 //!   objects that stand on their own ([`Free`]).
 //!
-//! - a wall's lengths and areas (`Length`, `GrossFootPrintArea`, `NetFootPrintArea`,
+//! - a wall's lengths and areas (`Length`, `GrossFootprintArea`, `NetFootprintArea`,
 //!   `GrossSideArea`, `NetSideArea`) and weights, from its solids and layers.
 //!
 //! - the lining and panel properties of doors and windows (`bsi::ifc::prop::Lining…`,
@@ -1822,8 +1822,8 @@ impl Measured {
             "GrossWeight" => self.gross_weight,
             "NetWeight" => self.net_weight,
             "Length" => self.length,
-            "GrossFootPrintArea" => self.gross_footprint_area,
-            "NetFootPrintArea" => self.net_footprint_area,
+            "GrossFootprintArea" | "GrossFootPrintArea" => self.gross_footprint_area,
+            "NetFootprintArea" | "NetFootPrintArea" => self.net_footprint_area,
             "GrossSideArea" => self.gross_side_area,
             "NetSideArea" => self.net_side_area,
             "OuterSurfaceArea" | "GrossSurfaceArea" | "NetSurfaceArea" | "TotalSurfaceArea" => {
