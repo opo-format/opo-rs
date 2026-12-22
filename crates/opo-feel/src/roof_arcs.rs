@@ -281,6 +281,22 @@ pub struct Segment {
     pub conic: Conic,
 }
 
+impl Medial {
+    /// Whether a segment is a straight line: the point halfway between its nodes is as far from
+    /// the two edges as the nodes are (a curved ridge bows away from its chord).
+    pub fn straight(&self, edges: &[Edge], sg: &Segment) -> bool {
+        let (a, b) = (&self.nodes[sg.a], &self.nodes[sg.b]);
+        let m = [(a.p[0] + b.p[0]) / 2.0, (a.p[1] + b.p[1]) / 2.0];
+        match (
+            edges[sg.edges[0]].foot_distance(m),
+            edges[sg.edges[1]].foot_distance(m),
+        ) {
+            (Some(x), Some(y)) => (x - y).abs() < 1e-7 && (x - (a.t + b.t) / 2.0).abs() < 1e-7,
+            _ => false,
+        }
+    }
+}
+
 /// The medial axis of a convex boundary.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Medial {
@@ -842,8 +858,20 @@ pub fn call(args: &[crate::value::Value]) -> Result<crate::value::Value, String>
                 );
                 c.insert("radius".to_string(), num(*r));
                 c.insert("apex_height".to_string(), num(r * tan));
+                if let Edge::Arc { start, sweep, .. } = e {
+                    c.insert("start_angle".to_string(), num(start.to_degrees()));
+                    c.insert("sweep".to_string(), num(sweep.to_degrees()));
+                }
             }
         }
+        // A cell whose outline is straight apart from its eave edge can be built from planes and
+        // sectors of cones; one with a curved ridge needs the conic.
+        let straight = medial
+            .segments
+            .iter()
+            .filter(|sg| sg.edges.contains(&i))
+            .all(|sg| medial.straight(&edges, sg));
+        c.insert("straight".to_string(), Value::Bool(straight));
         c.insert("angle".to_string(), num(angle));
         c.insert("plan_area".to_string(), num(area));
         c.insert("area".to_string(), num(area / cos));
