@@ -151,7 +151,6 @@ fn check_parts(parts: &[Part], base: &Value) -> Vec<(bool, Value)> {
                 // Hardware (hinges, handles, spindles) is set into the part it is fixed to, a
                 // guard's post is set into the step it stands on, and the joints of small
                 // fittings touch: those are warnings, not errors.
-                let is = |p: &Part, n: &str| p.part.as_deref() == Some(n);
                 let fitting = |p: &Part| {
                     p.part
                         .as_deref()
