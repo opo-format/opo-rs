@@ -830,6 +830,44 @@ fn check_plan(
     out
 }
 
+/// One entry of the known-overlaps list: an overlap that is not yet fixed.
+struct Known {
+    id: String,
+    a: String,
+    b: String,
+    /// The largest overlap (m³) listed: the audit fails if it grows.
+    m3: f64,
+}
+
+/// Parse the known-overlaps list: one entry per line, `object | part | part | cm3 | reason`;
+/// blank lines and lines starting with `#` are ignored.
+fn parse_known(text: &str) -> Result<Vec<Known>, String> {
+    let mut out = Vec::new();
+    for (n, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let f: Vec<&str> = line.split('|').map(str::trim).collect();
+        if f.len() < 5 || f[4].is_empty() {
+            return Err(format!(
+                "known list line {}: expected `object | part | part | cm3 | reason`",
+                n + 1
+            ));
+        }
+        let cm3: f64 = f[3]
+            .parse()
+            .map_err(|_| format!("known list line {}: '{}' is not a number", n + 1, f[3]))?;
+        out.push(Known {
+            id: f[0].into(),
+            a: f[1].into(),
+            b: f[2].into(),
+            m3: cm3 * 1e-6,
+        });
+    }
+    Ok(out)
+}
+
 /// Audit the built objects under `root/library/objects` (all, or those named).
 /// With `in_scenes`, instead try the hosted objects in walls of several kinds ([`scenes`]).
 /// With `sizes`, build only each length at half and twice its default instead.
@@ -841,7 +879,17 @@ pub fn run(
     plans: bool,
     sizes: bool,
     in_scenes: bool,
+    known: Option<&Path>,
 ) -> Result<bool, String> {
+    let use_known = known.is_some();
+    let known = match known {
+        Some(p) => {
+            parse_known(&std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?)?
+        }
+        None => Vec::new(),
+    };
+    // Largest overlap seen per (object, part, part): what the known list is checked against.
+    let mut seen: std::collections::BTreeMap<(String, String, String), f64> = Default::default();
     let built = root.join("library/objects");
     let lib = Library::new(root);
     let mut ids: Vec<String> = std::fs::read_dir(&built)
@@ -852,6 +900,17 @@ pub fn run(
     ids.sort();
     let (mut errors, mut warnings) = (0, 0);
     let mut report = |(is_error, f): (bool, Value)| {
+        if is_error && use_known && f["kind"] == "overlap" {
+            let key = (
+                f["id"].as_str().unwrap_or("").to_string(),
+                f["a"].as_str().unwrap_or("").to_string(),
+                f["b"].as_str().unwrap_or("").to_string(),
+            );
+            let v = f["m3"].as_f64().unwrap_or(0.0);
+            let e = seen.entry(key).or_insert(0.0);
+            *e = e.max(v);
+            return;
+        }
         if is_error {
             errors += 1;
         } else {
@@ -965,6 +1024,39 @@ pub fn run(
             }
         }
     }
+    if use_known {
+        for ((id, a, b), v) in &seen {
+            let entry = known.iter().find(|k| &k.id == id && &k.a == a && &k.b == b);
+            match entry {
+                None => {
+                    errors += 1;
+                    println!(
+                        "error {}",
+                        json!({ "kind": "overlap", "id": id, "a": a, "b": b, "m3": v })
+                    );
+                }
+                Some(k) if *v > k.m3 * 1.01 + 1e-9 => {
+                    errors += 1;
+                    println!(
+                        "error {}",
+                        json!({ "kind": "overlap-grew", "id": id, "a": a, "b": b, "m3": v, "listed": k.m3 })
+                    );
+                }
+                Some(_) => warnings += 1,
+            }
+        }
+        for k in &known {
+            let audited = ids.contains(&k.id);
+            if audited && !seen.contains_key(&(k.id.clone(), k.a.clone(), k.b.clone())) {
+                errors += 1;
+                println!(
+                    "error {}",
+                    json!({ "kind": "known-overlap-fixed", "id": k.id, "a": k.a, "b": k.b,
+                            "message": "no longer overlaps: remove it from the known list" })
+                );
+            }
+        }
+    }
     println!(
         "audited {} objects: {errors} errors, {warnings} warnings; {} pairs measured, {} not measured",
         ids.len(),
@@ -977,6 +1069,23 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_known_list_is_read_with_its_reasons() {
+        let k =
+            parse_known("# c\n\nstair | Railing/steel | Step/oak | 12.5 | posts set into steps\n")
+                .unwrap();
+        assert_eq!(
+            (k[0].id.as_str(), k[0].a.as_str(), k[0].b.as_str()),
+            ("stair", "Railing/steel", "Step/oak")
+        );
+        assert!((k[0].m3 - 12.5e-6).abs() < 1e-12);
+        assert!(
+            parse_known("stair | a | b | 1 |").is_err(),
+            "a reason is required"
+        );
+        assert!(parse_known("stair | a | b | many | why").is_err());
+    }
 
     #[test]
     fn two_boxes_that_share_space_are_found() {
