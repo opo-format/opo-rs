@@ -2174,15 +2174,27 @@ impl Measured {
         if t <= 0.0 {
             return m;
         }
-        // Proposal 0021. The wall has the thickness of its layers all along, so the section of
-        // its gross solid by the middle surface is the gross volume over the thickness.
-        let gross_side = gross / t;
-        m.gross_side_area = Some(gross_side);
+        // Proposal 0021. Where every layer ends on the same line the wall has its thickness all
+        // along and the section of its gross solid by the middle surface is the gross volume
+        // over the thickness. Where layers end at different places (a T, proposal 0007) it is
+        // not: the section is then measured on the middle line itself.
         let [bottom, top] = section.heights;
         let flat =
             section.top_line.is_empty() && section.bottom_line.is_empty() && section.face.is_none();
         let (front, back) = (section.left, section.left - t);
         let mid = section.left - t / 2.0;
+        let chord = match section.path.as_slice() {
+            [p, q] if flat => middle_chord(solid, *p, *q, mid),
+            _ => None,
+        };
+        let mut gross_side = gross / t;
+        let mut stepped = false;
+        if let Some([a, b]) = chord {
+            let on_line = (b - a) * (top - bottom);
+            stepped = (on_line - gross_side).abs() > 1e-9 * gross_side.abs().max(1.0);
+            gross_side = on_line;
+        }
+        m.gross_side_area = Some(gross_side);
         // Along the middle surface the length of the wall is the area over the height.
         let length_along = flat.then(|| gross_side / (top - bottom));
         let voids = &section.voids;
@@ -2192,7 +2204,11 @@ impl Measured {
             v.across
                 .is_none_or(|[a, b]| a.min(b) < mid - 1e-9 && a.max(b) > mid + 1e-9)
         };
-        m.net_side_area = if !niches {
+        m.net_side_area = if stepped {
+            // Layers that end at different places: a void might lie where the wall is thinner
+            // than `t`, so only a wall with nothing cut out is measured.
+            (voids.is_empty() && close_to(net, gross)).then_some(gross_side)
+        } else if !niches {
             // Every void runs through: its volume over the thickness is its area on the surface.
             Some(net / t)
         } else if !voids.iter().any(|(_, v)| reaches(v)) {
@@ -2249,37 +2265,34 @@ impl Measured {
                 None
             };
         }
-        // Weights add up each layer's volume times its material's density. The layers' parts
-        // are measured as their thickness's share of the volume, which is exact for one layer,
-        // and for layers of equal length when every void runs through them all and none wraps.
+        // Weights add up each layer's volume times its material's density. One layer is the
+        // whole volume. Several layers use the engine's volume of each layer's part of the
+        // joined wall (they may differ in length), when no layer wraps, no void is a niche and
+        // the parts add up to the wall.
         let materials = &ev.object().definition().materials;
-        let areas: Vec<f64> = sw
-            .layers
-            .iter()
-            .zip(&section.layers)
-            .map(|((p, _), (l, _))| p.area() / l.thickness)
-            .collect();
-        let equal = areas
-            .windows(2)
-            .all(|w| (w[0] - w[1]).abs() <= 1e-9 * w[0].abs().max(1.0));
-        let exact = section.layers.len() == 1
-            || (equal
+        let close = |a: f64, b: f64| (a - b).abs() <= 1e-9 * b.abs().max(1.0);
+        let parts: Option<Vec<[f64; 2]>> = if section.layers.len() == 1 {
+            Some(vec![[gross, net]])
+        } else {
+            let v = &sw.layer_volumes;
+            (v.len() == section.layers.len()
                 && !niches
                 && section
                     .layers
                     .iter()
-                    .all(|(l, _)| l.wrap == opo_recipe::wrap::Wrap::None));
-        let mut share = exact.then_some((0.0, 0.0));
-        for (layer, key) in &section.layers {
+                    .all(|(l, _)| l.wrap == opo_recipe::wrap::Wrap::None)
+                && close(v.iter().map(|p| p[0]).sum(), gross)
+                && close(v.iter().map(|p| p[1]).sum(), net))
+            .then(|| v.clone())
+        };
+        let mut share = parts.as_ref().map(|_| (0.0, 0.0));
+        for (k, (_, key)) in section.layers.iter().enumerate() {
             let density = key
                 .as_ref()
                 .and_then(|k| materials.iter().flatten().find(|(m, _)| m == k))
                 .and_then(|(_, m)| m.density);
-            share = match (share, density) {
-                (Some((g, n)), Some(d)) => {
-                    let f = layer.thickness / t * d;
-                    Some((g + gross * f, n + net * f))
-                }
+            share = match (share, density, parts.as_ref()) {
+                (Some((g, n)), Some(d), Some(p)) => Some((g + p[k][0] * d, n + p[k][1] * d)),
                 _ => None,
             };
         }
@@ -2795,6 +2808,63 @@ fn is_box(range: [f64; 2], v: &opo_recipe::wrap::SectionVoid) -> bool {
         })
         .sum();
     v.outline.is_empty() || (area - (range[1] - range[0]) * (v.z[1] - v.z[0])).abs() < 1e-9
+}
+
+/// Whether two numbers are equal to 1e-9 of the larger (or of 1).
+fn close_to(a: f64, b: f64) -> bool {
+    (a - b).abs() <= 1e-9 * a.abs().max(b.abs()).max(1.0)
+}
+
+/// Where the line through the straight path `p`–`q` moved `offset` to its left cuts the plan of
+/// a solid: the distances from `p` along the path where it enters and leaves, if it does so
+/// once. `None` when the solid is not a vertical prism of straight edges, the line passes
+/// through a corner or along an edge (the answer would depend on how the corner is read), or
+/// it cuts the plan more than once.
+fn middle_chord(solid: &Body, p: [f64; 2], q: [f64; 2], offset: f64) -> Option<[f64; 2]> {
+    let Body::Extrusion {
+        outer,
+        holes,
+        direction,
+    } = solid
+    else {
+        return None;
+    };
+    if direction[0].abs() > 1e-9 || direction[1].abs() > 1e-9 {
+        return None;
+    }
+    let len = ((q[0] - p[0]).powi(2) + (q[1] - p[1]).powi(2)).sqrt();
+    if len <= 0.0 {
+        return None;
+    }
+    let d = [(q[0] - p[0]) / len, (q[1] - p[1]) / len];
+    let o = [p[0] - d[1] * offset, p[1] + d[0] * offset];
+    // Position of a point: along the line, and across it (positive to the left).
+    let at = |c: [f64; 3]| {
+        let v = [c[0] - o[0], c[1] - o[1]];
+        (v[0] * d[0] + v[1] * d[1], v[1] * d[0] - v[0] * d[1])
+    };
+    let mut crossings = Vec::new();
+    for l in std::iter::once(outer).chain(holes) {
+        for curve in &l.0 {
+            if curve.degree != 1 {
+                return None;
+            }
+            for w in curve.points.windows(2) {
+                let ((s0, c0), (s1, c1)) = (at(w[0]), at(w[1]));
+                if c0.abs() < 1e-9 || c1.abs() < 1e-9 {
+                    return None;
+                }
+                if (c0 < 0.0) != (c1 < 0.0) {
+                    crossings.push(s0 + (s1 - s0) * c0 / (c0 - c1));
+                }
+            }
+        }
+    }
+    crossings.sort_by(f64::total_cmp);
+    match crossings.as_slice() {
+        [a, b] => Some([*a, *b]),
+        _ => None,
+    }
 }
 
 /// The area of the union of axis-aligned rectangles `[x0, x1, y0, y1]`.
