@@ -1,6 +1,6 @@
 //! `grid`: a two-way layout on a surface (proposal 0001 §2 and §5, spec 0.2).
 //!
-//! The grid makes no geometry. It returns `{nodes, segments, cells, unused_overrides}` for
+//! The grid makes no geometry. It returns `{nodes, segments, cells, unused_overrides, supports, unused_supports}` for
 //! later steps to place members on with `for_each` and `instance`.
 
 use std::collections::BTreeMap;
@@ -172,7 +172,11 @@ pub struct Grid {
     pub cells: Vec<Cell>,
     unused: Vec<Value>,
     poly: Option<Poly>,
-    /// A level (a height) becomes this many metres on the surface.
+    /// Supports behind the panels (proposal 0030), after `apply_supports` and the edits.
+    supports: Vec<Support>,
+    /// Rules of `supports` that are invalid.
+    unused_supports: Vec<Value>,
+    /// A height becomes this many metres of slope on the surface.
     level_scale: f64,
     /// Edits of cells, in the order they were applied (proposal 0029 §3).
     cell_edits: Vec<(String, Value)>,
@@ -198,6 +202,26 @@ struct Hole {
 struct Open {
     raw: geo::MultiPolygon<f64>,
     clipped: geo::MultiPolygon<f64>,
+}
+
+/// An upright or level member behind the surface that follows no grid line (proposal 0030).
+#[derive(Debug, Clone)]
+struct Support {
+    id: String,
+    rule: usize,
+    direction: &'static str,
+    index: usize,
+    run: usize,
+    at: f64,
+    start: V3,
+    end: V3,
+    normal: V3,
+    offset_across: f64,
+    turn: f64,
+    depth_axis: V3,
+    cls: String,
+    component: Value,
+    values: Value,
 }
 
 /// The outline of a surface that is not a rectangle (proposal 0014), in the plane of the
@@ -525,6 +549,8 @@ impl Grid {
             cells: Vec::new(),
             unused: Vec::new(),
             poly: None,
+            supports: Vec::new(),
+            unused_supports: Vec::new(),
             level_scale,
             cell_edits: Vec::new(),
             holes: Vec::new(),
@@ -808,6 +834,137 @@ impl Grid {
             .position(|c| c.id == id && c.merged_into.is_none())
     }
 
+    /// Lay out the support rules (proposal 0030 §1 and §2). An invalid rule is kept in
+    /// `unused_supports` and places nothing.
+    pub fn apply_supports(&mut self, rules: &Value) {
+        let Value::List(rules) = rules else {
+            return;
+        };
+        for (r, rule) in rules.iter().enumerate() {
+            match self.rule_supports(r, rule) {
+                Some(made) => self.supports.extend(made),
+                None => self.unused_supports.push(rule.clone()),
+            }
+        }
+    }
+
+    fn rule_supports(&self, r: usize, rule: &Value) -> Option<Vec<Support>> {
+        let direction: &'static str = match text(rule, "direction")?.as_str() {
+            "upright" => "upright",
+            "level" => "level",
+            _ => return None,
+        };
+        let number = |k: &str, default: f64| match field(rule, k) {
+            None => Some(default),
+            Some(Value::Number(n)) => Some(*n),
+            Some(_) => None,
+        };
+        let turn = number("turn", 0.0)?;
+        let along = number("offset_along", 0.0)?;
+        let across = number("offset_across", 0.0)?;
+        let ends = match field(rule, "ends") {
+            None => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return None,
+        };
+        let cls = match field(rule, "cls") {
+            None => "support".to_string(),
+            Some(Value::String(c)) => c.clone(),
+            Some(_) => return None,
+        };
+        let layout = field(rule, "layout")?;
+        let lines_of = |length: f64, args: &Value| -> Option<Vec<f64>> {
+            let (lines, _) = read_layout(&opo_feel::layout(length, args)).ok()?;
+            Some(
+                lines
+                    .into_iter()
+                    .filter(|(_, c)| ends || c != "border")
+                    .map(|(at, _)| at + along)
+                    .collect(),
+            )
+        };
+        // The members: (run, position along its layout, start, end).
+        let mut at_run: Vec<(usize, f64, V3, V3)> = Vec::new();
+        let height = self.vlines.last().map_or(0.0, |l| l.t);
+        match direction {
+            "upright" => {
+                for (k, run) in self.runs.iter().enumerate() {
+                    for p in lines_of(run.length, layout)? {
+                        if p < -EPSILON || p > run.length + EPSILON {
+                            continue;
+                        }
+                        at_run.push((k, p, run.at(p, 0.0), run.at(p, height)));
+                    }
+                }
+            }
+            _ => {
+                let scaled = scale_within(layout, self.level_scale);
+                let heights = lines_of(height, &scaled)?;
+                for (k, run) in self.runs.iter().enumerate() {
+                    for &t in &heights {
+                        if t < -EPSILON || t > height + EPSILON {
+                            continue;
+                        }
+                        at_run.push((k, t, run.at(0.0, t), run.at(run.length, t)));
+                    }
+                }
+            }
+        }
+        let mut made = Vec::new();
+        for (index, (k, p, a, b)) in at_run.into_iter().enumerate() {
+            let normal = self.runs[k].normal;
+            let back = mul(normal, -across);
+            let (a, b) = (add(a, back), add(b, back));
+            let axis = unit(sub(b, a));
+            let (sin, cos) = turn.to_radians().sin_cos();
+            let depth = add(
+                add(mul(normal, cos), mul(cross(axis, normal), sin)),
+                mul(axis, dot(axis, normal) * (1.0 - cos)),
+            );
+            made.push(Support {
+                id: format!("s{r}.{index}"),
+                rule: r,
+                direction,
+                index,
+                run: k,
+                at: p,
+                start: a,
+                end: b,
+                normal,
+                offset_across: across,
+                turn,
+                depth_axis: depth,
+                cls: cls.clone(),
+                component: Value::Null,
+                values: Value::Null,
+            });
+        }
+        Some(made)
+    }
+
+    /// A support as the FEEL value later steps read.
+    fn support_value(&self, sp: &Support) -> Value {
+        ctx(vec![
+            ("id", s(&sp.id)),
+            ("rule", Value::Number(sp.rule as f64)),
+            ("direction", s(sp.direction)),
+            ("index", Value::Number(sp.index as f64)),
+            ("run", Value::Number(sp.run as f64)),
+            ("at", Value::Number(sp.at)),
+            ("path", Value::List(vec![v3(sp.start), v3(sp.end)])),
+            ("normal", v3(sp.normal)),
+            ("offset_across", Value::Number(sp.offset_across)),
+            ("turn", Value::Number(sp.turn)),
+            ("depth_axis", v3(sp.depth_axis)),
+            ("length", Value::Number(norm(sub(sp.end, sp.start)))),
+            ("cls", s(&sp.cls)),
+            ("trim_start", Value::Number(0.0)),
+            ("trim_end", Value::Number(0.0)),
+            ("component", sp.component.clone()),
+            ("values", sp.values.clone()),
+        ])
+    }
+
     /// Apply instance overrides (proposal 0001 §5). Edits whose id is not in the grid, or that
     /// are invalid, are kept in `unused_overrides`.
     pub fn apply_overrides(&mut self, overrides: &Value) {
@@ -843,6 +1000,26 @@ impl Grid {
                         }
                         if let Some(v) = field(e, "values") {
                             sg.values = v.clone();
+                        }
+                        true
+                    }
+                    None => false,
+                }
+            } else if let Some(id) = text(e, "support") {
+                // `component: null` removes the support (proposal 0030 §4); it takes no values.
+                match self.supports.iter().position(|x| x.id == id) {
+                    Some(_) if null_component && field(e, "values").is_some() => false,
+                    Some(i) if null_component => {
+                        self.supports.remove(i);
+                        true
+                    }
+                    Some(i) => {
+                        let sp = &mut self.supports[i];
+                        if let Some(x) = field(e, "component") {
+                            sp.component = x.clone();
+                        }
+                        if let Some(v) = field(e, "values") {
+                            sp.values = v.clone();
                         }
                         true
                     }
@@ -1858,6 +2035,16 @@ impl Grid {
             ("unused_overrides", Value::List(self.unused.clone())),
             ("holes", self.holes_value()),
             ("unused_holes", Value::List(self.unused_holes.clone())),
+            (
+                "supports",
+                Value::List(
+                    self.supports
+                        .iter()
+                        .map(|x| self.support_value(x))
+                        .collect(),
+                ),
+            ),
+            ("unused_supports", Value::List(self.unused_supports.clone())),
         ])
     }
 }

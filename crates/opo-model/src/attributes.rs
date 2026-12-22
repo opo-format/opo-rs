@@ -335,6 +335,8 @@ pub enum SlotType {
     Overrides,
     /// Openings of any size and place in a grid, on the placed instance (proposal 0029).
     Holes,
+    /// Rules for supports behind the panels of a grid (proposal 0030 §1).
+    Supports,
 }
 
 /// Planes (spec §4.5).
@@ -743,7 +745,14 @@ impl Op {
             Op::Instance => (&["object"], &["values", "inputs", "representation"]),
             Op::Grid => (
                 &["surface", "u", "v"],
-                &["join", "classes", "overrides", "holes", "widths"],
+                &[
+                    "join",
+                    "classes",
+                    "overrides",
+                    "holes",
+                    "widths",
+                    "supports",
+                ],
             ),
             Op::Reported => (&["object", "name"], &["values", "inputs"]),
         }
