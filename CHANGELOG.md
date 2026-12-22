@@ -14,6 +14,7 @@ These types are now `#[non_exhaustive]`, so that adding a field or a variant lat
 
 - You can no longer write a struct of these types out in full, or match one without `..`. **Do:** for a placement, `Placement::new(object, wall, at)` with `.with_height()`, `.with_offset()`, `.with_from()` and `.with_width()`. A value you already hold can still have its fields changed.
 - A `match` on `Body` (or on `Anchor`) needs a catch-all arm. **Do:** make that arm report the part you do not know (an error, or a message to the user). Never skip it silently: the part would vanish from the model.
+- `opo_ifc::Free` has a new field `transform` (a placement in 3D). **Do:** end a literal with `..Free::new(object, at)`.
 - `opo_ifc::Info` has a new field `properties` (property sets the application adds to an element). **Do:** end a literal with `..Info::default()`.
 - `TypeDefinition` has a new field `values: Option<Map<String, Json>>` (the type node's `opo::values`, proposal 0042). **Do:** if you write the struct out in full, add `values: None`. `TypeDefinition::from_attributes` reads it.
 
@@ -25,6 +26,7 @@ Upgrade once, from your pin straight to this version, not through 0.3.0.
 
 ### Added (not breaking)
 
+- `opo_ifc::Free::transform` and `Free::with_transform`: a free object with a placement in 3D, a tilt or a mirror, before its turn about the vertical (opo-rs#118).
 - `SceneWall::layer_volumes`: each layer's volume, gross and net, in m³ (proposal 0021: weights by layer for layers of different length).
 - IFC: a screw-shaped part (a revolve with a rise: helical handrail, spiral stringer) is written as an `IfcAdvancedBrep` with B-spline faces within about 0.01 mm of the true helix, and the file's header says so (decision 0054). Before, the whole file was refused.
 - Walls with a top line, a bottom line or a top face are cut against slabs, roofs and other elements as the solid they are, not as a prism to their flat height. A gable wall under a pitched roof now ends at the roof's underside and shares no space with it. `CutPart` has a new field `trimmed` (the layer as straight-edged solids, for sections).

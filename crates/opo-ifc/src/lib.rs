@@ -258,6 +258,12 @@ pub struct Free<'a, 'b> {
     pub storey: usize,
     /// Its name, description and tag.
     pub info: Info,
+    /// A placement in 3D, applied to the object's own coordinates before `rotation`, `at` and
+    /// `height`: an affine map as three rows `[a, b, c, t]` (a point `p` goes to `a·p + t`, one
+    /// row for each coordinate). Use it to tilt the object (a sloped beam) or to mirror it (a
+    /// determinant below zero: the solids keep facing outwards). `None`: the object is only
+    /// turned about the vertical.
+    pub transform: Option<[[f64; 4]; 3]>,
 }
 
 impl<'a, 'b> Free<'a, 'b> {
@@ -270,7 +276,14 @@ impl<'a, 'b> Free<'a, 'b> {
             height: 0.0,
             storey: 0,
             info: Info::default(),
+            transform: None,
         }
+    }
+
+    /// The same object with a placement in 3D (see [`Free::transform`]).
+    pub fn with_transform(mut self, rows: [[f64; 4]; 3]) -> Free<'a, 'b> {
+        self.transform = Some(rows);
+        self
     }
 }
 
@@ -601,6 +614,7 @@ pub fn write_scene(
     for (i, f) in free.iter().enumerate() {
         let (sin, cos) = f.rotation.to_radians().sin_cos();
         let place = |q: [f64; 3]| {
+            let q = f.transform.map_or(q, |m| apply(&m, q));
             [
                 f.at[0] + q[0] * cos - q[1] * sin,
                 f.at[1] + q[0] * sin + q[1] * cos,
@@ -636,13 +650,19 @@ pub fn write_scene(
         let pl = w.add(format!("IFCLOCALPLACEMENT({storey_pl},{wcs})"));
         let path = element_path("free", i, &f.info);
         let id = w.element(&path, f.object, &f.info, i, &pl, shape.as_deref())?;
-        w.psets(
-            &path,
-            f.object,
-            &f.info,
-            &id,
-            &Measured::of_parts(f.object, &parts),
-        )?;
+        // What is measured is measured on the solids as they stand: a tilted extrusion is no
+        // longer a vertical one.
+        let measured = match &f.transform {
+            Some(m) => {
+                let mut stood = parts.clone();
+                for p in &mut stood {
+                    p.body = p.body.transformed(m);
+                }
+                Measured::of_parts(f.object, &stood)
+            }
+            None => Measured::of_parts(f.object, &parts),
+        };
+        w.psets(&path, f.object, &f.info, &id, &measured)?;
         w.material(&path, f.object, &id, &parts)?;
         let mut below = Vec::new();
         for (g, group) in groups.iter().enumerate() {
@@ -3190,6 +3210,12 @@ fn middle_chord(solid: &Body, p: [f64; 2], q: [f64; 2], offset: f64) -> Option<[
         [a, b] => Some([*a, *b]),
         _ => None,
     }
+}
+
+/// A point moved by an affine map of three rows `[a, b, c, t]`.
+fn apply(m: &[[f64; 4]; 3], p: [f64; 3]) -> [f64; 3] {
+    let row = |r: &[f64; 4]| r[0] * p[0] + r[1] * p[1] + r[2] * p[2] + r[3];
+    [row(&m[0]), row(&m[1]), row(&m[2])]
 }
 
 /// The area of the union of axis-aligned rectangles `[x0, x1, y0, y1]`.
