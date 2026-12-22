@@ -28,7 +28,7 @@ Usage:
              [--in HOST_FOLDER [--at X] [--host-values JSON] [--host-inputs JSON]]
   opo scene SPEC.json [-o FILE.svg]
   opo exact SPEC.json [-o FILE.json|FILE.ifc]
-  opo audit [--plans] [--sizes] BUILT_ROOT [OBJECT...]
+  opo audit [--plans] [--sizes] [--scenes] BUILT_ROOT [OBJECT...]
 
 Commands:
   check   Validate unpacked object folders (object.ifcx + layers/): schema, names,
@@ -1047,17 +1047,18 @@ fn coverage(args: &[String]) -> Result<bool, String> {
     Ok(cov.unknown.is_empty())
 }
 
-/// `opo audit [--plans] [--sizes] BUILT_ROOT [OBJECT...]`: see [`audit::run`].
+/// `opo audit [--plans] [--sizes] [--scenes] BUILT_ROOT [OBJECT...]`: see [`audit::run`].
 fn audit(args: &[String]) -> Result<bool, String> {
     let plans = args.iter().any(|a| a == "--plans");
     let sizes = args.iter().any(|a| a == "--sizes");
+    let scenes = args.iter().any(|a| a == "--scenes");
     let args: Vec<String> = args
         .iter()
-        .filter(|a| *a != "--plans" && *a != "--sizes")
+        .filter(|a| *a != "--plans" && *a != "--sizes" && *a != "--scenes")
         .cloned()
         .collect();
     let root = args.first().ok_or("audit needs the built library folder")?;
-    audit::run(Path::new(root), &args[1..], plans, sizes)
+    audit::run(Path::new(root), &args[1..], plans, sizes, scenes)
 }
 
 fn main() -> ExitCode {
