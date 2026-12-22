@@ -143,8 +143,13 @@ fn check(args: &[String]) -> Result<bool, String> {
         } else {
             format!(" ({} values to verify)", r.to_verify.len())
         };
+        let warn = if r.warnings.is_empty() {
+            String::new()
+        } else {
+            format!(" ({} warning(s))", r.warnings.len())
+        };
         if r.ok() {
-            println!("{name:<20} {:>3} cases{vols}: OK{verify}", r.cases);
+            println!("{name:<20} {:>3} cases{vols}: OK{verify}{warn}", r.cases);
         } else {
             all_ok = false;
             println!(
@@ -155,6 +160,9 @@ fn check(args: &[String]) -> Result<bool, String> {
             for e in &r.errors {
                 println!("  - {e}");
             }
+        }
+        for w in &r.warnings {
+            println!("  warning: {w}");
         }
     }
     if ifc.is_none() {

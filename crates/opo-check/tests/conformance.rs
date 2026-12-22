@@ -281,3 +281,50 @@ fn component_objects_must_declare_the_interface() {
         r.errors
     );
 }
+
+/// `check_warnings` of `conformance/ifc/property-sets.json` (proposal 0022): a name in an IFC
+/// property set with no source is a warning, not an error; an object whose names all have a
+/// source has none. A spec without the file skips the test.
+#[test]
+fn property_set_names_with_no_source_are_warnings() {
+    let conformance = spec_dir().join("conformance");
+    let file = conformance.join("ifc/property-sets.json");
+    if !file.exists() {
+        eprintln!("{} is not in the pinned spec; skipped", file.display());
+        return;
+    }
+    let suite: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    let (resolver, ifc) = options(&conformance.join("fixtures"));
+    let opts = Options {
+        resolver: &resolver,
+        ifc: Some(&ifc),
+    };
+    let mut problems = Vec::new();
+    for case in suite["cases"].as_array().unwrap() {
+        let Some(want) = case["expected"]["check_warnings"].as_array() else {
+            continue;
+        };
+        let id = case["id"].as_str().unwrap();
+        let dir = file
+            .parent()
+            .unwrap()
+            .join(case["object"].as_str().unwrap());
+        let r = check_dir(&dir, &opts);
+        problems.extend(r.errors.iter().map(|e| format!("{id}: {e}")));
+        let source: Vec<&String> = r
+            .warnings
+            .iter()
+            .filter(|w| w.contains("has no source"))
+            .collect();
+        for w in want.iter().filter_map(|w| w.as_str()) {
+            if !source.iter().any(|s| s.contains(w)) {
+                problems.push(format!("{id}: no warning about {w}: {source:?}"));
+            }
+        }
+        if want.is_empty() && !source.is_empty() {
+            problems.push(format!("{id}: unexpected warnings {source:?}"));
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}

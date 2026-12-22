@@ -101,6 +101,9 @@ pub struct Report {
     /// Values marked `to_verify` in `opo::provenance` (`file: node: path`); not errors, but
     /// they block a stable release (decision 0017).
     pub to_verify: Vec<String>,
+    /// Things that are allowed but probably not meant, such as a name in an IFC property set
+    /// with no value to write (proposal 0022); not errors.
+    pub warnings: Vec<String>,
 }
 
 impl Report {
@@ -181,6 +184,7 @@ pub fn check_dir(dir: &Path, opts: &Options) -> Report {
     structure(&docs, &comp, &obj.layers, &def, &mut r.errors);
     r.to_verify = to_verify(&docs);
     names(&def, &mut r.errors);
+    property_set_sources(&def, &mut r.warnings);
     components(&def, opts, &mut r.errors);
     if let Some(t) = opts.ifc {
         ifc_names(&def, t, &mut r.errors);
@@ -188,6 +192,37 @@ pub fn check_dir(dir: &Path, opts: &Options) -> Report {
     evaluation(&docs, &comp, &def, opts, &mut r);
     baked(&obj.base, &def, opts, &mut r.errors);
     r
+}
+
+/// Every name in `opo::ifc.property_sets` has a source (proposal 0022 §1): an expression at
+/// `bsi::ifc::prop::<name>` in `opo::ifc.properties`, or a parameter of that name. A name with
+/// neither is not written; that is allowed (a set may list its whole template), so it is a
+/// warning.
+fn property_set_sources(def: &TypeDefinition, warnings: &mut Vec<String>) {
+    let Some(serde_json::Value::Object(sets)) = &def.ifc.property_sets else {
+        return;
+    };
+    for (set, names) in sets {
+        for name in names
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(serde_json::Value::as_str)
+        {
+            let key = format!("bsi::ifc::prop::{name}");
+            let in_properties = def
+                .ifc
+                .properties
+                .as_ref()
+                .is_some_and(|p| p.contains_key(&key));
+            if !in_properties && !def.parameters.iter().any(|p| p.name == name) {
+                warnings.push(format!(
+                    "ifc property {set}.{name} has no source (no {key} in opo::ifc.properties \
+                     and no parameter {name}): it is not written"
+                ));
+            }
+        }
+    }
 }
 
 /// Every object a component parameter names resolves, declares the parameter's interface
