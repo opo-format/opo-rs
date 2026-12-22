@@ -336,7 +336,12 @@ fn structure(
                             errs.push(format!("{rel}: {} on {}: {e}", k, n.path));
                         }
                         for path in p.keys() {
-                            if provenance_target(comp, &n.path, path).is_none() {
+                            // A malformed path is already reported by `check_provenance`.
+                            if opo_model::split_provenance_path(path).is_ok()
+                                && !comp
+                                    .node(&n.path)
+                                    .is_some_and(|c| provenance_names_value(&c.attributes, path))
+                            {
                                 errs.push(format!(
                                     "{rel}: provenance '{path}' on {} names no value",
                                     n.path
@@ -371,19 +376,35 @@ fn structure(
     }
 }
 
-/// The value a provenance path names on a node: `<attribute>.<key>…` where the first part is
-/// the attribute without `opo::`, objects are entered by key and lists by the `name` or `id`
-/// of an element.
-fn provenance_target<'a>(comp: &'a Composition, node: &str, path: &str) -> Option<&'a Json> {
+/// True if a provenance path names a value of the node (proposals 0002 and 0042).
+///
+/// The path is `<attribute>.<key>…`: the first part is the attribute without `opo::`, objects
+/// are entered by key, lists by the `name` or `id` of an element, and a list of strings (the
+/// `options` of a choice) by the string itself. A path ending in `@<number>[#<n>]` must reach
+/// a formula (a string) that has that numeric literal (the n-th occurrence of it).
+pub fn provenance_names_value(attrs: &Map<String, Json>, path: &str) -> bool {
+    let Ok((value_path, selector)) = opo_model::split_provenance_path(path) else {
+        return false;
+    };
+    match (provenance_target(attrs, value_path), selector) {
+        (Some(_), None) => true,
+        (Some(Json::String(expr)), Some(sel)) => sel.matches(expr) > 0,
+        _ => false,
+    }
+}
+
+fn provenance_target<'a>(attrs: &'a Map<String, Json>, path: &str) -> Option<&'a Json> {
     let mut parts = path.split('.');
-    let attrs = &comp.node(node)?.attributes;
     let mut v = attrs.get(&format!("opo::{}", parts.next()?))?;
     for p in parts {
         v = match v {
             Json::Object(m) => m.get(p)?,
-            Json::Array(a) => a.iter().find(|e| {
-                e.get("name").and_then(Json::as_str) == Some(p)
-                    || e.get("id").and_then(Json::as_str) == Some(p)
+            Json::Array(a) => a.iter().find(|e| match e {
+                Json::String(s) => s == p,
+                _ => {
+                    e.get("name").and_then(Json::as_str) == Some(p)
+                        || e.get("id").and_then(Json::as_str) == Some(p)
+                }
             })?,
             _ => return None,
         };
