@@ -105,14 +105,22 @@ def area_of(room):
 
 # ---- plans -------------------------------------------------------------------------------
 def spec_plan(storey):
+    """Walls that stand on the storey or run up through it, and the doors and windows in them
+    that are on this storey (a window above the floor of the second storey has a height of 3 m)."""
     idx, walls = {}, []
-    for i, w in enumerate(house["walls"]):
-        if w["storey"] == storey:
-            idx[i] = len(walls)
-            walls.append({"folder": w["folder"], "values": w.get("values", {}), "inputs": w["inputs"]})
-    objs = [{"folder": o["folder"], "values": o.get("values", {}), "wall": idx[o["wall"]], "at": o["at"]}
-            for o in house["hosted"] if o["wall"] in idx]
     z = house["storeys"][storey]["elevation"]
+    for i, w in enumerate(house["walls"]):
+        if w["storey"] == storey or storey in w.get("spans", []):
+            idx[i] = len(walls)
+            v = dict(w.get("values", {}))
+            if w["storey"] == storey:
+                v.pop("base_offset", None)            # evaluated on its own storey here
+            else:
+                v["base_offset"] = house["storeys"][w["storey"]]["elevation"] - z   # runs up from below
+            walls.append({"folder": w["folder"], "values": v, "inputs": w["inputs"]})
+    objs = [{"folder": o["folder"], "values": o.get("values", {}), "wall": idx[o["wall"]], "at": o["at"]}
+            for o in house["hosted"]
+            if o["wall"] in idx and (1 if o.get("height", 0.0) >= 3.0 or house["walls"][o["wall"]]["storey"] == 1 else 0) == storey]
     return {"root": BUILD, "lod": "medium", "scale": 50, "walls": walls, "objects": objs,
             "context": {"level_elevation": z, "level_height": 3.0, "cut_height": 1.2 if storey == 0 else 4.2}}
 
@@ -161,7 +169,7 @@ def plan(storey, name, title):
                 g.append(f'<path d="{path_of(p)}" fill="#8a8a8a" fill-opacity="0.16" stroke="#000" stroke-width="0.015"/>')
         for r in house["free"]:
             if r["name"] == "First floor slab":
-                for hole in r["inputs"].get("holes", []):
+                for hole in [r["opening"]]:
                     pts = " L".join(f"{x:.3f} {-y:.3f}" for x, y in hole)
                     g.append(f'<path d="M{pts} Z" fill="none" stroke="#000" stroke-width="0.015" stroke-dasharray="0.08 0.05"/>')
                     g.append('<text x="1.0" y="-6.1" font-size="0.17" fill="#000">stair opening</text>')

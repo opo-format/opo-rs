@@ -147,6 +147,12 @@ pub struct Wall<'a, 'b> {
     pub object: &'b Evaluated<'a>,
     /// Its storey: a place in [`Options::storeys`] (0 when there is only one).
     pub storey: usize,
+    /// The storey whose walls it is joined with, when that is not its own: a wall that stands
+    /// on one storey but belongs to the outer shell of another (an upper wall that meets a
+    /// wall running up through the floor). Its object is then evaluated on that storey's
+    /// level, with a base offset that lifts it to its own, and its heights are measured from
+    /// that storey; the file still puts it in `storey`. `None`: joined with its own storey.
+    pub join_storey: Option<usize>,
     /// Its name, description and tag.
     pub info: Info,
 }
@@ -157,6 +163,7 @@ impl<'a, 'b> Wall<'a, 'b> {
         Wall {
             object,
             storey: 0,
+            join_storey: None,
             info: Info::default(),
         }
     }
@@ -392,7 +399,12 @@ pub fn write_scene(
         if wall.storey >= storeys.len() {
             return Err(too_high("wall", i, wall.storey));
         }
+        if wall.join_storey.is_some_and(|g| g >= storeys.len()) {
+            return Err(too_high("wall", i, wall.join_storey.unwrap_or(0)));
+        }
     }
+    // The storey whose scene a wall is built and joined in.
+    let group = |w: &Wall<'_, '_>| w.join_storey.unwrap_or(w.storey);
     for (i, f) in free.iter().enumerate() {
         if f.storey >= storeys.len() {
             return Err(too_high("free object", i, f.storey));
@@ -428,7 +440,7 @@ pub fn write_scene(
     let mut object_at = vec![(0, 0); objects.len()];
     for s in 0..storeys.len() {
         let mut here: Vec<&Evaluated<'_>> = Vec::new();
-        for (i, wall) in walls.iter().enumerate().filter(|(_, x)| x.storey == s) {
+        for (i, wall) in walls.iter().enumerate().filter(|(_, x)| group(x) == s) {
             wall_at[i] = (s, here.len());
             here.push(wall.object);
         }
@@ -441,7 +453,7 @@ pub fn write_scene(
                     p.wall
                 ))
             })?;
-            if wall.storey == s {
+            if group(wall) == s {
                 object_at[i] = (s, placed.len());
                 let mut moved = h.placement;
                 moved.wall = wall_at[p.wall].1;
@@ -523,12 +535,27 @@ pub fn write_scene(
     // Every element with its evaluated object, for the type objects.
     let mut occurrences: Vec<(&Evaluated<'_>, String)> = Vec::new();
 
+    // Placement axes of something built in the scene of storey `g` and put in storey `s`: the
+    // scene's heights are measured from `g`, the file's from `s`.
+    let elevations: Vec<f64> = storeys.iter().map(|x| x.elevation).collect();
+    let shifted = |w: &mut Writer, g: usize, s: usize| -> String {
+        if g == s {
+            return wcs.clone();
+        }
+        let at = w.add(format!(
+            "IFCCARTESIANPOINT((0.,0.,{}))",
+            real(elevations[g] - elevations[s])
+        ));
+        w.add(format!("IFCAXIS2PLACEMENT3D({at},$,$)"))
+    };
     // Walls, their own solids before openings are cut (the openings are their own elements).
     let mut wall_ids = Vec::new();
     for (i, wall) in walls.iter().enumerate() {
-        let (s, j) = wall_at[i];
-        let (info, wall, sw) = (&wall.info, wall.object, &scenes[s].walls[j]);
+        let (g, j) = wall_at[i];
+        let s = wall.storey;
+        let (info, wall, sw) = (&wall.info, wall.object, &scenes[g].walls[j]);
         let storey_pl = &storey_ids[s].1;
+        let wcs = &shifted(&mut w, g, s);
         let solid = match &sw.body {
             Body::Difference { from, .. } => from.as_ref(),
             b => b,
@@ -555,17 +582,19 @@ pub fn write_scene(
     // Hosted objects, with the openings they cut and fill.
     for (i, h) in objects.iter().enumerate() {
         let (p, info) = (&h.placement, &h.info);
-        let (s, k) = object_at[i];
-        let so = &scenes[s].objects[k];
+        let (g, k) = object_at[i];
+        let s = walls[p.wall].storey;
+        let so = &scenes[g].objects[k];
         let storey_pl = &storey_ids[s].1;
-        let (wall_id, wall_pl) = wall_ids[p.wall].clone();
+        let wcs = &shifted(&mut w, g, s);
+        let (wall_id, _wall_pl) = wall_ids[p.wall].clone();
         let path = element_path("object", i, info);
         // An object that is itself an opening (a niche, a recess) is the opening element: it
         // voids the wall, is not in the storey and fills nothing.
         if p.object.object().definition().ifc.class == "IfcOpeningElement" {
             if let Some(void) = &so.void {
                 let shape = w.shape(&body_ctx, std::slice::from_ref(void))?;
-                let pl = w.add(format!("IFCLOCALPLACEMENT({wall_pl},{wcs})"));
+                let pl = w.add(format!("IFCLOCALPLACEMENT({storey_pl},{wcs})"));
                 let id = w.element(&path, p.object, info, i, &pl, shape.as_deref())?;
                 w.psets(
                     &path,
@@ -601,7 +630,7 @@ pub fn write_scene(
         occurrences.push((p.object, id.clone()));
         if let Some(void) = &so.void {
             let shape = w.shape(&body_ctx, std::slice::from_ref(void))?;
-            let opening_pl = w.add(format!("IFCLOCALPLACEMENT({wall_pl},{wcs})"));
+            let opening_pl = w.add(format!("IFCLOCALPLACEMENT({storey_pl},{wcs})"));
             let gid = w.gid(&format!("{path}/opening"));
             let opening = w.add(format!(
                 "IFCOPENINGELEMENT({gid},$,'Opening',$,$,{opening_pl},{},$,.OPENING.)",

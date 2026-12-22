@@ -68,6 +68,12 @@ fn main() {
         ..Context::default()
     };
     let storey_level = |s: usize| level(storeys[s].elevation);
+    // The storey a wall is evaluated and joined on: `join_storey` when it has one (an upper wall
+    // that meets a wall running up through the floor), else its own.
+    let join_of = |s: &Value| {
+        s.get("join_storey")
+            .map_or_else(|| index(s, "storey"), |_| index(s, "join_storey"))
+    };
 
     // Walls.
     let wall_specs = list("walls");
@@ -81,7 +87,7 @@ fn main() {
                 &obj(s, "values"),
                 &obj(s, "inputs"),
                 None,
-                &storey_level(index(s, "storey")),
+                &storey_level(join_of(s)),
             )
             .unwrap_or_else(|e| panic!("wall {}: {e}", s["name"]))
         })
@@ -101,7 +107,7 @@ fn main() {
                 &obj(s, "values"),
                 &Map::new(),
                 Some(&hosts[w]),
-                &storey_level(index(&wall_specs[w], "storey")),
+                &storey_level(join_of(&wall_specs[w])),
             )
             .unwrap_or_else(|e| panic!("{}: {e}", s["name"]))
         })
@@ -111,7 +117,10 @@ fn main() {
         .zip(&hosted_evs)
         .map(|(s, e)| Hosted {
             info: named(s),
-            ..Hosted::new(Placement::new(e, index(s, "wall"), num(s, "at").unwrap()))
+            ..Hosted::new(
+                Placement::new(e, index(s, "wall"), num(s, "at").unwrap())
+                    .with_height(num(s, "height").unwrap_or(0.0)),
+            )
         })
         .collect();
 
@@ -162,6 +171,7 @@ fn main() {
         .zip(&wall_specs)
         .map(|(w, s)| Wall {
             storey: index(s, "storey"),
+            join_storey: s.get("join_storey").map(|_| join_of(s)),
             info: named(s),
             ..Wall::new(w)
         })
