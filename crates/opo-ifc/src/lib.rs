@@ -479,6 +479,7 @@ pub fn write_all(
                 w.psets(
                     &path,
                     p.object,
+                    info,
                     &id,
                     &Measured::of_parts(p.object, &so.parts),
                 )?;
