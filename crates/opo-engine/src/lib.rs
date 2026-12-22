@@ -721,6 +721,11 @@ pub struct SceneWall {
     /// What the engine did that the user should know: a top line it could not use, an opening
     /// cut off by the top line (proposal 0019). Empty when there is nothing to say.
     pub notes: Vec<String>,
+    /// Each layer's volume as `[gross, net]` in m³, in the order of `layers`: the layer's part
+    /// of the joined wall before the openings, and after the openings and the cuts between
+    /// elements (proposal 0021, weights by layer). Empty when it is not measured exactly: a
+    /// wall along an arc, or one whose joins differ with height.
+    pub layer_volumes: Vec<[f64; 2]>,
 }
 
 /// The layers of a wall and its voids, as a vertical section across the wall needs them
@@ -1570,6 +1575,7 @@ pub fn build_scene_with_elements(
                 cut: Vec::new(),
                 section: None,
                 notes: std::mem::take(&mut notes[wi]),
+                layer_volumes: Vec::new(),
             });
             layer_areas.push(Vec::new());
             continue;
@@ -1633,6 +1639,7 @@ pub fn build_scene_with_elements(
             cut: Vec::new(),
             section: None,
             notes: std::mem::take(&mut notes[wi]),
+            layer_volumes: Vec::new(),
         });
         let mut areas: Vec<_> = j
             .layers
@@ -2210,6 +2217,45 @@ pub fn build_scene_with_elements(
             whole,
         )?
     };
+    // Each layer's volume, gross and net (proposal 0021), where the joins are the same at every
+    // height: the layer's region over the wall's height, and the same less everything cut from
+    // the wall (the openings and the cuts between elements).
+    for (i, sw) in scene_walls.iter_mut().enumerate() {
+        if plans[i].curve.is_some() || joined[i].pieces.len() > 1 {
+            continue;
+        }
+        let (Some(bottom), Some(top)) = (
+            walls[i].value("bottom").ok().and_then(|v| v.as_f64()),
+            walls[i].value("top").ok().and_then(|v| v.as_f64()),
+        ) else {
+            continue;
+        };
+        let minus = match &sw.body {
+            Body::Difference { minus, .. } => minus.clone(),
+            _ => Vec::new(),
+        };
+        let mut volumes = Vec::new();
+        for (region, _, _) in &joined[i].layers {
+            let Some(layer) =
+                Profile::polygons(region).extruded(opo_recipe::Plane::Xy, bottom, top)
+            else {
+                volumes.clear();
+                break;
+            };
+            let gross = layer.volume();
+            let net = if minus.is_empty() {
+                gross
+            } else {
+                Body::Difference {
+                    from: Box::new(layer),
+                    minus: minus.clone(),
+                }
+                .volume()
+            };
+            volumes.push([gross, net]);
+        }
+        sw.layer_volumes = volumes;
+    }
     Ok(Scene {
         walls: scene_walls,
         objects: scene_objects,
