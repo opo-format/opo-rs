@@ -1562,6 +1562,9 @@ impl Writer {
                 }
             }
         }
+        // A name listed in a property set takes its value from `bsi::ifc::prop::<name>` of
+        // `opo::ifc.properties` first, then from the parameter of that name (proposal 0022).
+        // A value of `null` is not written, and a name with neither source is not written.
         if let Some(Json::Object(map)) = &def.ifc.property_sets {
             for (set, props) in map {
                 for prop in props
@@ -1570,8 +1573,23 @@ impl Writer {
                     .flatten()
                     .filter_map(Json::as_str)
                 {
-                    let kind = kinds.get(prop).map(String::as_str).unwrap_or("");
-                    if let Some(v) = by_kind(ev, prop, kind) {
+                    let key = format!("bsi::ifc::prop::{prop}");
+                    let value = match def
+                        .ifc
+                        .properties
+                        .iter()
+                        .flatten()
+                        .find(|(k, _)| **k == key)
+                    {
+                        Some((_, expr)) => {
+                            feel(ev, expr).and_then(|v| template_measure(set, prop, &v))
+                        }
+                        None => {
+                            let kind = kinds.get(prop).map(String::as_str).unwrap_or("");
+                            by_kind(ev, prop, kind)
+                        }
+                    };
+                    if let Some(v) = value {
                         sets.entry(set.clone()).or_default().insert(prop.into(), v);
                     }
                 }
@@ -2296,6 +2314,27 @@ fn measure(kind: &str, v: &Json) -> Option<String> {
         }
         _ => return None,
     })
+}
+
+/// A value typed by the IFC property template of its set where the writer knows it
+/// (proposal 0022 §3): the lining and panel sets of a door. Otherwise by the JSON type.
+fn template_measure(set: &str, name: &str, v: &Json) -> Option<String> {
+    let number = v.as_f64();
+    match (set, name, number) {
+        (
+            "Pset_DoorLiningProperties",
+            "LiningDepth" | "LiningThickness" | "ThresholdDepth" | "ThresholdThickness"
+            | "CasingThickness" | "CasingDepth" | "TransomThickness",
+            Some(x),
+        )
+        | ("Pset_DoorPanelProperties", "PanelDepth", Some(x)) => {
+            Some(format!("IFCPOSITIVELENGTHMEASURE({})", real(x)))
+        }
+        ("Pset_DoorPanelProperties", "PanelWidth", Some(x)) => {
+            Some(format!("IFCNORMALISEDRATIOMEASURE({})", real(x)))
+        }
+        _ => measure("", v),
+    }
 }
 
 /// The IFC quantity entity and its value for a quantity by its name (the names of the

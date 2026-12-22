@@ -488,6 +488,7 @@ dependencies = [
 name = "opo-feel"
 version = "0.2.0"
 dependencies = [
+ "geo",
  "serde_json",
 ]
 

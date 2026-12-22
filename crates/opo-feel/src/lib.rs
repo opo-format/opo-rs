@@ -23,6 +23,7 @@ pub mod fillet;
 mod layout;
 mod lexer;
 pub mod offset;
+mod overlap;
 mod parser;
 pub mod roof;
 mod value;

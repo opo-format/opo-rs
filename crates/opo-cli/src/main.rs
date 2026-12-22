@@ -1,5 +1,7 @@
 //! The `opo` command.
 
+mod audit;
+
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -26,6 +28,7 @@ Usage:
              [--in HOST_FOLDER [--at X] [--host-values JSON] [--host-inputs JSON]]
   opo scene SPEC.json [-o FILE.svg]
   opo exact SPEC.json [-o FILE.json|FILE.ifc]
+  opo audit BUILT_ROOT [OBJECT...]
 
 Commands:
   check   Validate unpacked object folders (object.ifcx + layers/): schema, names,
@@ -143,8 +146,13 @@ fn check(args: &[String]) -> Result<bool, String> {
         } else {
             format!(" ({} values to verify)", r.to_verify.len())
         };
+        let warn = if r.warnings.is_empty() {
+            String::new()
+        } else {
+            format!(" ({} warning(s))", r.warnings.len())
+        };
         if r.ok() {
-            println!("{name:<20} {:>3} cases{vols}: OK{verify}", r.cases);
+            println!("{name:<20} {:>3} cases{vols}: OK{verify}{warn}", r.cases);
         } else {
             all_ok = false;
             println!(
@@ -155,6 +163,9 @@ fn check(args: &[String]) -> Result<bool, String> {
             for e in &r.errors {
                 println!("  - {e}");
             }
+        }
+        for w in &r.warnings {
+            println!("  warning: {w}");
         }
     }
     if ifc.is_none() {
@@ -1029,6 +1040,12 @@ fn coverage(args: &[String]) -> Result<bool, String> {
     Ok(cov.unknown.is_empty())
 }
 
+/// `opo audit BUILT_ROOT [OBJECT...]`: see [`audit::run`].
+fn audit(args: &[String]) -> Result<bool, String> {
+    let root = args.first().ok_or("audit needs the built library folder")?;
+    audit::run(Path::new(root), &args[1..])
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
@@ -1043,6 +1060,7 @@ fn main() -> ExitCode {
         Some("render") => render(&args[1..]),
         Some("walls" | "scene") => walls(&args[1..]),
         Some("exact") => exact(&args[1..]),
+        Some("audit") => audit(&args[1..]),
         Some("build") => build(&args[1..]),
         Some("export") => export(&args[1..]),
         Some("generate") => generate(&args[1..]),
