@@ -526,7 +526,7 @@ pub fn in_drawing_order<M: PartialEq + Clone>(layers: &[ToDraw<M>]) -> Vec<(M, M
         .map(|l| {
             let before = layers
                 .iter()
-                .filter(|o| o.material != l.material && rank(o) < rank(l))
+                .filter(|o| o.material != l.material && o.element != l.element && rank(o) < rank(l))
                 .fold(MultiPolygon::<f64>(Vec::new()), |acc, o| {
                     acc.union(&o.region)
                 });

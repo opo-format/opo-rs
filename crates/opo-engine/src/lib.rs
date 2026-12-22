@@ -1377,6 +1377,8 @@ pub struct DrawnRegion {
     pub layer: usize,
     /// The layer's material key.
     pub material: Option<String>,
+    /// Whether the layer is core (proposal 0011); a hosted object's parts are.
+    pub core: bool,
     /// What the plane cuts of the layer after the cuts between elements, in the drawing's
     /// coordinates ([`cuts::DrawingCut`]): `(y, z)` for a section `x = c`, `(x, z)` for a
     /// section `y = c`, `(x, y)` for a plan. Heights are measured from the storey.
@@ -1388,7 +1390,9 @@ pub struct DrawnRegion {
 /// walls, slabs, columns and roofs are cut against each other, the openings are taken out of
 /// the walls, and each layer that the plane passes through gives one region. Regions come in
 /// the order of the elements and their layers; merge them by material to draw them
-/// ([`cuts::merge_by_material`]).
+/// ([`cuts::merge_by_material`]). Where layers of different materials overlap and stay whole,
+/// the overlap is drawn as part of one of them only, by the drawing order of proposal 0023
+/// ([`cuts::in_drawing_order`]).
 ///
 /// A wall under a top line or a top face, or over a bottom line (proposals 0019, 0024), is cut
 /// and drawn by its true shape. Where a section runs square across a straight leg of a wall
@@ -1442,6 +1446,10 @@ pub fn scene_drawing(
         .collect();
     let mut lost: Vec<opo_recipe::MultiPolygon<f64>> =
         vec![opo_recipe::MultiPolygon(Vec::new()); scene.walls.len()];
+    let core: std::collections::HashMap<(usize, usize), bool> = layers
+        .iter()
+        .map(|d| ((d.element, d.layer), d.core))
+        .collect();
     for d in layers {
         let region = d.cut.drawn(plane);
         if let (Some(Some(_)), Some(w)) = (own.get(d.element), &d.whole) {
@@ -1454,6 +1462,7 @@ pub fn scene_drawing(
                 element: d.element,
                 layer: d.layer,
                 material: d.material,
+                core: d.core,
                 region,
             });
         }
@@ -1498,6 +1507,7 @@ pub fn scene_drawing(
                     element: i,
                     layer: k,
                     material,
+                    core: core.get(&(i, k)).copied().unwrap_or(true),
                     region,
                 });
             }
@@ -1523,12 +1533,28 @@ pub fn scene_drawing(
                         element: first + k,
                         layer: l,
                         material: part.material.clone(),
+                        core: true,
                         region,
                     });
                 }
             }
         }
     }
+    // Where parts of different materials overlap and stay whole, the overlap goes to one of
+    // them: core before finish, then the element listed first (proposal 0023).
+    let order: Vec<cuts::ToDraw<Option<String>>> = out
+        .iter()
+        .map(|r| cuts::ToDraw {
+            material: r.material.clone(),
+            core: r.core,
+            element: r.element,
+            region: r.region.clone(),
+        })
+        .collect();
+    for (r, (_, region)) in out.iter_mut().zip(cuts::in_drawing_order(&order)) {
+        r.region = region;
+    }
+    out.retain(|r| !r.region.0.is_empty());
     out.sort_by_key(|r| (r.element, r.layer));
     Ok(out)
 }
@@ -1664,6 +1690,8 @@ struct DrawnLayer {
     cut: cuts::CutLayer,
     /// Its material key.
     material: Option<String>,
+    /// Whether the layer is core (proposal 0011), for the drawing order (proposal 0023).
+    core: bool,
     /// For a wall's layer: the layer before the cuts, with the openings taken out.
     whole: Option<cuts::CutLayer>,
 }
@@ -2550,7 +2578,9 @@ fn cut_elements(
             // Left whole by the cuts; a drawing takes its layers as joined in plan.
             if let Some(d) = drawn.as_deref_mut() {
                 let (bottom, top) = spans[i];
-                for (k, (region, material, _)) in joined[i].layers.iter().enumerate() {
+                let structure = |f: &Option<String>| f.as_deref() == Some("structure");
+                let all_core = !joined[i].layers.iter().any(|(_, _, f)| structure(f));
+                for (k, (region, material, function)) in joined[i].layers.iter().enumerate() {
                     let pieces =
                         elements::with_voids(&[(bottom, top, region.clone())], &void_boxes[i]);
                     d.push(DrawnLayer {
@@ -2558,6 +2588,7 @@ fn cut_elements(
                         layer: k,
                         cut: as_cut(pieces, Vec::new()),
                         material: material.clone(),
+                        core: all_core || structure(function),
                         whole: None,
                     });
                 }
@@ -2634,6 +2665,7 @@ fn cut_elements(
                         layer: k,
                         cut: cut_layer,
                         material: material.clone(),
+                        core: layer.core,
                         whole: Some(cuts::CutLayer {
                             pieces: Vec::new(),
                             volume: whole.iter().map(Convex::volume).sum(),
@@ -2659,6 +2691,7 @@ fn cut_elements(
                     layer: k,
                     cut: as_cut(now, c.beaten_by.clone()),
                     material: material.clone(),
+                    core: layer.core,
                     whole: Some(as_cut(was, Vec::new())),
                 });
             }
@@ -2685,6 +2718,10 @@ fn cut_elements(
                     layer: l,
                     cut: cut.clone(),
                     material: material.clone(),
+                    core: all
+                        .get(e)
+                        .and_then(|x| x.layers.get(l))
+                        .is_none_or(|x| x.core),
                     whole: None,
                 });
             }

@@ -93,12 +93,15 @@ fn a_section_through_a_wall_on_a_slab() {
     )
     .unwrap();
     // The brick runs through the slab; the plaster stops on the concrete (a core beats a
-    // finish) and stands on it from z = -0.06; the slab's layers lose the brick's width.
+    // finish) and stands on it from z = -0.06; the slab's layers lose the brick's width. The
+    // plaster and the screed both stay whole where they meet; the wall is listed first, so the
+    // drawing gives that overlap to the plaster (proposal 0023) and the screed starts at the
+    // wall's face.
     let want = [
         ((0, 0), 0.02 * 3.06),
         ((0, 1), 0.2 * 3.26),
         ((0, 2), 0.02 * 3.06),
-        ((1, 0), 2.92 * 0.06),
+        ((1, 0), 2.88 * 0.06),
         ((1, 1), 2.92 * 0.2),
     ];
     let got = areas(&r);
@@ -236,14 +239,14 @@ fn wall_layers_through_opening(wrap: &str) -> Vec<f64> {
         DrawingCut::SectionX(2.0),
     )
     .unwrap();
-    // The slab is drawn as before.
+    // The slab is drawn as before: its screed starts at the wall's face (proposal 0023).
     let slab_areas: Vec<f64> = r
         .iter()
         .filter(|d| d.element == 1)
         .map(|d| d.region.unsigned_area())
         .collect();
     assert_eq!(slab_areas.len(), 2);
-    near(slab_areas[0], 2.92 * 0.06);
+    near(slab_areas[0], 2.88 * 0.06);
     near(slab_areas[1], 2.92 * 0.2);
     let mut layers = vec![0.0; 3];
     for d in r.iter().filter(|d| d.element == 0) {
