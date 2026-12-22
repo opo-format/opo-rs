@@ -52,9 +52,15 @@ fn main() {
     let build = PathBuf::from(&a[0]);
     let house: Value = serde_json::from_str(&std::fs::read_to_string(&a[1]).unwrap()).unwrap();
     let lib = Library::new(&build);
+    // Each object type is read once, however many times the building uses it.
+    let loaded = std::cell::RefCell::new(std::collections::HashMap::<String, Object>::new());
     let load = |v: &Value| -> Object {
-        lib.load(&build.join(v["folder"].as_str().unwrap()))
-            .unwrap()
+        let folder = v["folder"].as_str().unwrap();
+        loaded
+            .borrow_mut()
+            .entry(folder.to_owned())
+            .or_insert_with(|| lib.load(&build.join(folder)).unwrap())
+            .clone()
     };
     let list = |k: &str| house[k].as_array().cloned().unwrap_or_default();
     let storeys: Vec<Storey> = list("storeys")

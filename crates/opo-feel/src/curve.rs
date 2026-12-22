@@ -132,7 +132,18 @@ impl Spline {
         while k + 1 < n && knots[k + 1] <= t {
             k += 1;
         }
-        let mut d: Vec<[f64; 4]> = (0..=p).map(|j| hom[k - p + j]).collect();
+        // The working points: on the stack for the usual degrees, no allocation per evaluation.
+        let mut stack = [[0.0; 4]; 8];
+        let mut heap: Vec<[f64; 4]>;
+        let d: &mut [[f64; 4]] = if p < 8 {
+            for j in 0..=p {
+                stack[j] = hom[k - p + j];
+            }
+            &mut stack[..=p]
+        } else {
+            heap = (0..=p).map(|j| hom[k - p + j]).collect();
+            &mut heap
+        };
         for r in 1..=p {
             for j in (r..=p).rev() {
                 let i = k - p + j;
@@ -193,6 +204,26 @@ impl Spline {
     /// `½ ∫ p × p′ dt` over the curve: summed over a closed loop, the vector area (its length
     /// is the area, its direction the normal of a flat loop turning counter-clockwise).
     pub fn half_cross_integral(&self) -> P {
+        // A clamped polyline (degree 1, unit weights) is a line from each control point to the
+        // next: `½ ∫ p × p′ dt` over it is `½ p × q`, exactly and with no integration.
+        let n = self.hom.len();
+        let k = &self.knots;
+        if self.degree == 1
+            && n >= 2
+            && k.len() == n + 2
+            && k[0] == k[1]
+            && k[n] == k[n + 1]
+            && self.hom.iter().all(|h| h[3] == 1.0)
+        {
+            let mut t = [0.0; 3];
+            for w in self.hom.windows(2) {
+                let c = cross([w[0][0], w[0][1], w[0][2]], [w[1][0], w[1][1], w[1][2]]);
+                for i in 0..3 {
+                    t[i] += c[i] / 2.0;
+                }
+            }
+            return t;
+        }
         let comp = |k: usize| -> f64 {
             self.spans()
                 .into_iter()
@@ -1068,6 +1099,29 @@ pub(crate) fn call(name: &str, args: &[Value]) -> Value {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn a_polyline_has_its_vector_area_without_integration() {
+        let loop_of = |w: f64| Spline {
+            degree: 1,
+            knots: vec![0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 4.0],
+            hom: vec![
+                [0.0, 0.0, 0.0, 1.0],
+                [2.0, 0.0, 0.0, 1.0],
+                [2.0, 3.0, 0.0, w],
+                [0.0, 3.0, 0.0, 1.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+        };
+        let fast = loop_of(1.0).half_cross_integral();
+        assert_eq!(fast, [0.0, 0.0, 6.0]);
+        // The same loop through the general integration (a weight that is not exactly 1).
+        let slow = loop_of(1.0 + 1e-13).half_cross_integral();
+        for i in 0..3 {
+            assert!((fast[i] - slow[i]).abs() < 1e-9);
+        }
+    }
     use super::*;
     use crate::{Scope, eval_str};
 
