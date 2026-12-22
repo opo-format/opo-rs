@@ -59,7 +59,7 @@ fn points(b: &Body, out: &mut Vec<[f64; 3]>) -> bool {
 }
 
 /// The box around a body; `None` for a body with no known extent (a revolution).
-fn bounds(b: &Body) -> Option<Bounds> {
+pub(crate) fn bounds(b: &Body) -> Option<Bounds> {
     let mut v = Vec::new();
     if !points(b, &mut v) || v.is_empty() {
         return None;
@@ -289,7 +289,7 @@ fn measure(a: &Body, b: &Body) -> Option<f64> {
     Some(total)
 }
 
-fn name(p: &Part) -> String {
+pub(crate) fn name(p: &Part) -> String {
     format!(
         "{}/{}",
         p.part.clone().unwrap_or_default(),
@@ -298,7 +298,7 @@ fn name(p: &Part) -> String {
 }
 
 /// The ways an object is built: its defaults, and each choice and flipped switch alone.
-fn variants(obj: &opo_engine::Object) -> Vec<(String, Map<String, Value>)> {
+pub(crate) fn variants(obj: &opo_engine::Object) -> Vec<(String, Map<String, Value>)> {
     let mut out = vec![("default".to_string(), Map::new())];
     for p in obj.parameters() {
         for o in &p.options {
@@ -946,7 +946,7 @@ fn xy_box(pts: impl Iterator<Item = [f64; 3]>) -> Option<[f64; 4]> {
     any.then_some(b)
 }
 
-fn curve_points(c: &opo_engine::NurbsCurve) -> Vec<[f64; 3]> {
+pub(crate) fn curve_points(c: &opo_engine::NurbsCurve) -> Vec<[f64; 3]> {
     let (t0, t1) = (c.knots[c.degree], c.knots[c.points.len()]);
     (0..=64)
         .map(|k| c.point_at(t0 + (t1 - t0) * k as f64 / 64.0))
@@ -966,7 +966,7 @@ fn profile_points(p: &opo_engine::Profile) -> Vec<[f64; 3]> {
 
 /// Where an object's plan reaches (x, y) at a level of detail: what is cut from the 3D and
 /// the symbols that are not swings or opening lines. `None` when there is no plan.
-fn plan_box(ev: &opo_engine::Evaluated, lod: Lod) -> Option<[f64; 4]> {
+pub(crate) fn plan_box(ev: &opo_engine::Evaluated, lod: Lod) -> Option<[f64; 4]> {
     let mut pts: Vec<[f64; 3]> = Vec::new();
     for part in ev.plan_cut(lod).ok()? {
         if let Some((lo, hi)) = bounds(&part.body) {
