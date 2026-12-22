@@ -68,6 +68,7 @@ use serde_json::Value as Json;
 
 /// A storey of the building.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct Storey {
     /// Its name.
     pub name: String,
@@ -77,9 +78,20 @@ pub struct Storey {
     pub elevation: f64,
 }
 
+impl Storey {
+    /// A storey with a name and the elevation of its floor level, in metres.
+    pub fn new(name: impl Into<String>, elevation: f64) -> Storey {
+        Storey {
+            name: name.into(),
+            elevation,
+        }
+    }
+}
+
 /// What the application calls an element: its name, description and tag. A field left `None`
 /// keeps the default (the object type's name and a number for the name; none for the others).
 #[derive(Debug, Clone, Default, PartialEq)]
+#[non_exhaustive]
 pub struct Info {
     /// The element's `Name`.
     pub name: Option<String>,
@@ -98,8 +110,46 @@ pub struct Info {
     pub properties: Vec<Property>,
 }
 
+impl Info {
+    /// No name, description, tag or key: the defaults (same as [`Info::default`]).
+    pub fn new() -> Info {
+        Info::default()
+    }
+
+    /// The same, with the element's `Name`.
+    pub fn with_name(mut self, name: impl Into<String>) -> Info {
+        self.name = Some(name.into());
+        self
+    }
+
+    /// The same, with its `Description`.
+    pub fn with_description(mut self, description: impl Into<String>) -> Info {
+        self.description = Some(description.into());
+        self
+    }
+
+    /// The same, with its `Tag`.
+    pub fn with_tag(mut self, tag: impl Into<String>) -> Info {
+        self.tag = Some(tag.into());
+        self
+    }
+
+    /// The same, with the application's own id for the element (see [`Info::key`]).
+    pub fn with_key(mut self, key: impl Into<String>) -> Info {
+        self.key = Some(key.into());
+        self
+    }
+
+    /// The same, with one more property (see [`Info::properties`]).
+    pub fn with_property(mut self, property: Property) -> Info {
+        self.properties.push(property);
+        self
+    }
+}
+
 /// A property the application puts on an element, from [`Info::properties`].
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct Property {
     /// The property set it goes in (`IfcPropertySet.Name`), made if there is none.
     pub set: String,
@@ -109,9 +159,21 @@ pub struct Property {
     pub value: PropertyValue,
 }
 
+impl Property {
+    /// A property `name` in the property set `set`, with its value.
+    pub fn new(set: impl Into<String>, name: impl Into<String>, value: PropertyValue) -> Property {
+        Property {
+            set: set.into(),
+            name: name.into(),
+            value,
+        }
+    }
+}
+
 /// The value of a [`Property`]. Lengths are in metres and angles in degrees, as everywhere
 /// (decision 0005); the file gets its own units.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum PropertyValue {
     /// A text (`IfcLabel`).
     Text(String),
@@ -142,6 +204,7 @@ impl PropertyValue {
 
 /// A wall of the building and the storey it stands on.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Wall<'a, 'b> {
     /// The evaluated wall.
     pub object: &'b Evaluated<'a>,
@@ -167,10 +230,29 @@ impl<'a, 'b> Wall<'a, 'b> {
             info: Info::default(),
         }
     }
+
+    /// The same wall on another storey (a place in [`Options::storeys`]).
+    pub fn with_storey(mut self, storey: usize) -> Wall<'a, 'b> {
+        self.storey = storey;
+        self
+    }
+
+    /// The same wall, joined with the walls of another storey (see [`Wall::join_storey`]).
+    pub fn with_join_storey(mut self, storey: usize) -> Wall<'a, 'b> {
+        self.join_storey = Some(storey);
+        self
+    }
+
+    /// The same wall with a name, description and tag.
+    pub fn with_info(mut self, info: Info) -> Wall<'a, 'b> {
+        self.info = info;
+        self
+    }
 }
 
 /// An object placed in a wall (a door, a window…), with its name, description and tag.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Hosted<'a, 'b> {
     /// Where it stands in its wall.
     pub placement: Placement<'a, 'b>,
@@ -185,6 +267,12 @@ impl<'a, 'b> Hosted<'a, 'b> {
             placement,
             info: Info::default(),
         }
+    }
+
+    /// The same object with a name, description and tag.
+    pub fn with_info(mut self, info: Info) -> Hosted<'a, 'b> {
+        self.info = info;
+        self
     }
 }
 
@@ -214,6 +302,7 @@ impl From<opo_engine::Error> for Error {
 /// (`Pset_DoorLiningProperties`, `Pset_DoorPanelProperties`, `Pset_WindowLiningProperties`)
 /// are written as ordinary property sets with those names in both.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum Schema {
     /// IFC 4.3 (`IFC4X3_ADD2`), the default.
     #[default]
@@ -234,6 +323,7 @@ impl Schema {
 
 /// How a scene is written.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Options {
     /// The IFC schema of the file.
     pub schema: Schema,
@@ -278,9 +368,77 @@ impl Default for Options {
     }
 }
 
+impl Options {
+    /// The defaults (same as [`Options::default`]).
+    pub fn new() -> Options {
+        Options::default()
+    }
+
+    /// The same, in another IFC schema.
+    pub fn with_schema(mut self, schema: Schema) -> Options {
+        self.schema = schema;
+        self
+    }
+
+    /// The same, with the name of the project.
+    pub fn with_project(mut self, project: impl Into<String>) -> Options {
+        self.project = project.into();
+        self
+    }
+
+    /// The same, with the name of the site.
+    pub fn with_site(mut self, site: impl Into<String>) -> Options {
+        self.site = site.into();
+        self
+    }
+
+    /// The same, with the name of the building.
+    pub fn with_building(mut self, building: impl Into<String>) -> Options {
+        self.building = building.into();
+        self
+    }
+
+    /// The same, with the name of the one storey (see [`Options::storey`]).
+    pub fn with_storey(mut self, storey: impl Into<String>) -> Options {
+        self.storey = storey.into();
+        self
+    }
+
+    /// The same, with the storey's [`Context`].
+    pub fn with_context(mut self, context: Context) -> Options {
+        self.context = context;
+        self
+    }
+
+    /// The same, with the storeys of the building (see [`Options::storeys`]).
+    pub fn with_storeys(mut self, storeys: Vec<Storey>) -> Options {
+        self.storeys = storeys;
+        self
+    }
+
+    /// The same, with another level of detail.
+    pub fn with_lod(mut self, lod: Lod) -> Options {
+        self.lod = lod;
+        self
+    }
+
+    /// The same, with the seed of the GlobalIds.
+    pub fn with_seed(mut self, seed: impl Into<String>) -> Options {
+        self.seed = seed.into();
+        self
+    }
+
+    /// The same, with the time stamp of the file header (ISO 8601).
+    pub fn with_timestamp(mut self, timestamp: impl Into<String>) -> Options {
+        self.timestamp = timestamp.into();
+        self
+    }
+}
+
 /// An object that stands on its own, not in a wall: a slab, column, beam, stair, railing,
 /// curtain wall… Its model is placed on the storey at a point, turned about the vertical.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Free<'a, 'b> {
     /// The evaluated object (its slots hold its drawn geometry, in its own coordinates).
     pub object: &'b Evaluated<'a>,
@@ -316,6 +474,30 @@ impl<'a, 'b> Free<'a, 'b> {
         }
     }
 
+    /// The same object turned about the vertical, in degrees, counter-clockwise.
+    pub fn with_rotation(mut self, degrees: f64) -> Free<'a, 'b> {
+        self.rotation = degrees;
+        self
+    }
+
+    /// The same object with its z = 0 at a height above the storey, in metres.
+    pub fn with_height(mut self, height: f64) -> Free<'a, 'b> {
+        self.height = height;
+        self
+    }
+
+    /// The same object on another storey (a place in [`Options::storeys`]).
+    pub fn with_storey(mut self, storey: usize) -> Free<'a, 'b> {
+        self.storey = storey;
+        self
+    }
+
+    /// The same object with a name, description and tag.
+    pub fn with_info(mut self, info: Info) -> Free<'a, 'b> {
+        self.info = info;
+        self
+    }
+
     /// The same object with a placement in 3D (see [`Free::transform`]).
     pub fn with_transform(mut self, rows: [[f64; 4]; 3]) -> Free<'a, 'b> {
         self.transform = Some(rows);
@@ -328,6 +510,7 @@ impl<'a, 'b> Free<'a, 'b> {
 ///
 /// Points are metres on the storey, in the order round the outline (either direction).
 #[derive(Debug, Clone, Default, PartialEq)]
+#[non_exhaustive]
 pub struct Room {
     /// The outline of the floor.
     pub outline: Vec<[f64; 2]>,
@@ -349,6 +532,52 @@ pub struct Room {
 }
 
 impl Room {
+    /// A room with the outline of its floor and its height, in metres; no holes, on the first
+    /// storey with its floor at the storey's level.
+    pub fn new(outline: Vec<[f64; 2]>, height: f64) -> Room {
+        Room {
+            outline,
+            height,
+            ..Room::default()
+        }
+    }
+
+    /// The same room with holes in its floor, each an outline.
+    pub fn with_holes(mut self, holes: Vec<Vec<[f64; 2]>>) -> Room {
+        self.holes = holes;
+        self
+    }
+
+    /// The same room with its floor at a height above the storey, in metres.
+    pub fn with_elevation(mut self, elevation: f64) -> Room {
+        self.elevation = elevation;
+        self
+    }
+
+    /// The same room on another storey (a place in [`Options::storeys`]).
+    pub fn with_storey(mut self, storey: usize) -> Room {
+        self.storey = storey;
+        self
+    }
+
+    /// The same room with its type (`IfcSpaceTypeEnum`, see [`Room::predefined_type`]).
+    pub fn with_predefined_type(mut self, predefined_type: impl Into<String>) -> Room {
+        self.predefined_type = Some(predefined_type.into());
+        self
+    }
+
+    /// The same room with its long name.
+    pub fn with_long_name(mut self, long_name: impl Into<String>) -> Room {
+        self.long_name = Some(long_name.into());
+        self
+    }
+
+    /// The same room with its name, description, key and properties.
+    pub fn with_info(mut self, info: Info) -> Room {
+        self.info = info;
+        self
+    }
+
     /// Area enclosed by a ring of points, in square metres.
     fn ring_area(ring: &[[f64; 2]]) -> f64 {
         let n = ring.len();

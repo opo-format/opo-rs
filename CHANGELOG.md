@@ -8,6 +8,22 @@ For a longer walk through a move, see [upgrading-the-engine.md](https://github.c
 
 ## Unreleased
 
+### Breaking for applications (next release, 0.6.0)
+
+These types are now `#[non_exhaustive]`, so that adding a field or a variant later does not break an application again. You can no longer write them out in full, and `..Default::default()` or `..Free::new(..)` after a field list does not work either (Rust refuses it for these types outside their crate). Each has a constructor and `with_*` methods that give the same result.
+
+- `opo_ifc::Info`. **Do:** `Info::new().with_name(..).with_description(..).with_tag(..).with_key(..).with_property(..)`. Fields can still be read, and changed on a value you hold.
+- `opo_ifc::Property`. **Do:** `Property::new(set, name, value)`.
+- `opo_ifc::PropertyValue` and `opo_ifc::Schema` (enums). **Do:** a `match` on them needs a catch-all arm that reports the value you do not know (an error, or a message to the user); never skip it silently.
+- `opo_ifc::Storey`. **Do:** `Storey::new(name, elevation)`.
+- `opo_ifc::Options`. **Do:** `Options::new()` then `.with_schema()`, `.with_project()`, `.with_site()`, `.with_building()`, `.with_storey()`, `.with_context()`, `.with_storeys()`, `.with_lod()`, `.with_seed()`, `.with_timestamp()`.
+- `opo_ifc::Room`. **Do:** `Room::new(outline, height)` then `.with_holes()`, `.with_elevation()`, `.with_storey()`, `.with_predefined_type()`, `.with_long_name()`, `.with_info()`.
+- `opo_ifc::Wall`, `opo_ifc::Hosted`, `opo_ifc::Free`. **Do:** keep `Wall::new(..)`, `Hosted::new(..)`, `Free::new(..)` and add `.with_storey()`, `.with_join_storey()` (wall), `.with_rotation()`, `.with_height()` (free), `.with_info()`, and `Free::with_transform()` as before; replace `Free { storey: 1, ..Free::new(..) }` with `Free::new(..).with_storey(1)`.
+- `opo_engine::Context`. **Do:** `Context::new()` then `.with_level_elevation()`, `.with_level_height()`, `.with_cut_height()`. It can still be read, copied, serialised and deserialised as before.
+- `opo_render::PlacedObject` and `opo_render::SectionRegion`. **Do:** `PlacedObject::new(def, ev, wall, at)` and `SectionRegion::new(shape, def, material)`.
+
+No function changed its arguments between 0.1.0 and now, and none was removed.
+
 - Added and subtracted solids in a scene (proposal 0047, stage 3). A scene wall's vertical section (`SceneWall::section`, also `opo section`), its layers cut between elements (`SceneWall::cut`, with `CutPart::trimmed` set to the straight-edged pieces where the list changed a part), the volume of each layer (`SceneWall::layer_volumes`, no longer empty for a wall with an added solid: the core layer gains what is added) and the layers of a slab or roof read into a scene (no longer left whole) follow the list. `WallSection` has two new fields, `solids` and `core`. New public functions `opo_recipe::solids::{pieces, vertical_section}`, `opo_recipe::joins::union_exact` and methods on `Worked`. An object without a list gives the result it gave before. An added solid is not cut by the other elements of the scene.
 - `opo-ifc` (not the engine) writes IFC 4 as well as IFC 4.3: `opo_ifc::Options` has a new field `schema` (`Schema::Ifc4x3`, the default, or `Schema::Ifc4`), so end a struct literal with `..Default::default()`; `opo exact --schema ifc4`. The two files differ only in the schema name.
 

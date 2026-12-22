@@ -136,19 +136,13 @@ fn load() -> (Library, opo_engine::Object) {
 fn a_plan_cut_shows_the_wall_only_where_the_line_is_above_it() {
     let (lib, wall) = load();
     // Cut at 3.75 m: the gable is above it from 1.5 m to 4.5 m along the wall.
-    let ctx = Context {
-        cut_height: 3.75,
-        ..Context::default()
-    };
+    let ctx = Context::new().with_cut_height(3.75);
     let w = gable_wall(&lib, &wall, &ctx);
     let scene = build_scene(&[&w], &[], Lod::Medium).unwrap();
     let total: f64 = scene.walls[0].layers.iter().map(|(p, _)| p.area()).sum();
     assert!((total - 3.0 * 0.23).abs() < 1e-9, "{total}");
     // Cut above the highest point: nothing of the wall is cut.
-    let ctx = Context {
-        cut_height: 4.6,
-        ..Context::default()
-    };
+    let ctx = Context::new().with_cut_height(4.6);
     let w = gable_wall(&lib, &wall, &ctx);
     let scene = build_scene(&[&w], &[], Lod::Medium).unwrap();
     let total: f64 = scene.walls[0].layers.iter().map(|(p, _)| p.area()).sum();
@@ -238,19 +232,13 @@ fn ramp_wall<'a>(
 fn a_plan_cut_shows_the_wall_only_where_the_bottom_line_is_below_it() {
     let (lib, wall) = load();
     // Cut at 1.2 m: the underside of the ramp reaches 1.2 m at 3.6 m along the wall.
-    let ctx = Context {
-        cut_height: 1.2,
-        ..Context::default()
-    };
+    let ctx = Context::new().with_cut_height(1.2);
     let w = ramp_wall(&lib, &wall, &ctx);
     let scene = build_scene(&[&w], &[], Lod::Medium).unwrap();
     let total: f64 = scene.walls[0].layers.iter().map(|(p, _)| p.area()).sum();
     assert!((total - 3.6 * 0.2).abs() < 1e-9, "{total}");
     // Cut above the whole underside (2 m): the whole plan, up to the top at 3 m.
-    let ctx = Context {
-        cut_height: 2.5,
-        ..Context::default()
-    };
+    let ctx = Context::new().with_cut_height(2.5);
     let w = ramp_wall(&lib, &wall, &ctx);
     let scene = build_scene(&[&w], &[], Lod::Medium).unwrap();
     let total: f64 = scene.walls[0].layers.iter().map(|(p, _)| p.area()).sum();
@@ -305,10 +293,7 @@ fn a_plan_cut_shows_the_wall_only_where_the_face_is_above_it() {
     let (lib, wall) = load();
     // The face rises to the left (30 degrees), 3 m on the path: a cut at 3 m shows the left
     // half of the wall only.
-    let ctx = Context {
-        cut_height: 3.0,
-        ..Context::default()
-    };
+    let ctx = Context::new().with_cut_height(3.0);
     let w = face_wall(&lib, &wall, json!({"top_face_slope_across": 30}), &ctx);
     let scene = build_scene(&[&w], &[], Lod::Medium).unwrap();
     let total: f64 = scene.walls[0].layers.iter().map(|(p, _)| p.area()).sum();
@@ -439,19 +424,13 @@ fn a_bent_wall_is_one_solid_under_its_line() {
 fn a_plan_cut_of_a_bent_wall_shows_it_only_where_the_line_is_above_the_cut() {
     let (lib, wall) = load();
     // Cut at 2.5 m: the line is below it for the first 1.75 m of the first leg.
-    let ctx = Context {
-        cut_height: 2.5,
-        ..Context::default()
-    };
+    let ctx = Context::new().with_cut_height(2.5);
     let w = bent_wall(&lib, &wall, &ctx);
     let scene = build_scene(&[&w], &[], Lod::Medium).unwrap();
     let total: f64 = scene.walls[0].layers.iter().map(|(p, _)| p.area()).sum();
     assert!((total - (1.4 - 0.2 * 1.75)).abs() < 1e-9, "{total}");
     // Cut at 3.5 m: it is above it from 5.75 m to 7.0 m along the path (the second leg ends at 7).
-    let ctx = Context {
-        cut_height: 3.5,
-        ..Context::default()
-    };
+    let ctx = Context::new().with_cut_height(3.5);
     let w = bent_wall(&lib, &wall, &ctx);
     let scene = build_scene(&[&w], &[], Lod::Medium).unwrap();
     let total: f64 = scene.walls[0].layers.iter().map(|(p, _)| p.area()).sum();
@@ -585,10 +564,7 @@ fn area_over_thickness(scene: &opo_engine::Scene, at: f64) -> f64 {
 #[test]
 fn a_bent_wall_stands_on_its_bottom_line() {
     let (lib, wall) = load();
-    let ctx = Context {
-        cut_height: 1.5,
-        ..Context::default()
-    };
+    let ctx = Context::new().with_cut_height(1.5);
     let w = bent_values(
         &lib,
         &wall,
@@ -642,10 +618,7 @@ fn a_bent_wall_under_a_face_is_cut_by_one_plane() {
         &wall,
         json!({"top_face_on": true, "top_face_height": 3, "top_face_slope_across": 45}),
         json!({}),
-        &Context {
-            cut_height: 4.0,
-            ..Context::default()
-        },
+        &Context::new().with_cut_height(4.0),
     );
     let scene = build_scene(&[&w], &[], Lod::Medium).unwrap();
     assert!(

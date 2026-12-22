@@ -143,11 +143,10 @@ fn a_wall_follows_its_storey_and_the_plan_its_cut_height() {
         w.value("top").unwrap().as_f64().unwrap() - w.value("bottom").unwrap().as_f64().unwrap()
     };
     assert!((height(&Context::default()) - 3.0).abs() < 1e-9);
-    let c = Context {
-        level_elevation: 6.0,
-        level_height: 2.75,
-        cut_height: 1.0,
-    };
+    let c = Context::new()
+        .with_level_elevation(6.0)
+        .with_level_height(2.75)
+        .with_cut_height(1.0);
     assert!(
         (height(&c) - 2.75).abs() < 1e-9,
         "the wall reaches the next storey"

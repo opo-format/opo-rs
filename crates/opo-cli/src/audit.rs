@@ -640,10 +640,7 @@ fn roof_scene(lib: &Library, built: &Path, report: &mut impl FnMut((bool, Value)
         return;
     };
     let none = Map::new();
-    let ctx = |z: f64| opo_engine::Context {
-        level_elevation: z,
-        ..Default::default()
-    };
+    let ctx = |z: f64| opo_engine::Context::new().with_level_elevation(z);
     let outline = json!([
         [-OVERHANG, -OVERHANG],
         [10.0 + OVERHANG, -OVERHANG],

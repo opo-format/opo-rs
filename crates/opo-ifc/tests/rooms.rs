@@ -7,37 +7,18 @@ fn square(x: f64, y: f64, s: f64) -> Vec<[f64; 2]> {
 }
 
 fn room() -> Room {
-    Room {
-        outline: square(0.0, 0.0, 4.0),
+    Room::new(square(0.0, 0.0, 4.0), 2.5)
         // A column, listed the other way round.
-        holes: vec![square(1.0, 1.0, 0.5).into_iter().rev().collect()],
-        height: 2.5,
-        storey: 1,
-        predefined_type: Some("INTERNAL".into()),
-        long_name: Some("Living room".into()),
-        info: Info {
-            name: Some("101".into()),
-            key: Some("room-101".into()),
-            ..Info::default()
-        },
-        ..Room::default()
-    }
+        .with_holes(vec![square(1.0, 1.0, 0.5).into_iter().rev().collect()])
+        .with_storey(1)
+        .with_predefined_type("INTERNAL")
+        .with_long_name("Living room")
+        .with_info(Info::new().with_name("101").with_key("room-101"))
 }
 
 fn written(rooms: &[Room]) -> String {
-    let options = Options {
-        storeys: vec![
-            Storey {
-                name: "Ground".into(),
-                elevation: 0.0,
-            },
-            Storey {
-                name: "First".into(),
-                elevation: 3.0,
-            },
-        ],
-        ..Options::default()
-    };
+    let options =
+        Options::new().with_storeys(vec![Storey::new("Ground", 0.0), Storey::new("First", 3.0)]);
     opo_ifc::write_scene(&[], &[], &[], rooms, &options).unwrap()
 }
 
