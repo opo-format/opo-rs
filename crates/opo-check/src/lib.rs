@@ -337,7 +337,7 @@ fn structure(
                         }
                         for path in p.keys() {
                             // A malformed path is already reported by `check_provenance`.
-                            if opo_model::split_provenance_path(path).is_ok()
+                            if opo_model::check_provenance_path(path).is_ok()
                                 && !comp
                                     .node(&n.path)
                                     .is_some_and(|c| provenance_names_value(&c.attributes, path))
@@ -380,17 +380,9 @@ fn structure(
 ///
 /// The path is `<attribute>.<key>…`: the first part is the attribute without `opo::`, objects
 /// are entered by key, lists by the `name` or `id` of an element, and a list of strings (the
-/// `options` of a choice) by the string itself. A path ending in `@<number>[#<n>]` must reach
-/// a formula (a string) that has that numeric literal (the n-th occurrence of it).
+/// `options` of a choice) by the string itself.
 pub fn provenance_names_value(attrs: &Map<String, Json>, path: &str) -> bool {
-    let Ok((value_path, selector)) = opo_model::split_provenance_path(path) else {
-        return false;
-    };
-    match (provenance_target(attrs, value_path), selector) {
-        (Some(_), None) => true,
-        (Some(Json::String(expr)), Some(sel)) => sel.matches(expr) > 0,
-        _ => false,
-    }
+    opo_model::check_provenance_path(path).is_ok() && provenance_target(attrs, path).is_some()
 }
 
 fn provenance_target<'a>(attrs: &'a Map<String, Json>, path: &str) -> Option<&'a Json> {
@@ -499,6 +491,8 @@ impl Names<'_> {
 fn names(def: &TypeDefinition, errs: &mut Vec<String>) {
     let mut known: HashSet<String> = def.parameters.iter().map(|p| p.name.clone()).collect();
     known.extend(def.slots.iter().flatten().map(|s| s.name.clone()));
+    // Named constants of the type node (proposal 0042).
+    known.extend(def.values.iter().flat_map(|v| v.keys().cloned()));
     // The inputs an object accepts through its interface (they may be null).
     known.extend(def.interface.iter().flat_map(|i| i.inputs.iter().cloned()));
     known.extend(CONTEXT_ROOTS.iter().map(|s| s.to_string()));
@@ -1003,6 +997,33 @@ mod tests {
         let mut c = vec![[1.0, 2.0, 3.1], [0.0, 0.0, 0.0]];
         assert!(!same_points(&mut a, &mut c));
         assert!(!same_points(&mut a, &mut vec![[0.0, 0.0, 0.0]]));
+    }
+
+    #[test]
+    fn constants_are_known_names() {
+        let spec = std::env::var_os("OPO_SPEC_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../opo-spec")
+            });
+        let dir = spec.join("conformance/fixtures/library/templates/IfcOpeningElement");
+        let mut def = load_type(&dir).unwrap();
+        def.rules
+            .get_or_insert_with(Default::default)
+            .derived
+            .get_or_insert_with(Vec::new)
+            .push(opo_model::Derived {
+                name: "pitched".into(),
+                expr: serde_json::from_value(json!("tube_pitch * 2")).unwrap(),
+                note: None,
+            });
+        let mut errs = Vec::new();
+        names(&def, &mut errs);
+        assert!(errs.iter().any(|e| e.contains("tube_pitch")), "{errs:?}");
+        def.values = Some(json!({"tube_pitch": 0.046}).as_object().unwrap().clone());
+        let mut errs = Vec::new();
+        names(&def, &mut errs);
+        assert!(!errs.iter().any(|e| e.contains("tube_pitch")), "{errs:?}");
     }
 
     #[test]

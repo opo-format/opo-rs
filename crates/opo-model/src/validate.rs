@@ -196,6 +196,27 @@ impl TypeDefinition {
             }
         }
 
+        // Named constants (proposal 0042): snake_case, not null, and no name that a parameter,
+        // a slot or a derived value already has.
+        for (k, v) in self.values.iter().flatten() {
+            let at = format!("opo::values[{k}]");
+            if !is_snake(k) {
+                issue(at.clone(), "name must be snake_case".into());
+            }
+            if v.is_null() {
+                issue(at.clone(), "a constant is not null".into());
+            }
+            let taken = self.parameters.iter().any(|p| &p.name == k)
+                || self.slots.iter().flatten().any(|s| &s.name == k)
+                || self.derived().iter().any(|d| &d.name == k);
+            if taken {
+                issue(
+                    at,
+                    "the name is already a parameter, slot or derived value".into(),
+                );
+            }
+        }
+
         let mut steps = HashSet::new();
         for s in &self.recipe {
             let at = format!("opo::recipe[{}]", s.id);
