@@ -989,6 +989,54 @@ impl Grid {
         Some(made)
     }
 
+    /// The parts of a support that are not open (proposal 0030 §3, resolved by the
+    /// maintainer): the member is read against the holes on its line in the surface, whatever
+    /// its `offset_across`. Each run is `{start, end, path, length, from, to, trim_start,
+    /// trim_end}`; the ends a hole made have trim 0, as the support's own ends do. `from` and
+    /// `to` are in the units of the hole outlines: the height for an upright member, the
+    /// distance along the baseline for a level one.
+    fn support_runs_value(&self, sp: &Support) -> Value {
+        let run = &self.runs[sp.run];
+        let height = self.vlines.last().map_or(0.0, |l| l.t);
+        let (a, b): (P2, P2) = if sp.direction == "upright" {
+            ([sp.at, 0.0], [sp.at, height])
+        } else {
+            ([0.0, sp.at], [run.length, sp.at])
+        };
+        let parts = match self.open.get(sp.run) {
+            Some(o) => holes::runs_outside(&o.raw, a, b),
+            None => vec![(0.0, 1.0)],
+        };
+        let before: f64 = self.runs[..sp.run].iter().map(|r| r.length).sum();
+        let along = |t: f64| -> f64 {
+            if sp.direction == "upright" {
+                (a[1] + (b[1] - a[1]) * t) / self.level_scale
+            } else {
+                before + a[0] + (b[0] - a[0]) * t
+            }
+        };
+        let at = |t: f64| add(sp.start, mul(sub(sp.end, sp.start), t));
+        Value::List(
+            parts
+                .iter()
+                .map(|&(f, t)| {
+                    let start = if f <= 0.0 { sp.start } else { at(f) };
+                    let end = if t >= 1.0 { sp.end } else { at(t) };
+                    ctx(vec![
+                        ("start", v3(start)),
+                        ("end", v3(end)),
+                        ("path", Value::List(vec![v3(start), v3(end)])),
+                        ("length", Value::Number(norm(sub(end, start)))),
+                        ("from", Value::Number(along(f))),
+                        ("to", Value::Number(along(t))),
+                        ("trim_start", Value::Number(0.0)),
+                        ("trim_end", Value::Number(0.0)),
+                    ])
+                })
+                .collect(),
+        )
+    }
+
     /// A support as the FEEL value later steps read.
     fn support_value(&self, sp: &Support) -> Value {
         ctx(vec![
@@ -1007,6 +1055,7 @@ impl Grid {
             ("cls", s(&sp.cls)),
             ("trim_start", Value::Number(0.0)),
             ("trim_end", Value::Number(0.0)),
+            ("runs", self.support_runs_value(sp)),
             ("component", sp.component.clone()),
             ("values", sp.values.clone()),
         ])

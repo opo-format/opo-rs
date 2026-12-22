@@ -4,12 +4,13 @@
 use crate::Error;
 use crate::value::{EPSILON, Value};
 
-const NAMES: [&str; 42] = [
+const NAMES: [&str; 43] = [
     "layout",
     "component_for",
     "cells_with_component",
     "runs",
     "pieces",
+    "support_runs",
     "mm",
     "cm",
     "m",
@@ -166,6 +167,13 @@ pub(crate) fn call(name: &str, args: &[Value]) -> Result<Value, Error> {
         "runs" => {
             arity(name, args, |n| n == 1)?;
             expand(&args[0], "segments", "runs", "run")
+        }
+        // Every run of every support of a grid, with the data of its support (proposal 0030):
+        // `support_runs(g)`. A run replaces the support's `start`, `end`, `path`, `length` and
+        // trims and adds `from`, `to` and `part` (`run` already says which run of the baseline).
+        "support_runs" => {
+            arity(name, args, |n| n == 1)?;
+            expand(&args[0], "supports", "runs", "part")
         }
         // Every piece of every cell of a grid that is not empty or subdivided, with the data of its cell:
         // `pieces(g)`. A piece replaces the cell's `outline`, `panel_outline`, `insets` and
@@ -471,6 +479,12 @@ mod tests {
         assert_eq!(ev(&format!("count(pieces({g}))")), ev("2"));
         assert_eq!(ev(&format!("pieces({g})[1].area")), ev("3"));
         assert_eq!(ev(&format!("pieces({g})[2].id")), ev(r#""c""#));
+        let sp = r#"{supports: [{id: "s", run: 0, length: 3, runs: [{length: 1}, {length: 1.5}]}, {id: "t", length: 3, runs: []}]}"#;
+        assert_eq!(ev(&format!("count(support_runs({sp}))")), ev("2"));
+        assert_eq!(ev(&format!("support_runs({sp})[2].length")), ev("1.5"));
+        assert_eq!(ev(&format!("support_runs({sp})[2].part")), ev("1"));
+        assert_eq!(ev(&format!("support_runs({sp})[2].run")), ev("0"));
+        assert_eq!(ev("support_runs(1)"), Value::Null);
         assert_eq!(ev("runs(1)"), Value::Null);
     }
 
