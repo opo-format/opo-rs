@@ -19,18 +19,11 @@ import ifcopenshell.util.element as element
 import ifcopenshell.util.shape
 import ifcopenshell.validate
 
-# Known gaps, each tracked by an issue. Remove a line when it is fixed.
-KNOWN_WRITE_FAILURES = {
-    "covering-raised-floor": "opo-rs#266: a plan symbol (a circle cut by the floor's edge) has no exact form yet",
-}
+# Known gaps, each tracked by an issue (none today). Add a name when a gap is found and filed.
+KNOWN_WRITE_FAILURES = {}
 # Known problems of the files, each tracked by an issue: (file name starts with, text in the
 # message, why). Remove a line when it is fixed, so the check catches it coming back.
-KNOWN_PROBLEMS = [
-    ("door-", "ThresholdThickness", "opo-rs#221: a zero threshold is not a positive length"),
-    ("wallscene-", "ThresholdThickness", "opo-rs#221"),
-    ("kitchen-run", "has no material", "opo-rs#267: the nested units' materials are not carried to the run"),
-    ("handrail-wall", "volume", "opo-rs#268: IFC volume 3.7 % above the engine's, under investigation"),
-]
+KNOWN_PROBLEMS = []
 # Messages that come from IfcOpenShell's own rule code failing, not from the file.
 CHECKER_BUGS = ("IfcSurfaceWeightsPositive",)
 # Volume differences allowed: IfcOpenShell meshes curved faces coarsely.
