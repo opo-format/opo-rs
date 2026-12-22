@@ -614,7 +614,7 @@ pub fn scene_plan_svg(
         opo_model::Lod::Medium => "plan.medium",
         _ => "plan.high",
     };
-    for (o, (origin, dir, seat)) in objects.iter().zip(&seats) {
+    for (idx, (o, (origin, dir, seat))) in objects.iter().zip(&seats).enumerate() {
         let rep = representation(o.def, rep_id)?;
         let (mut d2, mut b2, mut bb) = (String::new(), String::new(), Bounds::new());
         if let Some(d) = &rep.derive {
@@ -631,6 +631,15 @@ pub fn scene_plan_svg(
         }
         let (d3, b3, b3b) = draw_2d(o.def, o.ev, rep, scale, false)?;
         let m = opo_recipe::host::flips(o.def, o.ev);
+        // Every object numbers its clip paths from the same start, and all of them share one
+        // document: give each object its own range, or a later object's hatch is clipped by an
+        // earlier object's path of the same id.
+        let (d3, b3) = (
+            renumber_clips(&d3, 100_000 + 10_000 * idx),
+            renumber_clips(&b3, 100_000 + 10_000 * idx),
+        );
+        d2 = renumber_clips(&d2, 100_000 + 10_000 * idx);
+        b2 = renumber_clips(&b2, 100_000 + 10_000 * idx);
         d2.push_str(&d3);
         b2.push_str(&b3);
         if !b3b.empty() {
@@ -674,6 +683,35 @@ pub fn scene_plan_svg(
     }
     out.push_str(&body);
     Ok(svg_document(bounds, &out, true))
+}
+
+/// Adds `by` to the number of every clip path id (`id="cN"`) and every reference to one
+/// (`url(#cN)`) in `svg`.
+fn renumber_clips(svg: &str, by: usize) -> String {
+    let mut out = String::with_capacity(svg.len() + 64);
+    let mut rest = svg;
+    while let Some(at) = rest.find(['"', '#']) {
+        let (head, tail) = rest.split_at(at + 1);
+        out.push_str(head);
+        rest = tail;
+        let digits_after_c = rest.strip_prefix('c').map(|r| {
+            let len = r.bytes().take_while(u8::is_ascii_digit).count();
+            (len, &r[..len])
+        });
+        if let Some((len, num)) = digits_after_c {
+            let before = head.as_bytes();
+            let is_id = before.len() >= 4 && before.ends_with(b"id=\"");
+            let is_ref = head.ends_with("url(#");
+            let is_hash = head.ends_with('#') && head.ends_with("(#");
+            if len > 0 && (is_id || is_ref || is_hash) {
+                out.push('c');
+                out.push_str(&(num.parse::<usize>().unwrap_or(0) + by).to_string());
+                rest = &rest[1 + len..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// A material's cut hatch, and whether it is mass construction (concrete, masonry, earth),
@@ -1854,6 +1892,15 @@ fn base64(data: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn clip_numbers_are_moved_in_ids_and_references_only() {
+        let svg = r##"<clipPath id="c1"><path d="M0 0 L1 1"/></clipPath><g clip-path="url(#c1)" fill="#c1c1c1"/>"##;
+        let out = super::renumber_clips(svg, 100);
+        assert!(out.contains(r#"id="c101""#));
+        assert!(out.contains("url(#c101)"));
+        assert!(out.contains(r##"fill="#c1c1c1""##) || out.contains("fill=\"#c1c1c1\""));
+    }
+
     use super::*;
 
     #[test]
