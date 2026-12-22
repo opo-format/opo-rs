@@ -702,53 +702,109 @@ fn scene_section(args: &[String]) -> Result<bool, String> {
             _ => Vec::new(),
         }
     };
-    type Part<'a> = (
-        bool,
-        usize,
-        &'a opo_engine::CutPart,
-        &'a opo_model::TypeDefinition,
-    );
+    // What the section draws of a layer: its pieces as straight-edged convex solids, or the
+    // reason it cannot be drawn.
+    struct Part<'a> {
+        core: bool,
+        listed: usize,
+        material: Option<String>,
+        layer: usize,
+        volume: f64,
+        pieces: Result<Vec<opo_recipe::convex::Convex>, String>,
+        def: &'a opo_model::TypeDefinition,
+    }
+    // Curved edges are drawn as small chords (a drawing, not a measure: volumes stay exact).
+    const CHORDS: usize = 96;
+    let pieces_of = |part: &opo_engine::CutPart| {
+        part.trimmed
+            .clone()
+            .or_else(|| opo_recipe::convex::from_body(&part.body))
+            // A cone of a curved roof, drawn as small straight pieces.
+            .or_else(|| audit::revolution_pieces(&part.body))
+            // A round slab or wall: the outline as chords.
+            .or_else(|| opo_recipe::convex::from_body(&part.body.faceted(CHORDS)))
+            .ok_or_else(|| "it is not made of straight-edged solids".to_owned())
+    };
     let mut parts: Vec<Part<'_>> = Vec::new();
     let mut listed = 0usize;
     for (w, ev) in scene.walls.iter().zip(&walls) {
         let core = core_flags(ev);
+        if w.cut.is_empty() {
+            // The engine cuts the layers of a wall against other elements only where the wall is
+            // straight and the scene has another element. Otherwise each layer is drawn whole,
+            // as its plan area from the wall's bottom to its top.
+            let num = |k: &str| ev.value(k).ok().and_then(|v| v.as_f64());
+            let (bottom, top) = (num("bottom"), num("top"));
+            for (k, (profile, material)) in w.layers.iter().enumerate() {
+                let body = bottom
+                    .zip(top)
+                    .and_then(|(b, t)| profile.extruded(opo_recipe::Plane::Xy, b, t));
+                let pieces = match body {
+                    Some(b) => opo_recipe::convex::from_body(&b)
+                        .or_else(|| opo_recipe::convex::from_body(&b.faceted(CHORDS)))
+                        .ok_or_else(|| "it is not made of straight-edged solids".to_owned()),
+                    None => Err("the wall has no height to draw".to_owned()),
+                };
+                parts.push(Part {
+                    core: core.get(k).copied().unwrap_or(false),
+                    listed,
+                    material: material.clone(),
+                    layer: k,
+                    volume: 1.0,
+                    pieces,
+                    def: ev.object().definition(),
+                });
+            }
+        }
         for p in &w.cut {
-            let c = core.get(p.layer).copied().unwrap_or(false);
-            parts.push((c, listed, p, ev.object().definition()));
+            parts.push(Part {
+                core: core.get(p.layer).copied().unwrap_or(false),
+                listed,
+                material: p.material.clone(),
+                layer: p.layer,
+                volume: p.volume,
+                pieces: pieces_of(p),
+                def: ev.object().definition(),
+            });
         }
         listed += 1;
     }
     for (e, ev) in scene.elements.iter().zip(&elements) {
         let core = core_flags(ev);
         for p in &e.layers {
-            let c = core.get(p.layer).copied().unwrap_or(false);
-            parts.push((c, listed, p, ev.object().definition()));
+            parts.push(Part {
+                core: core.get(p.layer).copied().unwrap_or(false),
+                listed,
+                material: p.material.clone(),
+                layer: p.layer,
+                volume: p.volume,
+                pieces: pieces_of(p),
+                def: ev.object().definition(),
+            });
         }
         listed += 1;
     }
-    parts.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+    parts.sort_by(|a, b| a.core.cmp(&b.core).then(b.listed.cmp(&a.listed)));
     // A layer of a roof is made of many solids (a plane for each slope, a cone for each rounded
     // corner); the pieces of one layer of one element are one area, with no line between them.
     // Which layer a piece belongs to is told by the element, never guessed from its material,
     // so two equal layers side by side keep the line between them.
     let mut cut = Vec::new();
     let mut defs = std::collections::HashMap::new();
-    for (_core, listed, part, def) in parts {
+    for part in parts {
         if part.volume <= 0.0 {
             continue;
         }
-        let Some(pieces) = part
-            .trimmed
-            .clone()
-            .or_else(|| opo_recipe::convex::from_body(&part.body))
-            // A cone of a curved roof, drawn as small straight pieces (a drawing, not a measure).
-            .or_else(|| audit::revolution_pieces(&part.body))
-        else {
-            eprintln!(
-                "a {} layer is not made of straight-edged solids: left out",
-                part.material.as_deref().unwrap_or("?")
-            );
-            continue;
+        let (listed, def) = (part.listed, part.def);
+        let pieces = match part.pieces {
+            Ok(p) => p,
+            Err(why) => {
+                eprintln!(
+                    "a {} layer is left out of the section: {why}",
+                    part.material.as_deref().unwrap_or("?")
+                );
+                continue;
+            }
         };
         use opo_recipe::BooleanOps;
         let mut shape = opo_recipe::MultiPolygon::<f64>(Vec::new());
