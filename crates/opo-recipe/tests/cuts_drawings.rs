@@ -1,11 +1,15 @@
 //! The drawing cases of cuts between elements in the conformance suite (proposal 0011, spec
 //! §4 "Joins merge by material"): the layers are cut, a plane cuts them for a plan or a
-//! section, and regions of the same material merge.
+//! section, overlaps of parts that stay whole go to one layer by the drawing order (proposal
+//! 0023), and regions of the same material merge.
 
 use std::path::PathBuf;
 
 use geo::{Area, BooleanOps, LineString, MultiPolygon, Polygon};
-use opo_recipe::cuts::{DrawingCut, Element, Kind, Layer, cut, merge_by_material, region_solids};
+use opo_recipe::cuts::{
+    DrawingCut, Element, Kind, Layer, ToDraw, cut, in_drawing_order, merge_by_material,
+    region_solids,
+};
 use serde_json::Value;
 
 fn spec_dir() -> PathBuf {
@@ -85,18 +89,24 @@ fn lines(regions: &[MultiPolygon<f64>]) -> f64 {
 
 #[test]
 fn cut_drawings_follow_the_conformance_cases() {
-    check_cases(false);
+    check_cases("cuts-drawings.json", false);
+}
+
+#[test]
+fn overlap_drawings_follow_the_conformance_cases() {
+    check_cases("cuts-drawings-overlap.json", false);
 }
 
 /// The same cases with every layer held as convex solids, the way sloped layers are: the
 /// drawings from the solids must match.
 #[test]
 fn cut_drawings_from_solids_follow_the_conformance_cases() {
-    check_cases(true);
+    check_cases("cuts-drawings.json", true);
+    check_cases("cuts-drawings-overlap.json", true);
 }
 
-fn check_cases(as_solids: bool) {
-    let file = spec_dir().join("conformance/joins/cuts-drawings.json");
+fn check_cases(name: &str, as_solids: bool) {
+    let file = spec_dir().join("conformance/joins").join(name);
     let doc: Value = serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
     let rel = doc["tolerance_relative"].as_f64().unwrap();
     let near = |g: f64, w: f64| (g - w).abs() <= rel * w.abs().max(1e-3);
@@ -132,13 +142,25 @@ fn check_cases(as_solids: bool) {
             DrawingCut::Plan(c["plan"]["z"].as_f64().unwrap())
         };
         let got = cut(&elements, &whole);
-        let drawn = got.iter().zip(given).flat_map(|(layers, e)| {
-            layers
-                .iter()
-                .zip(e["layers"].as_array().unwrap())
-                .map(|(l, g)| (g["material"].as_str().unwrap().to_string(), l.drawn(plane)))
-        });
-        let mut merged = merge_by_material(drawn);
+        let drawn: Vec<ToDraw<String>> = got
+            .iter()
+            .zip(given)
+            .zip(&elements)
+            .enumerate()
+            .flat_map(|(i, ((layers, e), el))| {
+                layers
+                    .iter()
+                    .zip(e["layers"].as_array().unwrap())
+                    .zip(&el.layers)
+                    .map(move |((l, g), given_layer)| ToDraw {
+                        material: g["material"].as_str().unwrap().to_string(),
+                        core: given_layer.core,
+                        element: i,
+                        region: l.drawn(plane),
+                    })
+            })
+            .collect();
+        let mut merged = merge_by_material(in_drawing_order(&drawn));
         merged.retain(|(_, s)| s.unsigned_area() > 1e-12);
         merged.sort_by(|a, b| a.0.cmp(&b.0));
         let want = case["expected"]["regions"].as_array().unwrap();
