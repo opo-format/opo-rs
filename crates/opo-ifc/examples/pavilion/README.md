@@ -1,0 +1,21 @@
+# Example pavilion (second example building)
+
+A harder test building than the house: a six-sided hall with 135° corners and a rounded-corner
+hip roof, a gallery with a spiral stair, a lift, columns and a beam, a round rotunda with a
+suspended ceiling, arched doors and windows, round windows and a covered link between the two.
+
+    python3 generate.py                       # writes pavilion.json (THETA turns the plan; FAST=1 uses flat heads)
+    cargo run --release -p opo-ifc --example house_ifc LIBRARY/build pavilion.json pavilion.ifc
+    python3 -I pictures.py OPO_BINARY LIBRARY/build pavilion.json pavilion.ifc OUT_DIR
+
+The IFC file is generated and is not committed (decision 0016). Outside tools only
+(IfcOpenShell, shapely, numpy, Pillow, Playwright).
+
+Known faults, reported to the threads that own them (not hidden by this example):
+- Round windows and arched doors share space with their wall in IFC (`ci/overlaps_ifc.py`).
+- A closed circular wall, and any wall without a slab or roof, draws nothing in `opo section`;
+  circular slabs have no layers in sections.
+- An arc wall that meets a straight wall in a T is refused ("lies along"), so the rotunda is a
+  separate round wall joined by a covered link.
+- A wall under a conical (rounded-corner) roof cannot be cut to the cone, only to a flat top.
+- Arched and round openings are slow to build (about 5 s for this building).
