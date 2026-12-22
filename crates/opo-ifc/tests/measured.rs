@@ -216,3 +216,69 @@ fn lining_and_panel_properties_of_a_door_are_property_sets() {
     // A wall has none.
     assert!(!f.contains("IFCWINDOW"));
 }
+
+#[test]
+fn property_sets_take_values_from_ifc_properties_first() {
+    // Proposal 0022: `Pset_DoorLiningProperties` and `Pset_DoorPanelProperties` of the door
+    // are written from `bsi::ifc::prop::<name>`, typed by the template; a null is not written.
+    let lib = Library::new(&fixtures());
+    let ctx = Context::default();
+    let none = Map::new();
+    let wall_t = lib
+        .load(&fixtures().join("library/templates/IfcWall"))
+        .unwrap();
+    let door_t = lib
+        .load(&fixtures().join("examples/door/single-swing-door"))
+        .unwrap();
+    let wall = wall_t
+        .evaluate_in(
+            &lib,
+            &none,
+            &map(json!({"path": [[0, 0], [5, 0]]})),
+            None,
+            &ctx,
+        )
+        .unwrap();
+    let door = door_t
+        .evaluate_in(&lib, &none, &none, Some(&wall.provides().unwrap()), &ctx)
+        .unwrap();
+    let walls = [Wall::new(&wall)];
+    let hosted = [Hosted::new(Placement::new(&door, 0, 1.5))];
+    let f = opo_ifc::write_all(&walls, &hosted, &[], &opo_ifc::Options::default()).unwrap();
+    let set = |name: &str| {
+        f.lines()
+            .find(|l| l.contains("IFCPROPERTYSET(") && l.contains(&format!(",'{name}',")))
+            .unwrap_or_else(|| panic!("no property set {name}"))
+            .to_string()
+    };
+    let property = |line: &str, name: &str| -> String {
+        // The set lists its properties as `#n` references.
+        let refs = line
+            .rsplit_once(",(")
+            .unwrap()
+            .1
+            .trim_end_matches([')', ';']);
+        refs.split(',')
+            .filter_map(|r| {
+                f.lines()
+                    .find(|l| l.starts_with(&format!("{}=", r)))
+                    .map(str::to_string)
+            })
+            .find(|l| l.contains(&format!("IFCPROPERTYSINGLEVALUE('{name}',")))
+            .unwrap_or_else(|| panic!("no property {name}"))
+    };
+    let lining = set("Pset_DoorLiningProperties");
+    assert!(property(&lining, "LiningThickness").contains("IFCPOSITIVELENGTHMEASURE(0.017)"));
+    assert!(property(&lining, "CasingThickness").contains("IFCPOSITIVELENGTHMEASURE(0.06)"));
+    // The door has no threshold: its depth is null and is not written.
+    assert!(!lining.is_empty());
+    let all: Vec<&str> = f
+        .lines()
+        .filter(|l| l.contains("'ThresholdDepth'"))
+        .collect();
+    assert!(all.is_empty(), "{all:?}");
+    let panel = set("Pset_DoorPanelProperties");
+    assert!(property(&panel, "PanelWidth").contains("IFCNORMALISEDRATIOMEASURE(1.0)"));
+    assert!(property(&panel, "PanelOperation").contains("IFCLABEL('SWINGING')"));
+    assert!(property(&panel, "PanelPosition").contains("IFCLABEL('MIDDLE')"));
+}
