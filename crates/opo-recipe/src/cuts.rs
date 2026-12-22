@@ -334,44 +334,126 @@ pub fn merge_by_material<M: PartialEq + Clone>(
     merged
 }
 
-/// Merge cut regions by material, but never two layers of one element: the hatch follows the
-/// layers as they are set up, so double plasterboard keeps the line between its two layers
-/// (decision 0032). Each region is `(material, element, layer, shape)`. A region joins the first
-/// earlier group of its material that has no region of the same element in another layer, so
-/// the same layer of two joined walls, or the pieces of one roof layer, become one area, and
-/// two layers of one element never do. Groups come back in order of first appearance, each with
-/// the position of the element its first region came from.
+/// Merge cut regions by material where they touch, but never two layers of one element: the
+/// hatch follows the layers as they are set up, so double plasterboard keeps the line between
+/// its two layers (decision 0032). Each region is `(material, element, layer, shape)`. Pieces of
+/// the same material that share an edge become one area when they come from different elements
+/// (a finish that runs round a corner or through a joint) or are the same layer of one element
+/// (the slopes and corners of a roof layer); a join that would put two layers of one element in
+/// one area is not made. Areas come back in order of first appearance, each with the position
+/// of the element its first piece came from.
 pub fn merge_by_layer<M: PartialEq + Clone>(
     regions: impl IntoIterator<Item = (M, usize, usize, MultiPolygon<f64>)>,
 ) -> Vec<(M, usize, MultiPolygon<f64>)> {
-    struct Group<M> {
+    struct Piece<M> {
         material: M,
-        first: usize,
-        members: Vec<(usize, usize)>,
+        element: usize,
+        layer: usize,
         shape: MultiPolygon<f64>,
     }
-    let mut groups: Vec<Group<M>> = Vec::new();
-    for (m, element, layer, shape) in regions {
-        let at = groups.iter().position(|g| {
-            g.material == m && g.members.iter().all(|&(e, l)| e != element || l == layer)
-        });
-        match at {
-            Some(i) => {
-                groups[i].shape = groups[i].shape.union(&shape);
-                groups[i].members.push((element, layer));
-            }
-            None => groups.push(Group {
-                material: m,
-                first: element,
-                members: vec![(element, layer)],
-                shape: MultiPolygon(Vec::new()).union(&shape),
-            }),
+    let mut pieces: Vec<Piece<M>> = Vec::new();
+    for (material, element, layer, shape) in regions {
+        for p in shape.0 {
+            pieces.push(Piece {
+                material: material.clone(),
+                element,
+                layer,
+                shape: MultiPolygon(vec![p]),
+            });
         }
     }
-    groups
+    // Union-find over the pieces; each area knows which (element, layer) pairs it holds.
+    let n = pieces.len();
+    let mut parent: Vec<usize> = (0..n).collect();
+    let mut held: Vec<Vec<(usize, usize)>> =
+        pieces.iter().map(|p| vec![(p.element, p.layer)]).collect();
+    fn find(parent: &mut [usize], mut i: usize) -> usize {
+        while parent[i] != i {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
+        }
+        i
+    }
+    for a in 0..n {
+        for b in a + 1..n {
+            if pieces[a].material != pieces[b].material {
+                continue;
+            }
+            let (ra, rb) = (find(&mut parent, a), find(&mut parent, b));
+            if ra == rb {
+                continue;
+            }
+            // One layer of one element, or different elements, may join; two layers of one
+            // element never.
+            let clash = held[ra]
+                .iter()
+                .any(|x| held[rb].iter().any(|y| x.0 == y.0 && x.1 != y.1));
+            if clash {
+                continue;
+            }
+            // They share an edge (touching at a point only does not join them).
+            if !share_edge(&pieces[a].shape, &pieces[b].shape) {
+                continue;
+            }
+            parent[rb] = ra;
+            let moved = std::mem::take(&mut held[rb]);
+            held[ra].extend(moved);
+        }
+    }
+    let mut order: Vec<usize> = Vec::new();
+    let mut shapes: Vec<(usize, MultiPolygon<f64>)> = Vec::new();
+    for (i, piece) in pieces.iter().enumerate().take(n) {
+        let r = find(&mut parent, i);
+        match order.iter().position(|&o| o == r) {
+            Some(k) => shapes[k].1 = shapes[k].1.union(&piece.shape),
+            None => {
+                order.push(r);
+                shapes.push((i, piece.shape.clone()));
+            }
+        }
+    }
+    shapes
         .into_iter()
-        .map(|g| (g.material, g.first, g.shape))
+        .map(|(i, shape)| (pieces[i].material.clone(), pieces[i].element, shape))
         .collect()
+}
+
+/// Whether two regions share part of an edge, or overlap (touching at a point does not count).
+fn share_edge(a: &MultiPolygon<f64>, b: &MultiPolygon<f64>) -> bool {
+    const TOL: f64 = 2e-7;
+    const MIN: f64 = 1e-6;
+    let segs = |m: &MultiPolygon<f64>| -> Vec<([f64; 2], [f64; 2])> {
+        m.0.iter()
+            .flat_map(|p| std::iter::once(p.exterior()).chain(p.interiors()))
+            .flat_map(|r| r.0.windows(2).map(|w| ([w[0].x, w[0].y], [w[1].x, w[1].y])))
+            .collect()
+    };
+    let (sa, sb) = (segs(a), segs(b));
+    for (p, q) in &sa {
+        let d = [q[0] - p[0], q[1] - p[1]];
+        let len = (d[0] * d[0] + d[1] * d[1]).sqrt();
+        if len < MIN {
+            continue;
+        }
+        let u = [d[0] / len, d[1] / len];
+        for (r, t) in &sb {
+            // Both ends of the other segment on this segment's line, and their overlap along it.
+            let off = |x: &[f64; 2]| (x[0] - p[0]) * -u[1] + (x[1] - p[1]) * u[0];
+            if off(r).abs() > TOL || off(t).abs() > TOL {
+                continue;
+            }
+            let along = |x: &[f64; 2]| (x[0] - p[0]) * u[0] + (x[1] - p[1]) * u[1];
+            let (lo, hi) = (
+                along(r).min(along(t)).max(0.0),
+                along(r).max(along(t)).min(len),
+            );
+            if hi - lo > MIN {
+                return true;
+            }
+        }
+    }
+    // One inside the other, with no edge in common.
+    a.intersection(b).unsigned_area() > 1e-9
 }
 
 /// The drawn regions of layers that overlap (proposal 0023). `layers` are every cut layer of

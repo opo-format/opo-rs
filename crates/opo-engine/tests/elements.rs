@@ -353,3 +353,27 @@ fn layers_of_one_element_are_never_merged_but_the_same_layer_in_pieces_is() {
     // Two groups: the first layer (with the other element's), and the second layer.
     assert_eq!(merged.len(), 2);
 }
+
+#[test]
+fn a_finish_meets_the_other_walls_layer_where_they_touch_whatever_its_number() {
+    use opo_engine::{Profile, merge_by_layer};
+    let rect = |x0: f64, y0: f64, x1: f64, y1: f64| {
+        Profile::polygons(&opo_recipe::MultiPolygon(vec![opo_recipe::Polygon::new(
+            opo_recipe::LineString::from(vec![(x0, y0), (x1, y0), (x1, y1), (x0, y1), (x0, y0)]),
+            vec![],
+        )]))
+    };
+    let m = Some("plaster".to_string());
+    // Wall 0: layer 0 and layer 1 side by side. Wall 1 touches layer 1 with its layer 4 (the
+    // finish on the other side of a crossing), and its layer 5 touches wall 1's own layer 4.
+    let regions = [
+        (rect(0.0, 0.0, 1.0, 2.0), m.clone(), 0, 0),
+        (rect(1.0, 0.0, 2.0, 2.0), m.clone(), 0, 1),
+        (rect(2.0, 0.0, 3.0, 1.0), m.clone(), 1, 4),
+        (rect(2.0, 1.0, 3.0, 2.0), m.clone(), 1, 5),
+    ];
+    let merged = merge_by_layer(&regions);
+    // Wall 0's two layers stay apart; wall 1's finish joins wall 0's layer it touches; wall 1's
+    // second layer is not put in one area with its first.
+    assert_eq!(merged.len(), 3);
+}

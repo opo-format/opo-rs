@@ -269,8 +269,13 @@ fn measure(a: &Body, b: &Body) -> Option<f64> {
         from: Box::new(a.clone()),
         minus: vec![b.clone()],
     };
-    if let Ok(left) = cut(a, b).exact_volume() {
-        return Some(a.volume() - left);
+    // A difference cut again is read by `exact_volume` as one difference with the cutters of
+    // both, which counts the space two overlapping cutters share twice (opo-rs: a liner in a
+    // shaft, a door in an opening): such a solid is measured by its pieces instead.
+    if !matches!(a, Body::Difference { .. }) {
+        if let Ok(left) = cut(a, b).exact_volume() {
+            return Some(a.volume() - left);
+        }
     }
     let (pa, pb) = (pieces(a)?, pieces(b)?);
     let boxes = |p: &[Convex]| p.iter().map(Convex::bounds).collect::<Vec<_>>();
@@ -518,6 +523,18 @@ fn scene_walls() -> Vec<(&'static str, Value, Vec<f64>, bool)> {
 /// The object as drawn, and with each way of flipping it (hinge side, swing side, both).
 fn flip_variants(obj: &opo_engine::Object) -> Vec<(String, Map<String, Value>)> {
     let mut out = vec![("default".to_string(), Map::new())];
+    // Every shape of the head of the opening (arched, pointed, slanted, round...): the hole in
+    // the wall must follow it, with nothing floating or standing in the wall.
+    for p in obj.parameters() {
+        if p.name == "top_shape" || p.name == "outline_mode" {
+            for o in &p.options {
+                out.push((
+                    format!("{}={o}", p.name),
+                    Map::from_iter([(p.name.clone(), json!(o))]),
+                ));
+            }
+        }
+    }
     let Some(flip) = obj.definition().host.as_ref().and_then(|h| h.flip.as_ref()) else {
         return out;
     };
@@ -610,8 +627,9 @@ fn roof_scene(lib: &Library, built: &Path, report: &mut impl FnMut((bool, Value)
         "is_external": true, "top_face_on": true, "top_face_height": at_axis,
         "top_face_slope_along": 0.0, "top_face_slope_across": ANGLE,
     });
-    let gable =
-        json!({"is_external": true, "top_line": [[0.0, at_axis], [3.5, ridge], [7.0, at_axis]]});
+    // The top line goes on past both ends of the path, so the corner of the wall beyond its
+    // end does not stand above the roof (docs/applications/walls-under-roofs.md, opo-rs#284).
+    let gable = json!({"is_external": true, "top_line": [[-0.5, at_axis - 0.5 * tan], [0.0, at_axis], [3.5, ridge], [7.0, at_axis], [7.5, at_axis - 0.5 * tan]]});
     let specs = [
         ("south", json!([[0, 0], [10, 0]]), &eaves),
         ("east", json!([[10, 0], [10, 7]]), &gable),
@@ -846,7 +864,17 @@ fn scenes(lib: &Library, built: &Path, ids: &[&String], report: &mut impl FnMut(
                                 .iter()
                                 .map(|(p, _)| p.area())
                                 .sum();
-                            if (in_3d - in_section).abs() > 1e-3 {
+                            // A curved head is a polygon in the section and in the measure of the
+                            // solid: the two agree to within 1 % of the area, not to the mm².
+                            let curved = ["round", "arch", "pointed"]
+                                .iter()
+                                .any(|k| variant.contains(k));
+                            let tol = if curved {
+                                0.01 * in_3d.abs().max(0.1)
+                            } else {
+                                1e-3
+                            };
+                            if (in_3d - in_section).abs() > tol {
                                 let mut f = base.clone();
                                 f["kind"] = json!("section-differs-from-model");
                                 f["at"] = json!(at);
@@ -1267,6 +1295,36 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_pieces_measure_agrees_with_the_engines_exact_volume() {
+        // Two cut boxes that overlap by 0.5 x 1 x 1 = 0.5 m³: the exact volume of the first
+        // minus the second, and the sum of their convex pieces, must give the same share.
+        let a = Body::Difference {
+            from: Box::new(Body::cuboid([0.0, 0.0, 0.0], [2.0, 1.0, 1.0])),
+            minus: vec![Body::cuboid([0.0, 0.0, 0.0], [0.5, 1.0, 0.5])],
+        };
+        let b = Body::cuboid([1.5, 0.0, 0.0], [2.5, 1.0, 1.0]);
+        let exact = a.volume()
+            - Body::Difference {
+                from: Box::new(a.clone()),
+                minus: vec![b.clone()],
+            }
+            .exact_volume()
+            .unwrap();
+        let (pa, pb) = (pieces(&a).unwrap(), pieces(&b).unwrap());
+        let by_pieces: f64 = pa
+            .iter()
+            .flat_map(|x| pb.iter().filter_map(|y| x.meet(y)))
+            .map(|m| m.volume())
+            .sum();
+        assert!((exact - 0.5).abs() < 1e-9, "exact {exact}");
+        assert!(
+            (by_pieces - exact).abs() < 1e-9,
+            "pieces {by_pieces} exact {exact}"
+        );
+        assert!((measure(&a, &b).unwrap() - exact).abs() < 1e-9);
+    }
 
     #[test]
     fn the_known_list_is_read_with_its_reasons() {

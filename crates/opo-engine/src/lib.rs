@@ -362,6 +362,33 @@ pub struct DrawingItem {
     pub category: Option<PartCategory>,
 }
 
+/// A text an object draws in its plan (an arrow label such as `UP`), from
+/// [`Evaluated::plan_texts`].
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct PlanText {
+    /// The string to draw.
+    pub value: String,
+    /// Where the text is centred, in plan coordinates of the object (z = 0).
+    pub at: [f64; 3],
+    /// The angle of the text's baseline in plan, in degrees, counter-clockwise from the
+    /// object's +x. The `text` operation has no angle yet, so this is 0: the text is read
+    /// along the object's x. An application that turns the object turns this angle with it, and
+    /// does not mirror the text when the object is flipped (the point moves, the letters
+    /// don't).
+    pub angle: f64,
+    /// The height of the letters on paper, in millimetres of the printed sheet, so the text
+    /// stays readable whatever the scale of the plan (the `height` of the `text` operation is
+    /// in printed metres).
+    pub height_mm: f64,
+    /// Line class (`annotation`, `symbol`…) of the item, as for [`DrawingItem::class`].
+    pub class: Option<String>,
+    /// Role of the item, as for [`DrawingItem::role`].
+    pub role: Option<String>,
+    /// Part category of the item, as for [`DrawingItem::category`].
+    pub category: Option<PartCategory>,
+}
+
 /// An evaluated object.
 #[derive(Debug, Clone)]
 pub struct Evaluated<'a> {
@@ -695,6 +722,42 @@ impl Evaluated<'_> {
                     material,
                     category: item.category,
                 });
+            }
+        }
+        Ok(out)
+    }
+
+    /// The texts the plan at a level of detail draws (a stair's `UP` or `DN` at the start of
+    /// its walkline), each with its position, angle and height on paper, in the order of the
+    /// plan's items. [`Evaluated::plan_symbols`] has the curves and areas of the same plan; the
+    /// two together are everything the plan draws that is not cut from the 3D.
+    pub fn plan_texts(&self, lod: Lod) -> Result<Vec<PlanText>, Error> {
+        let id = format!("plan.{}", lod_suffix(lod));
+        let Some(rep) = self.object.def.representation(&id) else {
+            return Ok(Vec::new());
+        };
+        let table = opo_model::LodTable::default();
+        let m = self.flips();
+        let mut out = Vec::new();
+        for item in opo_recipe::derive::drawn_items(rep, &table) {
+            for g in self.ev.items(&item.geometry).map_err(err)? {
+                if let opo_recipe::Shape::Text {
+                    plane: opo_recipe::Plane::Xy,
+                    at,
+                    value,
+                    height,
+                } = &g.shape
+                {
+                    out.push(PlanText {
+                        value: value.clone(),
+                        at: opo_recipe::host::mirror_point([at[0], at[1], 0.0], m),
+                        angle: 0.0,
+                        height_mm: height * 1000.0,
+                        class: item.class.as_ref().map(kind_name),
+                        role: item.role.clone(),
+                        category: item.category,
+                    });
+                }
             }
         }
         Ok(out)
@@ -1665,40 +1728,7 @@ pub fn build_scene_with_areas(
     // Walls joined end to end where a wall runs along an arc (proposal 0013 §5): exact lines and
     // arcs. Any other meeting with a wall along an arc is refused. The other walls are joined
     // among themselves.
-    let mut arc_joins = opo_recipe::curve_join::join_arcs(&plans, joins).map_err(err)?;
-    let straight: Vec<usize> = (0..plans.len())
-        .filter(|i| plans[*i].curve.is_none() && arc_joins[*i].is_none())
-        .collect();
-    let straight_plans: Vec<_> = straight.iter().map(|i| plans[*i].clone()).collect();
-    let straight_joins: Vec<_> = joins
-        .iter()
-        .filter_map(|o| {
-            straight
-                .iter()
-                .position(|i| *i == o.wall)
-                .map(|wall| opo_recipe::joins::JoinOverride { wall, ..*o })
-        })
-        .collect();
-    let mut joined_straight =
-        opo_recipe::joins::join_with(&straight_plans, &straight_joins).into_iter();
-    let mut joined: Vec<opo_recipe::joins::JoinedWall> = (0..plans.len())
-        .map(|i| {
-            if let Some(a) = &arc_joins[i] {
-                a.joined.clone()
-            } else if plans[i].curve.is_none() {
-                joined_straight.next().expect("one join per straight wall")
-            } else {
-                opo_recipe::joins::JoinedWall {
-                    meetings: Vec::new(),
-                    shape: opo_recipe::MultiPolygon(Vec::new()),
-                    layers: Vec::new(),
-                    pieces: Vec::new(),
-                }
-            }
-        })
-        .collect();
-    // Walls that meet a wall along an arc other than end to end (T joins, crossings).
-    opo_recipe::curve_join::join_tees(&plans, joins, &mut joined, &mut arc_joins).map_err(err)?;
+    let (joined, mut arc_joins) = opo_recipe::curve_join::join_all(&plans, joins).map_err(err)?;
     let num = |w: &Evaluated<'_>, k: &str| -> Result<f64, Error> {
         w.value(k)?
             .as_f64()

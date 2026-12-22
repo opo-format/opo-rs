@@ -576,27 +576,51 @@ mod tests {
         );
         let cone = ev(&format!("roof_planes({r}, 30).slopes[2].sweep"));
         assert!((cone.as_number().unwrap() - 90.0).abs() < 1e-9, "{cone:?}");
-        // Corners of 1.4 m on a 3 m wide strip: the corner cones meet the far edge in a curve.
-        let q = "{start: [1.4, 0], closed: true, segments: [\
-            {line: {to: [8.6, 0]}}, {arc: {through: [9.5899494936612, 0.4100505063388], to: [10, 1.4]}},\
-            {line: {to: [10, 1.6]}}, {arc: {through: [9.5899494936612, 2.5899494936612], to: [8.6, 3]}},\
-            {line: {to: [1.4, 3]}}, {arc: {through: [0.4100505063388, 2.5899494936612], to: [0, 1.6]}},\
-            {line: {to: [0, 1.4]}}, {arc: {through: [0.4100505063388, 0.4100505063388], to: [1.4, 0]}}]}";
+        // A half disc of radius 3 on a straight base: the cone meets the base plane in a
+        // parabola, so both cells are curved.
+        let q = "{start: [-3, 0], closed: true, segments: [{line: {to: [3, 0]}}, {arc: {through: [0, 3], to: [-3, 0]}}]}";
         assert_eq!(
             ev(&format!(
                 "sum(for s in roof_planes({q}, 30).slopes return if s.straight then 0 else 1)"
             )),
-            ev("3")
+            ev("2")
         );
-        // Their areas still add up to the plan: 10 x 3 less four corners of 1.4 m.
+        // Their areas still add up to the plan: a half disc.
         let plan = ev(&format!(
             "sum(for s in roof_planes({q}, 30).slopes return s.plan_area)"
         ));
-        let want = 30.0 - 4.0 * 1.96 * (1.0 - std::f64::consts::FRAC_PI_4);
+        let want = 4.5 * std::f64::consts::PI;
         assert!(
             (plan.as_number().unwrap() - want).abs() < 1e-6,
             "{plan:?} {want}"
         );
+    }
+
+    #[test]
+    fn roof_planes_over_arcs_takes_an_angle_for_each_edge() {
+        // Half disc of radius 3: base at 45°, round part at 30°; they meet in corners.
+        let d = "{start: [-3, 0], closed: true, segments: [{line: {to: [3, 0]}}, {arc: {through: [0, 3], to: [-3, 0]}}]}";
+        let angle = ev(&format!("roof_planes({d}, [45, 30]).slopes[1].angle"));
+        assert_eq!(angle, ev("45"));
+        let plan = ev(&format!(
+            "sum(for s in roof_planes({d}, [45, 30]).slopes return s.plan_area)"
+        ));
+        assert!((plan.as_number().unwrap() - 4.5 * std::f64::consts::PI).abs() < 1e-6);
+        // The base is steeper, so its plane is higher over the same plan: its slope area is
+        // plan / cos 45°.
+        let base = ev(&format!("roof_planes({d}, [45, 30]).slopes[1].area"));
+        let base_plan = ev(&format!("roof_planes({d}, [45, 30]).slopes[1].plan_area"));
+        assert!(
+            (base.as_number().unwrap() - base_plan.as_number().unwrap() / 45f64.to_radians().cos())
+                .abs()
+                < 1e-9
+        );
+        // Edges that meet without a corner cannot change slope.
+        let s = "{start: [0, 0], closed: true, segments: [{line: {to: [4, 0]}}, {arc: {through: [6, 2], to: [4, 4]}}, {line: {to: [0, 4]}}, {line: {to: [0, 0]}}]}";
+        assert!(matches!(
+            ev(&format!("roof_planes_problem({s}, [30, 45, 30, 30])")),
+            Value::String(_)
+        ));
     }
 
     #[test]

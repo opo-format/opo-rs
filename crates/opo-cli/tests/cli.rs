@@ -38,7 +38,10 @@ fn check_templates() {
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "{text}");
     assert!(
-        text.contains("IfcWall") && text.contains("27 cases: OK"),
+        // 27 cases in the older copy of the IfcWall fixture, 29 in the one that follows the library template.
+        text.contains("IfcWall")
+            && (text.contains("27 cases: OK")
+                || text.contains("29 cases; volume check 29 cases: OK")),
         "{text}"
     );
     // 19 cases before the `centre` option of the slab fixture, 20 after.
@@ -670,4 +673,130 @@ fn two_equal_layers_of_a_wall_keep_their_line_in_the_plan_too() {
     let one = paths(serde_json::json!([layer(0.2)]), "one");
     let two = paths(serde_json::json!([layer(0.1), layer(0.1)]), "two");
     assert!(two > one, "{two} paths for two layers, {one} for one");
+}
+
+#[test]
+fn two_arcs_end_to_end_are_drawn_in_plan_as_the_engine_joins_them() {
+    // Two half-quarter arcs of different thickness, end to end. The plan joins them the way
+    // the engine does; it once drew an extra strip and a stray piece outside the walls.
+    let fixtures = spec_dir().join("conformance/fixtures");
+    let arc = |t: f64, start: [f64; 2], end: [f64; 2]| {
+        serde_json::json!({
+            "folder": "library/templates/IfcWall",
+            "values": {"layers": [{"material": "concrete", "thickness": t, "function": "structure", "core": true}]},
+            "inputs": {"path": {"type": "path", "segments": [{"arc": {
+                "start": start, "end": end, "center": [0, 0], "ccw": true}}]}}
+        })
+    };
+    let scene = serde_json::json!({
+        "root": fixtures,
+        "context": {"level_height": 3.0},
+        "walls": [arc(0.2, [2.0, 0.0], [0.0, 2.0]), arc(0.3, [0.0, 2.0], [-2.0, 0.0])],
+        "elements": []
+    });
+    let file = std::env::temp_dir().join(format!("opo-arcs-{}.json", std::process::id()));
+    std::fs::write(&file, scene.to_string()).unwrap();
+    let out = opo().arg("scene").arg(&file).output().unwrap();
+    std::fs::remove_file(&file).ok();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let svg = String::from_utf8_lossy(&out.stdout);
+    // The free end of the second arc is square to its wall (the plan once tilted it).
+    assert!(svg.contains("L-2.15 0 L-1.85 0"), "{svg}");
+}
+
+#[test]
+fn a_wall_along_an_arc_that_meets_no_other_is_drawn_in_plan() {
+    // A half circle, and a full circle (path start = end), each alone in the scene.
+    let fixtures = spec_dir().join("conformance/fixtures");
+    for end in [[-2.0, 0.0], [2.0, 0.0]] {
+        let scene = serde_json::json!({
+            "root": fixtures,
+            "context": {"level_height": 3.0},
+            "walls": [{
+                "folder": "library/templates/IfcWall",
+                "values": {"layers": [{"material": "concrete", "thickness": 0.2, "function": "structure", "core": true}]},
+                "inputs": {"path": {"type": "path", "segments": [{"arc": {
+                    "start": [2.0, 0.0], "end": end, "center": [0, 0], "ccw": true}}]}}
+            }],
+            "elements": []
+        });
+        let file = std::env::temp_dir().join(format!("opo-lone-{}.json", std::process::id()));
+        std::fs::write(&file, scene.to_string()).unwrap();
+        let out = opo().arg("scene").arg(&file).output().unwrap();
+        std::fs::remove_file(&file).ok();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("<path"),
+            "nothing drawn for an arc ending at {end:?}"
+        );
+    }
+}
+
+#[test]
+fn a_section_draws_a_wall_alone_a_round_wall_and_a_round_slab_and_names_what_it_cannot() {
+    // A lone straight wall, a full circle wall and a slab with a circular boundary: each was
+    // left out of the section (an empty drawing, or every layer named as left out).
+    let fixtures = spec_dir().join("conformance/fixtures");
+    let circle = |r: f64| {
+        serde_json::json!({"type": "path", "closed": true, "segments": [{"arc": {
+            "start": [r, 0.0], "end": [r, 0.0], "center": [0, 0], "ccw": true}}]})
+    };
+    let round = serde_json::json!({"start": [2.0, 0.0], "closed": true, "segments": [
+        {"arc": {"through": [0.0, 2.0], "to": [-2.0, 0.0]}},
+        {"arc": {"through": [0.0, -2.0], "to": [2.0, 0.0]}}]});
+    let wall = |path: serde_json::Value| serde_json::json!({"folder": "library/templates/IfcWall", "inputs": {"path": path}});
+    let slab = serde_json::json!({
+        "folder": "library/templates/IfcSlab",
+        "values": {"elevation_offset": 0.0},
+        "inputs": {"boundary": round}
+    });
+    let cases = [
+        (
+            "straight wall alone",
+            vec![wall(serde_json::json!([[0, 0], [4, 0]]))],
+            vec![],
+        ),
+        ("full circle wall", vec![wall(circle(2.0))], vec![]),
+        ("round slab", vec![], vec![slab]),
+    ];
+    for (name, walls, elements) in cases {
+        let scene = serde_json::json!({
+            "root": fixtures,
+            "context": {"level_height": 3.0},
+            "walls": walls,
+            "elements": elements
+        });
+        let file = std::env::temp_dir().join(format!("opo-round-{}.json", std::process::id()));
+        std::fs::write(&file, scene.to_string()).unwrap();
+        let out = opo()
+            .arg("section")
+            .arg(&file)
+            .args(["--axis", "x", "--at", "0.5"])
+            .output()
+            .unwrap();
+        std::fs::remove_file(&file).ok();
+        assert!(
+            out.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let svg = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            svg.contains("fill=\"#ffffff\""),
+            "{name}: nothing drawn: {svg}"
+        );
+        assert!(
+            !String::from_utf8_lossy(&out.stderr).contains("left out"),
+            "{name}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 }
