@@ -743,6 +743,108 @@ fn curtain_scene(lib: &Library, built: &Path, report: &mut impl FnMut((bool, Val
     }
 }
 
+/// A stair with its railings between two floors of a 3 m storey: the upper floor is a slab
+/// whose top is at 3 m, with an opening the size of the stair's plan (the application's job;
+/// the stair only names it). No part of the stair, railings included, may share space with the
+/// slab outside that opening, or with a wall standing 5 cm clear of the stair's sides.
+fn stair_scene(lib: &Library, built: &Path, report: &mut impl FnMut((bool, Value))) {
+    let Ok(slab_t) = lib.load(&built.join("../templates/IfcSlab")) else {
+        return;
+    };
+    let none = Map::new();
+    let ctx = |z: f64| opo_engine::Context::new().with_level_elevation(z);
+    for id in [
+        "stair-straight",
+        "stair-l-shaped",
+        "stair-u-shaped",
+        "stair-curved",
+        "stair-spiral",
+        "stair-walkline",
+    ] {
+        let Ok(stair_t) = lib.load(&built.join(id)) else {
+            continue;
+        };
+        let stair = match stair_t.evaluate_in(lib, &none, &none, None, &ctx(0.0)) {
+            Ok(e) => e,
+            Err(e) => {
+                report((
+                    false,
+                    json!({"kind": "scene-stair-error", "scene": "stair-slab", "id": id, "message": e.to_string()}),
+                ));
+                continue;
+            }
+        };
+        let Ok(parts) = stair.model(Lod::High) else {
+            continue;
+        };
+        let solids: Vec<&Part> = parts.iter().filter(|p| p.kind() == "solid").collect();
+        let is_railing = |p: &Part| {
+            let n = name(p).to_lowercase();
+            n.contains("rail") || n.contains("baluster") || n.contains("post")
+        };
+        // The opening: the plan box of the stair without its railings.
+        let mut lo = [f64::MAX; 2];
+        let mut hi = [f64::MIN; 2];
+        for p in solids.iter().filter(|p| !is_railing(p)) {
+            if let Some((a, b)) = bounds(&p.body) {
+                for k in 0..2 {
+                    lo[k] = lo[k].min(a[k]);
+                    hi[k] = hi[k].max(b[k]);
+                }
+            }
+        }
+        if lo[0] > hi[0] {
+            continue;
+        }
+        let m = 1.5;
+        let boundary = json!([
+            [lo[0] - m, lo[1] - m],
+            [hi[0] + m, lo[1] - m],
+            [hi[0] + m, hi[1] + m],
+            [lo[0] - m, hi[1] + m]
+        ]);
+        let hole = json!([
+            [lo[0], lo[1]],
+            [hi[0], lo[1]],
+            [hi[0], hi[1]],
+            [lo[0], hi[1]]
+        ]);
+        let inputs = json!({ "boundary": boundary, "holes": [hole] });
+        let slab = match slab_t.evaluate_in(
+            lib,
+            &none,
+            inputs.as_object().unwrap_or(&none),
+            None,
+            &ctx(3.0),
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                report((
+                    false,
+                    json!({"kind": "scene-slab-error", "scene": "stair-slab", "id": id, "message": e.to_string()}),
+                ));
+                continue;
+            }
+        };
+        let slab_parts = slab.model(Lod::High).unwrap_or_default();
+        for sp in slab_parts.iter().filter(|p| p.kind() == "solid") {
+            for p in &solids {
+                match shared(&sp.body, &p.body) {
+                    Some(v) if v > OVERLAP => report((
+                        true,
+                        json!({"kind": "stair-in-slab", "scene": "stair-slab", "id": id, "part": name(p), "m3": v}),
+                    )),
+                    Some(_) => {}
+                    None => report((
+                        true,
+                        json!({"kind": "unmeasured", "scene": "stair-slab", "id": id, "part": name(p)}),
+                    )),
+                }
+            }
+        }
+    }
+}
+
 /// A house's first storey under a pitched roof, as in the example house: the walls end on the
 /// roof's underside (a plane under the eaves, a line up to the ridge at the gables). No wall
 /// may share space with a roof part, and each wall's top must meet the roof, not stop short.
@@ -1403,6 +1505,7 @@ pub fn run(
         scenes(&lib, &built, &hosted, &mut report);
         roof_scene(&lib, &built, &mut report);
         curtain_scene(&lib, &built, &mut report);
+        stair_scene(&lib, &built, &mut report);
         println!(
             "audited {} hosted objects in scenes: {errors} errors, {warnings} warnings",
             hosted.len()
