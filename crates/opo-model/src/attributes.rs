@@ -542,26 +542,163 @@ pub struct ProvenanceEntry {
 /// `parameters.handle_height.default`, `ruleset.values.min_clear_width`) → entry.
 pub type Provenance = std::collections::BTreeMap<String, ProvenanceEntry>;
 
+/// A selector at the end of a provenance path (`path@0.046` or `path@0.055#2`, proposal 0042):
+/// the numeric literal(s) of a formula that the entry is about.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LiteralSelector {
+    /// The number, as a value: `0.50` and `0.5` are the same selector.
+    pub value: f64,
+    /// 1-based occurrence, counted left to right; `None` means every occurrence.
+    pub nth: Option<usize>,
+}
+
+/// Split a provenance path into the path of the value and an optional literal selector.
+///
+/// The value part must be `attribute.key[.key…]` with keys of letters, digits and `_`. The
+/// selector is `@<number>` or `@<number>#<n>` with `<number>` a decimal (`0.046`, `2`, `1e-3`)
+/// and `<n>` at least 1. Returns an error text for a malformed path.
+pub fn split_provenance_path(path: &str) -> Result<(&str, Option<LiteralSelector>), String> {
+    let bad = || format!("provenance path '{path}' is not attribute.key[.key…][@number[#n]]");
+    let (value_path, selector) = match path.split_once('@') {
+        Some((v, s)) => (v, Some(s)),
+        None => (path, None),
+    };
+    let mut parts = value_path.split('.');
+    let head_ok = parts.next().is_some_and(|h| {
+        h.starts_with(|c: char| c.is_ascii_lowercase())
+            && h.chars().all(|c| c.is_ascii_lowercase() || c == '_')
+    });
+    let rest: Vec<&str> = parts.collect();
+    if !head_ok
+        || rest.is_empty()
+        || rest
+            .iter()
+            .any(|s| s.is_empty() || !s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+    {
+        return Err(bad());
+    }
+    let Some(sel) = selector else {
+        return Ok((value_path, None));
+    };
+    let (num, nth) = match sel.split_once('#') {
+        Some((n, text)) => match text.parse::<usize>() {
+            Ok(k) if k >= 1 && k.to_string() == text => (n, Some(k)),
+            _ => return Err(bad()),
+        },
+        None => (sel, None),
+    };
+    let (digits, number) = scan_number(num.as_bytes(), 0);
+    if digits != num.len() || number.is_none() {
+        return Err(bad());
+    }
+    Ok((
+        value_path,
+        Some(LiteralSelector {
+            value: number.unwrap_or_default(),
+            nth,
+        }),
+    ))
+}
+
+/// Read a number (`12`, `0.5`, `1e-3`) at `at`; returns the position after it and its value
+/// (`None` if there is no number).
+fn scan_number(b: &[u8], at: usize) -> (usize, Option<f64>) {
+    let mut i = at;
+    let digits = |i: &mut usize| {
+        let s = *i;
+        while *i < b.len() && b[*i].is_ascii_digit() {
+            *i += 1;
+        }
+        *i > s
+    };
+    if !digits(&mut i) {
+        return (at, None);
+    }
+    // A fraction needs a digit after the point, so `1..3` is 1, `..`, 3.
+    if i + 1 < b.len() && b[i] == b'.' && b[i + 1].is_ascii_digit() {
+        i += 1;
+        digits(&mut i);
+    }
+    if i < b.len() && (b[i] == b'e' || b[i] == b'E') {
+        let mut j = i + 1;
+        if j < b.len() && (b[j] == b'+' || b[j] == b'-') {
+            j += 1;
+        }
+        if digits(&mut j) {
+            i = j;
+        }
+    }
+    let v = std::str::from_utf8(&b[at..i])
+        .ok()
+        .and_then(|s| s.parse::<f64>().ok());
+    (i, v)
+}
+
+/// The numeric literals of a formula, in order. Text inside string literals, parts of names
+/// (`wall2`) and the digits of a member access are not literals.
+pub fn numeric_literals(expr: &str) -> Vec<f64> {
+    let b = expr.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if c == b'"' {
+            i += 1;
+            while i < b.len() && b[i] != b'"' {
+                if b[i] == b'\\' {
+                    i += 1;
+                }
+                i += 1;
+            }
+            i += 1;
+        } else if c.is_ascii_alphabetic() || c == b'_' || c >= 0x80 {
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] >= 0x80) {
+                i += 1;
+            }
+        } else if c.is_ascii_digit() {
+            let (end, v) = scan_number(b, i);
+            out.extend(v);
+            i = end.max(i + 1);
+        } else if c == b'.'
+            && i + 1 < b.len()
+            && b[i + 1].is_ascii_digit()
+            && i.checked_sub(1)
+                .is_none_or(|p| !(b[p] == b'.' || b[p] == b')' || b[p] == b']'))
+        {
+            // `.5` is 0.5
+            let (end, _) = scan_number(b, i + 1);
+            let text = format!("0{}", &expr[i..end]);
+            out.extend(text.parse::<f64>().ok());
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+impl LiteralSelector {
+    /// How many literals of `expr` the selector names: every literal with its value, or the
+    /// n-th one (0 if there are fewer than n).
+    pub fn matches(&self, expr: &str) -> usize {
+        let n = numeric_literals(expr)
+            .into_iter()
+            .filter(|v| *v == self.value)
+            .count();
+        match self.nth {
+            None => n,
+            Some(k) => usize::from(n >= k),
+        }
+    }
+}
+
 /// Problems in an `opo::provenance` map: path shape, a missing source for `norm` and
 /// `maker`, a missing note for the other statuses, empty texts.
 pub fn check_provenance(p: &Provenance) -> Vec<String> {
     let mut errs = Vec::new();
     for (path, e) in p {
-        let mut parts = path.split('.');
-        let head_ok = parts.next().is_some_and(|h| {
-            h.starts_with(|c: char| c.is_ascii_lowercase())
-                && h.chars().all(|c| c.is_ascii_lowercase() || c == '_')
-        });
-        let rest: Vec<&str> = parts.collect();
-        if !head_ok
-            || rest.is_empty()
-            || rest
-                .iter()
-                .any(|s| s.is_empty() || !s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
-        {
-            errs.push(format!(
-                "provenance path '{path}' is not attribute.key[.key…]"
-            ));
+        if let Err(m) = split_provenance_path(path) {
+            errs.push(m);
         }
         let empty = |t: &Option<String>| t.as_deref().is_some_and(str::is_empty);
         if empty(&e.source) || empty(&e.note) {
@@ -1481,5 +1618,88 @@ mod lod_table_tests {
             "the project's override wins"
         );
         assert_eq!(t.resolve(None, v, Lod::Low, None), Visibility::Show);
+    }
+}
+
+#[cfg(test)]
+mod provenance_selector_tests {
+    use super::*;
+
+    #[test]
+    fn paths_split_into_value_and_selector() {
+        let (p, s) = split_provenance_path("rules.derived.a.expr@0.046").unwrap();
+        assert_eq!(p, "rules.derived.a.expr");
+        assert_eq!(
+            s,
+            Some(LiteralSelector {
+                value: 0.046,
+                nth: None
+            })
+        );
+        let (_, s) = split_provenance_path("recipe.x.args.do@0.055#2").unwrap();
+        assert_eq!(s.unwrap().nth, Some(2));
+        assert_eq!(split_provenance_path("values.a").unwrap().1, None);
+        let (_, s) = split_provenance_path("rules.derived.a.expr@1e-3").unwrap();
+        assert_eq!(s.unwrap().value, 0.001);
+        for bad in [
+            "rules.derived.a.expr@",
+            "rules.derived.a.expr@0.046#0",
+            "rules.derived.a.expr@0.046#01",
+            "rules.derived.a.expr@0.046#",
+            "rules.derived.a.expr@-2",
+            "rules.derived.a.expr@0.046@2",
+            "rules.derived.a.expr@.5",
+            "rules.derived.a.expr@2x",
+            "@0.046",
+            "rules@2",
+        ] {
+            assert!(split_provenance_path(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn literals_skip_names_strings_and_ranges() {
+        assert_eq!(
+            numeric_literals("max(2, floor(length / 0.046))"),
+            [2.0, 0.046]
+        );
+        assert_eq!(numeric_literals("wall2 + x_1 + 3"), [3.0]);
+        assert_eq!(
+            numeric_literals("if k = \"22\" then 1 else 0.50"),
+            [1.0, 0.5]
+        );
+        assert_eq!(numeric_literals("for i in 0..(n - 1) return i"), [0.0, 1.0]);
+        assert_eq!(numeric_literals("1..3"), [1.0, 3.0]);
+        assert_eq!(numeric_literals("a * .5 + 1e3 + 2E-2"), [0.5, 1000.0, 0.02]);
+        assert_eq!(numeric_literals("\"a \\\" 7\" + 8"), [8.0]);
+        assert!(numeric_literals("no numbers here").is_empty());
+    }
+
+    #[test]
+    fn selectors_count_occurrences() {
+        let e = "0.5 * k + 0.50 + 0.5 + wall2 + 2";
+        let all = LiteralSelector {
+            value: 0.5,
+            nth: None,
+        };
+        assert_eq!(all.matches(e), 3);
+        let third = LiteralSelector {
+            nth: Some(3),
+            ..all
+        };
+        assert_eq!(third.matches(e), 1);
+        assert_eq!(
+            LiteralSelector {
+                nth: Some(4),
+                ..all
+            }
+            .matches(e),
+            0
+        );
+        let two = LiteralSelector {
+            value: 2.0,
+            nth: Some(2),
+        };
+        assert_eq!(two.matches(e), 0);
     }
 }

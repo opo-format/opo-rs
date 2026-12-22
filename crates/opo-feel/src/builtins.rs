@@ -183,10 +183,19 @@ pub(crate) fn call(name: &str, args: &[Value]) -> Result<Value, Error> {
         // `roof_planes_problem` with the same arguments says why (and is `null` when there is one).
         "roof_planes" | "roof_planes_problem" => {
             arity(name, args, |n| n == 2 || n == 3)?;
-            match (name, crate::roof::call(args)) {
-                ("roof_planes", Ok(r)) => crate::roof::to_value(&r),
-                ("roof_planes_problem", Err(e)) => Value::String(e),
-                _ => Value::Null,
+            if matches!(args.first(), Some(Value::Context(_))) {
+                // A boundary with arcs (proposal 0041).
+                match (name, crate::roof_arcs::call(args)) {
+                    ("roof_planes", Ok(v)) => v,
+                    ("roof_planes_problem", Err(e)) => Value::String(e),
+                    _ => Value::Null,
+                }
+            } else {
+                match (name, crate::roof::call(args)) {
+                    ("roof_planes", Ok(r)) => crate::roof::to_value(&r),
+                    ("roof_planes_problem", Err(e)) => Value::String(e),
+                    _ => Value::Null,
+                }
             }
         }
         // The area two polygons have in common (proposal 0040): `overlap_area(a, b)`.
@@ -482,9 +491,42 @@ mod tests {
     }
 
     #[test]
+    fn roof_planes_over_arcs() {
+        let num = |v: &Value| v.as_number().unwrap();
+        // A circle of 5 m radius at 30 degrees: one cone.
+        let c = "{circle: {centre: [0, 0], radius: 5}}";
+        let a = ev(&format!("roof_planes({c}, 30).slopes[1].area"));
+        let want = std::f64::consts::PI * 25.0 / 30f64.to_radians().cos();
+        assert!((num(&a) - want).abs() < 1e-6, "{a:?} {want}");
+        let h = ev(&format!("roof_planes({c}, 30).slopes[1].apex_height"));
+        assert!((num(&h) - 5.0 * 30f64.to_radians().tan()).abs() < 1e-9);
+        let v = ev(&format!("roof_planes({c}, 30).slopes[1].volume"));
+        let want = std::f64::consts::PI * 125.0 * 30f64.to_radians().tan() / 3.0;
+        assert!((num(&v) - want).abs() < 1e-6, "{v:?} {want}");
+        // 10 x 6 m, corner radius 1 m, 30 degrees: slopes 68.291 m2.
+        let r = "{start: [1, 0], closed: true, segments: [\
+            {line: {to: [9, 0]}}, {arc: {through: [9.7071067811865, 0.2928932188135], to: [10, 1]}},\
+            {line: {to: [10, 5]}}, {arc: {through: [9.7071067811865, 5.7071067811865], to: [9, 6]}},\
+            {line: {to: [1, 6]}}, {arc: {through: [0.2928932188135, 5.7071067811865], to: [0, 5]}},\
+            {line: {to: [0, 1]}}, {arc: {through: [0.2928932188135, 0.2928932188135], to: [1, 0]}}]}";
+        let total = ev(&format!(
+            "sum(for s in roof_planes({r}, 30).slopes return s.area)"
+        ));
+        assert!((num(&total) - 68.291).abs() < 1e-3, "{total:?}");
+        let plan = ev(&format!(
+            "sum(for s in roof_planes({r}, 30).slopes return s.plan_area)"
+        ));
+        assert!(
+            (num(&plan) - (60.0 - (4.0 - std::f64::consts::PI))).abs() < 1e-6,
+            "{plan:?}"
+        );
+        assert_eq!(ev(&format!("count(roof_planes({r}, 30).ridges)")), ev("1"));
+    }
+
+    #[test]
     fn roof_planes_refuses_a_boundary_with_arcs_for_now() {
         let q = "roof_planes_problem({segments: []}, 30)";
-        assert!(matches!(ev(q), Value::String(s) if s.contains("arcs")));
+        assert!(matches!(ev(q), Value::String(_)));
         assert_eq!(ev("roof_planes({segments: []}, 30)"), Value::Null);
     }
 

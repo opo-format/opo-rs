@@ -197,6 +197,37 @@ fn provenance_is_checked_and_to_verify_reported() {
     assert!(r.ok(), "{:?}", r.errors);
     assert_eq!(r.to_verify.len(), 1);
 
+    // Paths to a formula's literal and to an option of a choice (proposal 0042).
+    let d = copy(&src, "provenance-selectors");
+    edit(&d, |a| {
+        let expr = a["opo::rules"]["derived"]
+            .as_array()
+            .and_then(|l| {
+                l.iter().find_map(|e| {
+                    let x = e["expr"].as_str()?;
+                    let lit = opo_model::numeric_literals(x).first().copied()?;
+                    Some(format!("{}.expr@{lit}", e["name"].as_str()?))
+                })
+            })
+            .expect("a derived value with a number in the fixture");
+        let (name, sel) = expr.split_once(".expr").unwrap();
+        a.insert(
+            "opo::provenance".into(),
+            serde_json::json!({
+                format!("rules.derived.{name}.expr{sel}"): {"status": "to_verify", "note": "Check."},
+                format!("rules.derived.{name}.expr@987654"): {"status": "illustrative", "note": "No such number."}
+            }),
+        );
+    });
+    let r = check_dir(&d, &opts);
+    assert_eq!(r.to_verify.len(), 1, "{:?}", r.to_verify);
+    assert!(
+        r.errors.iter().any(|e| e.contains("@987654' on")),
+        "{:?}",
+        r.errors
+    );
+    assert_eq!(r.errors.len(), 1, "{:?}", r.errors);
+
     let d = copy(&src, "provenance-bad");
     edit(&d, |a| {
         a.insert(
@@ -315,4 +346,33 @@ fn property_sets_warn_about_names_without_a_source() {
         r.warnings
     );
     assert_eq!(r.warnings.len(), 2, "{:?}", r.warnings);
+}
+
+/// `conformance/provenance/paths.json` (proposal 0042): which provenance paths name a value of
+/// a node, which are refused, and with what message.
+#[test]
+fn provenance_paths_follow_the_conformance_cases() {
+    let file = spec_dir().join("conformance/provenance/paths.json");
+    let text = std::fs::read_to_string(&file).unwrap_or_else(|e| panic!("{}: {e}", file.display()));
+    let suite: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let attrs = suite["node"]["attributes"].as_object().unwrap();
+    let cases = suite["cases"].as_array().unwrap();
+    assert!(cases.len() > 20);
+    let mut problems = Vec::new();
+    for c in cases {
+        let path = c["path"].as_str().unwrap();
+        let got = match opo_model::split_provenance_path(path) {
+            Err(e) => Some(e),
+            Ok(_) if !opo_check::provenance_names_value(attrs, path) => {
+                Some(format!("provenance '{path}' names no value"))
+            }
+            Ok(_) => None,
+        };
+        match (&c["expected"], got) {
+            (serde_json::Value::String(s), None) if s == "ok" => {}
+            (e, Some(msg)) if e["error"].as_str().is_some_and(|t| msg.contains(t)) => {}
+            (e, got) => problems.push(format!("{}: expected {e}, got {got:?}", c["id"])),
+        }
+    }
+    assert!(problems.is_empty(), "{problems:#?}");
 }
