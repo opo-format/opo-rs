@@ -15,7 +15,7 @@ Known faults, reported to the threads that own them (not hidden by this example)
 - Round windows and arched doors share space with their wall in IFC (`ci/overlaps_ifc.py`).
 - A closed circular wall, and any wall without a slab or roof, draws nothing in `opo section`;
   circular slabs have no layers in sections.
-- An arc wall that meets a straight wall in a T is refused ("lies along"), so the rotunda is a
-  separate round wall joined by a covered link.
+- The covered link has no side walls: a straight wall T-joined onto the full round wall is still
+  refused ("lies along") after opo-rs#314. Set SIDEWALLS=1 for generate.py to try it.
 - A wall under a conical (rounded-corner) roof cannot be cut to the cone, only to a flat top.
 - Arched and round openings are slow to build (about 5 s for this building).

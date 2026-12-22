@@ -26,6 +26,11 @@ CX,CY,RF=22.5,5.0,5.0
 walls.append({"folder":BRICK,"storey":0,"name":"Rotunda wall",
   "inputs":{"path":{"type":"path","closed":True,"segments":[{"arc":{"start":[CX+RF,CY],"end":[CX+RF,CY],"center":[CX,CY],"ccw":False}}]}},
   "values":{"is_external":True,"top_mode":"unconnected","unconnected_height":round(LOW_TOP-0.29,4)}})
+# the covered link gets side walls, each ending on the core line of the hall's east wall and of the round wall
+_dx=math.sqrt(5.3**2-1.6**2)
+for nm,(a,b) in () if not os.environ.get("SIDEWALLS") else (("Link wall south",((CX-_dx,3.4),(15.0,3.4))),("Link wall north",((15.0,6.6),(CX-_dx,6.6)))):
+    walls.append({"folder":BRICK,"storey":0,"name":nm,"inputs":{"path":[list(a),list(b)]},
+      "values":{"is_external":True,"top_mode":"unconnected","unconnected_height":round(LOW_TOP-0.29,4)}})
 hosted=[]
 def host(folder,wall,at,name,h=0.0,values=None):
     if FAST and values:
@@ -37,9 +42,9 @@ def host(folder,wall,at,name,h=0.0,values=None):
 CAS="library/objects/window-casement"; DD="library/objects/door-double-swing"; DS="library/objects/door-single-swing"
 arch={"outline_mode":"arch","width":1.0,"height":2.0,"arch_rise":0.5,"sill_height":0.0}
 rnd={"outline_mode":"round","width":1.2,"height":1.2,"sill_height":0.0}
-host(DD,3,5.0,"Link door",0.0,{"top_shape":"arch","arch_rise":0.4})
+host(DD,3,5.0,"Link door",0.0,{"top_shape":"arch","arch_rise":0.4,"flip":{"y":"back"}})
 C=2*math.pi*RF
-host(DD,6,C/2,"Rotunda link door",0.0,{"top_shape":"arch","arch_rise":0.4})
+host(DD,6,C/2,"Rotunda link door",0.0,{"top_shape":"arch","arch_rise":0.4,"flip":{"y":"back"}})
 host(DD,6,0.75*C,"Entrance door",0.0,{"top_shape":"arch","arch_rise":0.4})
 for k,at in enumerate((0.1*C,0.2*C,0.4*C,0.6*C,0.9*C)):
     host(CAS,6,at,f"Rotunda round window {k+1}",1.2,rnd)
@@ -81,6 +86,7 @@ free.append({"folder":"library/objects/stair-spiral","storey":0,"at":[SX,SY],"na
   "values":{"rise_mode":"value","rise_value":G,"outer_diameter":1.8}})
 gp=[[round(SX+(SR+0.04)*math.cos(math.radians(a)),4),round(SY+(SR+0.04)*math.sin(math.radians(a)),4),0.0] for a in range(135,135+270+1,15)]
 free.append({"folder":"library/objects/railing-guard","storey":1,"name":"Guard, stair hole","inputs":{"path":gp}})
+free.append({"folder":"library/objects/railing-guard","storey":1,"name":"Guard, gallery edge","inputs":{"path":[[7.4,0.2,0.0],[7.4,9.8,0.0]]}})
 for k,y in enumerate((2.0,5.0,8.0)):
     free.append({"folder":"library/objects/structure-column","storey":0,"name":f"Gallery column {k+1}",
       "inputs":{"path":[[7.2,y,0.0],[7.2,y,G-0.29-0.5]]}})

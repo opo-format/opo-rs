@@ -169,9 +169,20 @@ def plan(storey, name, title):
                 g.append(f'<path d="{path_of(p)}" fill="#8a8a8a" fill-opacity="0.16" stroke="#000" stroke-width="0.015"/>')
         for r in house["free"]:
             if r["name"] == "Gallery slab":
+                pts = " L".join(f"{x:.3f} {-y:.3f}" for x, y in r["inputs"]["boundary"])
+                g.append(f'<path d="M{pts} Z" fill="#8a8a8a" fill-opacity="0.10" stroke="#000" stroke-width="0.02"/>')
                 for hole in r["inputs"].get("holes", []):
                     pts = " L".join(f"{x:.3f} {-y:.3f}" for x, y in hole)
-                    g.append(f'<path d="M{pts} Z" fill="none" stroke="#000" stroke-width="0.015" stroke-dasharray="0.08 0.05"/>')
+                    g.append(f'<path d="M{pts} Z" fill="#fff" stroke="#000" stroke-width="0.015" stroke-dasharray="0.08 0.05"/>')
+        # what stands on the gallery or holds it up: lift and guards cut at 4.2 m, columns and beam below it, dashed
+        for p in cut(lambda c: c in ("IfcTransportElement", "IfcRailing"), 2, 4.2):
+            g.append(f'<path d="{path_of(p)}" fill="#fff" stroke="#000" stroke-width="0.02"/>')
+        for c, n, v, t in meshes:
+            if c in ("IfcColumn", "IfcBeam"):
+                polys = [Polygon(v[tri][:, :2]) for tri in t if abs(cross2(v[tri][1, :2] - v[tri][0, :2], v[tri][2, :2] - v[tri][0, :2])) > 1e-9]
+                u = unary_union(polys)
+                for p in u.geoms if hasattr(u, "geoms") else [u]:
+                    g.append(f'<path d="{path_of(p)}" fill="none" stroke="#000" stroke-width="0.015" stroke-dasharray="0.08 0.05"/>')
     for r in house["rooms"]:
         if r["storey"] != storey:
             continue
@@ -209,7 +220,7 @@ def section(axis, at, name):
     # The section is seen towards +x (u = -y) or +y (u = x); v = z. SVG: (u, -v).
     a = 0 if axis == "x" else 1
     others = lambda c: c in ("IfcStair", "IfcStairFlight", "IfcRailing", "IfcFurniture", "IfcSanitaryTerminal",
-                             "IfcCurtainWall", "IfcMember", "IfcPlate")
+                             "IfcCurtainWall", "IfcMember", "IfcPlate", "IfcColumn", "IfcBeam", "IfcTransportElement")
     g = ['<g stroke="#000" stroke-width="0.02" fill="#e6e6e6">']
     for p in cut(others, a, at):
         pts = []
@@ -304,9 +315,9 @@ def render(yaw, pitch, name, hide=(), size=(1500, 1100), cutaway=None):
 
 plan(0, "plan-ground", "Ground floor")
 plan(1, "plan-gallery", "Gallery")
-section("x", 4.0, "section-hall-west")
+section("x", 3.8, "section-hall-west")
 section("x", 22.5, "section-rotunda")
-section("y", 5.0, "section-long")
+section("y", 4.73, "section-long")
 render(-35, 30, "3d-south-east")
 render(145, 30, "3d-north-west")
 render(-35, 60, "3d-no-roof", hide=("IfcRoof",))
