@@ -3,7 +3,9 @@
 //! The grid makes no geometry. It returns `{nodes, segments, cells, unused_overrides, supports, unused_supports}` for
 //! later steps to place members on with `for_each` and `instance`.
 
+mod sub;
 use std::collections::BTreeMap;
+use sub::Sub;
 
 use opo_feel::{EPSILON, Value};
 
@@ -120,6 +122,8 @@ pub struct Segment {
     /// Cells on either side (ids, after merges).
     cells: Vec<String>,
     removed: bool,
+    /// The cell this segment is an inner line of (a sub-grid, proposal 0031).
+    parent: Option<String>,
     component: Value,
     values: Value,
 }
@@ -145,6 +149,12 @@ pub struct Cell {
     component: Value,
     /// Set by an edit `{cell, component: null}` (proposal 0028): no component is placed here.
     empty: bool,
+    /// The cell this is a part of (a sub-grid, proposal 0031).
+    parent: Option<String>,
+    /// Ids of the sub-cells of a cell that has a sub-grid; empty for any other cell.
+    parts: Vec<String>,
+    /// Run and extent of a sub-cell: `(run, s0, s1, t0, t1)`.
+    sub_box: Option<(usize, f64, f64, f64, f64)>,
     values: Value,
     merged_into: Option<usize>,
     panel: Option<(Vec<V3>, Vec<f64>)>,
@@ -171,6 +181,8 @@ pub struct Grid {
     /// Cells (merged ones are kept with `merged_into` set and left out of the result).
     pub cells: Vec<Cell>,
     unused: Vec<Value>,
+    /// Grids inside one cell (proposal 0031), in the order of their cells.
+    subs: Vec<Sub>,
     poly: Option<Poly>,
     /// Supports behind the panels (proposal 0030), after `apply_supports` and the edits.
     supports: Vec<Support>,
@@ -438,7 +450,8 @@ fn face_surface(face: &Value) -> Result<Surface, Error> {
     })
 }
 
-/// The layout arguments with each break point of `within` multiplied by `k`.
+/// The layout arguments with each break point of `within` and each section length multiplied
+/// by `k` (levels are heights; on a leaning face the layout runs along the face).
 fn scale_within(args: &Value, k: f64) -> Value {
     match args {
         Value::Context(c) if k != 1.0 => {
@@ -449,6 +462,22 @@ fn scale_within(args: &Value, k: f64) -> Value {
                     .map(|x| x.as_number().map_or(x.clone(), |n| Value::Number(n * k)))
                     .collect();
                 c.insert("within".into(), Value::List(scaled));
+            }
+            if let Some(Value::List(l)) = c.get("sections").cloned() {
+                let scaled = l
+                    .iter()
+                    .map(|x| match x {
+                        Value::Context(m) => {
+                            let mut m = m.clone();
+                            if let Some(n) = m.get("length").and_then(Value::as_number) {
+                                m.insert("length".into(), Value::Number(n * k));
+                            }
+                            Value::Context(m)
+                        }
+                        other => other.clone(),
+                    })
+                    .collect();
+                c.insert("sections".into(), Value::List(scaled));
             }
             Value::Context(c)
         }
@@ -548,6 +577,7 @@ impl Grid {
             segments: Vec::new(),
             cells: Vec::new(),
             unused: Vec::new(),
+            subs: Vec::new(),
             poly: None,
             supports: Vec::new(),
             unused_supports: Vec::new(),
@@ -604,6 +634,7 @@ impl Grid {
                     edge: None,
                     cells,
                     removed: false,
+                    parent: None,
                     component: Value::Null,
                     values: Value::Null,
                 });
@@ -641,6 +672,7 @@ impl Grid {
                     edge: None,
                     cells,
                     removed: false,
+                    parent: None,
                     component: Value::Null,
                     values: Value::Null,
                 });
@@ -672,6 +704,9 @@ impl Grid {
                     row_cls: rc,
                     component: Value::Null,
                     empty: false,
+                    parent: None,
+                    parts: Vec::new(),
+                    sub_box: None,
                     values: Value::Null,
                     merged_into: None,
                     panel: None,
@@ -686,7 +721,9 @@ impl Grid {
 
     /// A segment as the FEEL value later steps read.
     pub fn segment_value(&self, sg: &Segment) -> Value {
-        ctx(vec![
+        // Only an inner segment of a sub-grid has a `parent` (proposal 0031).
+        let parent = sg.parent.as_deref().map(|p| ("parent", s(p)));
+        let mut v = ctx(vec![
             ("id", s(&sg.id)),
             ("direction", s(sg.direction)),
             ("line_cls", s(&sg.line_cls)),
@@ -707,10 +744,17 @@ impl Grid {
             ("component", sg.component.clone()),
             ("values", sg.values.clone()),
             ("runs", self.runs_value(sg)),
-        ])
+        ]);
+        if let (Some(p), Value::Context(m)) = (parent, &mut v) {
+            m.insert(p.0.into(), p.1);
+        }
+        v
     }
 
     fn cell_box(&self, c: &Cell) -> (usize, f64, f64, f64, f64) {
+        if let Some(b) = c.sub_box {
+            return b;
+        }
         let (a, b) = (
             &self.columns[c.column],
             &self.columns[c.column + c.columns - 1],
@@ -797,13 +841,16 @@ impl Grid {
                 "pieces",
                 self.pieces_value(c, &outline, &(panel.clone(), insets.clone())),
             ),
+            ("subdivided", Value::Bool(!c.parts.is_empty())),
+            ("parts", Value::List(c.parts.iter().map(|p| s(p)).collect())),
+            ("parent", c.parent.as_deref().map_or(Value::Null, s)),
             ("values", c.values.clone()),
         ])
     }
 
     /// Ids of the segments round a cell: bottom, right, top, left.
     fn cell_segments(&self, c: &Cell) -> Vec<String> {
-        if c.shape.is_some() {
+        if c.shape.is_some() || c.parent.is_some() {
             return c.edge_segs.iter().flatten().cloned().collect();
         }
         self.cell_sides(c).into_iter().flatten().collect()
@@ -1003,7 +1050,25 @@ impl Grid {
                         }
                         true
                     }
-                    None => false,
+                    None => match self.sub_segment_index(&id) {
+                        // An inner segment of a sub-grid (proposal 0031).
+                        Some(_) if null_component => false,
+                        Some((si, i)) => {
+                            let sg = &mut self.subs[si].segments[i];
+                            if let Some(c) = text(e, "cls") {
+                                sg.cls = c;
+                            }
+                            if let Some(c) = field(e, "component") {
+                                sg.component = c.clone();
+                            }
+                            if let Some(v) = field(e, "values") {
+                                sg.values = v.clone();
+                            }
+                            self.subs[si].edits.push(k);
+                            true
+                        }
+                        None => false,
+                    },
                 }
             } else if let Some(id) = text(e, "support") {
                 // `component: null` removes the support (proposal 0030 §4); it takes no values.
@@ -1026,28 +1091,65 @@ impl Grid {
                     None => false,
                 }
             } else if let Some(id) = text(e, "cell") {
-                match self.cell_index(&id) {
-                    // Nothing to give values to.
-                    Some(_) if null_component && field(e, "values").is_some() => false,
-                    Some(i) => {
-                        let c = &mut self.cells[i];
-                        if let Some(x) = text(e, "cls") {
-                            c.cls = x;
-                        }
-                        if null_component {
-                            c.empty = true;
-                            c.component = Value::Null;
-                        } else if let Some(x) = field(e, "component") {
-                            c.empty = false;
-                            c.component = x.clone();
-                        }
-                        if let Some(v) = field(e, "values") {
-                            c.values = v.clone();
-                        }
-                        self.cell_edits.push((id.clone(), e.clone()));
-                        true
+                if field(e, "grid").is_some() {
+                    // A grid inside the cell (proposal 0031 §1); the edit is read in list order.
+                    let cls = text(e, "cls");
+                    let ok = self.grid_edit(&id, e, &mut unused);
+                    if let (true, Some(x), Some(i)) = (ok, cls, self.cell_index(&id)) {
+                        self.cells[i].cls = x;
                     }
-                    None => false,
+                    ok
+                } else {
+                    match self.cell_index(&id) {
+                        // Nothing to give values to.
+                        Some(_) if null_component && field(e, "values").is_some() => false,
+                        Some(i) => {
+                            // A component or an empty cell takes the sub-grid away: the last
+                            // edit wins (proposal 0031 §1).
+                            if field(e, "component").is_some() {
+                                self.drop_sub(i, &mut unused);
+                            }
+                            let c = &mut self.cells[i];
+                            if let Some(x) = text(e, "cls") {
+                                c.cls = x;
+                            }
+                            if null_component {
+                                c.empty = true;
+                                c.component = Value::Null;
+                            } else if let Some(x) = field(e, "component") {
+                                c.empty = false;
+                                c.component = x.clone();
+                            }
+                            if let Some(v) = field(e, "values") {
+                                c.values = v.clone();
+                            }
+                            self.cell_edits.push((id.clone(), e.clone()));
+                            true
+                        }
+                        None => match self.sub_cell_index(&id) {
+                            // A cell of a sub-grid.
+                            Some(_) if null_component && field(e, "values").is_some() => false,
+                            Some((si, i)) => {
+                                let c = &mut self.subs[si].cells[i];
+                                if let Some(x) = text(e, "cls") {
+                                    c.cls = x;
+                                }
+                                if null_component {
+                                    c.empty = true;
+                                    c.component = Value::Null;
+                                } else if let Some(x) = field(e, "component") {
+                                    c.empty = false;
+                                    c.component = x.clone();
+                                }
+                                if let Some(v) = field(e, "values") {
+                                    c.values = v.clone();
+                                }
+                                self.subs[si].edits.push(k);
+                                true
+                            }
+                            None => false,
+                        },
+                    }
                 }
             } else {
                 false
@@ -1191,7 +1293,7 @@ impl Grid {
 
     /// The line of a segment in the plane of its run: the run and the two ends.
     fn segment_line(&self, sg: &Segment) -> Option<(usize, P2, P2)> {
-        if self.poly.is_some() {
+        if self.poly.is_some() || sg.parent.is_some() {
             return None;
         }
         if sg.direction == "u" {
@@ -1538,6 +1640,8 @@ impl Grid {
         for (c, p) in self.cells.iter_mut().zip(panels) {
             c.panel = p;
         }
+        let mut by_id = by_id;
+        self.finish_subs(continuous, widths, &mut by_id);
         Ok(())
     }
 
@@ -1723,6 +1827,7 @@ impl Grid {
             edge,
             cells: Vec::new(),
             removed: false,
+            parent: None,
             component: Value::Null,
             values: Value::Null,
         };
@@ -1745,6 +1850,9 @@ impl Grid {
                     row_cls: rc,
                     component: Value::Null,
                     empty: false,
+                    parent: None,
+                    parts: Vec::new(),
+                    sub_box: None,
                     values: Value::Null,
                     merged_into: None,
                     panel: None,
@@ -1947,16 +2055,20 @@ impl Grid {
                 ]));
             }
         }
+        // The inner segments and the sub-cells of a grid inside a cell come after the main ones,
+        // so the position of a main cell or segment does not depend on a sub-grid (0031).
         let segments = self
             .segments
             .iter()
             .filter(|sg| !sg.removed)
+            .chain(self.subs.iter().flat_map(|sub| sub.segments.iter()))
             .map(|sg| self.segment_value(sg))
             .collect();
         let cells = self
             .cells
             .iter()
             .filter(|c| c.merged_into.is_none())
+            .chain(self.subs.iter().flat_map(|sub| sub.cells.iter()))
             .map(|c| self.cell_value(c))
             .collect();
         // The edges of the outline, with the segments along each.
