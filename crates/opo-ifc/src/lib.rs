@@ -1726,6 +1726,11 @@ impl Writer {
                 segments.join(",")
             ));
         }
+        // A loop of one curve (an ellipse, a spline) is that curve: a composite of one segment
+        // is valid, but some readers (IfcOpenShell) cannot read a profile made that way.
+        if let [c] = l.0.as_slice() {
+            return self.curve(c, local);
+        }
         let segments: Vec<String> =
             l.0.iter()
                 .map(|c| {
@@ -3469,6 +3474,20 @@ mod tests {
         let mut w = Writer::new("test");
         let e = w.shape("#1", &[holed]).unwrap_err();
         assert!(e.0.contains("holes"), "{}", e.0);
+    }
+
+    #[test]
+    fn a_profile_of_one_curve_is_that_curve_not_a_composite() {
+        // An ellipse: one rational spline.
+        let circle = NurbsCurve::arc([0.0, 0.0], 0.2, 0.0, std::f64::consts::TAU, 0.0);
+        let ellipse = circle.mapped(&|p| [p[0] * 0.5, p[1], p[2]]);
+        let f = file_of(&[Body::Extrusion {
+            outer: Loop(vec![ellipse]),
+            holes: Vec::new(),
+            direction: [0.0, 0.0, 1.0],
+        }]);
+        assert!(f.contains("IFCRATIONALBSPLINECURVEWITHKNOTS("), "{f}");
+        assert!(!f.contains("IFCCOMPOSITECURVE("), "{f}");
     }
 
     #[test]
