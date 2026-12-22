@@ -102,4 +102,18 @@ fn layers_of_a_slab_are_read_from_role_layer_and_the_model_is_one_solid() {
     };
     assert_eq!(vol(&ra), vol(&rb), "the same layers and volumes");
     assert!((vol(&rb)[0] - 0.06 * 12.0).abs() < 1e-9);
+
+    // Cuts (the section) are made of the layer items alone, not of the body as well.
+    let def = b.object().definition();
+    let mut d = def
+        .representation("section")
+        .unwrap()
+        .derive
+        .clone()
+        .unwrap();
+    d.from = "model.medium".into();
+    let table = opo_model::LodTable::default();
+    let items = opo_recipe::derive::source_items(def, &d, None, &table).unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].role.as_deref(), Some("layer"));
 }
