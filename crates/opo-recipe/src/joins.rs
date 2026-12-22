@@ -795,6 +795,28 @@ pub fn join_with(walls: &[WallPlan], overrides: &[JoinOverride]) -> Vec<JoinedWa
 ///
 /// With a `level`, walls with top lines meet only where both are higher than it at the joint
 /// (proposal 0019).
+/// The sets of active walls that share height, one for each stretch of height between the
+/// bottoms and tops of the walls, without repeats and with three or more walls (the repair of
+/// gaps at corners needs three).
+fn height_sets(walls: &[WallPlan], active: &[bool]) -> Vec<Vec<usize>> {
+    let mut levels: Vec<f64> = (0..walls.len())
+        .filter(|&i| active[i])
+        .flat_map(|i| [walls[i].bottom, walls[i].top])
+        .collect();
+    levels.sort_by(f64::total_cmp);
+    levels.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
+    let mut sets: Vec<Vec<usize>> = Vec::new();
+    for w in levels.windows(2) {
+        let set: Vec<usize> = (0..walls.len())
+            .filter(|&i| active[i] && walls[i].bottom <= w[0] + 1e-9 && walls[i].top >= w[1] - 1e-9)
+            .collect();
+        if set.len() >= 3 && !sets.contains(&set) {
+            sets.push(set);
+        }
+    }
+    sets
+}
+
 fn join_active(
     walls: &[WallPlan],
     active: &[bool],
@@ -1201,16 +1223,23 @@ fn join_active(
     }
     // The polygon library can panic on near-degenerate input; a missed gap is then left as it
     // was, as before this repair existed.
-    if active.iter().filter(|a| **a).count() >= 3 {
+    // The repair is made for the walls that share height, at each height: walls of another storey
+    // must not cover a gap or be given its fill. A wall that spans two storeys is in the set of
+    // each.
+    for set in height_sets(walls, active) {
         let before = zones.clone();
         let repaired = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut zones = zones.clone();
+            let on = |i: usize| set.contains(&i);
             // Where three or more walls meet, the cuts of the different pairs need not pass through
             // one point, and a piece can be cut from every wall and belong to none (opo-rs#113).
             // Such a hole lies inside the joined plan: give each part of it to the wall zone whose
             // own band covers it.
             let mut whole = empty();
-            for z in &zones {
+            for (i, z) in zones.iter().enumerate() {
+                if !on(i) {
+                    continue;
+                }
                 for m in z {
                     whole = whole.union(m);
                 }
@@ -1218,7 +1247,7 @@ fn join_active(
             // What the walls cover by their own paths (not extended): anything of it that the
             // joined zones do not cover is a gap.
             let own = (0..n)
-                .filter(|&i| active[i])
+                .filter(|&i| on(i))
                 .flat_map(|i| (0..3).map(move |z| (i, z)))
                 .filter(|&(i, z)| offs[i][z] - offs[i][z + 1] > 1e-12)
                 .fold(empty(), |acc, (i, z)| {
@@ -1234,12 +1263,12 @@ fn join_active(
                 .into_iter()
                 .filter(|p| p.unsigned_area() > 1e-6)
                 .collect();
-            if !holes.is_empty() && active.iter().filter(|a| **a).count() >= 3 {
+            if !holes.is_empty() {
                 let pristine: Vec<[MultiPolygon<f64>; 3]> = (0..n)
                     .map(|i| {
                         let o = offs[i];
                         [0, 1, 2].map(|z| {
-                            if o[z] - o[z + 1] > 1e-12 && active[i] {
+                            if o[z] - o[z + 1] > 1e-12 && on(i) {
                                 band(i, o[z], o[z + 1])
                             } else {
                                 empty()
@@ -1247,16 +1276,28 @@ fn join_active(
                         })
                     })
                     .collect();
-                // Each gap goes whole to the wall zone whose own band covers most of it.
+                // Each gap goes whole to the wall zone whose own band covers most of it. A wall has
+                // one plan shape over all its height, so it only takes a gap that no other wall
+                // sharing some of its height covers: a wall that runs up through a floor must not
+                // take a gap that a wall of the upper storey fills there.
                 for hole in holes {
                     let hole = MultiPolygon(vec![hole]);
-                    let best = (0..n)
+                    let mut candidates: Vec<(f64, usize, usize)> = (0..n)
                         .flat_map(|i| (0..3).map(move |z| (i, z)))
                         .map(|(i, z)| (hole.intersection(&pristine[i][z]).unsigned_area(), i, z))
-                        .max_by(|a, b| a.0.total_cmp(&b.0));
-                    if let Some((a, i, z)) = best
-                        && a > 0.0
-                    {
+                        .filter(|c| c.0 > 0.0)
+                        .collect();
+                    candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
+                    let free = |i: usize| {
+                        (0..n)
+                            .filter(|&j| j != i && active[j] && walls[i].meets_in_height(&walls[j]))
+                            .all(|j| {
+                                zones[j]
+                                    .iter()
+                                    .all(|m| hole.intersection(m).unsigned_area() < 1e-9)
+                            })
+                    };
+                    if let Some(&(_, i, z)) = candidates.iter().find(|c| free(c.1)) {
                         zones[i][z] = zones[i][z].union(&hole);
                     }
                 }
@@ -2088,5 +2129,82 @@ mod tests {
         for i in 0..2 {
             close(j[i].shape.unsigned_area(), base[i].shape.unsigned_area());
         }
+    }
+
+    /// Three walls that meet at a point, as in opo-rs#293: the second wall has finish layers.
+    fn three_walls(bottom: f64) -> Vec<WallPlan> {
+        let mk = |to: [f64; 2], layers: Vec<(f64, f64, &str, &str)>| {
+            let t: f64 = layers.iter().map(|l| l.1).sum();
+            WallPlan {
+                path: vec![[0.0, 0.0], to],
+                left: t / 2.0,
+                thickness: t,
+                layers: layers
+                    .into_iter()
+                    .map(|(s, t, m, f)| (s, t, Some(m.to_string()), Some(f.to_string())))
+                    .collect(),
+                bottom,
+                top: bottom + 3.0,
+                curve: None,
+                top_line: None,
+            }
+        };
+        vec![
+            mk([-3.290896534, 1.9], vec![(0.0, 0.3, "block", "structure")]),
+            mk(
+                [2.61629509, -2.61629509],
+                vec![
+                    (0.0, 0.02, "plaster", "finish"),
+                    (0.02, 0.12, "insulation", "finish"),
+                    (0.14, 0.2, "block", "structure"),
+                    (0.34, 0.01, "plaster", "finish"),
+                ],
+            ),
+            mk(
+                [1.767766953, 1.767766953],
+                vec![(0.0, 0.3, "block", "structure")],
+            ),
+        ]
+    }
+
+    #[test]
+    fn walls_of_another_storey_do_not_change_how_walls_join() {
+        // The gap repair at a corner of three walls ran over every wall, whatever its height, so
+        // a wall of another storey covered a gap or was given its fill (opo-rs#293).
+        let alone = join(&three_walls(0.0));
+        let mut both = three_walls(0.0);
+        both.extend(three_walls(3.0));
+        let two = join(&both);
+        for i in 0..3 {
+            for (a, b) in alone[i].layers.iter().zip(&two[i].layers) {
+                close(a.0.unsigned_area(), b.0.unsigned_area());
+            }
+            // The upper storey joins the same way.
+            for (a, b) in alone[i].layers.iter().zip(&two[i + 3].layers) {
+                close(a.0.unsigned_area(), b.0.unsigned_area());
+            }
+        }
+    }
+
+    #[test]
+    fn a_wall_through_a_floor_does_not_take_a_gap_that_an_upper_wall_fills() {
+        // The example house: the south and east walls run up through the floor, the west wall
+        // is of the upper storey only. At the south-west corner the ground floor has no west
+        // wall, so the south wall's corner is bare there, but the south wall has one plan shape
+        // over its whole height: it must not take the corner that the upper west wall mitres.
+        let mut walls = vec![
+            wall(vec![[9.0, 0.0], [0.0, 0.0]], 0.3),
+            wall(vec![[9.0, 6.0], [9.0, 0.0]], 0.3),
+            wall(vec![[0.0, 6.0], [9.0, 6.0]], 0.3),
+            wall(vec![[0.0, 0.0], [0.0, 6.0]], 0.3),
+        ];
+        for w in &mut walls[..3] {
+            w.top = 6.0;
+        }
+        walls[3].bottom = 3.0;
+        walls[3].top = 6.0;
+        let j = join(&walls);
+        let shared = j[0].shape.intersection(&j[3].shape).unsigned_area();
+        assert!(shared < 1e-9, "{shared}");
     }
 }
