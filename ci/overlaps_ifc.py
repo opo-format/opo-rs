@@ -20,14 +20,11 @@ LIMIT = 1e-4  # m3 (100 cm3: tessellation noise stays below it)
 # arc the wall's faces curve away from them (8 cm at 90 cm from the middle in a wall of radius
 # 5 m) and the boards stand in the wall. Accepted up to this much (3,000 cm3: the arched double
 # door in the wall of radius 5.25 m shares 2,735 cm3) until the engine scribes trim to a curved
-# wall (opo-rs issue "Scribe trim boards to curved walls"). Only for a piece that is a board
-# (the IFC carries no part names): at most BOARD_THICKNESS thick, as an oriented box, and at
-# most BOARD_VOLUME in volume, and a strip or a hollow band, so not a pane of glass. A frame, leaf, sash or glass pane is never one, so it must
-# not overlap the wall at all.
+# wall (opo-rs issue "Scribe trim boards to curved walls"). Only for the parts the IFC names as
+# boards (its shape aspects): a frame, leaf, sash, glazing or any other part must not overlap
+# the wall at all.
 CURVED_WALL_TRIM = 3e-3
-BOARD_THICKNESS = 0.02  # m
-BOARD_VOLUME = 1e-2  # m3
-BOARD_WIDTH = 0.12  # m
+BOARD_PARTS = {"Casing", "Sill"}
 
 
 def top(e):
@@ -44,24 +41,28 @@ def on_arc(e):
     return any(x.is_a("IfcArcIndex") or x.is_a("IfcCircle") for x in f.traverse(e.Representation))
 
 
-def is_board(piece):
-    """Whether a closed piece of a door or window can be a casing or sill board.
-
-    Thin and small, and either a strip (no wider than BOARD_WIDTH) or a hollow band (a casing
-    round an arch, which fills little of its box). A glass pane is thin too, but it is a solid
-    plate wider than a strip, so it never passes.
-    """
-    t = sorted(piece.bounding_box_oriented.primitive.extents)
-    volume = abs(piece.volume)
-    if t[0] > BOARD_THICKNESS or volume > BOARD_VOLUME:
-        return False
-    return t[1] <= BOARD_WIDTH or volume / (t[0] * t[1] * t[2]) < 0.3
-
-
 def mesh_of(shape):
-    v = np.array(shape.geometry.verts).reshape(-1, 3)
-    t = np.array(shape.geometry.faces).reshape(-1, 3)
+    geometry = getattr(shape, "geometry", shape)  # a product's shape, or an item's geometry
+    v = np.array(geometry.verts).reshape(-1, 3)
+    t = np.array(geometry.faces).reshape(-1, 3)
     return trimesh.Trimesh(v, t, process=True)
+
+
+def part_meshes(e, settings):
+    """The meshes of an element's parts, as (name, mesh), by its shape aspects; None if it has none."""
+    aspects = list(getattr(e.Representation, "HasShapeAspects", None) or [])
+    if not aspects:
+        return None
+    parts = []
+    for a in aspects:
+        meshes = [
+            mesh_of(ifcopenshell.geom.create_shape(settings, i))
+            for r in a.ShapeRepresentations
+            for i in r.Items
+        ]
+        if meshes:
+            parts.append((a.Name, trimesh.util.concatenate(meshes)))
+    return parts
 
 
 def with_openings(e, plain, settings):
@@ -100,18 +101,22 @@ def main(path):
         except RuntimeError:
             continue  # no body
         m = with_openings(e, plain, settings)
+        named = None
         if m is None:
+            named = part_meshes(e, settings)
             m = mesh_of(s)
         # An element can be several closed pieces (a door's leaf and frame, a window's panes).
-        for piece in m.split(only_watertight=False):
-            if piece.is_volume:
-                items.append((e, top(e), piece))
-            else:
-                skipped.append(f"{e.is_a()} {e.Name}")
+        # Parts the IFC names are compared by name, so a board can be told from a frame.
+        for name, mesh in named or [(None, m)]:
+            for piece in mesh.split(only_watertight=False):
+                if piece.is_volume:
+                    items.append((e, top(e), piece, name))
+                else:
+                    skipped.append(f"{e.is_a()} {e.Name}")
     problems = []
     found = {}
-    for i, (a, ta, ma) in enumerate(items):
-        for b, tb, mb in items[i + 1:]:
+    for i, (a, ta, ma, na) in enumerate(items):
+        for b, tb, mb, nb in items[i + 1:]:
             if ta == tb:
                 continue
             lo = np.maximum(ma.bounds[0], mb.bounds[0])
@@ -122,8 +127,8 @@ def main(path):
             vol = 0.0 if both is None or len(both.faces) == 0 else abs(both.volume)
             if vol > LIMIT:
                 # Overlap of a board of a door or window with a wall along an arc is kept apart.
-                for wall, other, piece in ((a, b, mb), (b, a, ma)):
-                    if wall.is_a("IfcWall") and other.is_a() in ("IfcDoor", "IfcWindow") and on_arc(wall) and is_board(piece):
+                for wall, other, part in ((a, b, nb), (b, a, na)):
+                    if wall.is_a("IfcWall") and other.is_a() in ("IfcDoor", "IfcWindow") and on_arc(wall) and part in BOARD_PARTS:
                         found.setdefault((a.id(), b.id()), [a, b, 0.0, 0.0])[3] += vol
                         break
                 else:
