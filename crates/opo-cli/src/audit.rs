@@ -947,10 +947,7 @@ fn scenes(lib: &Library, built: &Path, ids: &[&String], report: &mut impl FnMut(
                         // cuts out of the wall must be what the engine cuts: the same opening
                         // outline, not its box (opo-rs#282).
                         let removed_engine = plain_volume - scene.walls[0].body.volume();
-                        // TODO(opo-rs#319): the drawing path does not seat a door flipped in y;
-                        // take this line out when that is fixed.
-                        let skip_flip_y = variant.contains("flip y") || variant.contains("and y");
-                        if !skip_flip_y {
+                        {
                             match render_path_removed(built, wall, id, &values, plain_volume) {
                                 Ok(removed_render) => {
                                     let curved = ["round", "arch", "pointed"]
