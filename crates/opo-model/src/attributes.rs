@@ -333,6 +333,8 @@ pub enum SlotType {
     Points,
     /// Per-instance grid edits; belongs to the placed instance (proposal 0001 §5).
     Overrides,
+    /// Openings of any size and place in a grid, on the placed instance (proposal 0029).
+    Holes,
 }
 
 /// Planes (spec §4.5).
@@ -741,7 +743,7 @@ impl Op {
             Op::Instance => (&["object"], &["values", "inputs", "representation"]),
             Op::Grid => (
                 &["surface", "u", "v"],
-                &["join", "classes", "overrides", "widths"],
+                &["join", "classes", "overrides", "holes", "widths"],
             ),
             Op::Reported => (&["object", "name"], &["values", "inputs"]),
         }

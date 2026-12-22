@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use opo_feel::{EPSILON, Value};
 
 use crate::Error;
+use crate::holes;
 use crate::poly::{self, P2};
 
 type V3 = [f64; 3];
@@ -147,6 +148,10 @@ pub struct Cell {
     values: Value,
     merged_into: Option<usize>,
     panel: Option<(Vec<V3>, Vec<f64>)>,
+    /// Area inside the opening of the holes, in m² (proposal 0029).
+    open_area: f64,
+    /// The cell without the opening, when holes touch it (proposal 0029).
+    pieces: Option<Vec<holes::Piece>>,
     /// Corners in the plane of the surface (u, v), on a polygon surface.
     shape: Option<Vec<P2>>,
     /// Ids of the segments along each edge of `shape`.
@@ -167,6 +172,32 @@ pub struct Grid {
     pub cells: Vec<Cell>,
     unused: Vec<Value>,
     poly: Option<Poly>,
+    /// A level (a height) becomes this many metres on the surface.
+    level_scale: f64,
+    /// Edits of cells, in the order they were applied (proposal 0029 §3).
+    cell_edits: Vec<(String, Value)>,
+    /// The holes that were read, and the opening of each run (proposal 0029).
+    holes: Vec<Hole>,
+    unused_holes: Vec<Value>,
+    open: Vec<Open>,
+}
+
+/// A valid hole (proposal 0029 §1), in the plane of one run.
+#[derive(Debug, Clone)]
+struct Hole {
+    id: Value,
+    /// Area inside the surface.
+    area: f64,
+    /// Ids of the cells it opens.
+    cells: Vec<String>,
+}
+
+/// The opening of one run: every hole as drawn (what members see), and every hole cut to the
+/// surface (what cells see).
+#[derive(Debug, Clone)]
+struct Open {
+    raw: geo::MultiPolygon<f64>,
+    clipped: geo::MultiPolygon<f64>,
 }
 
 /// The outline of a surface that is not a rectangle (proposal 0014), in the plane of the
@@ -494,6 +525,11 @@ impl Grid {
             cells: Vec::new(),
             unused: Vec::new(),
             poly: None,
+            level_scale,
+            cell_edits: Vec::new(),
+            holes: Vec::new(),
+            unused_holes: Vec::new(),
+            open: Vec::new(),
         };
         match poly {
             Some(pts) => g.topology_poly(pts)?,
@@ -613,6 +649,8 @@ impl Grid {
                     values: Value::Null,
                     merged_into: None,
                     panel: None,
+                    open_area: 0.0,
+                    pieces: None,
                     shape: None,
                     edge_segs: Vec::new(),
                 });
@@ -642,6 +680,7 @@ impl Grid {
             ),
             ("component", sg.component.clone()),
             ("values", sg.values.clone()),
+            ("runs", self.runs_value(sg)),
         ])
     }
 
@@ -727,6 +766,11 @@ impl Grid {
             ("segments", Value::List(ids.iter().map(|i| s(i)).collect())),
             ("component", c.component.clone()),
             ("empty", Value::Bool(c.empty)),
+            ("open_area", Value::Number(c.open_area)),
+            (
+                "pieces",
+                self.pieces_value(c, &outline, &(panel.clone(), insets.clone())),
+            ),
             ("values", c.values.clone()),
         ])
     }
@@ -823,6 +867,7 @@ impl Grid {
                         if let Some(v) = field(e, "values") {
                             c.values = v.clone();
                         }
+                        self.cell_edits.push((id.clone(), e.clone()));
                         true
                     }
                     None => false,
@@ -837,6 +882,316 @@ impl Grid {
                 self.unused.push(e.clone());
             }
         }
+    }
+
+    /// Read the holes of the instance (proposal 0029): cut each to the surface, find the cells
+    /// each one opens and cut those cells into pieces. A hole that is not valid is kept in
+    /// `unused_holes` and changes nothing. Call after `apply_overrides`.
+    pub fn apply_holes(&mut self, input: &Value) {
+        let Value::List(list) = input else {
+            return;
+        };
+        let nruns = self.runs.len();
+        let mut raws: Vec<Vec<geo::MultiPolygon<f64>>> = vec![Vec::new(); nruns];
+        let mut clips: Vec<Vec<geo::MultiPolygon<f64>>> = vec![Vec::new(); nruns];
+        let mut found: Vec<(Hole, usize, geo::MultiPolygon<f64>)> = Vec::new();
+        for e in list {
+            match self.read_hole(e) {
+                Some((raw, clipped, run, id)) => {
+                    raws[run].push(geo::MultiPolygon(vec![raw]));
+                    clips[run].push(clipped.clone());
+                    found.push((
+                        Hole {
+                            id,
+                            area: holes::area_of(&clipped),
+                            cells: Vec::new(),
+                        },
+                        run,
+                        clipped,
+                    ));
+                }
+                None => self.unused_holes.push(e.clone()),
+            }
+        }
+        if found.is_empty() {
+            return;
+        }
+        self.open = (0..nruns)
+            .map(|r| Open {
+                raw: holes::union_all(&raws[r]),
+                clipped: holes::union_all(&clips[r]),
+            })
+            .collect();
+        // Each cell, cut by the opening of its run.
+        for k in 0..self.cells.len() {
+            if self.cells[k].merged_into.is_some() {
+                continue;
+            }
+            let (r, s0, s1, t0, t1) = self.cell_box(&self.cells[k]);
+            if self.open[r].clipped.0.is_empty() {
+                continue;
+            }
+            let (open_area, pieces) = holes::cut_cell((s0, s1, t0, t1), &self.open[r].clipped);
+            let id = self.cells[k].id.clone();
+            for (h, run, clipped) in &mut found {
+                if *run == r && holes::overlap((s0, s1, t0, t1), clipped) > 1e-9 {
+                    h.cells.push(id.clone());
+                }
+            }
+            let c = &mut self.cells[k];
+            c.open_area = open_area;
+            if pieces.is_empty() {
+                // Wholly open: the opening wins over any edit of the cell (proposal 0029 §3).
+                c.empty = true;
+                c.component = Value::Null;
+                c.values = Value::Null;
+                let edits = std::mem::take(&mut self.cell_edits);
+                for (cell, e) in edits {
+                    if cell == id {
+                        self.unused.push(e);
+                    } else {
+                        self.cell_edits.push((cell, e));
+                    }
+                }
+            }
+            c.pieces = Some(pieces);
+        }
+        self.holes = found.into_iter().map(|f| f.0).collect();
+    }
+
+    /// One hole of the input: its outline in the plane of its run, the same cut to the surface,
+    /// its run and its id; `None` if it is not valid.
+    fn read_hole(
+        &self,
+        e: &Value,
+    ) -> Option<(geo::Polygon<f64>, geo::MultiPolygon<f64>, usize, Value)> {
+        if self.poly.is_some() {
+            return None; // no holes on a polygon surface in this version
+        }
+        let Some(Value::List(points)) = field(e, "outline") else {
+            return None;
+        };
+        let mut pts: Vec<P2> = Vec::new();
+        for p in points {
+            let q = point(p)?;
+            if q.len() != 2 {
+                return None;
+            }
+            pts.push([q[0], q[1] * self.level_scale]);
+        }
+        if !holes::is_simple(&pts) {
+            return None;
+        }
+        // The run: the hole must lie in one straight run of the baseline.
+        let mut offset = Vec::new();
+        let mut at = 0.0;
+        for r in &self.runs {
+            offset.push(at);
+            at += r.length;
+        }
+        let (lo, hi) = pts
+            .iter()
+            .fold((f64::MAX, f64::MIN), |m, q| (m.0.min(q[0]), m.1.max(q[0])));
+        let touched: Vec<usize> = (0..self.runs.len())
+            .filter(|&r| {
+                hi.min(offset[r] + self.runs[r].length) - lo.max(offset[r]) > holes::TOL
+                    || (r == 0 && hi.min(self.runs[r].length) - lo > holes::TOL)
+            })
+            .collect();
+        let [run] = touched.as_slice() else {
+            return None;
+        };
+        let local: Vec<P2> = pts.iter().map(|q| [q[0] - offset[*run], q[1]]).collect();
+        let height = self.vlines.last()?.t;
+        let raw = holes::polygon(&local);
+        let clipped = holes::clip_to_surface(&raw, self.runs[*run].length, height);
+        if holes::area_of(&clipped) < 1e-9 {
+            return None;
+        }
+        let id = field(e, "id").cloned().unwrap_or(Value::Null);
+        Some((raw, clipped, *run, id))
+    }
+
+    /// The line of a segment in the plane of its run: the run and the two ends.
+    fn segment_line(&self, sg: &Segment) -> Option<(usize, P2, P2)> {
+        if self.poly.is_some() {
+            return None;
+        }
+        if sg.direction == "u" {
+            let (c, t) = (&self.columns[sg.bay], self.vlines[sg.line].t);
+            Some((c.run, [c.s0, t], [c.s1, t]))
+        } else {
+            let (l, rw) = (&self.ulines[sg.line], &self.rows[sg.bay]);
+            Some((l.run, [l.s, rw.t0], [l.s, rw.t1]))
+        }
+    }
+
+    /// The parts of a segment that are not open, as `(from, to)` fractions of it. A segment the
+    /// holes do not touch is one whole run.
+    fn segment_runs(&self, sg: &Segment) -> Vec<(f64, f64)> {
+        if let Some((r, a, b)) = self.segment_line(sg) {
+            if let Some(o) = self.open.get(r) {
+                return holes::runs_outside(&o.raw, a, b);
+            }
+        }
+        vec![(0.0, 1.0)]
+    }
+
+    /// The runs of a segment as FEEL values: where each starts and ends, its path, its length
+    /// and the trims and end cuts (square where it was cut by a hole).
+    fn runs_value(&self, sg: &Segment) -> Value {
+        let parts = self.segment_runs(sg);
+        let (a, b) = (sg.start, sg.end);
+        let at = |t: f64| add(a, mul(sub(b, a), t));
+        let whole = norm(sub(b, a));
+        let along = |t: f64| -> f64 {
+            // Where on the line the point is: the distance along the baseline for a member that
+            // runs along it, the height for an upright one.
+            match self.segment_line(sg) {
+                Some((r, p, q)) => {
+                    let x = [p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t];
+                    if sg.direction == "u" {
+                        self.runs[..r].iter().map(|r| r.length).sum::<f64>() + x[0]
+                    } else {
+                        x[1] / self.level_scale
+                    }
+                }
+                None => t * whole,
+            }
+        };
+        Value::List(
+            parts
+                .iter()
+                .map(|&(f, t)| {
+                    let start = if f <= 0.0 { sg.start } else { at(f) };
+                    let end = if t >= 1.0 { sg.end } else { at(t) };
+                    let d = unit(sub(sg.end, sg.start));
+                    ctx(vec![
+                        ("start", v3(start)),
+                        ("end", v3(end)),
+                        ("path", Value::List(vec![v3(start), v3(end)])),
+                        ("length", Value::Number(norm(sub(end, start)))),
+                        ("from", Value::Number(along(f))),
+                        ("to", Value::Number(along(t))),
+                        (
+                            "trim_start",
+                            Value::Number(if f <= 0.0 { sg.trim_start } else { 0.0 }),
+                        ),
+                        (
+                            "trim_end",
+                            Value::Number(if t >= 1.0 { sg.trim_end } else { 0.0 }),
+                        ),
+                        (
+                            "start_cut_normal",
+                            v3(if f <= 0.0 {
+                                sg.start_cut_normal
+                            } else {
+                                [0.0 - d[0], 0.0 - d[1], 0.0 - d[2]]
+                            }),
+                        ),
+                        (
+                            "end_cut_normal",
+                            v3(if t >= 1.0 { sg.end_cut_normal } else { d }),
+                        ),
+                    ])
+                })
+                .collect(),
+        )
+    }
+
+    /// The pieces of a cell as FEEL values (proposal 0029 §2). A cell the holes do not touch
+    /// has one piece, its own outline; a piece is inset by the face widths of the members on
+    /// the sides of the cell, and not along the edge of a hole.
+    fn pieces_value(&self, c: &Cell, outline: &[V3], panel: &(Vec<V3>, Vec<f64>)) -> Value {
+        let (r, s0, s1, t0, t1) = self.cell_box(c);
+        let run = &self.runs[r];
+        let Some(pieces) = &c.pieces else {
+            return Value::List(vec![ctx(vec![
+                (
+                    "outline",
+                    Value::List(outline.iter().map(|p| v3(*p)).collect()),
+                ),
+                ("voids", Value::List(Vec::new())),
+                (
+                    "area",
+                    Value::Number(
+                        c.shape
+                            .as_ref()
+                            .map_or((s1 - s0) * (t1 - t0), |sh| poly::area(sh)),
+                    ),
+                ),
+                (
+                    "panel_outline",
+                    Value::List(panel.0.iter().map(|p| v3(*p)).collect()),
+                ),
+                (
+                    "insets",
+                    Value::List(panel.1.iter().map(|x| Value::Number(*x)).collect()),
+                ),
+            ])]);
+        };
+        let ins: [f64; 4] = match panel.1.as_slice() {
+            [a, b, c, d] => [*a, *b, *c, *d],
+            _ => [0.0; 4],
+        };
+        let near = |a: f64, b: f64| (a - b).abs() < holes::TOL;
+        Value::List(
+            pieces
+                .iter()
+                .map(|p| {
+                    let n = p.outline.len();
+                    // Each edge that runs along a side of the cell takes that side's inset.
+                    let per_edge: Vec<f64> = (0..n)
+                        .map(|i| {
+                            let (a, b) = (p.outline[i], p.outline[(i + 1) % n]);
+                            if near(a[1], t0) && near(b[1], t0) {
+                                ins[0]
+                            } else if near(a[0], s1) && near(b[0], s1) {
+                                ins[1]
+                            } else if near(a[1], t1) && near(b[1], t1) {
+                                ins[2]
+                            } else if near(a[0], s0) && near(b[0], s0) {
+                                ins[3]
+                            } else {
+                                0.0
+                            }
+                        })
+                        .collect();
+                    let inner = poly::inset(&p.outline, &per_edge).unwrap_or(p.outline.clone());
+                    let area =
+                        poly::area(&p.outline) + p.voids.iter().map(|v| poly::area(v)).sum::<f64>();
+                    let to3 = |q: &Vec<P2>| {
+                        Value::List(q.iter().map(|x| v3(run.at(x[0], x[1]))).collect())
+                    };
+                    ctx(vec![
+                        ("outline", to3(&p.outline)),
+                        ("voids", Value::List(p.voids.iter().map(&to3).collect())),
+                        ("area", Value::Number(area)),
+                        ("panel_outline", to3(&inner)),
+                        (
+                            "insets",
+                            Value::List(per_edge.iter().map(|x| Value::Number(*x)).collect()),
+                        ),
+                    ])
+                })
+                .collect(),
+        )
+    }
+
+    /// What the holes did, as FEEL values: the report `holes` (proposal 0029 §4).
+    fn holes_value(&self) -> Value {
+        Value::List(
+            self.holes
+                .iter()
+                .map(|h| {
+                    ctx(vec![
+                        ("id", h.id.clone()),
+                        ("area", Value::Number(h.area)),
+                        ("cells", Value::List(h.cells.iter().map(|c| s(c)).collect())),
+                    ])
+                })
+                .collect(),
+        )
     }
 
     /// Remove an inner segment and merge the cells on either side, if they form a rectangle.
@@ -1216,6 +1571,8 @@ impl Grid {
                     values: Value::Null,
                     merged_into: None,
                     panel: None,
+                    open_area: 0.0,
+                    pieces: None,
                     shape: Some(shape),
                     edge_segs: Vec::new(),
                 });
@@ -1499,6 +1856,8 @@ impl Grid {
             ("edges", Value::List(edges)),
             ("lines", Value::List(lines)),
             ("unused_overrides", Value::List(self.unused.clone())),
+            ("holes", self.holes_value()),
+            ("unused_holes", Value::List(self.unused_holes.clone())),
         ])
     }
 }
@@ -1885,5 +2244,147 @@ mod tests {
         assert_eq!(nums(&v, "cells", "corners").len(), 8);
         assert!((nums(&v, "cells", "area").iter().sum::<f64>() - 6.0).abs() < 1e-9);
         assert_eq!(g.runs[0].normal, [0.0, 0.0, 1.0]);
+    }
+
+    fn holed(surface: &str, holes: &str) -> (Grid, Value) {
+        let mut g = Grid::build(
+            &val(surface),
+            &val(r#"{pattern: [{size: 1.5, flexible: true}], distribution: "best_division"}"#),
+            &val(r#"{pattern: [{size: 0.9, cls: "spandrel"}, {size: 2.4, flexible: true, cls: "vision"}], distribution: "best_division"}"#),
+        )
+        .unwrap();
+        g.apply_holes(&val(holes));
+        g.finish("u_continuous", &BTreeMap::new()).unwrap();
+        let v = g.value();
+        (g, v)
+    }
+
+    fn list<'a>(v: &'a Value, k: &str) -> &'a Vec<Value> {
+        match field(v, k) {
+            Some(Value::List(l)) => l,
+            _ => panic!("{k}"),
+        }
+    }
+
+    fn num_of(v: &Value, k: &str) -> f64 {
+        field(v, k).and_then(|x| x.as_number()).unwrap()
+    }
+
+    const BIG: &str = "{baseline: [[0, 0], [6, 0]], base: 0, top: 3.3}";
+
+    #[test]
+    fn a_door_off_the_grid_cuts_cells_and_members() {
+        let (_, v) = holed(
+            BIG,
+            "[{outline: [[1.37, 0], [2.27, 0], [2.27, 2.1], [1.37, 2.1]]}]",
+        );
+        let open: Vec<f64> = list(&v, "cells")
+            .iter()
+            .map(|c| num_of(c, "open_area"))
+            .collect();
+        let want = [0.117, 0.693, 0.0, 0.0, 0.156, 0.924, 0.0, 0.0];
+        assert!(
+            open.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-9),
+            "{open:?}"
+        );
+        let runs = |id: &str| -> Vec<(f64, f64)> {
+            let sg = list(&v, "segments")
+                .iter()
+                .find(|s| text(s, "id").as_deref() == Some(id))
+                .unwrap();
+            list(sg, "runs")
+                .iter()
+                .map(|r| (num_of(r, "from"), num_of(r, "to")))
+                .collect()
+        };
+        assert_eq!(runs("v1.0"), vec![]);
+        assert_eq!(
+            runs("h0.0"),
+            vec![(0.0, 1.5)],
+            "along the bottom edge: kept"
+        );
+        let h = runs("h1.0");
+        assert!((h[0].1 - 1.37).abs() < 1e-9 && h.len() == 1);
+        assert_eq!(list(&v, "holes").len(), 1);
+        assert!((num_of(&list(&v, "holes")[0], "area") - 1.89).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_hole_that_is_a_cell_empties_it_and_drops_a_late_edit() {
+        let mut g = Grid::build(
+            &val(BIG),
+            &val(r#"{pattern: [{size: 1.5, flexible: true}], distribution: "best_division"}"#),
+            &val(r#"{pattern: [{size: 0.9, cls: "spandrel"}, {size: 2.4, flexible: true, cls: "vision"}], distribution: "best_division"}"#),
+        )
+        .unwrap();
+        g.apply_overrides(&val(r#"[{cell: "c1.1", component: "door"}]"#));
+        g.apply_holes(&val(
+            "[{outline: [[1.5, 0.9], [3, 0.9], [3, 3.3], [1.5, 3.3]]}]",
+        ));
+        g.finish("u_continuous", &BTreeMap::new()).unwrap();
+        let v = g.value();
+        let c = &list(&v, "cells")[5];
+        assert_eq!(field(c, "empty"), Some(&Value::Bool(true)));
+        assert!(list(c, "pieces").is_empty());
+        assert_eq!(list(&v, "unused_overrides").len(), 1);
+        assert!(
+            list(&v, "segments")
+                .iter()
+                .all(|s| list(s, "runs").len() == 1)
+        );
+    }
+
+    #[test]
+    fn holes_that_are_not_valid_are_returned() {
+        let (_, v) = holed(
+            BIG,
+            "[{outline: [[1, 1], [2, 2], [2, 1], [1, 2]]}, {outline: [[7, 0], [8, 0], [8, 1]]}, \
+              {outline: [[0, 0], [1, 1]]}, {outline: [[0, 0], [1, 0], [2, 0]]}, \
+              {outline: [[5, 2], [7, 2], [7, 3], [5, 3]]}]",
+        );
+        assert_eq!(list(&v, "unused_holes").len(), 4);
+        let h = list(&v, "holes");
+        assert_eq!(h.len(), 1);
+        assert!(
+            (num_of(&h[0], "area") - 1.0).abs() < 1e-9,
+            "cut at the end of the wall"
+        );
+    }
+
+    #[test]
+    fn a_hole_may_not_cross_a_corner_line() {
+        let (_, v) = holed(
+            "{baseline: [[0, 0], [3, 0], [3, 3]], base: 0, top: 3.3}",
+            "[{outline: [[2.5, 1], [3.5, 1], [3.5, 2], [2.5, 2]]}, {outline: [[1, 1], [2, 1], [2, 2], [1, 2]]}, {outline: [[3.5, 1], [4.5, 1], [4.5, 2], [3.5, 2]]}]",
+        );
+        assert_eq!(list(&v, "unused_holes").len(), 1);
+        assert_eq!(list(&v, "holes").len(), 2);
+        // The second run starts at u = 3: a hole at u 3.5 to 4.5 is in it.
+        let cells = list(&list(&v, "holes")[1], "cells");
+        assert!(cells.iter().all(|c| text(c, "").is_none()) || !cells.is_empty());
+        assert!(!cells.is_empty());
+    }
+
+    #[test]
+    fn a_cell_without_holes_has_one_piece_and_whole_runs() {
+        let (_, v) = holed(BIG, "[]");
+        for c in list(&v, "cells") {
+            assert_eq!(list(c, "pieces").len(), 1);
+            assert_eq!(num_of(c, "open_area"), 0.0);
+        }
+        assert!(
+            list(&v, "segments")
+                .iter()
+                .all(|s| list(s, "runs").len() == 1)
+        );
+    }
+
+    #[test]
+    fn a_polygon_surface_returns_its_holes() {
+        let (_, v) = holed(
+            "{face: [[0, 0, 0], [6, 0, 0], [6, 0, 2], [3, 0, 3.3], [0, 0, 2]]}",
+            "[{outline: [[1, 0], [2, 0], [2, 1]]}]",
+        );
+        assert_eq!(list(&v, "unused_holes").len(), 1);
     }
 }

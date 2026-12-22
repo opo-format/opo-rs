@@ -21,6 +21,7 @@ pub mod derive;
 pub mod exact;
 mod geometry;
 mod grid;
+mod holes;
 pub mod host;
 pub mod joins;
 pub mod load;
