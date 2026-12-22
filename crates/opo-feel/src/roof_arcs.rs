@@ -61,17 +61,23 @@ impl Conic {
 /// The curve where the distances to `a` and `b` are equal, as a conic. Two straight edges give
 /// a pair of lines in implicit form (the bisector is the one that lies in the roof).
 pub fn bisector(a: Site, b: Site) -> Conic {
+    bisector_weighted(a, 1.0, b, 1.0)
+}
+
+/// The curve where the heights `ka` times the distance to `a` and `kb` times the distance to `b`
+/// are equal (slopes `ka` and `kb`, as tangents). Two arcs need the same `k`.
+pub fn bisector_weighted(a: Site, ka: f64, b: Site, kb: f64) -> Conic {
     // Write every distance as `l(p) − s·|p − C|` with a linear part and a radial part.
     // Line: l = n·p − c, no radial part. Arc: l = r, radial part |p − C| (sign −1).
     // d_a = d_b  ⇔  (l_a − l_b) = s_a|p−C_a| − s_b|p−C_b|.
-    let lin = |s: Site| -> ([f64; 3], Option<(P, f64)>) {
+    let lin = |s: Site, k: f64| -> ([f64; 3], Option<(P, f64)>) {
         match s {
-            Site::Line { n, c } => ([n[0], n[1], -c], None),
-            Site::Arc { centre, r } => ([0.0, 0.0, r], Some((centre, 1.0))),
+            Site::Line { n, c } => ([k * n[0], k * n[1], -k * c], None),
+            Site::Arc { centre, r } => ([0.0, 0.0, k * r], Some((centre, k))),
         }
     };
-    let (la, ra) = lin(a);
-    let (lb, rb) = lin(b);
+    let (la, ra) = lin(a, ka);
+    let (lb, rb) = lin(b, kb);
     let l = [la[0] - lb[0], la[1] - lb[1], la[2] - lb[2]];
     // l(p) = |p − C_a|·[a is arc] − |p − C_b|·[b is arc]  (the arc's distance is r − |p − C|).
     // Squaring once or twice removes the roots.
@@ -107,16 +113,13 @@ pub fn bisector(a: Site, b: Site) -> Conic {
     match (ra, rb) {
         (None, None) => Conic { k: lin6(l) },
         // l = |p − C|  →  l² − |p − C|² = 0
-        (Some((c, _)), None) => Conic {
-            k: add(lin_sq(l), sq(c), -1.0),
-        },
-        (None, Some((c, _))) => Conic {
-            k: add(lin_sq(l), sq(c), -1.0),
+        (Some((c, rho)), None) | (None, Some((c, rho))) => Conic {
+            k: add(lin_sq(l), sq(c), -rho * rho),
         },
         // l = |p−Ca| − |p−Cb|  → (l − Da + Db)... square twice:
         // (l + Db)² = Da²  →  l² + 2 l Db + Db² − Da² = 0 → 2 l Db = Da² − Db² − l²
         // → 4 l² Db² = (Da² − Db² − l²)²   (a quartic that reduces to a conic: Da²−Db² is linear)
-        (Some((ca, _)), Some((cb, _))) => {
+        (Some((ca, rho)), Some((cb, _))) => {
             // Da² − Db² is linear: m(p) = −2(ca−cb)·p + |ca|² − |cb|².
             let m = [
                 -2.0 * (ca[0] - cb[0]),
@@ -124,7 +127,7 @@ pub fn bisector(a: Site, b: Site) -> Conic {
                 ca[0] * ca[0] + ca[1] * ca[1] - cb[0] * cb[0] - cb[1] * cb[1],
             ];
             // 2 l Db = m − l²  with l constant (both arcs: l = ra − rb): l is a number here.
-            let lc = l[2];
+            let lc = l[2] / rho;
             // (2 lc Db)² = (m − lc²)²  →  4 lc² |p−Cb|² − (m − lc²)² = 0
             let mm = [m[0], m[1], m[2] - lc * lc];
             let q = lin_sq(mm);
@@ -255,13 +258,14 @@ impl Edge {
     }
 }
 
-/// A point of the medial axis: equally far from the edges in `edges`, at the plan distance `t`
-/// (the height of the roof there is `t · tan θ`).
+/// A point of the medial axis: where the roofs of the edges in `edges` meet, at the height `t`
+/// (the distance from the boundary times the slope as a tangent; with all slopes 1, the plan
+/// distance).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Node {
     /// Plan position.
     pub p: P,
-    /// Distance from the boundary.
+    /// Height of the roof there.
     pub t: f64,
     /// The edges that are that far away, ascending.
     pub edges: Vec<usize>,
@@ -287,11 +291,15 @@ impl Medial {
     pub fn straight(&self, edges: &[Edge], sg: &Segment) -> bool {
         let (a, b) = (&self.nodes[sg.a], &self.nodes[sg.b]);
         let m = [(a.p[0] + b.p[0]) / 2.0, (a.p[1] + b.p[1]) / 2.0];
+        let k = |i: usize| self.ks.get(i).copied().unwrap_or(1.0);
         match (
             edges[sg.edges[0]].foot_distance(m),
             edges[sg.edges[1]].foot_distance(m),
         ) {
-            (Some(x), Some(y)) => (x - y).abs() < 1e-7 && (x - (a.t + b.t) / 2.0).abs() < 1e-7,
+            (Some(x), Some(y)) => {
+                let (x, y) = (x * k(sg.edges[0]), y * k(sg.edges[1]));
+                (x - y).abs() < 1e-7 && (x - (a.t + b.t) / 2.0).abs() < 1e-7
+            }
             _ => false,
         }
     }
@@ -304,6 +312,8 @@ pub struct Medial {
     pub nodes: Vec<Node>,
     /// Segments between nodes.
     pub segments: Vec<Segment>,
+    /// The slope of each edge as a tangent (1 when the roof is worked out by distance).
+    pub ks: Vec<f64>,
 }
 
 fn solve3(m: [[f64; 4]; 3]) -> Option<[f64; 3]> {
@@ -333,13 +343,18 @@ fn solve3(m: [[f64; 4]; 3]) -> Option<[f64; 3]> {
 }
 
 /// The points `(x, y, t)` equally far (distance `t`) from three sites.
-fn triple(sites: [Site; 3]) -> Vec<[f64; 3]> {
+fn triple(sites: [Site; 3], ks: [f64; 3]) -> Vec<[f64; 3]> {
     let mut lin: Vec<[f64; 4]> = Vec::new();
     let mut arcs: Vec<(P, f64)> = Vec::new();
-    for s in sites {
+    // The slope of the arcs (they must all have the same).
+    let mut ka = 1.0;
+    for (s, k) in sites.into_iter().zip(ks) {
         match s {
-            Site::Line { n, c } => lin.push([n[0], n[1], -1.0, c]),
-            Site::Arc { centre, r } => arcs.push((centre, r)),
+            Site::Line { n, c } => lin.push([n[0], n[1], -1.0 / k, c]),
+            Site::Arc { centre, r } => {
+                arcs.push((centre, r));
+                ka = k;
+            }
         }
     }
     for k in 1..arcs.len() {
@@ -348,7 +363,7 @@ fn triple(sites: [Site; 3]) -> Vec<[f64; 3]> {
         lin.push([
             -2.0 * (c1[0] - c2[0]),
             -2.0 * (c1[1] - c2[1]),
-            2.0 * (r1 - r2),
+            2.0 * (r1 - r2) / ka,
             -(c1[0] * c1[0] + c1[1] * c1[1] - r1 * r1 - c2[0] * c2[0] - c2[1] * c2[1] + r2 * r2),
         ]);
     }
@@ -390,9 +405,10 @@ fn triple(sites: [Site; 3]) -> Vec<[f64; 3]> {
         w[0] * r1[2] + w[1] * r2[2],
     ];
     let (c, r) = arcs[0];
-    let q = |u: [f64; 3]| (u[0] - c[0]).powi(2) + (u[1] - c[1]).powi(2) - (r - u[2]).powi(2);
-    let alpha = d[0] * d[0] + d[1] * d[1] - d[2] * d[2];
-    let beta = 2.0 * ((p0[0] - c[0]) * d[0] + (p0[1] - c[1]) * d[1] + (r - p0[2]) * d[2]);
+    let q = |u: [f64; 3]| (u[0] - c[0]).powi(2) + (u[1] - c[1]).powi(2) - (r - u[2] / ka).powi(2);
+    let alpha = d[0] * d[0] + d[1] * d[1] - (d[2] / ka) * (d[2] / ka);
+    let beta =
+        2.0 * ((p0[0] - c[0]) * d[0] + (p0[1] - c[1]) * d[1] + (r - p0[2] / ka) * (d[2] / ka));
     let gamma = q(p0);
     let mut roots = Vec::new();
     if alpha.abs() < 1e-12 {
@@ -400,7 +416,12 @@ fn triple(sites: [Site; 3]) -> Vec<[f64; 3]> {
             roots.push(-gamma / beta);
         }
     } else {
-        let disc = beta * beta - 4.0 * alpha * gamma;
+        let mut disc = beta * beta - 4.0 * alpha * gamma;
+        // A double root (an arc that meets a line without a corner) is found with less error
+        // when a discriminant that is only rounding is taken as zero.
+        if disc.abs() <= 1e-12 * (beta * beta + 4.0 * (alpha * gamma).abs()) {
+            disc = 0.0;
+        }
         if disc >= -1e-12 {
             let sq = disc.max(0.0).sqrt();
             roots.push((-beta + sq) / (2.0 * alpha));
@@ -416,7 +437,29 @@ fn triple(sites: [Site; 3]) -> Vec<[f64; 3]> {
 /// The medial axis of a convex boundary of lines and convex arcs, counter-clockwise, edges
 /// ending where the next begins. Gives an error when the boundary is not of that kind.
 pub fn medial_axis(edges: &[Edge]) -> Result<Medial, String> {
+    medial_axis_weighted(edges, &vec![1.0; edges.len()])
+}
+
+/// Like [`medial_axis`] for edges with their own slopes `ks` (tangents of the angles): the nodes
+/// are where three roofs meet and their `t` is the height. The arcs must all have one slope.
+pub fn medial_axis_weighted(edges: &[Edge], ks: &[f64]) -> Result<Medial, String> {
     let n = edges.len();
+    if ks.len() != n {
+        return Err("one slope for every edge".into());
+    }
+    let mut arc_k: Option<f64> = None;
+    for (e, k) in edges.iter().zip(ks) {
+        if matches!(e, Edge::Arc { .. }) {
+            if let Some(a) = arc_k {
+                if (a - k).abs() > 1e-9 {
+                    return Err(
+                        "the arcs of a roof boundary must have one slope (proposal 0041)".into(),
+                    );
+                }
+            }
+            arc_k = Some(*k);
+        }
+    }
     for (i, e) in edges.iter().enumerate() {
         let (a, b) = (e.to(), edges[(i + 1) % n].from());
         if (a[0] - b[0]).hypot(a[1] - b[1]) > 1e-6 && n > 1 {
@@ -443,7 +486,7 @@ pub fn medial_axis(edges: &[Edge]) -> Result<Medial, String> {
     };
     if n == 1 {
         if let Edge::Arc { centre, r, .. } = edges[0] {
-            add(&mut nodes, centre, r);
+            add(&mut nodes, centre, r * ks[0]);
         }
     }
     for e in edges {
@@ -452,7 +495,7 @@ pub fn medial_axis(edges: &[Edge]) -> Result<Medial, String> {
     for i in 0..n {
         for j in i + 1..n {
             for k in j + 1..n {
-                for u in triple([sites[i], sites[j], sites[k]]) {
+                for u in triple([sites[i], sites[j], sites[k]], [ks[i], ks[j], ks[k]]) {
                     let (p, t) = ([u[0], u[1]], u[2]);
                     if t < -EPS {
                         continue;
@@ -460,12 +503,16 @@ pub fn medial_axis(edges: &[Edge]) -> Result<Medial, String> {
                     let ok = [i, j, k].iter().all(|m| {
                         edges[*m]
                             .foot_distance(p)
-                            .is_some_and(|d| (d - t).abs() < 1e-6)
+                            .is_some_and(|d| (d * ks[*m] - t).abs() < 1e-6)
                     });
-                    let nearest = edges
-                        .iter()
-                        .filter_map(|e| e.foot_distance(p))
-                        .all(|d| d >= t - 1e-6);
+                    let nearest = edges.iter().enumerate().all(|(m, e)| match e {
+                        // The roof of a straight edge is a plane that reaches over the whole
+                        // outline; the cone of an arc only over the sector of the arc.
+                        Edge::Line { .. } => sites[m].distance(p) * ks[m] >= t - 1e-6,
+                        Edge::Arc { .. } => {
+                            e.foot_distance(p).is_none_or(|d| d * ks[m] >= t - 1e-6)
+                        }
+                    });
                     if ok && nearest {
                         add(&mut nodes, p, t.max(0.0));
                     }
@@ -478,7 +525,7 @@ pub fn medial_axis(edges: &[Edge]) -> Result<Medial, String> {
             .filter(|m| {
                 edges[*m]
                     .foot_distance(nd.p)
-                    .is_some_and(|d| (d - nd.t).abs() < 1e-6)
+                    .is_some_and(|d| (d * ks[*m] - nd.t).abs() < 1e-6)
             })
             .collect();
     }
@@ -500,12 +547,16 @@ pub fn medial_axis(edges: &[Edge]) -> Result<Medial, String> {
                     a: w[0],
                     b: w[1],
                     edges: [i, j],
-                    conic: bisector(sites[i], sites[j]),
+                    conic: bisector_weighted(sites[i], ks[i], sites[j], ks[j]),
                 });
             }
         }
     }
-    Ok(Medial { nodes, segments })
+    Ok(Medial {
+        nodes,
+        segments,
+        ks: ks.to_vec(),
+    })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -535,9 +586,9 @@ fn edge_point(e: &Edge, u: f64) -> (P, P) {
     }
 }
 
-/// How far the inward normal from the point `u` of edge `i` runs before the nearest point of
-/// another edge is as near: the depth of the cell there.
-fn depth(edges: &[Edge], i: usize, u: f64) -> f64 {
+/// How far the inward normal from the point `u` of edge `i` runs before the roof of another edge
+/// is as low: the depth of the cell there. `ks` are the slopes (tangents) of the edges.
+fn depth(edges: &[Edge], ks: &[f64], i: usize, u: f64) -> f64 {
     let (f, n) = edge_point(&edges[i], u);
     let mut best = f64::INFINITY;
     if let Edge::Arc { r, .. } = edges[i] {
@@ -547,29 +598,46 @@ fn depth(edges: &[Edge], i: usize, u: f64) -> f64 {
         if j == i {
             continue;
         }
-        let t = match e.site() {
+        let mut found: Vec<f64> = Vec::new();
+        match e.site() {
             Site::Line { n: nj, c } => {
-                let den = 1.0 - (nj[0] * n[0] + nj[1] * n[1]);
+                let den = ks[i] - ks[j] * (nj[0] * n[0] + nj[1] * n[1]);
                 if den < 1e-12 {
                     continue;
                 }
-                (nj[0] * f[0] + nj[1] * f[1] - c) / den
+                found.push(ks[j] * (nj[0] * f[0] + nj[1] * f[1] - c) / den);
             }
             Site::Arc { centre, r } => {
+                // |w + t n| = r − s t with s = k_i / k_j.
                 let w = [f[0] - centre[0], f[1] - centre[1]];
-                let den = 2.0 * (w[0] * n[0] + w[1] * n[1] + r);
-                if den.abs() < 1e-12 {
-                    continue;
+                let s = ks[i] / ks[j];
+                let qa = 1.0 - s * s;
+                let qb = 2.0 * (w[0] * n[0] + w[1] * n[1] + r * s);
+                let qc = w[0] * w[0] + w[1] * w[1] - r * r;
+                if qa.abs() < 1e-12 {
+                    if qb.abs() >= 1e-12 {
+                        found.push(-qc / qb);
+                    }
+                } else {
+                    let disc = qb * qb - 4.0 * qa * qc;
+                    if disc >= 0.0 {
+                        let sq = disc.sqrt();
+                        found.push((-qb + sq) / (2.0 * qa));
+                        found.push((-qb - sq) / (2.0 * qa));
+                    }
                 }
-                (r * r - w[0] * w[0] - w[1] * w[1]) / den
             }
-        };
-        if t < -1e-12 || !t.is_finite() || t >= best {
-            continue;
         }
-        let p = [f[0] + t * n[0], f[1] + t * n[1]];
-        if e.foot_distance(p).is_some_and(|d| (d - t).abs() < 1e-6) {
-            best = t.max(0.0);
+        for t in found {
+            if t < -1e-12 || !t.is_finite() || t >= best {
+                continue;
+            }
+            let p = [f[0] + t * n[0], f[1] + t * n[1]];
+            if e.foot_distance(p)
+                .is_some_and(|d| (d * ks[j] - t * ks[i]).abs() < 1e-6)
+            {
+                best = t.max(0.0);
+            }
         }
     }
     best
@@ -610,8 +678,9 @@ pub fn cell_integrals(edges: &[Edge], medial: &Medial, i: usize) -> (f64, f64) {
     cell_integrals_capped(edges, medial, i, f64::INFINITY)
 }
 
-/// Like [`cell_integrals`] for the roof cut off flat where the distance is `cap`: the depth of
-/// the cell never goes beyond it.
+/// Like [`cell_integrals`] for the roof cut off flat where the distance from edge `i` is `cap`
+/// (the cut height divided by its slope): the depth of the cell never goes beyond it. The
+/// moment is that of the distance from the edge.
 pub fn cell_integrals_capped(edges: &[Edge], medial: &Medial, i: usize, cap: f64) -> (f64, f64) {
     let mut cuts = vec![0.0, 1.0];
     for nd in medial.nodes.iter().filter(|n| n.edges.contains(&i)) {
@@ -627,7 +696,7 @@ pub fn cell_integrals_capped(edges: &[Edge], medial: &Medial, i: usize, cap: f64
         let mut extra = Vec::new();
         for w in cuts.windows(2) {
             let n = 64;
-            let f = |u: f64| depth(edges, i, u) - cap;
+            let f = |u: f64| depth(edges, &medial.ks, i, u) - cap;
             for k in 0..n {
                 let lo = w[0] + (w[1] - w[0]) * k as f64 / n as f64;
                 let hi = w[0] + (w[1] - w[0]) * (k + 1) as f64 / n as f64;
@@ -659,7 +728,7 @@ pub fn cell_integrals_capped(edges: &[Edge], medial: &Medial, i: usize, cap: f64
             let hi = w[0] + (w[1] - w[0]) * (k + 1) as f64 / parts as f64;
             for (x, wt) in GAUSS {
                 let u = 0.5 * (lo + hi) + 0.5 * (hi - lo) * x;
-                let t = depth(edges, i, u).min(cap);
+                let t = depth(edges, &medial.ks, i, u).min(cap);
                 let k = 0.5 * (hi - lo) * wt;
                 match edges[i] {
                     Edge::Line { a, b } => {
@@ -784,6 +853,42 @@ fn read_edges(v: &crate::value::Value) -> Result<Vec<Edge>, String> {
     Ok(edges)
 }
 
+/// The unit tangent of an edge at its start or its end.
+fn end_tangent(e: &Edge, end: bool) -> P {
+    match *e {
+        Edge::Line { a, b } => {
+            let d = [b[0] - a[0], b[1] - a[1]];
+            let l = d[0].hypot(d[1]);
+            [d[0] / l, d[1] / l]
+        }
+        Edge::Arc { start, sweep, .. } => {
+            let phi = if end { start + sweep } else { start };
+            [-phi.sin(), phi.cos()]
+        }
+    }
+}
+
+/// The plan area of the outline.
+fn outline_area(edges: &[Edge]) -> f64 {
+    edges
+        .iter()
+        .map(|e| match *e {
+            Edge::Line { a, b } => (a[0] * b[1] - b[0] * a[1]) / 2.0,
+            Edge::Arc {
+                centre,
+                r,
+                start,
+                sweep,
+            } => {
+                let end = start + sweep;
+                0.5 * (r * r * sweep
+                    + r * (centre[0] * (end.sin() - start.sin())
+                        - centre[1] * (end.cos() - start.cos())))
+            }
+        })
+        .sum()
+}
+
 /// `roof_planes` for a boundary that is a curve of lines and arcs.
 pub fn call(args: &[crate::value::Value]) -> Result<crate::value::Value, String> {
     use crate::value::Value;
@@ -805,11 +910,7 @@ pub fn call(args: &[crate::value::Value]) -> Result<crate::value::Value, String>
             angles.len()
         ));
     }
-    let angle = angles[0];
-    if angles.iter().any(|a| (a - angle).abs() > 1e-9) {
-        return Err("a roof over arcs has one angle for every edge for now (proposal 0041)".into());
-    }
-    if !(angle > 0.0 && angle < 90.0) {
+    if angles.iter().any(|a| !(*a > 0.0 && *a < 90.0)) {
         return Err(
             "the slope angle must be above 0 and below 90 degrees for a roof over arcs".into(),
         );
@@ -828,14 +929,47 @@ pub fn call(args: &[crate::value::Value]) -> Result<crate::value::Value, String>
         },
         Some(_) => return Err("the options must be a context such as {cut_height: 1}".into()),
     };
-    let tan = angle.to_radians().tan();
-    let cap = cut_height.map_or(f64::INFINITY, |h| h / tan);
-    let cos = angle.to_radians().cos();
-    let medial = medial_axis(&edges)?;
-    let z = |nd: &Node| nd.t * tan;
+    // Along a smooth stretch (an arc and the edge it meets without a corner) the slope cannot
+    // change: the roof would tear. Slopes may differ only at corners.
+    for i in 0..edges.len() {
+        let j = (i + 1) % edges.len();
+        if edges.len() > 1
+            && (matches!(edges[i], Edge::Arc { .. }) || matches!(edges[j], Edge::Arc { .. }))
+            && (angles[i] - angles[j]).abs() > 1e-9
+        {
+            let (t0, t1) = (end_tangent(&edges[i], true), end_tangent(&edges[j], false));
+            if (t0[0] * t1[1] - t0[1] * t1[0]).abs() < 1e-6 && t0[0] * t1[0] + t0[1] * t1[1] > 0.0 {
+                return Err(format!(
+                    "edges {} and {} meet without a corner, so they need the same slope (a rounded corner has the slope of both sides); slopes may differ at corners (proposal 0041)",
+                    i + 1,
+                    j + 1
+                ));
+            }
+        }
+    }
+    let ks: Vec<f64> = angles.iter().map(|a| a.to_radians().tan()).collect();
+    // The height at which the roof is cut off (infinite when it is not), and for each edge the
+    // distance from it at which that is.
+    let cap = cut_height.unwrap_or(f64::INFINITY);
+    let medial = medial_axis_weighted(&edges, &ks)?;
+    let z = |nd: &Node| nd.t;
+    // The cells must fill the outline. They do not when the slopes of two neighbouring edges
+    // differ so much that the ridge between them leaves the strip of an edge.
+    let plan: f64 = (0..edges.len())
+        .map(|i| cell_integrals(&edges, &medial, i).0)
+        .sum();
+    let whole = outline_area(&edges);
+    if (plan - whole).abs() > 1e-6 * whole.max(1.0) {
+        return Err(
+            "these slopes do not give a roof this version can work out: the ridge between two edges leaves the strip over one of them; make the slopes of neighbouring edges closer (proposal 0041)"
+                .into(),
+        );
+    }
     let mut slopes = Vec::new();
     for (i, e) in edges.iter().enumerate() {
-        let (area, moment) = cell_integrals_capped(&edges, &medial, i, cap);
+        let (angle, tan) = (angles[i], ks[i]);
+        let cos = angle.to_radians().cos();
+        let (area, moment) = cell_integrals_capped(&edges, &medial, i, cap / tan);
         let mut c = BTreeMap::new();
         c.insert("edge".to_string(), num((i + 1) as f64));
         c.insert("piece".to_string(), num(1.0));
@@ -931,8 +1065,8 @@ pub fn call(args: &[crate::value::Value]) -> Result<crate::value::Value, String>
                 c.insert("clipped".to_string(), Value::Bool(true));
             }
         }
-        c.insert("start".to_string(), pt3(sa.0, sa.1 * tan));
-        c.insert("end".to_string(), pt3(sb.0, sb.1 * tan));
+        c.insert("start".to_string(), pt3(sa.0, sa.1));
+        c.insert("end".to_string(), pt3(sb.0, sb.1));
         c.insert(
             "edges".to_string(),
             Value::List(vec![
@@ -945,7 +1079,7 @@ pub fn call(args: &[crate::value::Value]) -> Result<crate::value::Value, String>
             Value::List(sg.conic.k.iter().map(|x| num(*x)).collect()),
         );
         if both_lines {
-            let d = [sb.0[0] - sa.0[0], sb.0[1] - sa.0[1], (sb.1 - sa.1) * tan];
+            let d = [sb.0[0] - sa.0[0], sb.0[1] - sa.0[1], sb.1 - sa.1];
             c.insert(
                 "length".to_string(),
                 num((d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt()),
@@ -971,7 +1105,7 @@ pub fn call(args: &[crate::value::Value]) -> Result<crate::value::Value, String>
                 .map(|i| cell_integrals(&edges, &medial, i).0)
                 .sum();
             let covered: f64 = (0..edges.len())
-                .map(|i| cell_integrals_capped(&edges, &medial, i, cap).0)
+                .map(|i| cell_integrals_capped(&edges, &medial, i, cap / ks[i]).0)
                 .sum();
             let mut t = BTreeMap::new();
             t.insert("z".to_string(), num(h));
@@ -1162,5 +1296,90 @@ mod tests {
         assert!(has_node(&m, [2.0, 2.0], 2.0) && has_node(&m, [8.0, 2.0], 2.0));
         // Ridge between the long edges: from one node to the other.
         assert!(m.segments.iter().any(|s| s.edges == [0, 2]));
+    }
+
+    /// The volume under the roof of the cells, and by a fine grid of the lowest roof.
+    fn volumes(edges: &[Edge], ks: &[f64], x: [f64; 2], y: [f64; 2]) -> (f64, f64) {
+        let m = medial_axis_weighted(edges, ks).unwrap();
+        let cells: f64 = (0..edges.len())
+            .map(|i| ks[i] * cell_integrals(edges, &m, i).1)
+            .sum();
+        let sites: Vec<Site> = edges.iter().map(Edge::site).collect();
+        let (nx, ny) = (800, 480);
+        let (dx, dy) = ((x[1] - x[0]) / nx as f64, (y[1] - y[0]) / ny as f64);
+        let mut grid = 0.0;
+        for a in 0..nx {
+            for b in 0..ny {
+                let p = [x[0] + (a as f64 + 0.5) * dx, y[0] + (b as f64 + 0.5) * dy];
+                let mut h = f64::INFINITY;
+                let mut inside = true;
+                for (j, e) in edges.iter().enumerate() {
+                    let d = sites[j].distance(p);
+                    if matches!(e, Edge::Line { .. }) {
+                        if d < 0.0 {
+                            inside = false;
+                        }
+                        h = h.min(ks[j] * d);
+                    } else if let Some(f) = e.foot_distance(p) {
+                        h = h.min(ks[j] * f);
+                    }
+                }
+                if inside && h.is_finite() {
+                    grid += h.max(0.0) * dx * dy;
+                }
+            }
+        }
+        (cells, grid)
+    }
+
+    #[test]
+    fn a_rectangle_with_two_slopes_matches_the_lowest_roof() {
+        let e = [
+            line([0.0, 0.0], [10.0, 0.0]),
+            line([10.0, 0.0], [10.0, 6.0]),
+            line([10.0, 6.0], [0.0, 6.0]),
+            line([0.0, 6.0], [0.0, 0.0]),
+        ];
+        let ks = [30f64.to_radians().tan(), 1.0, 30f64.to_radians().tan(), 1.0];
+        let (cells, grid) = volumes(&e, &ks, [0.0, 10.0], [0.0, 6.0]);
+        assert!((cells - grid).abs() < 1e-3 * grid, "{cells} {grid}");
+    }
+
+    #[test]
+    fn a_half_disc_over_a_steeper_base_matches_the_lowest_roof() {
+        // Base 6 m at 45°, half circle of radius 3 at 30°; they meet in corners.
+        let e = [
+            line([-3.0, 0.0], [3.0, 0.0]),
+            Edge::Arc {
+                centre: [0.0, 0.0],
+                r: 3.0,
+                start: 0.0,
+                sweep: std::f64::consts::PI,
+            },
+        ];
+        let ks = [1.0, 30f64.to_radians().tan()];
+        let (cells, grid) = volumes(&e, &ks, [-3.0, 3.0], [0.0, 3.0]);
+        assert!((cells - grid).abs() < 3e-3 * grid, "{cells} {grid}");
+    }
+
+    #[test]
+    fn a_round_end_and_a_steeper_straight_end_match_the_lowest_roof() {
+        // 8 m long, 4 m wide: a half round end of radius 2 at 30° with the long sides, and a
+        // straight end at 45°.
+        let e = [
+            line([0.0, 0.0], [6.0, 0.0]),
+            Edge::Arc {
+                centre: [6.0, 2.0],
+                r: 2.0,
+                start: (-90.0f64).to_radians(),
+                sweep: std::f64::consts::PI,
+            },
+            line([6.0, 4.0], [0.0, 4.0]),
+            line([0.0, 4.0], [0.0, 0.0]),
+        ];
+        let k30 = 30f64.to_radians().tan();
+        let ks = [k30, k30, k30, 1.0];
+        let (cells, grid) = volumes(&e, &ks, [0.0, 8.0], [0.0, 4.0]);
+        assert!((cells - grid).abs() < 3e-3 * grid, "{cells} {grid}");
     }
 }
