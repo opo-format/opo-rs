@@ -334,6 +334,35 @@ pub fn merge_by_material<M: PartialEq + Clone>(
     merged
 }
 
+/// The drawn regions of layers that overlap (proposal 0023). `layers` are every cut layer of
+/// every element in the view, in the order the application lists them (an element's layers
+/// together, elements in listed order), each with its material, whether it is core, and its cut
+/// region. The drawing order is: core before finish, then listed order. A layer's drawn region is
+/// its region less the regions of the layers of other materials that come before it, so the
+/// overlap belongs to the first one. The result has one entry per layer, in the same order;
+/// merge them with [`merge_by_material`] to join regions of one material.
+pub fn drawn_in_order<M: PartialEq + Clone>(
+    layers: &[(M, bool, MultiPolygon<f64>)],
+) -> Vec<(M, MultiPolygon<f64>)> {
+    // The place of each layer in the drawing order.
+    let mut order: Vec<usize> = (0..layers.len()).collect();
+    order.sort_by_key(|&i| (!layers[i].1, i));
+    let place = |i: usize| order.iter().position(|&j| j == i).unwrap();
+    layers
+        .iter()
+        .enumerate()
+        .map(|(i, (m, _, region))| {
+            let mut drawn = region.clone();
+            for (j, (n, _, other)) in layers.iter().enumerate() {
+                if n != m && place(j) < place(i) {
+                    drawn = drawn.difference(other);
+                }
+            }
+            (m.clone(), drawn)
+        })
+        .collect()
+}
+
 /// A vertical prism layer as convex solids: its region split into triangles, each pulled up.
 fn prism_solids(l: &Layer) -> Vec<Convex> {
     region_solids(&l.region, l.bottom, l.top)

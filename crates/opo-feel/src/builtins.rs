@@ -191,7 +191,7 @@ pub(crate) fn call(name: &str, args: &[Value]) -> Result<Value, Error> {
         }
         // The area two polygons have in common (proposal 0040): `overlap_area(a, b)`.
         "overlap_area" => {
-            arity(name, args, |n| n == 2)?;
+            arity(name, args, |n| n >= 2)?;
             crate::overlap::call(args)
         }
         // Every piece of every cell of a grid that is not empty or subdivided, with the data of its cell:
