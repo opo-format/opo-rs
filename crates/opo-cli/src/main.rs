@@ -1,6 +1,7 @@
 //! The `opo` command.
 
 mod audit;
+mod changes;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -29,6 +30,8 @@ Usage:
   opo scene SPEC.json [-o FILE.svg]
   opo section SPEC.json [--axis x|y] [--at N] [-o FILE.svg]
   opo exact SPEC.json [-o FILE.json|FILE.ifc]
+  opo fingerprint BUILT_ROOT [-o FILE.json] [OBJECT...]
+  opo changes BEFORE.json AFTER.json [-o FILE.md]
   opo audit [--plans] [--sizes] [--scenes] [--known FILE] BUILT_ROOT [OBJECT...]
 
 Commands:
@@ -61,6 +64,13 @@ Commands:
           its archetype, template, predefined types and library objects, from the IFC
           data in DIR, <ROOT>/templates/classes.yaml and <ROOT>/objects; exit 1 if the
           per-class table names a class that is not a concrete element class.
+  fingerprint
+          Measure every built object at its defaults and at each option alone (3D volume,
+          box and parts; plan box and lines) and write JSON. Quick: no overlap measuring.
+  changes Compare two fingerprints (before and after a library change or an engine
+          change) and list the existing objects that changed and by how much, as
+          Markdown. Always exits 0 unless a file cannot be read; it ends with
+          a last line CHANGED n (existing objects changed or removed).
   compare Compare two object folders (type node attributes, parameter order, baked
           parts, layer nodes); exit 1 on any difference.
   render  Draw an object as SVG: a hatched plan (default plan.medium at 1:50) or a
@@ -1303,6 +1313,58 @@ fn coverage(args: &[String]) -> Result<bool, String> {
 }
 
 /// `opo audit [--plans] [--sizes] [--scenes] [--known FILE] BUILT_ROOT [OBJECT...]`: see [`audit::run`].
+/// `opo fingerprint BUILT_ROOT [-o FILE.json] [OBJECT...]`.
+fn fingerprint(args: &[String]) -> Result<bool, String> {
+    let (mut out, mut rest) = (None::<PathBuf>, Vec::new());
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "-o" => out = Some(it.next().ok_or("-o needs a file")?.into()),
+            s if s.starts_with('-') => return Err(format!("unknown option {s}")),
+            s => rest.push(s.to_string()),
+        }
+    }
+    let root = rest
+        .first()
+        .ok_or("fingerprint needs the built library folder")?;
+    let v = changes::fingerprint(Path::new(root), &rest[1..])?;
+    let text = serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?;
+    match out {
+        Some(p) => std::fs::write(&p, text).map_err(|e| format!("{}: {e}", p.display()))?,
+        None => println!("{text}"),
+    }
+    Ok(true)
+}
+
+/// `opo changes BEFORE.json AFTER.json [-o FILE.md]`.
+fn changes(args: &[String]) -> Result<bool, String> {
+    let (mut out, mut files) = (None::<PathBuf>, Vec::new());
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "-o" => out = Some(it.next().ok_or("-o needs a file")?.into()),
+            s if s.starts_with('-') => return Err(format!("unknown option {s}")),
+            s => files.push(PathBuf::from(s)),
+        }
+    }
+    let [a, b] = files.as_slice() else {
+        return Err("changes needs two fingerprint files".into());
+    };
+    let read = |p: &PathBuf| -> Result<serde_json::Value, String> {
+        serde_json::from_str(
+            &std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?,
+        )
+        .map_err(|e| format!("{}: {e}", p.display()))
+    };
+    let (md, n) = changes::compare(&read(a)?, &read(b)?);
+    let text = format!("{md}\nCHANGED {n}\n");
+    match out {
+        Some(p) => std::fs::write(&p, &text).map_err(|e| format!("{}: {e}", p.display()))?,
+        None => print!("{text}"),
+    }
+    Ok(true)
+}
+
 fn audit(args: &[String]) -> Result<bool, String> {
     let plans = args.iter().any(|a| a == "--plans");
     let sizes = args.iter().any(|a| a == "--sizes");
@@ -1353,6 +1415,8 @@ fn main() -> ExitCode {
         Some("section") => scene_section(&args[1..]),
         Some("exact") => exact(&args[1..]),
         Some("audit") => audit(&args[1..]),
+        Some("fingerprint") => fingerprint(&args[1..]),
+        Some("changes") => changes(&args[1..]),
         Some("build") => build(&args[1..]),
         Some("export") => export(&args[1..]),
         Some("generate") => generate(&args[1..]),
