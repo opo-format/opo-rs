@@ -133,6 +133,29 @@ fn ring_distance(a: &[P2], b: &[P2]) -> f64 {
     best
 }
 
+/// Whether the insides of two closed rings share area: an edge of one passes through an edge
+/// of the other, or the area they have in common is more than a sliver. Rings that only touch,
+/// in a point or along an edge, do not overlap.
+fn rings_overlap(a: &[P2], b: &[P2]) -> bool {
+    use geo::{Area, BooleanOps, Coord, LineString, MultiPolygon, Polygon};
+    for i in 0..a.len() {
+        let (p, q) = (a[i], a[(i + 1) % a.len()]);
+        for j in 0..b.len() {
+            let (c, d) = (b[j], b[(j + 1) % b.len()]);
+            if segments_cross(p, q, c, d) {
+                return true;
+            }
+        }
+    }
+    let poly = |r: &[P2]| {
+        MultiPolygon(vec![Polygon::new(
+            LineString::new(r.iter().map(|p| Coord { x: p[0], y: p[1] }).collect()),
+            Vec::new(),
+        )])
+    };
+    poly(a).intersection(&poly(b)).unsigned_area() > 1e-9
+}
+
 fn curve(slot: &str, v: &Json, closed: bool) -> Result<Curve, Error> {
     Curve::from_value(&Value::from_json(v), closed)
         .map_err(|e| Error::Op(format!("slot {slot}: {e}")))
@@ -185,14 +208,21 @@ pub(crate) fn check(
                         )));
                     }
                 }
+                // Holes may touch each other (in a point or along an edge, proposal 0050), but
+                // not overlap, and not come closer than 1 mm without touching.
                 for i in 0..rings.len() {
                     for j in i + 1..rings.len() {
-                        if rings[i].iter().any(|p| point_in_ring(*p, &rings[j]))
-                            || rings[j].iter().any(|p| point_in_ring(*p, &rings[i]))
-                            || ring_distance(&rings[i], &rings[j]) < CLEARANCE
-                        {
+                        if rings_overlap(&rings[i], &rings[j]) {
                             return Err(Error::Op(format!(
-                                "slot {name}: holes {} and {} touch or are within 1 mm of each other",
+                                "slot {name}: holes {} and {} overlap",
+                                i + 1,
+                                j + 1
+                            )));
+                        }
+                        let gap = ring_distance(&rings[i], &rings[j]);
+                        if (TOUCH..CLEARANCE).contains(&gap) {
+                            return Err(Error::Op(format!(
+                                "slot {name}: holes {} and {} are within 1 mm of each other without touching",
                                 i + 1,
                                 j + 1
                             )));
@@ -370,6 +400,43 @@ mod tests {
             {"circle": {"centre": [2.6, 2], "radius": 0.5}}]);
         let e = check(&s, &two, &lookup).unwrap_err();
         assert!(e.to_string().contains("holes 1 and 2"), "{e}");
+    }
+
+    #[test]
+    fn holes_may_touch_each_other_but_not_overlap_or_nearly_touch() {
+        // Proposal 0050: a slab of 6 x 4 m, holes that meet.
+        let boundary = json!([[0, 0], [6, 0], [6, 4], [0, 4]]);
+        let lookup = |n: &str| (n == "boundary").then(|| boundary.clone());
+        let mut s = slot(SlotType::CurveLoopList, json!({"inside": "boundary"}));
+        s.name = "holes".into();
+        let sq = |x: f64, y: f64, w: f64| json!([[x, y], [x + w, y], [x + w, y + w], [x, y + w]]);
+        // In one corner point.
+        let corner = json!([sq(1.0, 1.0, 1.0), sq(2.0, 2.0, 1.0)]);
+        assert!(check(&s, &corner, &lookup).is_ok());
+        // Along a whole edge, and along part of one.
+        let edge = json!([sq(1.0, 1.0, 1.0), sq(2.0, 1.0, 1.0)]);
+        assert!(check(&s, &edge, &lookup).is_ok());
+        let part = json!([sq(1.0, 1.0, 1.0), sq(2.0, 1.5, 0.5)]);
+        assert!(check(&s, &part, &lookup).is_ok());
+        // Two circles that touch.
+        let circles = json!([
+            {"circle": {"centre": [2, 2], "radius": 0.5}},
+            {"circle": {"centre": [3, 2], "radius": 0.5}}]);
+        assert!(check(&s, &circles, &lookup).is_ok());
+        // Overlap by a little, and one inside the other.
+        let little = json!([sq(1.0, 1.0, 1.0), sq(1.99, 1.0, 1.0)]);
+        let e = check(&s, &little, &lookup).unwrap_err();
+        assert!(e.to_string().contains("holes 1 and 2 overlap"), "{e}");
+        let inside = json!([sq(1.0, 1.0, 2.0), sq(1.5, 1.5, 0.5)]);
+        let e = check(&s, &inside, &lookup).unwrap_err();
+        assert!(e.to_string().contains("holes 1 and 2 overlap"), "{e}");
+        // A gap of half a millimetre is neither touching nor clear.
+        let near = json!([sq(1.0, 1.0, 1.0), sq(2.0005, 1.0, 1.0)]);
+        let e = check(&s, &near, &lookup).unwrap_err();
+        assert!(e.to_string().contains("within 1 mm"), "{e}");
+        // A hole still may not touch the boundary.
+        let wall = json!([sq(0.0, 1.0, 1.0)]);
+        assert!(check(&s, &wall, &lookup).is_err());
     }
 
     #[test]
