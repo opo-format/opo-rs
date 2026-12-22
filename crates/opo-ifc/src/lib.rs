@@ -2428,6 +2428,48 @@ mod tests {
     }
 
     #[test]
+    fn a_step_that_ends_on_a_line_is_a_closed_advanced_brep_too() {
+        // The winder step of the library stair: the soffit's top face is its floor, and its
+        // last section is a line, so a face and a cap have no area and are left out.
+        let (s, c) = 30.0_f64.to_radians().sin_cos();
+        let mut sections = vec![
+            vec![
+                [1.0, 0.0, 0.0],
+                [1.0, 0.0, 0.2],
+                [0.0, 0.0, 0.2],
+                [0.0, 0.0, 0.0],
+            ],
+            vec![[c, s, 0.2], [c, s, 0.2], [0.0, 0.0, 0.2], [0.0, 0.0, 0.2]],
+        ];
+        if (Body::Loft {
+            sections: sections.clone(),
+        })
+        .volume()
+            < 0.0
+        {
+            sections.iter_mut().for_each(|r| r.reverse());
+        }
+        let step = Body::Loft { sections };
+        assert!((step.volume() - 0.025).abs() < 1e-12);
+        let f = file_of(std::slice::from_ref(&step));
+        let mut uses: std::collections::BTreeMap<String, (u32, u32)> = Default::default();
+        for line in f.lines().filter(|l| l.contains("IFCORIENTEDEDGE(*,*,")) {
+            let rest = line.split("IFCORIENTEDEDGE(*,*,").nth(1).unwrap();
+            let (edge, flag) = rest.split_once(',').unwrap();
+            let e = uses.entry(edge.to_string()).or_default();
+            if flag.starts_with(".T.") {
+                e.0 += 1;
+            } else {
+                e.1 += 1;
+            }
+        }
+        for (edge, (fwd, back)) in &uses {
+            assert_eq!((*fwd, *back), (1, 1), "edge {edge}");
+        }
+        assert_eq!(f.matches("IFCADVANCEDFACE(").count(), 4, "{f}");
+    }
+
+    #[test]
     fn a_loft_body_is_an_advanced_brep_with_a_closed_shell() {
         // Three sections that fan out from a shared vertical edge: twisted faces, and faces
         // that collapse onto the axis.

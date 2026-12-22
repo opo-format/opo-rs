@@ -1331,6 +1331,11 @@ fn loft(sections: &[Vec<V3>]) -> Result<Value, Error> {
     }
     let ns = rings.len();
     let cap = |r: &[V3]| -> Result<Vec<[usize; 3]>, Error> {
+        // A section with no area (a line, as at the end of a step that meets its soffit) has
+        // no cap to triangulate.
+        if norm(newell(r)) < 1e-12 {
+            return Ok(Vec::new());
+        }
         let n = unit(newell(r));
         let u = unit(if n[2].abs() < 0.9 {
             cross([0.0, 0.0, 1.0], n)
@@ -1829,6 +1834,38 @@ mod tests {
             .filter(|f| matches!(f, LoftFace::Patch { planar: false, .. }))
             .count();
         assert_eq!((faces.len(), twisted), (10, 4));
+    }
+
+    #[test]
+    fn a_step_over_a_twisted_soffit_is_a_loft_body_that_ends_on_a_line() {
+        // A winder step of 0.2 m rise on a wedge of 1 m at 30 degrees: from a vertical
+        // rectangle on the first winder line, rising 0.2 m, to the line of the next one,
+        // where the top and the soffit meet (the last section is a line, flat and with no area).
+        let (s, c) = 30.0_f64.to_radians().sin_cos();
+        // (A section must not end on its first point, which would be taken as a closing point.)
+        let first = V::List(vec![
+            pt(&[1.0, 0.0, 0.0]),
+            pt(&[1.0, 0.0, 0.2]),
+            pt(&[0.0, 0.0, 0.2]),
+            pt(&[0.0, 0.0, 0.0]),
+        ]);
+        let last = V::List(vec![
+            pt(&[c, s, 0.2]),
+            pt(&[c, s, 0.2]),
+            pt(&[0.0, 0.0, 0.2]),
+            pt(&[0.0, 0.0, 0.2]),
+        ]);
+        let g = apply(Op::Loft, Plane::Xy, &[V::List(vec![first, last])]).unwrap();
+        let body = body_of(&g);
+        // The wedge in plan (0.5 x 1 x 1 x sin 30 = 0.25 m2) between the soffit, which rises
+        // linearly with the turn, and the tread at 0.2 m: the mean depth is 0.1 m.
+        assert!(matches!(body, Body::Loft { .. }));
+        assert!(
+            (body.volume() - 0.25 * 0.1).abs() < 1e-12,
+            "{}",
+            body.volume()
+        );
+        assert!(volume(&g).is_finite());
     }
 
     #[test]
