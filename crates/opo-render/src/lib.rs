@@ -532,9 +532,11 @@ pub fn scene_plan_svg(
         let void =
             opo_recipe::host::void_footprint(o.def, o.ev, origin, dir, seat, h).map_err(rec)?;
         for j in &mut joined {
-            j.shape = j.shape.difference(&void);
+            // Exact, so a corner shared by two walls keeps the same coordinates in both and
+            // the union of the layers later draws no seam along the mitre.
+            j.shape = opo_recipe::joins::difference_exact(&j.shape, &void);
             for l in &mut j.layers {
-                l.0 = l.0.difference(&void);
+                l.0 = opo_recipe::joins::difference_exact(&l.0, &void);
             }
         }
         seats.push((origin, dir, seat));
