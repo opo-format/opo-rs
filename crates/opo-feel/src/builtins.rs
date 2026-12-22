@@ -136,7 +136,7 @@ pub(crate) fn call(name: &str, args: &[Value]) -> Result<Value, Error> {
                 _ => Value::Null,
             }
         }
-        // The cells of a grid that are not empty (proposal 0028): `cells_with_component(g)`.
+        // The cells of a grid that are not empty (proposal 0028) or subdivided (0031): `cells_with_component(g)`.
         "cells_with_component" => {
             arity(name, args, |n| n == 1)?;
             match &args[0] {
@@ -145,7 +145,10 @@ pub(crate) fn call(name: &str, args: &[Value]) -> Result<Value, Error> {
                         cells
                             .iter()
                             .filter(|c| {
-                                !matches!(c, Value::Context(m) if matches!(m.get("empty"), Some(Value::Bool(true))))
+                                // Not empty (0028) and not divided into sub-cells (0031).
+                                !matches!(c, Value::Context(m)
+                                    if matches!(m.get("empty"), Some(Value::Bool(true)))
+                                        || matches!(m.get("subdivided"), Some(Value::Bool(true))))
                             })
                             .cloned()
                             .collect(),
