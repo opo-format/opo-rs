@@ -627,8 +627,9 @@ fn roof_scene(lib: &Library, built: &Path, report: &mut impl FnMut((bool, Value)
         "is_external": true, "top_face_on": true, "top_face_height": at_axis,
         "top_face_slope_along": 0.0, "top_face_slope_across": ANGLE,
     });
-    let gable =
-        json!({"is_external": true, "top_line": [[0.0, at_axis], [3.5, ridge], [7.0, at_axis]]});
+    // The top line goes on past both ends of the path, so the corner of the wall beyond its
+    // end does not stand above the roof (docs/applications/walls-under-roofs.md, opo-rs#284).
+    let gable = json!({"is_external": true, "top_line": [[-0.5, at_axis - 0.5 * tan], [0.0, at_axis], [3.5, ridge], [7.0, at_axis], [7.5, at_axis - 0.5 * tan]]});
     let specs = [
         ("south", json!([[0, 0], [10, 0]]), &eaves),
         ("east", json!([[10, 0], [10, 7]]), &gable),
@@ -863,7 +864,17 @@ fn scenes(lib: &Library, built: &Path, ids: &[&String], report: &mut impl FnMut(
                                 .iter()
                                 .map(|(p, _)| p.area())
                                 .sum();
-                            if (in_3d - in_section).abs() > 1e-3 {
+                            // A curved head is a polygon in the section and in the measure of the
+                            // solid: the two agree to within 1 % of the area, not to the mm².
+                            let curved = ["round", "arch", "pointed"]
+                                .iter()
+                                .any(|k| variant.contains(k));
+                            let tol = if curved {
+                                0.01 * in_3d.abs().max(0.1)
+                            } else {
+                                1e-3
+                            };
+                            if (in_3d - in_section).abs() > tol {
                                 let mut f = base.clone();
                                 f["kind"] = json!("section-differs-from-model");
                                 f["at"] = json!(at);
