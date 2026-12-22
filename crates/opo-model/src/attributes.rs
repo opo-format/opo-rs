@@ -1105,11 +1105,6 @@ pub struct Derive {
     /// A project override wins over them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lod_exceptions: Option<std::collections::BTreeMap<PartCategory, Visibility>>,
-    /// Items of the source representation (their `geometry` ids) that a derived plan draws in
-    /// full as seen from above, in the overhead class, and never cuts or clips at the cut
-    /// height (proposal 0055).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub overhead_items: Option<Vec<String>>,
     /// A FEEL expression for the height, in metres, at which this plan is cut, instead of the
     /// view's `view.cut_height` (proposal 0056).
     #[serde(default, skip_serializing_if = "Option::is_none")]

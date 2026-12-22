@@ -253,28 +253,6 @@ impl TypeDefinition {
                 }
                 _ => {}
             }
-            if let Some(d) = &r.derive {
-                // A name in `overhead_items` must be an item of the representation derived from
-                // (proposal 0055); a name that matches none is reported.
-                let from = self.representation(&d.from);
-                for name in d.overhead_items.iter().flatten() {
-                    let found = from.is_some_and(|f| {
-                        f.items
-                            .iter()
-                            .flatten()
-                            .any(|i| i.geometry.as_str() == name.as_str())
-                    });
-                    if !found {
-                        issue(
-                            at.clone(),
-                            format!(
-                                "overhead_items names '{name}', which is no item of '{}'",
-                                d.from
-                            ),
-                        );
-                    }
-                }
-            }
             for it in r.items.iter().chain(r.overlay.iter()).flatten() {
                 if !steps.contains(it.geometry.as_str()) {
                     issue(
