@@ -273,6 +273,51 @@ pub struct JoinOverride {
     pub kind: JoinKind,
 }
 
+impl JoinKind {
+    /// Read a saved join value (`join_start` or `join_end` of a wall, proposal 0046):
+    /// `none`, `mitre` or `butt`; `automatic`, anything else and a missing value are
+    /// [`JoinKind::Automatic`].
+    pub fn from_value(v: Option<&Value>) -> JoinKind {
+        match v {
+            Some(Value::String(s)) => match s.as_str() {
+                "none" => JoinKind::None,
+                "mitre" => JoinKind::Mitre,
+                "butt" => JoinKind::Butt,
+                _ => JoinKind::Automatic,
+            },
+            _ => JoinKind::Automatic,
+        }
+    }
+}
+
+/// The joins saved on a wall (proposal 0046): its `join_start` and `join_end` values, in that
+/// order. A wall without them has [`JoinKind::Automatic`] at both ends.
+pub fn saved_joins(ev: &Evaluation) -> [JoinKind; 2] {
+    [
+        JoinKind::from_value(ev.eval("join_start").ok().as_ref()),
+        JoinKind::from_value(ev.eval("join_end").ok().as_ref()),
+    ]
+}
+
+/// The overrides that the walls' saved joins give (proposal 0046), then the application's own.
+/// `saved[i]` is the `[start, end]` of wall `i` (see [`saved_joins`]). An end saved as
+/// [`JoinKind::Automatic`] gives none; an application override for the same wall end replaces
+/// the saved one.
+pub fn with_saved_joins(saved: &[[JoinKind; 2]], overrides: &[JoinOverride]) -> Vec<JoinOverride> {
+    let mut out = Vec::new();
+    for (wall, kinds) in saved.iter().enumerate() {
+        for (end, kind) in [(WallEnd::Start, kinds[0]), (WallEnd::End, kinds[1])] {
+            if kind != JoinKind::Automatic
+                && !overrides.iter().any(|o| o.wall == wall && o.end == end)
+            {
+                out.push(JoinOverride { wall, end, kind });
+            }
+        }
+    }
+    out.extend_from_slice(overrides);
+    out
+}
+
 /// A meeting found at a wall's path end: reported also when the kind is [`JoinKind::None`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Meeting {
