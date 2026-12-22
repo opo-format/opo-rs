@@ -279,3 +279,42 @@ fn a_recipe_that_does_not_skip_places_nothing_for_a_null_component() {
     let ev = run(&object(r), &Input::default(), &NoNesting).unwrap();
     assert!(ev.items("none").unwrap().is_empty());
 }
+
+#[test]
+fn an_application_reads_the_cells_of_a_step_by_its_id() {
+    // library#304: `g.cells` is readable from outside the recipe, empty cells included, so an
+    // application need not work the ids out from the panels it gets back.
+    let mut input = Input::default();
+    input
+        .inputs
+        .insert("edits".into(), json!([{"cell": "c1.1", "component": null}]));
+    let ev = run(&object(recipe()), &input, &NoNesting).unwrap();
+    let ids = ev.eval("for c in g.cells return c.id").unwrap();
+    let ids: Vec<String> = match ids {
+        Value::List(l) => l
+            .into_iter()
+            .map(|v| match v {
+                Value::String(s) => s,
+                other => panic!("{other:?}"),
+            })
+            .collect(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(ids.len(), 6, "the empty cell is listed too");
+    assert!(ids.contains(&"c1.1".to_string()), "{ids:?}");
+    // Its place and size on the wall: 1 m wide, 2.2 m high, above the 0.8 m spandrel row.
+    let cell = ev
+        .eval("for c in g.cells return if c.id = \"c1.1\" then {x: c.origin[1], z: c.origin[3], width: c.width, height: c.height, empty: c.empty} else null")
+        .unwrap();
+    let Value::List(l) = cell else { panic!() };
+    let Some(Value::Context(c)) = l.into_iter().find(|v| matches!(v, Value::Context(_))) else {
+        panic!()
+    };
+    assert_eq!(c["x"], Value::Number(1.0));
+    assert_eq!(c["z"], Value::Number(0.8));
+    assert_eq!(c["width"], Value::Number(1.0));
+    assert_eq!(c["height"], Value::Number(2.2));
+    assert_eq!(c["empty"], Value::Bool(true));
+    // A derived value or parameter of the same name as a step is not hidden by it.
+    assert!(ev.eval("nope").is_err());
+}
