@@ -411,7 +411,10 @@ pub fn hosted_model(
     drawing: Option<(opo_model::DrawingView, &opo_model::LodTable)>,
 ) -> Result<Vec<ModelPart>, Error> {
     let host = provides(host_def, host_ev)?;
-    let seat = seat_y(hosted_def, hosted_ev, &host);
+    // An object flipped on x or y is mirrored, and seats from the other side of the host
+    // when flipped on y (decision 0030), as the engine builds it.
+    let m = flips(hosted_def, hosted_ev);
+    let seat = flipped_seat_y(hosted_def, hosted_ev, &host);
     let void_step = hosted_def
         .host
         .as_ref()
@@ -428,6 +431,7 @@ pub fn hosted_model(
         if let Some(s) = g.solid() {
             let mut b = [f64::INFINITY; 3].to_vec();
             b.extend([f64::NEG_INFINITY; 3]);
+            let s = &mirrored(s, m);
             shapes.push(Some(translated(s, [x, seat, 0.0])));
             for p in &translated(s, [x, seat, 0.0]).points {
                 for k in 0..3 {
@@ -551,7 +555,7 @@ pub fn hosted_model(
                 _ => None,
             };
             out.push(ModelPart {
-                solid: translated(s, [x, seat, 0.0]),
+                solid: translated(&mirrored(s, m), [x, seat, 0.0]),
                 material,
                 from_host: false,
             });
