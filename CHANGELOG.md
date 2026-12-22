@@ -17,6 +17,16 @@ These types are now `#[non_exhaustive]`, so that adding a field or a variant lat
 
 Upgrade once, from your pin straight to this version, not through 0.3.0.
 
+## Unreleased
+
+### Breaking for applications
+
+- `opo_ifc::Info` has a new field `properties` (property sets the application adds to an element). **Do:** end a literal with `..Info::default()`.
+
+### Added
+
+- `opo_ifc::Property` and `PropertyValue`: text, length (m), angle (degrees), real, integer and boolean properties in property sets of the application's choosing, on walls, hosted objects and free objects.
+
 ## 0.2.0 and 0.3.0 (compared with 0.1.0)
 
 ### Breaking for applications

@@ -125,6 +125,7 @@ fn names_descriptions_and_tags_come_from_the_application() {
         description: Some("Concrete column, grid B/2".into()),
         tag: Some("17".into()),
         key: None,
+        ..Info::default()
     };
     let f = written_with(options, info);
     let column = f
@@ -252,4 +253,46 @@ fn a_column_gets_its_surface_area_and_length() {
     }
     assert!((value("IFCQUANTITYAREA", "OuterSurfaceArea") - expected).abs() < 1e-9);
     assert!((value("IFCQUANTITYLENGTH", "Length") - 2.8).abs() < 1e-9);
+}
+
+#[test]
+fn properties_the_application_adds_are_in_property_sets() {
+    use opo_ifc::{Property, PropertyValue};
+    let prop = |set: &str, name: &str, value| Property {
+        set: set.into(),
+        name: name.into(),
+        value,
+    };
+    let info = Info {
+        properties: vec![
+            prop("Project", "Supplier", PropertyValue::Text("Acme".into())),
+            prop("Project", "Cover", PropertyValue::Length(0.035)),
+            prop("Project", "Rake", PropertyValue::Angle(180.0)),
+            prop("Project", "Count", PropertyValue::Integer(4)),
+            prop("Project", "Ratio", PropertyValue::Real(0.5)),
+            prop("Project", "Precast", PropertyValue::Bool(true)),
+            prop("Other", "Note", PropertyValue::Text("x".into())),
+        ],
+        ..Info::default()
+    };
+    let f = written_with(opo_ifc::Options::default(), info);
+    for want in [
+        "IFCPROPERTYSINGLEVALUE('Supplier',$,IFCLABEL('Acme'),$)",
+        "IFCPROPERTYSINGLEVALUE('Cover',$,IFCLENGTHMEASURE(0.035),$)",
+        "IFCPROPERTYSINGLEVALUE('Count',$,IFCINTEGER(4),$)",
+        "IFCPROPERTYSINGLEVALUE('Precast',$,IFCBOOLEAN(.T.),$)",
+        "IFCPROPERTYSINGLEVALUE('Note',$,IFCLABEL('x'),$)",
+    ] {
+        assert!(f.contains(want), "missing {want}");
+    }
+    let rake = f.lines().find(|l| l.contains("'Rake'")).unwrap();
+    assert!(rake.contains("IFCPLANEANGLEMEASURE(3.14159"), "{rake}");
+    assert_eq!(count(&f, "IFCPROPERTYSET"), 2 + base_sets());
+    // The two sets define the column.
+    assert!(f.contains("'Project'") && f.contains("'Other'"));
+}
+
+/// Property sets the column has without the application's.
+fn base_sets() -> usize {
+    count(&written(), "IFCPROPERTYSET")
 }
