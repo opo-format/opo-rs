@@ -3,7 +3,9 @@
 use std::path::PathBuf;
 
 use geo::{Area, BooleanOps};
-use opo_recipe::joins::{JoinKind, JoinOverride, JoinedWall, WallEnd, WallPlan, join_with};
+use opo_recipe::joins::{
+    JoinKind, JoinOverride, JoinedWall, WallEnd, WallPlan, join_with, with_saved_joins,
+};
 use serde_json::Value;
 
 fn spec_dir() -> PathBuf {
@@ -73,7 +75,8 @@ fn run(case: &Value, with_overrides: bool) -> Vec<JoinedWall> {
     let overrides: Vec<JoinOverride> = if with_overrides {
         case["overrides"]
             .as_array()
-            .unwrap()
+            .map(|a| a.as_slice())
+            .unwrap_or(&[])
             .iter()
             .map(|o| JoinOverride {
                 wall: o["wall"].as_u64().unwrap() as usize,
@@ -84,12 +87,38 @@ fn run(case: &Value, with_overrides: bool) -> Vec<JoinedWall> {
     } else {
         Vec::new()
     };
-    join_with(&walls, &overrides)
+    // The joins saved on the walls (proposal 0046): `join_start` and `join_end`.
+    let saved: Vec<[JoinKind; 2]> = case["walls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| {
+            if with_overrides {
+                [
+                    kind(w["join_start"].as_str().unwrap_or("automatic")),
+                    kind(w["join_end"].as_str().unwrap_or("automatic")),
+                ]
+            } else {
+                [JoinKind::Automatic; 2]
+            }
+        })
+        .collect();
+    join_with(&walls, &with_saved_joins(&saved, &overrides))
 }
 
 #[test]
 fn wall_meetings_follow_the_conformance_cases() {
-    let file = spec_dir().join("conformance/joins/wall-meetings.json");
+    check_file("wall-meetings.json");
+}
+
+/// Joins saved on the wall (proposal 0046).
+#[test]
+fn join_values_on_the_wall_follow_the_conformance_cases() {
+    check_file("wall-join-values.json");
+}
+
+fn check_file(name: &str) {
+    let file = spec_dir().join("conformance/joins").join(name);
     let doc: Value = serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
     let tol = doc["tolerance"].as_f64().unwrap();
     for case in doc["cases"].as_array().unwrap() {

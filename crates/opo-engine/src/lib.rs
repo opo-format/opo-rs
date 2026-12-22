@@ -1552,6 +1552,13 @@ pub fn build_scene_with_areas(
             )));
         }
     }
+    // The joins saved on the walls (proposal 0046), before the application's own.
+    let saved: Vec<_> = walls
+        .iter()
+        .map(|w| opo_recipe::joins::saved_joins(&w.ev))
+        .collect();
+    let joins = opo_recipe::joins::with_saved_joins(&saved, joins);
+    let joins = joins.as_slice();
     let mut plans = walls
         .iter()
         .map(|w| opo_recipe::joins::WallPlan::from_evaluation(&w.ev))
