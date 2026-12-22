@@ -11,6 +11,7 @@
 //! = 48 is a 48-gon) but every region also keeps its exact form, with true arcs. Drawn inputs may
 //! be curve values of lines, arcs and splines (`region`, `polyline`, `sweep`; proposal 0012).
 
+mod arc_cut;
 pub mod chord;
 pub mod convex;
 pub mod curve_join;
@@ -28,6 +29,7 @@ mod ops;
 mod poly;
 mod run;
 mod slot_check;
+pub mod top_line;
 pub mod wrap;
 
 use std::fmt;
