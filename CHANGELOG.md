@@ -4,6 +4,17 @@ What changed in the public API of the crates applications use (`opo-engine`, and
 
 For a longer walk through a move, see [upgrading-the-engine.md](https://github.com/opo-format/opo/blob/main/docs/applications/upgrading-the-engine.md) in the standard.
 
+## Unreleased (the next version raises `y`: breaking)
+
+### Breaking for applications
+
+These types are now `#[non_exhaustive]`, so that adding a field or a variant later does not break an application again: `Placement`, `Scene`, `SceneWall`, `WallSection`, `SceneObject`, `SceneElement`, `CutPart`, `DrawingItem`, `Parameter`, `SlotInfo`, `Frame`, `Anchor` and `Body`.
+
+- You can no longer write a struct of these types out in full, or match one without `..`. **Do:** for a placement, `Placement::new(object, wall, at)` with `.with_height()`, `.with_offset()`, `.with_from()` and `.with_width()`. A value you already hold can still have its fields changed.
+- A `match` on `Body` (or on `Anchor`) needs a catch-all arm. **Do:** make that arm report the part you do not know (an error, or a message to the user). Never skip it silently: the part would vanish from the model.
+
+Upgrade once, from your pin straight to this version, not through 0.3.0.
+
 ## 0.2.0 and 0.3.0 (compared with 0.1.0)
 
 ### Breaking for applications

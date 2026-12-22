@@ -63,10 +63,7 @@ fn rounded_corners_follow_the_conformance_cases() {
             .collect();
         let placements: Vec<_> = hosted
             .iter()
-            .map(|(e, at, from)| Placement {
-                from: *from,
-                ..Placement::new(e, 0, *at)
-            })
+            .map(|(e, at, from)| Placement::new(e, 0, *at).with_from(*from))
             .collect();
         let scene =
             build_scene(&[&ev], &placements, Lod::Medium).unwrap_or_else(|e| panic!("{id}: {e}"));

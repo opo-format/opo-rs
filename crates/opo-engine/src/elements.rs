@@ -14,6 +14,7 @@ use crate::{Error, Evaluated};
 
 /// One layer of an element after the cuts.
 #[derive(Debug, Clone, PartialEq, Serialize)]
+#[non_exhaustive]
 pub struct CutPart {
     /// The layer's material key.
     pub material: Option<String>,
@@ -28,6 +29,7 @@ pub struct CutPart {
 /// An element of a scene other than a wall (a slab, a column…) with its layers cut by the
 /// table of proposal 0011.
 #[derive(Debug, Clone, PartialEq, Serialize)]
+#[non_exhaustive]
 pub struct SceneElement {
     /// Its IFC class.
     pub class: String,

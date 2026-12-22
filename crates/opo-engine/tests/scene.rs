@@ -38,6 +38,7 @@ fn extrusions(b: &Body, out: &mut Vec<([f64; 3], f64)>) {
             extrusions(from, out);
             minus.iter().for_each(|x| extrusions(x, out));
         }
+        other => panic!("a kind of body this test does not know: {other:?}"),
     }
 }
 
@@ -310,11 +311,11 @@ fn a_placement_lifts_and_moves_its_object_across_the_wall() {
         (low, y, sym_z)
     };
     let (z0, y0, _) = spot(Placement::new(&d, 0, 2.0));
-    let (z1, y1, sym) = spot(Placement {
-        height: 0.3,
-        offset: 0.05,
-        ..Placement::new(&d, 0, 2.0)
-    });
+    let (z1, y1, sym) = spot(
+        Placement::new(&d, 0, 2.0)
+            .with_height(0.3)
+            .with_offset(0.05),
+    );
     assert!((z1 - z0 - 0.3).abs() < 1e-9, "lifted 0.3 m: {z0} -> {z1}");
     assert!((y1 - y0 - 0.05).abs() < 1e-9, "moved 50 mm to the front");
     assert!(sym < 1e-12, "plan symbols stay at z = 0");
@@ -555,6 +556,7 @@ fn opo_recipe_bounds(b: &Body) -> ([f64; 3], [f64; 3]) {
             Body::Loft { sections } => out.extend(sections.iter().flatten().copied()),
             Body::Union { of } => of.iter().for_each(|x| walk(x, out)),
             Body::Difference { from, .. } => walk(from, out),
+            other => panic!("a kind of body this test does not know: {other:?}"),
         }
     }
     walk(b, &mut pts);
@@ -933,10 +935,7 @@ fn a_door_in_a_curved_wall_cuts_the_layers_with_parallel_sides() {
     let plain: f64 = whole.walls[0].layers.iter().map(|(p, _)| p.area()).sum();
     assert!((plain - 1.884956).abs() < 1e-6, "{plain}");
     let half = std::f64::consts::FRAC_PI_2 * 4.0 / 2.0;
-    let place = Placement {
-        width: Some(1.0),
-        ..Placement::new(&d, 0, half)
-    };
+    let place = Placement::new(&d, 0, half).with_width(1.0);
     let scene = build_scene(&[&ev], &[place], Lod::Medium).unwrap();
     let cut: f64 = scene.walls[0].layers.iter().map(|(p, _)| p.area()).sum();
     // The door's void is `w` wide along the chord; the plan loses the strip between its two
