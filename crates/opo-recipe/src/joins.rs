@@ -720,6 +720,90 @@ pub fn join(walls: &[WallPlan]) -> Vec<JoinedWall> {
 /// An end without an override is [`JoinKind::Automatic`]; an override on an end that meets
 /// nothing is ignored. The wall placed first in `walls` runs through at a butt.
 pub fn join_with(walls: &[WallPlan], overrides: &[JoinOverride]) -> Vec<JoinedWall> {
+    // A wall whose path comes back to its start (a closed room, one wall for its four sides) is
+    // joined at the closing corner like any other corner: it is cut at a vertex into two walls
+    // that meet at both ends, and their results are put back together.
+    let closed = |w: &WallPlan| {
+        w.curve.is_none()
+            && w.top_line.is_none()
+            && w.path.len() >= 4
+            && w.path
+                .first()
+                .zip(w.path.last())
+                .is_some_and(|(a, b)| (a[0] - b[0]).hypot(a[1] - b[1]) <= MEET)
+    };
+    if !walls.iter().any(closed) {
+        return join_with_open(walls, overrides);
+    }
+    // For each original wall, the positions of its parts in the split list.
+    let mut split: Vec<WallPlan> = Vec::new();
+    let mut parts: Vec<Vec<usize>> = Vec::new();
+    for w in walls {
+        if closed(w) {
+            let k = w.path.len() / 2;
+            let (mut a, mut b) = (w.clone(), w.clone());
+            a.path = w.path[..=k].to_vec();
+            b.path = w.path[k..].to_vec();
+            parts.push(vec![split.len(), split.len() + 1]);
+            split.extend([a, b]);
+        } else {
+            parts.push(vec![split.len()]);
+            split.push(w.clone());
+        }
+    }
+    let of_part: Vec<usize> = parts
+        .iter()
+        .enumerate()
+        .flat_map(|(i, p)| p.iter().map(move |_| i))
+        .collect();
+    let overrides: Vec<JoinOverride> = overrides
+        .iter()
+        .filter_map(|o| {
+            let p = parts.get(o.wall)?;
+            let wall = match (o.end, p.len()) {
+                (WallEnd::Start, _) => p[0],
+                (WallEnd::End, n) => p[n - 1],
+            };
+            Some(JoinOverride { wall, ..*o })
+        })
+        .collect();
+    let done = join_with_open(&split, &overrides);
+    parts
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let mut first = done[p[0]].clone();
+            first.meetings.retain(|m| of_part[m.other] != i);
+            for m in &mut first.meetings {
+                m.other = of_part[m.other];
+            }
+            for &q in &p[1..] {
+                let more = &done[q];
+                first.shape = crate::cuts::union_welded([&first.shape, &more.shape]);
+                for (l, m) in first.layers.iter_mut().zip(&more.layers) {
+                    l.0 = crate::cuts::union_welded([&l.0, &m.0]);
+                }
+                for (a, b) in first.pieces.iter_mut().zip(&more.pieces) {
+                    a.2 = crate::cuts::union_welded([&a.2, &b.2]);
+                }
+                first
+                    .meetings
+                    .extend(
+                        more.meetings
+                            .iter()
+                            .filter(|m| of_part[m.other] != i)
+                            .map(|m| Meeting {
+                                other: of_part[m.other],
+                                ..*m
+                            }),
+                    );
+            }
+            first
+        })
+        .collect()
+}
+
+fn join_with_open(walls: &[WallPlan], overrides: &[JoinOverride]) -> Vec<JoinedWall> {
     let walls = shared_corners(walls);
     let n = walls.len();
     let mut out = join_active(&walls, &vec![true; n], overrides, None);
@@ -2206,5 +2290,46 @@ mod tests {
         let j = join(&walls);
         let shared = j[0].shape.intersection(&j[3].shape).unsigned_area();
         assert!(shared < 1e-9, "{shared}");
+    }
+
+    #[test]
+    fn a_wall_whose_path_comes_back_to_its_start_joins_at_the_closing_corner() {
+        // One wall for the four sides of a room is the same as four walls: same plan, same
+        // layers, a mitre at every corner including the closing one.
+        let wall = |path: Vec<[f64; 2]>| WallPlan {
+            path,
+            left: 0.15,
+            thickness: 0.3,
+            layers: vec![
+                (0.0, 0.1, Some("brick".into()), Some("finish".into())),
+                (0.1, 0.1, Some("wool".into()), Some("insulation".into())),
+                (0.2, 0.1, Some("block".into()), Some("structure".into())),
+            ],
+            bottom: 0.0,
+            top: 3.0,
+            curve: None,
+            top_line: None,
+        };
+        let corners = [[0.0, 0.0], [4.0, 0.0], [4.0, 4.0], [0.0, 4.0], [0.0, 0.0]];
+        let one = join(&[wall(corners.to_vec())]);
+        let four = join(
+            &(0..4)
+                .map(|i| wall(vec![corners[i], corners[i + 1]]))
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(one.len(), 1);
+        for k in 0..3 {
+            let a = one[0].layers[k].0.unsigned_area();
+            let b: f64 = four.iter().map(|j| j.layers[k].0.unsigned_area()).sum();
+            assert!((a - b).abs() < 1e-6, "layer {k}: {a} against {b}");
+        }
+        let (a, b) = (
+            one[0].shape.unsigned_area(),
+            four.iter().map(|j| j.shape.unsigned_area()).sum::<f64>(),
+        );
+        assert!((a - b).abs() < 1e-6, "shape {a} against {b}");
+        // The room is one ring: the shape has a hole, and no wall end is left open.
+        assert_eq!(one[0].shape.0.len(), 1);
+        assert_eq!(one[0].shape.0[0].interiors().len(), 1);
     }
 }
