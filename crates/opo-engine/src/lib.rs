@@ -1827,8 +1827,50 @@ pub fn build_scene_with_elements(
                 for (area, _) in &mut layer_areas[p.wall] {
                     *area = opo_recipe::joins::difference_exact(area, &foot);
                 }
-                if let Some((lo, hi)) = raw_void.as_ref().and_then(opo_recipe::chord::bounds) {
-                    void_boxes[p.wall].push((foot.clone(), lo[2] + lift, hi[2] + lift));
+                match &raw_void {
+                    // An opening with notches: each solid is cut from the pieces by itself.
+                    Some(Body::Union { of }) if of.len() > 1 => {
+                        let size = |b: &Body| {
+                            opo_recipe::chord::bounds(b).map_or(0.0, |(lo, hi)| {
+                                (hi[0] - lo[0]) * (hi[1] - lo[1]) * (hi[2] - lo[2])
+                            })
+                        };
+                        let biggest = of.iter().map(size).fold(0.0, f64::max);
+                        for solid in of {
+                            let Some((lo, hi)) = opo_recipe::chord::bounds(solid) else {
+                                continue;
+                            };
+                            // The opening itself, where the cut height meets it, keeps its
+                            // exact footprint (an arch is not a box).
+                            if size(solid) >= biggest && lo[2] <= h && h <= hi[2] {
+                                void_boxes[p.wall].push((foot.clone(), lo[2] + lift, hi[2] + lift));
+                                continue;
+                            }
+                            let ring: Vec<(f64, f64)> = [
+                                [lo[0], lo[1]],
+                                [hi[0], lo[1]],
+                                [hi[0], hi[1]],
+                                [lo[0], hi[1]],
+                            ]
+                            .iter()
+                            .map(|q| {
+                                let w = place([q[0], q[1], 0.0]);
+                                (w[0], w[1])
+                            })
+                            .collect();
+                            let rect = opo_recipe::MultiPolygon(vec![opo_recipe::Polygon::new(
+                                opo_recipe::LineString::from(ring),
+                                vec![],
+                            )]);
+                            void_boxes[p.wall].push((rect, lo[2] + lift, hi[2] + lift));
+                        }
+                    }
+                    Some(v) => {
+                        if let Some((lo, hi)) = opo_recipe::chord::bounds(v) {
+                            void_boxes[p.wall].push((foot.clone(), lo[2] + lift, hi[2] + lift));
+                        }
+                    }
+                    None => {}
                 }
                 opening = Some((p.wall, foot, o, d));
             }
@@ -1870,49 +1912,50 @@ pub fn build_scene_with_elements(
             openings.push((w, foot, o, d, frame));
         }
         if chord.is_none()
-            && let Some((lo, hi)) = placed_void.as_ref().and_then(opo_recipe::chord::bounds)
+            && let Some(raw) = &raw_void
         {
-            let along: Vec<f64> = [
-                [lo[0], lo[1]],
-                [lo[0], hi[1]],
-                [hi[0], lo[1]],
-                [hi[0], hi[1]],
-            ]
-            .iter()
-            .map(|q| at + (q[0] - o[0]) * d[0] + (q[1] - o[1]) * d[1])
-            .collect();
-            // How far across the wall the void reaches (offsets from the path, to the left) and
-            // its outline in the plane of the wall (an arched head is not a box).
-            let n = [-d[1], d[0]];
-            let across: Vec<f64> = [
-                [lo[0], lo[1]],
-                [lo[0], hi[1]],
-                [hi[0], lo[1]],
-                [hi[0], hi[1]],
-            ]
-            .iter()
-            .map(|q| (q[0] - o[0]) * n[0] + (q[1] - o[1]) * n[1])
-            .collect();
-            let across = [
-                across.iter().copied().fold(f64::INFINITY, f64::min),
-                across.iter().copied().fold(f64::NEG_INFINITY, f64::max),
-            ];
-            let through = across[0] <= wall_back + 1e-6 && across[1] >= wall_front - 1e-6;
-            section_voids[p.wall].push((
-                [
-                    along.iter().copied().fold(f64::INFINITY, f64::min),
-                    along.iter().copied().fold(f64::NEG_INFINITY, f64::max),
-                ],
-                opo_recipe::wrap::SectionVoid {
-                    z: [lo[2], hi[2]],
-                    frame,
-                    across: (!through).then_some(across),
-                    outline: placed_void
-                        .as_ref()
-                        .map(|v| opo_recipe::wrap::void_outline(v, o, d, at))
-                        .unwrap_or_default(),
-                },
-            ));
+            // Each solid of the void is cut from the layers as it is: an opening with notches
+            // for sill boards is not its box. The largest solid is the opening itself (the
+            // layers wrap round it); the others are notches.
+            let mut solids: Vec<&Body> = Vec::new();
+            fn flat<'b>(b: &'b Body, out: &mut Vec<&'b Body>) {
+                match b {
+                    Body::Union { of } => of.iter().for_each(|x| flat(x, out)),
+                    other => out.push(other),
+                }
+            }
+            flat(raw, &mut solids);
+            let size = |b: &Body| {
+                opo_recipe::chord::bounds(b).map_or(0.0, |(lo, hi)| {
+                    (hi[0] - lo[0]) * (hi[1] - lo[1]) * (hi[2] - lo[2])
+                })
+            };
+            let main = solids
+                .iter()
+                .enumerate()
+                .max_by(|a, b| size(a.1).total_cmp(&size(b.1)))
+                .map(|(k, _)| k);
+            for (k, solid) in solids.iter().enumerate() {
+                let Some((lo, hi)) = opo_recipe::chord::bounds(solid) else {
+                    continue;
+                };
+                // Along the wall x of the object is the distance from `at`; across it y is the
+                // offset from the path, towards the front, by the seat.
+                let along = [at + lo[0], at + hi[0]];
+                let across = [lo[1] + seat, hi[1] + seat];
+                let through = across[0] <= wall_back + 1e-6 && across[1] >= wall_front - 1e-6;
+                let is_main = Some(k) == main;
+                section_voids[p.wall].push((
+                    along,
+                    opo_recipe::wrap::SectionVoid {
+                        z: [lo[2] + lift, hi[2] + lift],
+                        frame: if is_main { frame } else { None },
+                        across: (!through).then_some(across),
+                        outline: opo_recipe::wrap::void_outline(&solid.mapped(&place), o, d, at),
+                        notch: !is_main,
+                    },
+                ));
+            }
         }
         let symbols = p
             .object

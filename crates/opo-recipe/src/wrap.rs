@@ -416,6 +416,10 @@ pub struct SectionVoid {
     /// height), for a head or sill that is not flat (an arch). Empty: the box `z` over the
     /// void's whole range.
     pub outline: Vec<Vec<[f64; 2]>>,
+    /// Whether this is a notch of the opening (a recess for a sill board, a pocket beside the
+    /// opening) and not the opening itself: it is cut from every layer but the layers do not
+    /// wrap round it.
+    pub notch: bool,
 }
 
 impl SectionVoid {
@@ -426,6 +430,7 @@ impl SectionVoid {
             frame,
             across: None,
             outline: Vec::new(),
+            notch: false,
         }
     }
 
@@ -636,6 +641,9 @@ pub fn section_areas_at(
         *a = lines.snapped(a, 1e-7);
     }
     for v in voids {
+        if v.notch {
+            continue;
+        }
         let (sill, head) = (v.z[0] > bottom + 1e-9, v.z[1] < top - 1e-9);
         let niche = v
             .across
@@ -721,6 +729,27 @@ mod tests {
         assert!((wrapped[1] - square[1] + 2.0 * 0.015 * 0.2).abs() < 1e-9);
         assert!((wrapped[2] - square[2] + 2.0 * 0.015 * 0.015).abs() < 1e-9);
         assert!((wrapped.iter().sum::<f64>() - square.iter().sum::<f64>()).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_notch_is_cut_as_it_is_and_nothing_wraps_round_it() {
+        // The opening 0.9 to 2.1 high through the wall, and a notch for a sill board 0.87 to
+        // 0.9 high in the front half only (y from 0 to 0.115): the notch takes its own
+        // volume, not that of the box round both.
+        let opening = void([0.9, 2.1], None);
+        let notch = SectionVoid {
+            z: [0.87, 0.9],
+            across: Some([0.0, 0.115]),
+            notch: true,
+            ..void([0.87, 0.9], None)
+        };
+        let with = areas(Wrap::Openings, &[opening.clone(), notch]);
+        let without = areas(Wrap::Openings, &[opening]);
+        let taken = 0.03 * 0.115;
+        assert!(
+            (without.iter().sum::<f64>() - with.iter().sum::<f64>() - taken).abs() < 1e-9,
+            "{with:?} {without:?}"
+        );
     }
 
     #[test]
@@ -818,6 +847,7 @@ mod tests {
             frame: None,
             across: Some([0.0, 0.115]),
             outline: Vec::new(),
+            notch: false,
         };
         let wrapped = section_areas(&l, 0.115, 0.23, 0.0, 3.0, std::slice::from_ref(&niche));
         let plain = section_areas(&layers(Wrap::None), 0.115, 0.23, 0.0, 3.0, &[niche]);
@@ -851,6 +881,7 @@ mod tests {
             frame: None,
             across: None,
             outline: vec![outline],
+            notch: false,
         };
         let mid = v.z_at(2.0).unwrap();
         assert!((mid[1] - 2.5).abs() < 1e-3, "{mid:?}");
