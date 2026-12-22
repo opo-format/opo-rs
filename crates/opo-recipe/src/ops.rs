@@ -1381,27 +1381,73 @@ fn newell(r: &[V3]) -> V3 {
     n
 }
 
-/// The exact solid of a loft between two equal flat sections: the first one pulled to the last.
-/// `None` for any other loft, whose sides may be twisted.
+/// The exact solid of a loft between two flat sections whose matching points lie on lines
+/// parallel to one direction: the first section pulled along it. Equal sections give one
+/// extrusion. Sections in different planes (the two cut ends of a mitred stretch of a round
+/// rail, lofted by hand) give the prism pulled past both planes, less one cutter at each end,
+/// as a cut sweep does. `None` for any other loft, whose sides may be twisted.
 fn prism(rings: &[Vec<V3>]) -> Option<Body> {
     let [first, last] = rings else { return None };
     let direction = sub(last[0], first[0]);
+    let len = norm(direction);
+    if len < 1e-12 {
+        return None;
+    }
+    let d = scale(direction, 1.0 / len);
+    // The extrusion of a flat ring pulled by `by`, the ring turned counter-clockwise about it.
+    let pull = |ring: &[V3], by: V3| {
+        let mut outer = ring.to_vec();
+        if dot(by, newell(ring)) < 0.0 {
+            outer.reverse();
+        }
+        Body::Extrusion {
+            outer: Loop::polygon(&outer),
+            holes: Vec::new(),
+            direction: by,
+        }
+    };
+    let flat = |ring: &[V3]| {
+        let n = unit(newell(ring));
+        ring.iter().all(|p| dot(sub(*p, ring[0]), n).abs() < 1e-9)
+    };
+    if !flat(first) || !flat(last) || dot(unit(newell(first)), d).abs() < 1e-9 {
+        return None;
+    }
     let equal = first
         .iter()
         .zip(last)
         .all(|(a, b)| norm(sub(sub(*b, *a), direction)) < 1e-9);
-    let n = unit(newell(first));
-    let flat = first.iter().all(|p| dot(sub(*p, first[0]), n).abs() < 1e-9);
-    // A section that turns clockwise about the pull is reversed, so the loop is counter-clockwise.
-    let turn = dot(direction, n);
-    let mut outer = first.clone();
-    if turn < 0.0 {
-        outer.reverse();
+    if equal {
+        return Some(pull(first, direction));
     }
-    (equal && flat && turn.abs() > 1e-12).then(|| Body::Extrusion {
-        outer: Loop::polygon(&outer),
-        holes: Vec::new(),
-        direction,
+    // How far each point of the last section lies along the pull from its first-section mate.
+    // The lines must be parallel to the pull and keep some length.
+    let slides: Vec<f64> = first
+        .iter()
+        .zip(last)
+        .map(|(a, b)| dot(sub(*b, *a), d))
+        .collect();
+    let parallel = first
+        .iter()
+        .zip(last)
+        .zip(&slides)
+        .all(|((a, b), t)| norm(sub(sub(*b, *a), scale(d, *t))) < 1e-7 * len.max(1.0));
+    let [lo, hi] = slides
+        .iter()
+        .fold([f64::MAX, f64::MIN], |r, x| [r[0].min(*x), r[1].max(*x)]);
+    if !parallel || lo < 1e-9 || dot(unit(newell(last)), d).abs() < 1e-9 {
+        return None;
+    }
+    // A margin so both cut planes clear the pulled body.
+    const M: f64 = 0.01;
+    let behind: Vec<V3> = first.iter().map(|p| sub(*p, scale(d, M))).collect();
+    let body = pull(&behind, scale(d, hi + 2.0 * M));
+    Some(Body::Difference {
+        from: Box::new(body),
+        minus: vec![
+            pull(first, scale(d, -2.0 * M)),
+            pull(last, scale(d, hi - lo + 2.0 * M)),
+        ],
     })
 }
 
@@ -1942,6 +1988,38 @@ mod tests {
         };
         assert!(at_end(0.1).all(|p| (p[0] - 3.9).abs() < 1e-12));
         assert!(at_end(-0.1).all(|p| (p[0] - 4.1).abs() < 1e-12));
+    }
+
+    #[test]
+    fn a_hand_lofted_mitred_round_stretch_is_exact() {
+        // A stretch of a round rail along x, 2 m long on its axis, mitred at its end by a
+        // plane at 45 degrees to it (normal (1, 1, 0)): the way a railing lofts each stretch.
+        let r = 0.02;
+        let ring = |mitre: bool| -> V {
+            let pts = (0..32).map(|k| {
+                let t = f64::from(k) * std::f64::consts::TAU / 32.0;
+                let (y, z) = (r * t.cos(), r * t.sin());
+                let x = if mitre { 2.0 - y } else { 0.0 };
+                pt(&[x, y, z])
+            });
+            V::List(pts.collect())
+        };
+        let s = apply(
+            Op::Loft,
+            Plane::Xy,
+            &[V::List(vec![ring(false), ring(true)])],
+        )
+        .unwrap();
+        let g = &flatten(&s).unwrap()[0];
+        let Some(Exact::Body { body }) = &g.exact else {
+            panic!("a mitred loft of flat sections has an exact body");
+        };
+        assert!(matches!(body, Body::Difference { .. }));
+        let (e, m) = (body.volume(), g.solid().unwrap().volume());
+        // The axis is 2 m long: the mitre only trades a wedge from one side to the other.
+        assert!((e - m).abs() < 1e-6 * m, "{e} {m}");
+        let want = 0.5 * 32.0 * r * r * (std::f64::consts::TAU / 32.0).sin() * 2.0;
+        assert!((e - want).abs() < 1e-6 * want, "{e} {want}");
     }
 
     #[test]
