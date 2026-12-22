@@ -588,6 +588,51 @@ pub(crate) fn apply(op: Op, plane: Plane, a: &[Value]) -> Result<Value, Error> {
             let t = num(op, "angle", arg(2))?.to_radians();
             let (cs, sn) = (t.cos(), t.sin());
             let items = flatten(arg(0))?;
+            if !matches!(arg(3), Value::Null) {
+                // Proposal 0020: a 3D turn about the line through `center` along `axis`.
+                let axis = coords(op, "axis", arg(3), 3)?;
+                if axis.len() != 3 {
+                    return Err(Error::Op("rotate: 'axis' needs 3 coordinates".into()));
+                }
+                let len = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
+                if len < 1e-9 {
+                    return Err(Error::Op("rotate: 'axis' has no direction".into()));
+                }
+                if c.len() != 3 {
+                    return Err(Error::Op(
+                        "rotate: 'axis' needs a 3D 'center' (three coordinates)".into(),
+                    ));
+                }
+                let k = [axis[0] / len, axis[1] / len, axis[2] / len];
+                let o = [c[0], c[1], c[2]];
+                return Ok(list_value(
+                    transform_3d(
+                        items,
+                        |p| {
+                            // Rodrigues: v cos t + (k x v) sin t + k (k . v) (1 - cos t).
+                            let v = [p[0] - o[0], p[1] - o[1], p[2] - o[2]];
+                            let kv = k[0] * v[0] + k[1] * v[1] + k[2] * v[2];
+                            let cr = [
+                                k[1] * v[2] - k[2] * v[1],
+                                k[2] * v[0] - k[0] * v[2],
+                                k[0] * v[1] - k[1] * v[0],
+                            ];
+                            [
+                                o[0] + v[0] * cs + cr[0] * sn + k[0] * kv * (1.0 - cs),
+                                o[1] + v[1] * cs + cr[1] * sn + k[1] * kv * (1.0 - cs),
+                                o[2] + v[2] * cs + cr[2] * sn + k[2] * kv * (1.0 - cs),
+                            ]
+                        },
+                        false,
+                    )
+                    .map_err(|e| match e {
+                        Error::Op(m) => {
+                            Error::Op(format!("rotate: 'axis' is for 3D geometry; {m}"))
+                        }
+                        other => other,
+                    })?,
+                ));
+            }
             if c.len() == 2 {
                 list_value(transform_2d(items, |[u, v]| {
                     let (x, y) = (u - c[0], v - c[1]);
@@ -2541,6 +2586,91 @@ mod tests {
         .unwrap();
         let s = apply(Op::Revolve, Plane::Xy, &revolve_args(r, 90.0, None)).unwrap();
         assert!(flatten(&s).unwrap()[0].exact.is_none());
+    }
+
+    fn sash() -> V {
+        apply(
+            Op::Box,
+            Plane::Xy,
+            &[pt(&[0.0, 0.0, 0.0]), pt(&[1.0, 0.1, 2.0])],
+        )
+        .unwrap()
+    }
+
+    fn corners(v: &V) -> ([f64; 3], [f64; 3]) {
+        mesh_bounds(flatten(v).unwrap()[0].solid().unwrap())
+    }
+
+    #[test]
+    fn rotate_about_a_level_axis_opens_a_top_hung_sash() {
+        // Proposal 0020, test 3: +90 degrees about the hinge line through [0, 0, 2] along x.
+        let args = |angle: f64, axis: &[f64]| {
+            vec![sash(), pt(&[0.0, 0.0, 2.0]), V::Number(angle), pt(axis)]
+        };
+        let open = apply(Op::Rotate, Plane::Xy, &args(90.0, &[1.0, 0.0, 0.0])).unwrap();
+        let (lo, hi) = corners(&open);
+        for (got, want) in lo
+            .iter()
+            .zip([0.0, 0.0, 2.0])
+            .chain(hi.iter().zip([1.0, 2.0, 2.1]))
+        {
+            assert!((got - want).abs() < 1e-9, "{lo:?} {hi:?}");
+        }
+        assert!((volume(&open) - 0.2).abs() < 1e-12);
+        // The other way (-90 degrees) and the opposite axis lie on the other side.
+        let back = apply(Op::Rotate, Plane::Xy, &args(-90.0, &[1.0, 0.0, 0.0])).unwrap();
+        let (lo, hi) = corners(&back);
+        assert!((lo[1] + 2.0).abs() < 1e-9 && hi[1].abs() < 1e-9 && (lo[2] - 1.9).abs() < 1e-9);
+        let opposite = apply(Op::Rotate, Plane::Xy, &args(90.0, &[-1.0, 0.0, 0.0])).unwrap();
+        assert_eq!(corners(&opposite).0[1].round(), -2.0);
+        // The length of the axis does not count.
+        let long = apply(Op::Rotate, Plane::Xy, &args(90.0, &[5.0, 0.0, 0.0])).unwrap();
+        assert!((corners(&long).1[1] - 2.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn rotate_with_the_z_axis_is_the_rotate_without_one() {
+        let plain = apply(
+            Op::Rotate,
+            Plane::Xy,
+            &[sash(), pt(&[0.0, 0.0, 0.0]), V::Number(90.0)],
+        )
+        .unwrap();
+        for axis in [[0.0, 0.0, 1.0], [0.0, 0.0, 5.0]] {
+            let with = apply(
+                Op::Rotate,
+                Plane::Xy,
+                &[sash(), pt(&[0.0, 0.0, 0.0]), V::Number(90.0), pt(&axis)],
+            )
+            .unwrap();
+            let (a, b) = (corners(&plain), corners(&with));
+            for k in 0..3 {
+                assert!((a.0[k] - b.0[k]).abs() < 1e-9 && (a.1[k] - b.1[k]).abs() < 1e-9);
+            }
+        }
+    }
+
+    #[test]
+    fn rotate_refuses_an_axis_without_a_direction_a_2d_centre_or_2d_geometry() {
+        let turn = |g: V, c: &[f64], axis: &[f64]| {
+            apply(
+                Op::Rotate,
+                Plane::Xy,
+                &[g, pt(c), V::Number(90.0), pt(axis)],
+            )
+        };
+        let e = turn(sash(), &[0.0, 0.0, 0.0], &[0.0, 0.0, 0.0]).unwrap_err();
+        assert!(e.to_string().contains("axis"), "{e}");
+        let e = turn(sash(), &[0.0, 0.0], &[1.0, 0.0, 0.0]).unwrap_err();
+        assert!(e.to_string().contains("3D"), "{e}");
+        let rect = apply(
+            Op::Rectangle,
+            Plane::Xy,
+            &[pt(&[0.0, 0.0]), pt(&[1.0, 1.0])],
+        )
+        .unwrap();
+        let e = turn(rect, &[0.0, 0.0, 0.0], &[1.0, 0.0, 0.0]).unwrap_err();
+        assert!(e.to_string().contains("3D geometry"), "{e}");
     }
 
     #[test]

@@ -739,7 +739,7 @@ impl Op {
             ),
             Op::Cylinder => (&["start", "end", "radius"], &["segments"]),
             Op::Move => (&["geometry", "by"], &[]),
-            Op::Rotate => (&["geometry", "center", "angle"], &[]),
+            Op::Rotate => (&["geometry", "center", "angle"], &["axis"]),
             Op::Mirror => (&["geometry", "axis"], &[]),
             Op::ForEach => (&["items", "do"], &["as", "index"]),
             Op::Instance => (&["object"], &["values", "inputs", "representation"]),
