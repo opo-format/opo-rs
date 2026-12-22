@@ -752,7 +752,11 @@ fn scene_section(args: &[String]) -> Result<bool, String> {
                     .atan2(a[0] - cx)
                     .total_cmp(&(b[1] - cy).atan2(b[0] - cx))
             });
-            let ring: Vec<(f64, f64)> = pts.iter().map(|p| (p[0], p[1])).collect();
+            // Pieces of one solid meet along edges that differ in the last digits; snapping to
+            // a 0.1 micrometre grid lets the union dissolve those edges instead of drawing
+            // them as a layer line.
+            let snap = |v: f64| (v * 1e7).round() / 1e7;
+            let ring: Vec<(f64, f64)> = pts.iter().map(|p| (snap(p[0]), snap(p[1]))).collect();
             let poly = opo_recipe::Polygon::new(opo_recipe::LineString::from(ring), vec![]);
             shape = shape.union(&opo_recipe::MultiPolygon(vec![poly]));
         }
