@@ -22,11 +22,12 @@ LIMIT = 1e-4  # m3 (100 cm3: tessellation noise stays below it)
 # door in the wall of radius 5.25 m shares 2,735 cm3) until the engine scribes trim to a curved
 # wall (opo-rs issue "Scribe trim boards to curved walls"). Only for a piece that is a board
 # (the IFC carries no part names): at most BOARD_THICKNESS thick, as an oriented box, and at
-# most BOARD_VOLUME in volume. A frame, leaf, sash or glass pane is never one, so it must
+# most BOARD_VOLUME in volume, and a strip or a hollow band, so not a pane of glass. A frame, leaf, sash or glass pane is never one, so it must
 # not overlap the wall at all.
 CURVED_WALL_TRIM = 3e-3
 BOARD_THICKNESS = 0.02  # m
 BOARD_VOLUME = 1e-2  # m3
+BOARD_WIDTH = 0.12  # m
 
 
 def top(e):
@@ -44,9 +45,17 @@ def on_arc(e):
 
 
 def is_board(piece):
-    """Whether a closed piece of a door or window can be a casing or sill board."""
-    thin = min(piece.bounding_box_oriented.primitive.extents)
-    return thin <= BOARD_THICKNESS and abs(piece.volume) <= BOARD_VOLUME
+    """Whether a closed piece of a door or window can be a casing or sill board.
+
+    Thin and small, and either a strip (no wider than BOARD_WIDTH) or a hollow band (a casing
+    round an arch, which fills little of its box). A glass pane is thin too, but it is a solid
+    plate wider than a strip, so it never passes.
+    """
+    t = sorted(piece.bounding_box_oriented.primitive.extents)
+    volume = abs(piece.volume)
+    if t[0] > BOARD_THICKNESS or volume > BOARD_VOLUME:
+        return False
+    return t[1] <= BOARD_WIDTH or volume / (t[0] * t[1] * t[2]) < 0.3
 
 
 def mesh_of(shape):
