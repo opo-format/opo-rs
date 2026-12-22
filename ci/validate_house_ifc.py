@@ -32,9 +32,9 @@ def main(path):
     counts = {}
     for e in f.by_type("IfcProduct"):
         counts[e.is_a()] = counts.get(e.is_a(), 0) + 1
-    for cls, n in [("IfcWall", 11), ("IfcDoor", 5), ("IfcWindow", 10), ("IfcSlab", 2), ("IfcRoof", 1),
+    for cls, n in [("IfcWall", 11), ("IfcDoor", 6), ("IfcWindow", 10), ("IfcSlab", 2), ("IfcRoof", 1),
                    ("IfcStair", 1), ("IfcCurtainWall", 1), ("IfcSanitaryTerminal", 3), ("IfcFurniture", 4),
-                   ("IfcSpace", 5), ("IfcOpeningElement", 15)]:
+                   ("IfcSpace", 6), ("IfcOpeningElement", 16)]:
         if counts.get(cls) != n:
             problems.append(f"{cls}: {counts.get(cls)} written, {n} expected")
     # Every element is in one storey or is part of another element, never both.
@@ -66,8 +66,8 @@ def main(path):
         if len(reps) != 1 or len(reps[0].Items) != 1:
             problems.append(f"{w.Name}: not one solid")
     # Rooms are below their storey, with a net floor area (the outline less its holes).
-    wanted = {"G01": ("Ground", 32.64), "G02": ("Ground", 18.24), "G03": ("Ground", 13.44),
-              "F01": ("First", 28.19), "F02": ("First", 32.64)}
+    wanted = {"G01": ("Ground", 30.55), "G02": ("Ground", 17.39), "G03": ("Ground", 12.69),
+              "F01": ("First", 22.09), "F02": ("First", 22.09), "F03": ("First", 11.22)}
     for sp in f.by_type("IfcSpace"):
         storey, area = wanted[sp.Name]
         got = element.get_psets(sp, qtos_only=True)["Qto_SpaceBaseQuantities"]["NetFloorArea"]
