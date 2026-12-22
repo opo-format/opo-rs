@@ -81,6 +81,36 @@ impl Convex {
         Convex { faces }
     }
 
+    /// A convex flat polygon `ring` (corners in order, either way round) swept along `d`: one
+    /// convex solid with a face for each side, for a drawing of a round bar as chords. `None`
+    /// if the polygon has fewer than three corners or `d` lies in its plane.
+    pub fn polygon_prism(ring: &[V], d: V) -> Option<Convex> {
+        if ring.len() < 3 {
+            return None;
+        }
+        let u: Vec<V> = ring.iter().map(|p| add(*p, d)).collect();
+        let mut faces = vec![ring.to_vec(), u.clone()];
+        for i in 0..ring.len() {
+            let j = (i + 1) % ring.len();
+            faces.push(vec![ring[i], ring[j], u[j], u[i]]);
+        }
+        let c = scale(
+            ring.iter().chain(&u).fold([0.0; 3], |a, p| add(a, *p)),
+            1.0 / (2 * ring.len()) as f64,
+        );
+        for f in &mut faces {
+            let n = face_normal(f);
+            if norm(n) < 1e-12 {
+                return None;
+            }
+            if dot(n, sub(f[0], c)) < 0.0 {
+                f.reverse();
+            }
+        }
+        let s = Convex { faces };
+        (s.volume() > 1e-12).then_some(s)
+    }
+
     /// The convex hull of a few points (at most a dozen: every triple is tried as a face), or
     /// `None` if they lie in one plane. For measuring bodies that are nearly convex pieces, a
     /// slice of a revolution or of a loft.
@@ -266,6 +296,26 @@ impl Convex {
                 })
             })
             .collect()
+    }
+
+    /// Where the segment from `p0` along `d` (parameter 0 to 1) is inside the solid: the range
+    /// of the parameter, or `None` if the segment misses it or only touches it.
+    pub fn chord(&self, p0: V, d: V) -> Option<[f64; 2]> {
+        let (mut t0, mut t1) = (0.0f64, 1.0f64);
+        for (n, c) in self.planes() {
+            let a = dot(n, d);
+            let b = c - dot(n, p0);
+            if a.abs() < 1e-12 {
+                if b < -1e-12 {
+                    return None;
+                }
+            } else if a > 0.0 {
+                t1 = t1.min(b / a);
+            } else {
+                t0 = t0.max(b / a);
+            }
+        }
+        (t1 - t0 > 1e-12).then_some([t0, t1])
     }
 
     /// What of `self` is not in `other`: convex pieces that fill it. The solids share space

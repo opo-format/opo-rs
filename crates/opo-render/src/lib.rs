@@ -802,7 +802,7 @@ fn derived_plan(
     bounds: &mut Bounds,
 ) -> Result<(), Error> {
     use opo_model::DeriveMethod;
-    let h = opo_recipe::derive::cut_height(ev);
+    let h = opo_recipe::derive::plan_cut_height(ev, d);
     let solids: Vec<(opo_recipe::Solid, Option<opo_model::Hatch>, bool)> =
         opo_recipe::derive::source_solids(
             def,
@@ -844,29 +844,6 @@ fn derived_plan(
         let p = pen(Some(LineClass::Projected), None);
         let mut path = String::new();
         for [a, b] in opo_recipe::derive::visible_edges_below(&refs, h) {
-            bounds.add(a);
-            bounds.add(b);
-            write!(path, "M{} {}L{} {}", n(a[0]), n(-a[1]), n(b[0]), n(-b[1])).unwrap();
-        }
-        if !path.is_empty() {
-            writeln!(body, "<path d=\"{path}\" {}/>", stroke(&p, scale)).unwrap();
-        }
-    }
-    // Items named in `derive.overhead_items` (proposal 0055): drawn whole as seen from above,
-    // overhead class, neither cut nor clipped at the cut height.
-    let overhead = opo_recipe::derive::overhead_solids(
-        def,
-        ev,
-        d,
-        Some(opo_model::DrawingView::Plan),
-        &opo_model::LodTable::default(),
-    )
-    .map_err(|e| Error::Recipe(e.to_string()))?;
-    if !overhead.is_empty() {
-        let refs: Vec<&opo_recipe::Solid> = overhead.iter().collect();
-        let p = pen(Some(LineClass::Overhead), None);
-        let mut path = String::new();
-        for [a, b] in opo_recipe::derive::visible_edges_above(&refs) {
             bounds.add(a);
             bounds.add(b);
             write!(path, "M{} {}L{} {}", n(a[0]), n(-a[1]), n(b[0]), n(-b[1])).unwrap();
@@ -1258,6 +1235,42 @@ fn draw_2d(
         let geoms = ev
             .items(&item.geometry)
             .map_err(|e| Error::Recipe(e.to_string()))?;
+        // Several unhatched regions of one dashed item (the steps above the cut of a stair) are
+        // drawn by their outlines with every shared edge once: two dashed lines over each
+        // other would fill each other's gaps and read as a solid line.
+        if !p.dash.is_empty()
+            && item.hatch.is_none()
+            && geoms.len() > 1
+            && geoms
+                .iter()
+                .all(|g| matches!(g.shape, Shape::Region { .. }))
+        {
+            let key = |q: [f64; 2]| [(q[0] * 1e6).round() as i64, (q[1] * 1e6).round() as i64];
+            let mut seen = std::collections::HashSet::new();
+            for g in &geoms {
+                let Shape::Region { shape, .. } = &g.shape else {
+                    continue;
+                };
+                for poly in shape {
+                    for ring in std::iter::once(poly.exterior()).chain(poly.interiors()) {
+                        let pts: Vec<[f64; 2]> = ring.coords().map(|c| [c.x, c.y]).collect();
+                        for w in pts.windows(2) {
+                            let (ka, kb) = (key(w[0]), key(w[1]));
+                            if ka == kb {
+                                continue;
+                            }
+                            let id = if ka <= kb { (ka, kb) } else { (kb, ka) };
+                            if seen.insert(id) {
+                                bounds.add(w[0]);
+                                bounds.add(w[1]);
+                                dashed_polyline(&[w[0], w[1]], &p, scale, &mut body);
+                            }
+                        }
+                    }
+                }
+            }
+            continue;
+        }
         for g in &geoms {
             match &g.shape {
                 Shape::Region { shape, .. } => {

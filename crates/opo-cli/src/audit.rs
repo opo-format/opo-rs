@@ -107,7 +107,10 @@ fn pieces(b: &Body) -> Option<Vec<Convex>> {
         }
         // A surface has no volume.
         Body::Face { .. } => Some(Vec::new()),
-        Body::Revolution { .. } => revolution_pieces(b).and_then(|p| checked(b, p)),
+        // Tight turns need finer steps than wide ones to stay within the volume check.
+        Body::Revolution { .. } => [5.0, 2.0, 1.0]
+            .iter()
+            .find_map(|d| revolution_pieces_by(b, *d).and_then(|p| checked(b, p))),
         Body::Loft { sections } => [1, 4, 16, 64]
             .iter()
             .find_map(|k| loft_pieces(sections, *k).and_then(|p| checked(b, p))),
@@ -127,6 +130,11 @@ fn checked(b: &Body, p: Vec<Convex>) -> Option<Vec<Convex>> {
 /// carried through a step of at most 5°, as the hull of its two positions (the surface is
 /// within a few mm³ of the true one for bodies the size of a stair).
 pub(crate) fn revolution_pieces(b: &Body) -> Option<Vec<Convex>> {
+    revolution_pieces_by(b, 5.0)
+}
+
+/// As [`revolution_pieces`], with steps of at most `step` degrees.
+fn revolution_pieces_by(b: &Body, step: f64) -> Option<Vec<Convex>> {
     let Body::Revolution {
         outer,
         holes,
@@ -148,7 +156,7 @@ pub(crate) fn revolution_pieces(b: &Body) -> Option<Vec<Convex>> {
         .flat_map(|c| c.points.iter().copied())
         .collect();
     let tris = convex::flat_triangles(&pts)?;
-    let steps = ((angle.abs() / 5.0).ceil() as usize).max(2);
+    let steps = ((angle.abs() / step).ceil() as usize).max(2);
     let a = {
         let l = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
         [axis[0] / l, axis[1] / l, axis[2] / l]
