@@ -1863,13 +1863,11 @@ impl Measured {
         }
     }
 
-    /// A wall's quantities (`Qto_WallBaseQuantities`). The wall has the thickness of its
-    /// layers all along, so its side areas are its volumes over the thickness, and its length
-    /// is its footprint over the thickness (the length of its centre line). The footprint is
-    /// measured from the uncut solid when that is made of vertical extrusions; the net
-    /// footprint is the same unless an opening reaches the foot of the wall (then it is not
-    /// written). Weights are the layers' shares of the volumes times their densities, where
-    /// every layer's material has one. Anything that cannot be measured stays `None`.
+    /// A wall's quantities (`Qto_WallBaseQuantities`, proposal 0021). The footprint areas are
+    /// the plan areas of the gross solid and of the net one (a void takes plan away only if it
+    /// runs through the whole height); the side areas are the sections by the middle surface
+    /// (a niche counts only where it passes the middle); the weights add up each layer's
+    /// volume times its density. What cannot be measured exactly stays `None`.
     fn of_wall(
         ev: &Evaluated<'_>,
         sw: &opo_engine::SceneWall,
@@ -1883,31 +1881,108 @@ impl Measured {
             ..Measured::default()
         };
         let Some(section) = &sw.section else {
-            return m;
+            return Self::of_curved_wall(ev, sw, solid, m);
         };
         let t = section.thickness;
         if t <= 0.0 {
             return m;
         }
-        m.gross_side_area = Some(gross / t);
-        m.net_side_area = Some(net / t);
+        // Proposal 0021. The wall has the thickness of its layers all along, so the section of
+        // its gross solid by the middle surface is the gross volume over the thickness.
+        let gross_side = gross / t;
+        m.gross_side_area = Some(gross_side);
+        let [bottom, top] = section.heights;
+        let flat =
+            section.top_line.is_empty() && section.bottom_line.is_empty() && section.face.is_none();
+        let (front, back) = (section.left, section.left - t);
+        let mid = section.left - t / 2.0;
+        // Along the middle surface the length of the wall is the area over the height.
+        let length_along = flat.then(|| gross_side / (top - bottom));
+        let voids = &section.voids;
+        let niches = voids.iter().any(|(_, v)| v.across.is_some());
+        // A void reaches the middle surface when it runs through the wall or passes it.
+        let reaches = |v: &opo_recipe::wrap::SectionVoid| {
+            v.across
+                .is_none_or(|[a, b]| a.min(b) < mid - 1e-9 && a.max(b) > mid + 1e-9)
+        };
+        m.net_side_area = if !niches {
+            // Every void runs through: its volume over the thickness is its area on the surface.
+            Some(net / t)
+        } else if !voids.iter().any(|(_, v)| reaches(v)) {
+            Some(gross_side)
+        } else if let (Some(len), true) = (length_along, voids.iter().all(|(r, v)| is_box(*r, v))) {
+            let rects: Vec<[f64; 4]> = voids
+                .iter()
+                .filter(|(_, v)| reaches(v))
+                .map(|([s0, s1], v)| {
+                    [
+                        s0.max(0.0),
+                        s1.min(len),
+                        v.z[0].max(bottom),
+                        v.z[1].min(top),
+                    ]
+                })
+                .filter(|r| r[1] > r[0] && r[3] > r[2])
+                .collect();
+            Some(gross_side - union_area(&rects))
+        } else {
+            None
+        };
         if let Some(foot) = footprint_area(solid) {
             m.gross_footprint_area = Some(foot);
             m.length = Some(foot / t);
-            let cutters: &[Body] = match &sw.body {
-                Body::Difference { minus, .. } => minus,
-                _ => &[],
+            // The wall above or below a void still covers the plan; only a void through the
+            // whole height takes its plan away.
+            let full =
+                |v: &opo_recipe::wrap::SectionVoid| v.z[0] <= bottom + 1e-9 && v.z[1] >= top - 1e-9;
+            let straight = section.path.len() == 2;
+            m.net_footprint_area = if !voids.iter().any(|(_, v)| full(v)) && flat {
+                Some(foot)
+            } else if let (true, true, Some(len)) = (
+                straight,
+                voids.iter().all(|(r, v)| is_box(*r, v)),
+                length_along,
+            ) {
+                let rects: Vec<[f64; 4]> = voids
+                    .iter()
+                    .filter(|(_, v)| full(v))
+                    .map(|([s0, s1], v)| {
+                        let [a, b] = v.across.unwrap_or([front, back]);
+                        [
+                            s0.max(0.0),
+                            s1.min(len),
+                            a.min(b).max(back),
+                            a.max(b).min(front),
+                        ]
+                    })
+                    .filter(|r| r[1] > r[0] && r[3] > r[2])
+                    .collect();
+                Some(foot - union_area(&rects))
+            } else {
+                None
             };
-            let base = lowest(solid);
-            let clear = cutters
-                .iter()
-                .all(|c| matches!((lowest(c), base), (Some(lo), Some(b)) if lo > b + 1e-9));
-            if clear {
-                m.net_footprint_area = Some(foot);
-            }
         }
+        // Weights add up each layer's volume times its material's density. The layers' parts
+        // are measured as their thickness's share of the volume, which is exact for one layer,
+        // and for layers of equal length when every void runs through them all and none wraps.
         let materials = &ev.object().definition().materials;
-        let mut share = Some((0.0, 0.0));
+        let areas: Vec<f64> = sw
+            .layers
+            .iter()
+            .zip(&section.layers)
+            .map(|((p, _), (l, _))| p.area() / l.thickness)
+            .collect();
+        let equal = areas
+            .windows(2)
+            .all(|w| (w[0] - w[1]).abs() <= 1e-9 * w[0].abs().max(1.0));
+        let exact = section.layers.len() == 1
+            || (equal
+                && !niches
+                && section
+                    .layers
+                    .iter()
+                    .all(|(l, _)| l.wrap == opo_recipe::wrap::Wrap::None));
+        let mut share = exact.then_some((0.0, 0.0));
         for (layer, key) in &section.layers {
             let density = key
                 .as_ref()
@@ -1924,6 +1999,64 @@ impl Measured {
         if let Some((g, n)) = share {
             m.gross_weight = Some(g);
             m.net_weight = Some(n);
+        }
+        m
+    }
+
+    /// The quantities of a wall along an arc, which has no vertical section (proposal 0021):
+    /// the thickness is the sum of its layers, the side area its volume over the thickness
+    /// (the middle surface is the mean of the two faces), and the net values are written only
+    /// when nothing is cut out of the wall. Weights only for one layer.
+    fn of_curved_wall(
+        ev: &Evaluated<'_>,
+        sw: &opo_engine::SceneWall,
+        solid: &Body,
+        mut m: Measured,
+    ) -> Measured {
+        let layers: Vec<(f64, Option<String>)> = match ev.value("layers") {
+            Ok(Json::Array(a)) => a
+                .iter()
+                .map(|l| {
+                    (
+                        l["thickness"].as_f64().unwrap_or(0.0),
+                        l["material"].as_str().map(str::to_string),
+                    )
+                })
+                .collect(),
+            _ => return m,
+        };
+        let t: f64 = layers.iter().map(|l| l.0).sum();
+        let (Some(gross), Some(net)) = (m.gross_volume, m.net_volume) else {
+            return m;
+        };
+        if t <= 0.0 {
+            return m;
+        }
+        m.gross_side_area = Some(gross / t);
+        let uncut = !matches!(sw.body, Body::Difference { .. });
+        if uncut {
+            m.net_side_area = m.gross_side_area;
+        }
+        if let Some(foot) = footprint_area(solid) {
+            m.gross_footprint_area = Some(foot);
+            m.length = Some(foot / t);
+            if uncut {
+                m.net_footprint_area = Some(foot);
+            }
+        }
+        if let [(_, Some(key))] = layers.as_slice() {
+            let density = ev
+                .object()
+                .definition()
+                .materials
+                .iter()
+                .flatten()
+                .find(|(k, _)| k == key)
+                .and_then(|(_, m)| m.density);
+            if let Some(d) = density {
+                m.gross_weight = Some(gross * d);
+                m.net_weight = Some(net * d);
+            }
         }
         m
     }
@@ -1982,30 +2115,6 @@ fn footprint_area(body: &Body) -> Option<f64> {
         }
         Body::Union { of } => of.iter().map(footprint_area).sum(),
         _ => None,
-    }
-}
-
-/// The lowest height of a solid made of extrusions (control points), or `None`.
-fn lowest(body: &Body) -> Option<f64> {
-    match body {
-        Body::Extrusion {
-            outer, direction, ..
-        } => outer
-            .0
-            .iter()
-            .flat_map(|c| &c.points)
-            .flat_map(|p| [p[2], p[2] + direction[2]])
-            .reduce(f64::min),
-        Body::Union { of } => of.iter().filter_map(lowest).reduce(f64::min),
-        Body::Difference { from, .. } => lowest(from),
-        Body::Revolution { .. } => None,
-        Body::Face { outer, .. } => outer
-            .0
-            .iter()
-            .flat_map(|c| &c.points)
-            .map(|p| p[2])
-            .reduce(f64::min),
-        Body::Loft { sections } => sections.iter().flatten().map(|p| p[2]).reduce(f64::min),
     }
 }
 
@@ -2368,6 +2477,50 @@ fn template_measure(set: &str, name: &str, v: &Json) -> Option<String> {
         }
         _ => measure("", v),
     }
+}
+
+/// Whether a void is the box of its range along the wall and its height (its outline, if it
+/// has one, fills that box: not an arch).
+fn is_box(range: [f64; 2], v: &opo_recipe::wrap::SectionVoid) -> bool {
+    let area: f64 = v
+        .outline
+        .iter()
+        .map(|poly| {
+            let n = poly.len();
+            (0..n)
+                .map(|i| poly[i][0] * poly[(i + 1) % n][1] - poly[(i + 1) % n][0] * poly[i][1])
+                .sum::<f64>()
+                .abs()
+                / 2.0
+        })
+        .sum();
+    v.outline.is_empty() || (area - (range[1] - range[0]) * (v.z[1] - v.z[0])).abs() < 1e-9
+}
+
+/// The area of the union of axis-aligned rectangles `[x0, x1, y0, y1]`.
+fn union_area(rects: &[[f64; 4]]) -> f64 {
+    let mut xs: Vec<f64> = rects.iter().flat_map(|r| [r[0], r[1]]).collect();
+    xs.sort_by(f64::total_cmp);
+    xs.dedup();
+    xs.windows(2)
+        .map(|w| {
+            let mut ys: Vec<[f64; 2]> = rects
+                .iter()
+                .filter(|r| r[0] <= w[0] && r[1] >= w[1])
+                .map(|r| [r[2], r[3]])
+                .collect();
+            ys.sort_by(|a, b| a[0].total_cmp(&b[0]));
+            let (mut covered, mut end) = (0.0, f64::NEG_INFINITY);
+            for [lo, hi] in ys {
+                let lo = lo.max(end);
+                if hi > lo {
+                    covered += hi - lo;
+                }
+                end = end.max(hi);
+            }
+            covered * (w[1] - w[0])
+        })
+        .sum()
 }
 
 /// The IFC quantity entity and its value for a quantity by its name (the names of the

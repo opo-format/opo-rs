@@ -153,14 +153,14 @@ fn a_walls_lengths_and_areas_come_from_its_solid() {
     assert!((one(&f, "IFCQUANTITYWEIGHT", "GrossWeight") - 7500.0).abs() < 1e-6);
 
     // A door reaches the foot of the wall: the side area shrinks by its opening, the net
-    // footprint is not written (the opening's footprint is not measured), the rest stays.
+    // footprint stays (the wall above the door still covers the plan, proposal 0021).
     let hosted = [Hosted::new(Placement::new(&door, 0, 1.5))];
     let f = opo_ifc::write_all(&walls, &hosted, &[], &opts).unwrap();
     assert!((one(&f, "IFCQUANTITYLENGTH", "Length") - 5.0).abs() < 1e-9);
     assert!((one(&f, "IFCQUANTITYAREA", "GrossSideArea") - 15.0).abs() < 1e-9);
     let net_side = one(&f, "IFCQUANTITYAREA", "NetSideArea");
     assert!(net_side < 15.0 - 1.0 && net_side > 10.0, "{net_side}");
-    assert!(foot(&f, "NetFootprintArea").is_empty());
+    assert!((foot(&f, "NetFootprintArea")[0] - 1.0).abs() < 1e-9);
     let net_weight = one(&f, "IFCQUANTITYWEIGHT", "NetWeight");
     assert!((net_weight - net_side * 0.2 * 2500.0).abs() < 1e-6);
 }
