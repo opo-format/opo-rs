@@ -760,6 +760,20 @@ impl Body {
         let Body::Difference { from, minus } = self else {
             return Ok(self.volume());
         };
+        // A difference cut from a difference is the first one with the cutters of both.
+        if let Body::Difference {
+            from: inner,
+            minus: first,
+        } = &**from
+        {
+            let mut all = first.clone();
+            all.extend(minus.iter().cloned());
+            return Body::Difference {
+                from: inner.clone(),
+                minus: all,
+            }
+            .exact_volume();
+        }
         if matches!(**from, Body::Revolution { .. }) {
             return crate::arc_cut::revolution_minus_volume(from, minus);
         }

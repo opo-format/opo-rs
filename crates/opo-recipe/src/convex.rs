@@ -76,6 +76,67 @@ impl Convex {
         Convex { faces }
     }
 
+    /// The convex hull of a few points (at most a dozen: every triple is tried as a face), or
+    /// `None` if they lie in one plane. For measuring bodies that are nearly convex pieces, a
+    /// slice of a revolution or of a loft.
+    pub fn hull(points: &[V]) -> Option<Convex> {
+        let mut pts: Vec<V> = Vec::new();
+        for p in points {
+            if !pts.iter().any(|q| norm(sub(*q, *p)) < 1e-9) {
+                pts.push(*p);
+            }
+        }
+        let n = pts.len();
+        let mut seen: Vec<Vec<usize>> = Vec::new();
+        let mut faces: Vec<Vec<V>> = Vec::new();
+        for i in 0..n {
+            for j in i + 1..n {
+                for k in j + 1..n {
+                    let nv = cross(sub(pts[j], pts[i]), sub(pts[k], pts[i]));
+                    let len = norm(nv);
+                    if len < 1e-12 {
+                        continue;
+                    }
+                    let nv = scale(nv, 1.0 / len);
+                    let side = |p: &V| dot(nv, sub(*p, pts[i]));
+                    let (above, below) = (
+                        pts.iter().any(|p| side(p) > 1e-9),
+                        pts.iter().any(|p| side(p) < -1e-9),
+                    );
+                    if above && below {
+                        continue;
+                    }
+                    let on: Vec<usize> = (0..n).filter(|&m| side(&pts[m]).abs() <= 1e-9).collect();
+                    if seen.contains(&on) {
+                        continue;
+                    }
+                    seen.push(on.clone());
+                    // Outward normal: away from the other points.
+                    let out = if above { scale(nv, -1.0) } else { nv };
+                    let c = scale(
+                        on.iter().fold([0.0; 3], |a, &m| add(a, pts[m])),
+                        1.0 / on.len() as f64,
+                    );
+                    let u = {
+                        let e = sub(pts[on[0]], c);
+                        scale(e, 1.0 / norm(e).max(1e-12))
+                    };
+                    let v = cross(out, u);
+                    let mut ring: Vec<(f64, V)> = on
+                        .iter()
+                        .map(|&m| {
+                            let d = sub(pts[m], c);
+                            (dot(d, v).atan2(dot(d, u)), pts[m])
+                        })
+                        .collect();
+                    ring.sort_by(|a, b| a.0.total_cmp(&b.0));
+                    faces.push(ring.into_iter().map(|(_, p)| p).collect());
+                }
+            }
+        }
+        (faces.len() >= 4).then_some(Convex { faces })
+    }
+
     /// The volume.
     pub fn volume(&self) -> f64 {
         let mut v = 0.0;
@@ -114,6 +175,11 @@ impl Convex {
     /// The corners of the solid.
     pub fn points(&self) -> impl Iterator<Item = V> + '_ {
         self.faces.iter().flatten().copied()
+    }
+
+    /// The part with `n·p <= c`, if it has volume.
+    pub fn clipped(&self, n: V, c: f64) -> Option<Convex> {
+        self.clip(n, c)
     }
 
     /// The part with `n·p <= c`, if it has volume.
@@ -266,6 +332,40 @@ impl Convex {
     }
 }
 
+/// The triangles of a flat polygon given by its corners in 3D (no holes), or `None` if it is
+/// not flat or has no area.
+pub fn flat_triangles(pts: &[V]) -> Option<Vec<[V; 3]>> {
+    if pts.len() < 3 {
+        return None;
+    }
+    let n = face_normal(pts);
+    let len = norm(n);
+    if len < EPS * EPS {
+        return None;
+    }
+    let n = scale(n, 1.0 / len);
+    let p0 = pts[0];
+    let e = pts.iter().map(|p| sub(*p, p0)).find(|e| norm(*e) > 1e-9)?;
+    let u = scale(e, 1.0 / norm(e));
+    let v = cross(n, u);
+    if pts.iter().any(|p| dot(sub(*p, p0), n).abs() > 1e-6) {
+        return None;
+    }
+    let to2 = |p: &V| Coord {
+        x: dot(sub(*p, p0), u),
+        y: dot(sub(*p, p0), v),
+    };
+    let poly = Polygon::new(LineString::new(pts.iter().map(to2).collect()), vec![]);
+    let t = crate::mesh::triangulate(&poly).ok()?;
+    let from2 = |q: [f64; 2]| add(p0, add(scale(u, q[0]), scale(v, q[1])));
+    Some(
+        t.tris
+            .iter()
+            .map(|&[a, b, c]| [from2(t.verts[a]), from2(t.verts[b]), from2(t.verts[c])])
+            .collect(),
+    )
+}
+
 /// A flat straight-edged loop as 3D points, or `None` if a curve is not a line.
 fn loop_points(l: &Loop) -> Option<Vec<V>> {
     let mut pts = Vec::new();
@@ -342,6 +442,30 @@ pub fn from_body(body: &Body) -> Option<Vec<Convex>> {
                     .collect(),
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod hull_tests {
+    use super::*;
+
+    #[test]
+    fn the_hull_of_a_cube_and_of_a_wedge() {
+        let cube: Vec<V> = (0..8)
+            .map(|i| [(i & 1) as f64, ((i >> 1) & 1) as f64, ((i >> 2) & 1) as f64])
+            .collect();
+        let h = Convex::hull(&cube).unwrap();
+        assert!((h.volume() - 1.0).abs() < 1e-9, "{}", h.volume());
+        let wedge = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 2.0],
+            [1.0, 0.0, 2.0],
+            [0.0, 1.0, 2.0],
+        ];
+        assert!((Convex::hull(&wedge).unwrap().volume() - 1.0).abs() < 1e-9);
+        assert!(Convex::hull(&cube[..4]).is_none());
     }
 }
 

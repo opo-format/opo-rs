@@ -6,7 +6,11 @@ The rules for what is listed and when it may break are in [BREAKING-CHANGES.md](
 
 For a longer walk through a move, see [upgrading-the-engine.md](https://github.com/opo-format/opo/blob/main/docs/applications/upgrading-the-engine.md) in the standard.
 
-## Unreleased (the next version raises `y`: breaking)
+## Unreleased
+
+- `opo check` now warns when an object passes a value or input to a nested object (an `instance` step or call, or `reported`) that the nested object does not declare, and suggests the closest declared name. `opo_recipe::Evaluation` has a new field `warnings` (filled by `run`); end a struct literal with `warnings: Vec::new()`.
+
+## 0.4.0 (breaking)
 
 ### Breaking for applications
 
@@ -14,14 +18,26 @@ These types are now `#[non_exhaustive]`, so that adding a field or a variant lat
 
 - You can no longer write a struct of these types out in full, or match one without `..`. **Do:** for a placement, `Placement::new(object, wall, at)` with `.with_height()`, `.with_offset()`, `.with_from()` and `.with_width()`. A value you already hold can still have its fields changed.
 - A `match` on `Body` (or on `Anchor`) needs a catch-all arm. **Do:** make that arm report the part you do not know (an error, or a message to the user). Never skip it silently: the part would vanish from the model.
+- `opo_ifc::Free` has a new field `transform` (a placement in 3D). **Do:** end a literal with `..Free::new(object, at)`.
 - `opo_ifc::Info` has a new field `properties` (property sets the application adds to an element). **Do:** end a literal with `..Info::default()`.
+- `TypeDefinition` has a new field `values: Option<Map<String, Json>>` (the type node's `opo::values`, proposal 0042). **Do:** if you write the struct out in full, add `values: None`. `TypeDefinition::from_attributes` reads it.
 
 Upgrade once, from your pin straight to this version, not through 0.3.0.
 
+### Added
+
+- Layer solids (decision 0031): a representation item with `role: layer_solid` is left out of `Evaluated::model` (and so of the 3D shape and the IFC body); read it with `Evaluated::layer_parts`. `opo_render::section_svg` and `regions_section_svg` draw vertical sections with each layer hatched, and `opo section` does it for a scene of walls and slabs or roofs.
+
 ### Added (not breaking)
 
+- `opo section` draws the cones of a curved roof (a revolved layer, as in roof-pitched 0.13) as small straight pieces, so each layer of a rounded corner is hatched. Only the drawing is approximate; volumes and IFC stay exact.
+- `opo_ifc::Free::transform` and `Free::with_transform`: a free object with a placement in 3D, a tilt or a mirror, before its turn about the vertical (opo-rs#118).
+- `SceneWall::layer_volumes`: each layer's volume, gross and net, in m³ (proposal 0021: weights by layer for layers of different length).
+- IFC: a screw-shaped part (a revolve with a rise: helical handrail, spiral stringer) is written as an `IfcAdvancedBrep` with B-spline faces within about 0.01 mm of the true helix, and the file's header says so (decision 0054). Before, the whole file was refused.
+- Walls with a top line, a bottom line or a top face are cut against slabs, roofs and other elements as the solid they are, not as a prism to their flat height. A gable wall under a pitched roof now ends at the roof's underside and shares no space with it. `CutPart` has a new field `trimmed` (the layer as straight-edged solids, for sections).
+- `opo_ifc::Room` and `write_scene`: rooms as `IfcSpace` (floor outline with holes, height, type, long name, `Qto_SpaceBaseQuantities`), below their storey (opo-rs#242). `write_all` is unchanged.
 - `opo_ifc::Property` and `PropertyValue`: text, length (m), angle (degrees), real, integer and boolean properties in property sets of the application's choosing, on walls, hosted objects and free objects.
-- Provenance for numbers inside formulas and for options of a choice (proposal 0042): `opo::provenance` paths may end in `@<number>` or `@<number>#<n>`, and `parameters.<name>.options.<value>` names an option. New in `opo_model`: `split_provenance_path`, `numeric_literals`, `LiteralSelector`; in `opo_check`: `provenance_names_value`. `opo build` copies a top-level `provenance:` map of `object.yaml` into `opo::provenance`. `opo check --sources` lists every value to verify.
+- Provenance for a number inside a formula and for options of a choice (proposal 0042): the type node's `opo::values` holds named constants that formulas and recipe arguments read by name; their provenance path is `values.<name>`. `parameters.<name>.options.<value>` names an option. `opo build` copies a top-level `values:` and a top-level `provenance:` map of `object.yaml` into `opo::values` and `opo::provenance`. `opo check --sources` lists every value to verify. (The `@<number>` path selectors of the first draft were never released and are gone.) New in `opo_model`: `check_provenance_path`; in `opo_check`: `provenance_names_value`.
 
 ## 0.2.0 and 0.3.0 (compared with 0.1.0)
 

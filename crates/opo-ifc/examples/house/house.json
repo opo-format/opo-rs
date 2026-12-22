@@ -1,0 +1,795 @@
+{
+ "name": "Example house",
+ "storeys": [
+  {
+   "name": "Ground",
+   "elevation": 0.0
+  },
+  {
+   "name": "First",
+   "elevation": 3.0
+  }
+ ],
+ "walls": [
+  {
+   "folder": "library/objects/wall-brick-cavity",
+   "storey": 0,
+   "name": "South wall",
+   "inputs": {
+    "path": [
+     [
+      9.813,
+      0.187
+     ],
+     [
+      0.187,
+      0.187
+     ]
+    ]
+   },
+   "values": {
+    "is_external": true,
+    "top_mode": "unconnected",
+    "unconnected_height": 6.0,
+    "top_face_on": true,
+    "top_face_height": 5.8596,
+    "top_face_slope_along": 0.0,
+    "top_face_slope_across": -30.0
+   },
+   "spans": [
+    0,
+    1
+   ]
+  },
+  {
+   "folder": "library/objects/wall-brick-cavity",
+   "storey": 0,
+   "name": "East wall",
+   "inputs": {
+    "path": [
+     [
+      9.813,
+      6.813
+     ],
+     [
+      9.813,
+      0.187
+     ]
+    ],
+    "top_line": [
+     [
+      -0.5,
+      5.5709
+     ],
+     [
+      0.0,
+      5.8596
+     ],
+     [
+      3.313,
+      7.7724
+     ],
+     [
+      6.626,
+      5.8596
+     ],
+     [
+      7.126,
+      5.5709
+     ]
+    ]
+   },
+   "values": {
+    "is_external": true,
+    "top_mode": "unconnected",
+    "unconnected_height": 6.0
+   },
+   "spans": [
+    0,
+    1
+   ]
+  },
+  {
+   "folder": "library/objects/wall-brick-cavity",
+   "storey": 0,
+   "name": "North wall",
+   "inputs": {
+    "path": [
+     [
+      0.187,
+      6.813
+     ],
+     [
+      9.813,
+      6.813
+     ]
+    ]
+   },
+   "values": {
+    "is_external": true,
+    "top_mode": "unconnected",
+    "unconnected_height": 6.0,
+    "top_face_on": true,
+    "top_face_height": 5.8596,
+    "top_face_slope_along": 0.0,
+    "top_face_slope_across": -30.0
+   },
+   "spans": [
+    0,
+    1
+   ]
+  },
+  {
+   "folder": "library/objects/wall-stud-partition",
+   "storey": 0,
+   "name": "Partition, living room",
+   "inputs": {
+    "path": [
+     [
+      5,
+      0.25
+     ],
+     [
+      5,
+      6.75
+     ]
+    ]
+   },
+   "values": {
+    "top_offset": -0.29
+   }
+  },
+  {
+   "folder": "library/objects/wall-stud-partition",
+   "storey": 0,
+   "name": "Partition, bathroom",
+   "inputs": {
+    "path": [
+     [
+      5.05,
+      4
+     ],
+     [
+      9.75,
+      4
+     ]
+    ]
+   },
+   "values": {
+    "top_offset": -0.29
+   }
+  },
+  {
+   "folder": "library/objects/wall-brick-cavity",
+   "storey": 1,
+   "name": "West wall, first floor",
+   "inputs": {
+    "path": [
+     [
+      0.187,
+      0.187
+     ],
+     [
+      0.187,
+      6.813
+     ]
+    ],
+    "top_line": [
+     [
+      -0.5,
+      2.5709
+     ],
+     [
+      0.0,
+      2.8596
+     ],
+     [
+      3.313,
+      4.7724
+     ],
+     [
+      6.626,
+      2.8596
+     ],
+     [
+      7.126,
+      2.5709
+     ]
+    ]
+   },
+   "values": {
+    "is_external": true,
+    "base_offset": 3.0,
+    "top_mode": "unconnected",
+    "unconnected_height": 3.0
+   },
+   "join_storey": 0
+  },
+  {
+   "folder": "library/objects/wall-stud-partition",
+   "storey": 1,
+   "name": "Partition, bedrooms",
+   "inputs": {
+    "path": [
+     [
+      5,
+      0.25
+     ],
+     [
+      5,
+      4.95
+     ]
+    ],
+    "top_line": [
+     [
+      -0.5,
+      2.6073
+     ],
+     [
+      0.0,
+      2.896
+     ],
+     [
+      3.25,
+      4.7724
+     ],
+     [
+      4.7,
+      3.9352
+     ],
+     [
+      5.2,
+      3.6465
+     ]
+    ]
+   },
+   "values": {
+    "base_offset": 3.0,
+    "top_mode": "unconnected",
+    "unconnected_height": 3.0
+   },
+   "join_storey": 0
+  },
+  {
+   "folder": "library/objects/wall-stud-partition",
+   "storey": 1,
+   "name": "Partition, landing",
+   "inputs": {
+    "path": [
+     [
+      0.25,
+      5
+     ],
+     [
+      9.75,
+      5
+     ]
+    ]
+   },
+   "values": {
+    "top_mode": "unconnected",
+    "unconnected_height": 5.0,
+    "top_face_on": true,
+    "top_face_height": 3.9064,
+    "top_face_slope_along": 0.0,
+    "top_face_slope_across": -30.0,
+    "base_offset": 3.0
+   },
+   "join_storey": 0
+  }
+ ],
+ "hosted": [
+  {
+   "folder": "library/objects/door-single-swing",
+   "wall": 0,
+   "at": 7.613,
+   "name": "Entrance door",
+   "values": {
+    "flip": {
+     "y": "back"
+    }
+   }
+  },
+  {
+   "folder": "library/objects/window-casement",
+   "wall": 0,
+   "at": 2.313,
+   "name": "Kitchen window"
+  },
+  {
+   "folder": "library/objects/door-double-swing",
+   "wall": 1,
+   "at": 4.813,
+   "name": "Patio door",
+   "values": {
+    "flip": {
+     "y": "back"
+    }
+   }
+  },
+  {
+   "folder": "library/objects/window-fixed",
+   "wall": 1,
+   "at": 1.313,
+   "values": {
+    "width": 1.0
+   },
+   "name": "Bathroom side window"
+  },
+  {
+   "folder": "library/objects/window-casement",
+   "wall": 2,
+   "at": 8.013,
+   "values": {
+    "width": 0.8,
+    "sill_height": 1.2,
+    "height": 0.8
+   },
+   "name": "Bathroom window"
+  },
+  {
+   "folder": "library/objects/window-casement",
+   "wall": 2,
+   "at": 2.013,
+   "name": "Living room window"
+  },
+  {
+   "folder": "library/objects/door-single-swing",
+   "wall": 3,
+   "at": 1.75,
+   "name": "Kitchen door"
+  },
+  {
+   "folder": "library/objects/door-single-swing",
+   "wall": 3,
+   "at": 5.75,
+   "name": "Bathroom door",
+   "values": {
+    "flip": {
+     "y": "back"
+    }
+   }
+  },
+  {
+   "folder": "library/objects/window-casement",
+   "wall": 0,
+   "at": 7.313,
+   "name": "Bedroom 1 window",
+   "height": 3.0
+  },
+  {
+   "folder": "library/objects/window-casement",
+   "wall": 0,
+   "at": 2.313,
+   "name": "Bedroom 2 window",
+   "height": 3.0
+  },
+  {
+   "folder": "library/objects/window-casement",
+   "wall": 1,
+   "at": 4.313,
+   "name": "Bedroom 2 gable window",
+   "height": 3.0
+  },
+  {
+   "folder": "library/objects/window-casement",
+   "wall": 2,
+   "at": 7.313,
+   "name": "Landing window, east",
+   "height": 3.0
+  },
+  {
+   "folder": "library/objects/window-casement",
+   "wall": 2,
+   "at": 2.313,
+   "name": "Landing window, west",
+   "height": 3.0
+  },
+  {
+   "folder": "library/objects/window-casement",
+   "wall": 5,
+   "at": 3.313,
+   "name": "Bedroom 1 gable window"
+  },
+  {
+   "folder": "library/objects/door-single-swing",
+   "wall": 7,
+   "at": 3.45,
+   "name": "Bedroom 1 door",
+   "values": {
+    "flip": {
+     "y": "back"
+    }
+   }
+  },
+  {
+   "folder": "library/objects/door-single-swing",
+   "wall": 7,
+   "at": 7.25,
+   "name": "Bedroom 2 door",
+   "values": {
+    "flip": {
+     "y": "back"
+    }
+   }
+  }
+ ],
+ "free": [
+  {
+   "folder": "library/templates/IfcSlab",
+   "inputs": {
+    "boundary": [
+     [
+      0,
+      0
+     ],
+     [
+      10,
+      0
+     ],
+     [
+      10,
+      7
+     ],
+     [
+      0,
+      7
+     ]
+    ]
+   },
+   "storey": 0,
+   "name": "Ground floor slab"
+  },
+  {
+   "folder": "library/templates/IfcSlab",
+   "inputs": {
+    "boundary": [
+     [
+      0,
+      0.25
+     ],
+     [
+      9.75,
+      0.25
+     ],
+     [
+      9.75,
+      6.75
+     ],
+     [
+      4.95,
+      6.75
+     ],
+     [
+      4.95,
+      5.7
+     ],
+     [
+      0.25,
+      5.7
+     ],
+     [
+      0.25,
+      6.75
+     ],
+     [
+      0,
+      6.75
+     ]
+    ]
+   },
+   "storey": 1,
+   "name": "First floor slab",
+   "opening": [
+    [
+     0.25,
+     5.7
+    ],
+    [
+     4.95,
+     5.7
+    ],
+    [
+     4.95,
+     6.75
+    ],
+    [
+     0.25,
+     6.75
+    ]
+   ]
+  },
+  {
+   "folder": "library/objects/roof-pitched",
+   "inputs": {
+    "boundary": [
+     [
+      -0.3,
+      -0.3
+     ],
+     [
+      10.3,
+      -0.3
+     ],
+     [
+      10.3,
+      7.3
+     ],
+     [
+      -0.3,
+      7.3
+     ]
+    ]
+   },
+   "storey": 1,
+   "level": 6.0,
+   "height": 3.0,
+   "name": "Roof"
+  },
+  {
+   "folder": "library/objects/stair-straight",
+   "values": {
+    "going_mode": "fixed",
+    "going": 0.26
+   },
+   "at": [
+    0.45,
+    6.2
+   ],
+   "storey": 0,
+   "name": "Stair"
+  },
+  {
+   "folder": "library/objects/curtain-wall-stick",
+   "inputs": {
+    "surface": {
+     "baseline": [
+      [
+       0.1,
+       0.3
+      ],
+      [
+       0.1,
+       6.7
+      ]
+     ],
+     "base": 0.03,
+     "top": 2.68
+    }
+   },
+   "storey": 0,
+   "name": "Curtain wall, living room"
+  },
+  {
+   "folder": "library/objects/kitchen-run",
+   "values": {
+    "run_length": 3.0
+   },
+   "at": [
+    6.05,
+    3.34
+   ],
+   "rotation": 0.0,
+   "storey": 0,
+   "name": "Kitchen"
+  },
+  {
+   "folder": "library/objects/sanitary-wc",
+   "at": [
+    9.2,
+    6.74
+   ],
+   "rotation": 180.0,
+   "storey": 0,
+   "name": "WC"
+  },
+  {
+   "folder": "library/objects/sanitary-washbasin",
+   "at": [
+    7.0,
+    6.7
+   ],
+   "rotation": 180.0,
+   "storey": 0,
+   "name": "Washbasin"
+  },
+  {
+   "folder": "library/objects/sanitary-bathtub",
+   "at": [
+    5.92,
+    4.1
+   ],
+   "storey": 0,
+   "name": "Bath",
+   "height": 0.05
+  },
+  {
+   "folder": "library/objects/furniture-sofa",
+   "at": [
+    2.5,
+    1.4
+   ],
+   "storey": 0,
+   "name": "Sofa"
+  },
+  {
+   "folder": "library/objects/furniture-table",
+   "at": [
+    2.5,
+    3.8
+   ],
+   "storey": 0,
+   "name": "Dining table"
+  },
+  {
+   "folder": "library/objects/furniture-bed",
+   "at": [
+    2.05,
+    4.93
+   ],
+   "rotation": 180.0,
+   "storey": 1,
+   "name": "Bed"
+  }
+ ],
+ "rooms": [
+  {
+   "name": "G01",
+   "long_name": "Living room",
+   "storey": 0,
+   "outline": [
+    [
+     0.25,
+     0.25
+    ],
+    [
+     4.95,
+     0.25
+    ],
+    [
+     4.95,
+     6.75
+    ],
+    [
+     0.25,
+     6.75
+    ]
+   ]
+  },
+  {
+   "name": "G02",
+   "long_name": "Kitchen",
+   "storey": 0,
+   "outline": [
+    [
+     5.05,
+     0.25
+    ],
+    [
+     9.75,
+     0.25
+    ],
+    [
+     9.75,
+     3.95
+    ],
+    [
+     5.05,
+     3.95
+    ]
+   ]
+  },
+  {
+   "name": "G03",
+   "long_name": "Bathroom",
+   "storey": 0,
+   "outline": [
+    [
+     5.05,
+     4.05
+    ],
+    [
+     9.75,
+     4.05
+    ],
+    [
+     9.75,
+     6.75
+    ],
+    [
+     5.05,
+     6.75
+    ]
+   ]
+  },
+  {
+   "name": "F01",
+   "long_name": "Bedroom 1",
+   "storey": 1,
+   "outline": [
+    [
+     0.25,
+     0.25
+    ],
+    [
+     4.95,
+     0.25
+    ],
+    [
+     4.95,
+     4.95
+    ],
+    [
+     0.25,
+     4.95
+    ]
+   ]
+  },
+  {
+   "name": "F02",
+   "long_name": "Bedroom 2",
+   "storey": 1,
+   "outline": [
+    [
+     5.05,
+     0.25
+    ],
+    [
+     9.75,
+     0.25
+    ],
+    [
+     9.75,
+     4.95
+    ],
+    [
+     5.05,
+     4.95
+    ]
+   ]
+  },
+  {
+   "name": "F03",
+   "long_name": "Landing",
+   "storey": 1,
+   "outline": [
+    [
+     0.25,
+     5.05
+    ],
+    [
+     9.75,
+     5.05
+    ],
+    [
+     9.75,
+     6.75
+    ],
+    [
+     0.25,
+     6.75
+    ]
+   ],
+   "holes": [
+    [
+     [
+      0.25,
+      5.7
+     ],
+     [
+      4.95,
+      5.7
+     ],
+     [
+      4.95,
+      6.75
+     ],
+     [
+      0.25,
+      6.75
+     ]
+    ]
+   ]
+  }
+ ]
+}

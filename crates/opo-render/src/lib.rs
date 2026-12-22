@@ -614,7 +614,7 @@ pub fn scene_plan_svg(
         opo_model::Lod::Medium => "plan.medium",
         _ => "plan.high",
     };
-    for (o, (origin, dir, seat)) in objects.iter().zip(&seats) {
+    for (idx, (o, (origin, dir, seat))) in objects.iter().zip(&seats).enumerate() {
         let rep = representation(o.def, rep_id)?;
         let (mut d2, mut b2, mut bb) = (String::new(), String::new(), Bounds::new());
         if let Some(d) = &rep.derive {
@@ -631,6 +631,15 @@ pub fn scene_plan_svg(
         }
         let (d3, b3, b3b) = draw_2d(o.def, o.ev, rep, scale, false)?;
         let m = opo_recipe::host::flips(o.def, o.ev);
+        // Every object numbers its clip paths from the same start, and all of them share one
+        // document: give each object its own range, or a later object's hatch is clipped by an
+        // earlier object's path of the same id.
+        let (d3, b3) = (
+            renumber_clips(&d3, 100_000 + 10_000 * idx),
+            renumber_clips(&b3, 100_000 + 10_000 * idx),
+        );
+        d2 = renumber_clips(&d2, 100_000 + 10_000 * idx);
+        b2 = renumber_clips(&b2, 100_000 + 10_000 * idx);
         d2.push_str(&d3);
         b2.push_str(&b3);
         if !b3b.empty() {
@@ -674,6 +683,35 @@ pub fn scene_plan_svg(
     }
     out.push_str(&body);
     Ok(svg_document(bounds, &out, true))
+}
+
+/// Adds `by` to the number of every clip path id (`id="cN"`) and every reference to one
+/// (`url(#cN)`) in `svg`.
+fn renumber_clips(svg: &str, by: usize) -> String {
+    let mut out = String::with_capacity(svg.len() + 64);
+    let mut rest = svg;
+    while let Some(at) = rest.find(['"', '#']) {
+        let (head, tail) = rest.split_at(at + 1);
+        out.push_str(head);
+        rest = tail;
+        let digits_after_c = rest.strip_prefix('c').map(|r| {
+            let len = r.bytes().take_while(u8::is_ascii_digit).count();
+            (len, &r[..len])
+        });
+        if let Some((len, num)) = digits_after_c {
+            let before = head.as_bytes();
+            let is_id = before.len() >= 4 && before.ends_with(b"id=\"");
+            let is_ref = head.ends_with("url(#");
+            let is_hash = head.ends_with('#') && head.ends_with("(#");
+            if len > 0 && (is_id || is_ref || is_hash) {
+                out.push('c');
+                out.push_str(&(num.parse::<usize>().unwrap_or(0) + by).to_string());
+                rest = &rest[1 + len..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// A material's cut hatch, and whether it is mass construction (concrete, masonry, earth),
@@ -786,6 +824,181 @@ fn derived_plan(
         }
     }
     Ok(())
+}
+
+/// A vertical section through an object that stands on its own (a wall, a slab, a roof, a
+/// covering), at `at` metres along `axis` (`'x'`: the plane x = `at`, seen looking towards +x;
+/// `'y'`: the plane y = `at`, seen looking towards +y). Each cut layer is hatched with its
+/// material's cut hatch, so the hatch follows the layer set-up (decisions 0028 and 0031): the
+/// layers come from the items of the model `model_id` with `role: layer_solid`, else from the
+/// recipe step `layer_solids`, else from the model's solids. At low detail the cut is one
+/// region filled solid where the material is mass construction. The edges beyond the cut are
+/// drawn as projected lines.
+pub fn section_svg(
+    def: &TypeDefinition,
+    ev: &Evaluation,
+    model_id: &str,
+    axis: char,
+    at: f64,
+    scale: f64,
+) -> Result<String, Error> {
+    let rep = representation(def, model_id)?;
+    let poche = rep.lod == opo_model::Lod::Low;
+    let rec = |e: opo_recipe::Error| Error::Recipe(e.to_string());
+    let layer_items: Vec<RepresentationItem> = rep
+        .items
+        .iter()
+        .flatten()
+        .filter(|i| i.role.as_deref() == Some("layer_solid"))
+        .cloned()
+        .collect();
+    let layer_step = || {
+        ev.items("layer_solids")
+            .map(|g| !g.is_empty())
+            .unwrap_or(false)
+    };
+    let items: Vec<RepresentationItem> = if !layer_items.is_empty() && !poche {
+        layer_items
+    } else if layer_step() && !poche {
+        vec![RepresentationItem {
+            geometry: "layer_solids".into(),
+            material: Some("each.material".into()),
+            hatch: None,
+            class: None,
+            role: None,
+            part: None,
+            category: None,
+        }]
+    } else {
+        rep.items
+            .iter()
+            .flatten()
+            .filter(|i| {
+                i.role.as_deref() != Some("void") && i.role.as_deref() != Some("layer_solid")
+            })
+            .cloned()
+            .collect()
+    };
+    let mut solids: Vec<(opo_recipe::Solid, Option<String>)> = Vec::new();
+    for item in &items {
+        for g in ev.items(&item.geometry).map_err(rec)? {
+            let Some(s) = g.solid() else { continue };
+            let key = match resolve_material(item, &ev.env, &g).map_err(rec)? {
+                Some(Value::String(k)) if !k.is_empty() => Some(k),
+                _ => None,
+            };
+            solids.push((s.clone(), key));
+        }
+    }
+    // Turn each solid so that the cut is horizontal and the view is x to the right, z up.
+    let (turn, h): (fn(&opo_recipe::Solid) -> opo_recipe::Solid, f64) = match axis {
+        'x' => (opo_recipe::host::for_x_section, -at),
+        'y' => (
+            |s| {
+                opo_recipe::Solid::new(
+                    s.points.iter().map(|p| [p[0], p[2], p[1]]).collect(),
+                    s.faces.clone(),
+                )
+            },
+            at,
+        ),
+        other => {
+            return Err(Error::Recipe(format!(
+                "a section axis is x or y, not {other}"
+            )));
+        }
+    };
+    let turned: Vec<_> = solids.iter().map(|(s, k)| (turn(s), k)).collect();
+    let (mut defs, mut body, mut bounds) = (String::new(), String::new(), Bounds::new());
+    let refs: Vec<&opo_recipe::Solid> = turned.iter().map(|(s, _)| s).collect();
+    let pp = pen(Some(LineClass::Projected), None);
+    let mut path = String::new();
+    for [a, b] in opo_recipe::derive::visible_edges_below(&refs, h) {
+        bounds.add(a);
+        bounds.add(b);
+        write!(path, "M{} {}L{} {}", n(a[0]), n(-a[1]), n(b[0]), n(-b[1])).unwrap();
+    }
+    if !path.is_empty() {
+        writeln!(body, "<path d=\"{path}\" {}/>", stroke(&pp, scale)).unwrap();
+    }
+    let p = pen(Some(LineClass::Cut), None);
+    let mut clip = 9000usize;
+    for (s, key) in &turned {
+        let shape = opo_recipe::derive::section(s, h);
+        if shape.0.is_empty() {
+            continue;
+        }
+        let (hatch, mass) = material_look(def, key.as_deref());
+        region_fill(
+            &shape,
+            &mut body,
+            if poche && mass { POCHE } else { "#ffffff" },
+        );
+        region_svg(
+            &shape,
+            if poche { None } else { hatch.as_ref() },
+            &p,
+            scale,
+            &mut defs,
+            &mut body,
+            &mut clip,
+            &mut bounds,
+        );
+    }
+    let mut all = String::new();
+    if !defs.is_empty() {
+        writeln!(all, "<defs>\n{defs}</defs>").unwrap();
+    }
+    all.push_str(&body);
+    Ok(svg_document(bounds, &all, true))
+}
+
+/// One cut region of a section of a scene: its shape in the view (x to the right, z up), and the
+/// material, with the definition of the object that owns the material key.
+#[derive(Debug, Clone)]
+pub struct SectionRegion<'a> {
+    /// The cut area, in view coordinates (metres).
+    pub shape: opo_recipe::MultiPolygon<f64>,
+    /// The object whose `materials` and `hatches` give the look of `material`.
+    pub def: &'a TypeDefinition,
+    /// The material key.
+    pub material: Option<String>,
+}
+
+/// Draw the cut regions of a section through a scene (walls, slabs, roofs…), each hatched with
+/// the cut hatch of its material, so the hatch follows the layer set-up. With `poche`, regions of
+/// mass construction (concrete, masonry, earth) are filled solid and nothing is hatched.
+pub fn regions_section_svg(regions: &[SectionRegion<'_>], poche: bool, scale: f64) -> String {
+    let (mut defs, mut body, mut bounds) = (String::new(), String::new(), Bounds::new());
+    let p = pen(Some(LineClass::Cut), None);
+    let mut clip = 9000usize;
+    for r in regions {
+        if r.shape.0.is_empty() {
+            continue;
+        }
+        let (hatch, mass) = material_look(r.def, r.material.as_deref());
+        region_fill(
+            &r.shape,
+            &mut body,
+            if poche && mass { POCHE } else { "#ffffff" },
+        );
+        region_svg(
+            &r.shape,
+            if poche { None } else { hatch.as_ref() },
+            &p,
+            scale,
+            &mut defs,
+            &mut body,
+            &mut clip,
+            &mut bounds,
+        );
+    }
+    let mut all = String::new();
+    if !defs.is_empty() {
+        writeln!(all, "<defs>\n{defs}</defs>").unwrap();
+    }
+    all.push_str(&body);
+    svg_document(bounds, &all, true)
 }
 
 /// Fill of cut solids in a low-detail derived plan (poché).
@@ -1679,6 +1892,15 @@ fn base64(data: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn clip_numbers_are_moved_in_ids_and_references_only() {
+        let svg = r##"<clipPath id="c1"><path d="M0 0 L1 1"/></clipPath><g clip-path="url(#c1)" fill="#c1c1c1"/>"##;
+        let out = super::renumber_clips(svg, 100);
+        assert!(out.contains(r#"id="c101""#));
+        assert!(out.contains("url(#c101)"));
+        assert!(out.contains(r##"fill="#c1c1c1""##) || out.contains("fill=\"#c1c1c1\""));
+    }
+
     use super::*;
 
     #[test]

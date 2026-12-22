@@ -23,12 +23,13 @@ Usage:
   opo catalogue --library ROOT [-o FILE.md]
   opo coverage --library ROOT --ifc DIR [-o FILE.md]
   opo compare FOLDER_A FOLDER_B [--ignore-generator]
-  opo render FOLDER [--root DIR] [--view plan|model|elevation] [--representation ID]
+  opo render FOLDER [--root DIR] [--view plan|model|elevation|section] [--axis x|y] [--representation ID]
              [--side front|back] [--scale N] [--values JSON] [--inputs JSON] [-o FILE.svg]
              [--in HOST_FOLDER [--at X] [--host-values JSON] [--host-inputs JSON]]
   opo scene SPEC.json [-o FILE.svg]
+  opo section SPEC.json [--axis x|y] [--at N] [-o FILE.svg]
   opo exact SPEC.json [-o FILE.json|FILE.ifc]
-  opo audit [--plans] [--sizes] [--scenes] BUILT_ROOT [OBJECT...]
+  opo audit [--plans] [--sizes] [--scenes] [--known FILE] BUILT_ROOT [OBJECT...]
 
 Commands:
   check   Validate unpacked object folders (object.ifcx + layers/): schema, names,
@@ -293,12 +294,20 @@ fn render(args: &[String]) -> Result<bool, String> {
     let (mut host, mut host_values, mut host_inputs, mut at) =
         (None::<PathBuf>, None::<String>, None::<String>, 0.0);
     let mut side = opo_render::Side::Front;
+    let mut axis = 'x';
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         let mut next = |what: &str| it.next().cloned().ok_or(format!("{arg} needs {what}"));
         match arg.as_str() {
             "--root" => root = next("a folder")?.into(),
-            "--view" => view = next("plan, model or elevation")?,
+            "--view" => view = next("plan, model, elevation or section")?,
+            "--axis" => {
+                axis = match next("x or y")?.as_str() {
+                    "x" => 'x',
+                    "y" => 'y',
+                    other => return Err(format!("--axis must be x or y, not {other}")),
+                }
+            }
             "--representation" => rep = Some(next("an id")?),
             "--side" => {
                 side = match next("front or back")?.as_str() {
@@ -434,9 +443,17 @@ fn render(args: &[String]) -> Result<bool, String> {
                 side,
             )
         }
+        "section" => opo_render::section_svg(
+            &def,
+            &ev,
+            rep.as_deref().unwrap_or("model.medium"),
+            axis,
+            at,
+            scale,
+        ),
         other => {
             return Err(format!(
-                "--view must be plan, model or elevation, not {other}"
+                "--view must be plan, model, elevation or section, not {other}"
             ));
         }
     }
@@ -540,6 +557,232 @@ fn walls(args: &[String]) -> Result<bool, String> {
         })
         .collect();
     let svg = opo_render::scene_plan_svg(&refs, &placed, lod, scale).map_err(|e| e.to_string())?;
+    match out {
+        Some(f) => std::fs::write(&f, svg).map_err(|e| format!("{}: {e}", f.display()))?,
+        None => print!("{svg}"),
+    }
+    Ok(true)
+}
+
+/// `opo section SPEC.json [--axis x|y] [--at N] [-o FILE.svg]`: a vertical section through a
+/// scene of walls and other layered elements (slabs, roofs…), at the plane x = N (seen looking
+/// towards +x) or y = N (seen looking towards +y). The spec is that of `opo exact`, with an
+/// optional `elements` list (`folder`, `values`, `inputs`). Every layer is cut by the rules
+/// between elements (proposal 0011) and hatched with the cut hatch of its material. Layers
+/// that are not straight-edged solids are left out and named on stderr.
+fn scene_section(args: &[String]) -> Result<bool, String> {
+    let (mut spec, mut out) = (None::<PathBuf>, None::<PathBuf>);
+    let (mut axis, mut at, mut scale) = ('x', 0.0f64, 50.0f64);
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        let mut next = |what: &str| it.next().cloned().ok_or(format!("{arg} needs {what}"));
+        match arg.as_str() {
+            "-o" => out = Some(next("a file")?.into()),
+            "--axis" => {
+                axis = match next("x or y")?.as_str() {
+                    "x" => 'x',
+                    "y" => 'y',
+                    other => return Err(format!("--axis must be x or y, not {other}")),
+                }
+            }
+            "--at" => {
+                at = next("a number")?
+                    .parse()
+                    .map_err(|_| "--at needs a number".to_owned())?
+            }
+            "--scale" => {
+                scale = next("a number")?
+                    .parse()
+                    .map_err(|_| "--scale needs a number".to_owned())?
+            }
+            s if s.starts_with('-') => return Err(format!("unknown option {s}")),
+            s if spec.is_none() => spec = Some(s.into()),
+            s => return Err(format!("unexpected argument {s}")),
+        }
+    }
+    let spec = spec.ok_or("section needs a SPEC.json")?;
+    let text = std::fs::read_to_string(&spec).map_err(|e| format!("{}: {e}", spec.display()))?;
+    let j: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("{}: {e}", spec.display()))?;
+    let root = PathBuf::from(j.get("root").and_then(|v| v.as_str()).unwrap_or("."));
+    let lib = opo_engine::Library::new(&root);
+    let lod = match j.get("lod").and_then(|v| v.as_str()).unwrap_or("medium") {
+        "low" => opo_model::Lod::Low,
+        "high" => opo_model::Lod::High,
+        _ => opo_model::Lod::Medium,
+    };
+    let list = |k: &str| {
+        j.get(k)
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default()
+    };
+    let context: opo_engine::Context = match j.get("context") {
+        Some(c) => serde_json::from_value(c.clone()).map_err(|e| format!("context: {e}"))?,
+        None => Default::default(),
+    };
+    let load = |kind: &str| -> Result<Vec<(opo_engine::Object, serde_json::Value)>, String> {
+        list(kind)
+            .into_iter()
+            .map(|e| {
+                let folder = e
+                    .get("folder")
+                    .and_then(|v| v.as_str())
+                    .ok_or("each entry needs a folder")?;
+                let o = lib.load(&root.join(folder)).map_err(|e| e.to_string())?;
+                Ok((o, e))
+            })
+            .collect()
+    };
+    let wall_types = load("walls")?;
+    let element_types = load("elements")?;
+    fn eval<'a>(
+        lib: &opo_engine::Library,
+        context: &opo_engine::Context,
+        t: &'a (opo_engine::Object, serde_json::Value),
+    ) -> Result<opo_engine::Evaluated<'a>, String> {
+        let obj = |v: Option<&serde_json::Value>| match v {
+            Some(serde_json::Value::Object(m)) => m.clone(),
+            _ => Default::default(),
+        };
+        t.0.evaluate_in(
+            lib,
+            &obj(t.1.get("values")),
+            &obj(t.1.get("inputs")),
+            None,
+            context,
+        )
+        .map_err(|e| e.to_string())
+    }
+    let walls = wall_types
+        .iter()
+        .map(|t| eval(&lib, &context, t))
+        .collect::<Result<Vec<_>, _>>()?;
+    let elements = element_types
+        .iter()
+        .map(|t| eval(&lib, &context, t))
+        .collect::<Result<Vec<_>, _>>()?;
+    let wall_refs: Vec<_> = walls.iter().collect();
+    let element_refs: Vec<_> = elements.iter().collect();
+    let scene =
+        opo_engine::build_scene_with_elements(&wall_refs, &[], &element_refs, lod, &[], &[])
+            .map_err(|e| e.to_string())?;
+    // The view: for x, (u, v) = (-y, z) looking towards +x; for y, (x, z).
+    let (n, c) = if axis == 'x' {
+        ([1.0, 0.0, 0.0], at)
+    } else {
+        ([0.0, 1.0, 0.0], at)
+    };
+    let mut regions: Vec<opo_render::SectionRegion<'_>> = Vec::new();
+    // Where parts of different elements overlap and both stay whole, the overlap is drawn as
+    // part of one only (proposal 0023): a core layer before a finish layer, then the element
+    // listed first. The one drawn last is on top, so the others come first.
+    let core_flags = |ev: &opo_engine::Evaluated<'_>, n: usize| -> Vec<bool> {
+        match ev.value("layers") {
+            Ok(serde_json::Value::Array(ls)) if ls.len() == n => ls
+                .iter()
+                .map(|l| {
+                    l.get("core").and_then(|c| c.as_bool()) == Some(true)
+                        || l.get("function").and_then(|f| f.as_str()) == Some("structure")
+                })
+                .collect(),
+            _ => vec![false; n],
+        }
+    };
+    type Part<'a> = (
+        bool,
+        usize,
+        &'a opo_engine::CutPart,
+        &'a opo_model::TypeDefinition,
+    );
+    let mut parts: Vec<Part<'_>> = Vec::new();
+    let mut listed = 0usize;
+    for (w, ev) in scene.walls.iter().zip(&walls) {
+        let core = core_flags(ev, w.cut.len());
+        for (p, c) in w.cut.iter().zip(core) {
+            parts.push((c, listed, p, ev.object().definition()));
+        }
+        listed += 1;
+    }
+    for (e, ev) in scene.elements.iter().zip(&elements) {
+        let core = core_flags(ev, e.layers.len());
+        for (p, c) in e.layers.iter().zip(core) {
+            parts.push((c, listed, p, ev.object().definition()));
+        }
+        listed += 1;
+    }
+    parts.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+    // A layer of a roof is made of many solids (a plane for each slope, a cone for each rounded
+    // corner); the pieces of one layer of one element are one area, with no line between them.
+    // Pieces of one element that share a material and core flag are taken as one layer.
+    let mut keys: Vec<(usize, bool, Option<String>)> = Vec::new();
+    for (core, listed, part, def) in parts {
+        if part.volume <= 0.0 {
+            continue;
+        }
+        let Some(pieces) = part
+            .trimmed
+            .clone()
+            .or_else(|| opo_recipe::convex::from_body(&part.body))
+            // A cone of a curved roof, drawn as small straight pieces (a drawing, not a measure).
+            .or_else(|| audit::revolution_pieces(&part.body))
+        else {
+            eprintln!(
+                "a {} layer is not made of straight-edged solids: left out",
+                part.material.as_deref().unwrap_or("?")
+            );
+            continue;
+        };
+        use opo_recipe::BooleanOps;
+        let mut shape = opo_recipe::MultiPolygon::<f64>(Vec::new());
+        for piece in &pieces {
+            let Some(corners) = piece.section(n, c) else {
+                continue;
+            };
+            let mut pts: Vec<[f64; 2]> = corners
+                .iter()
+                .map(|p| {
+                    if axis == 'x' {
+                        [-p[1], p[2]]
+                    } else {
+                        [p[0], p[2]]
+                    }
+                })
+                .collect();
+            let (cx, cy) = (
+                pts.iter().map(|p| p[0]).sum::<f64>() / pts.len() as f64,
+                pts.iter().map(|p| p[1]).sum::<f64>() / pts.len() as f64,
+            );
+            pts.sort_by(|a, b| {
+                (a[1] - cy)
+                    .atan2(a[0] - cx)
+                    .total_cmp(&(b[1] - cy).atan2(b[0] - cx))
+            });
+            // Pieces of one solid meet along edges that differ in the last digits; snapping to
+            // a 0.1 micrometre grid lets the union dissolve those edges instead of drawing
+            // them as a layer line.
+            let snap = |v: f64| (v * 1e7).round() / 1e7;
+            let ring: Vec<(f64, f64)> = pts.iter().map(|p| (snap(p[0]), snap(p[1]))).collect();
+            let poly = opo_recipe::Polygon::new(opo_recipe::LineString::from(ring), vec![]);
+            shape = shape.union(&opo_recipe::MultiPolygon(vec![poly]));
+        }
+        let key = (listed, core, part.material.clone());
+        match keys.iter().position(|k| *k == key) {
+            Some(at) => {
+                let merged = regions[at].shape.union(&shape);
+                regions[at].shape = merged;
+            }
+            None => {
+                keys.push(key);
+                regions.push(opo_render::SectionRegion {
+                    shape,
+                    def,
+                    material: part.material.clone(),
+                });
+            }
+        }
+    }
+    let svg = opo_render::regions_section_svg(&regions, lod == opo_model::Lod::Low, scale);
     match out {
         Some(f) => std::fs::write(&f, svg).map_err(|e| format!("{}: {e}", f.display()))?,
         None => print!("{svg}"),
@@ -1059,7 +1302,7 @@ fn coverage(args: &[String]) -> Result<bool, String> {
     Ok(cov.unknown.is_empty())
 }
 
-/// `opo audit [--plans] [--sizes] [--scenes] BUILT_ROOT [OBJECT...]`: see [`audit::run`].
+/// `opo audit [--plans] [--sizes] [--scenes] [--known FILE] BUILT_ROOT [OBJECT...]`: see [`audit::run`].
 fn audit(args: &[String]) -> Result<bool, String> {
     let plans = args.iter().any(|a| a == "--plans");
     let sizes = args.iter().any(|a| a == "--sizes");
@@ -1069,8 +1312,29 @@ fn audit(args: &[String]) -> Result<bool, String> {
         .filter(|a| *a != "--plans" && *a != "--sizes" && *a != "--scenes")
         .cloned()
         .collect();
+    let known = args.iter().position(|a| a == "--known");
+    let known_path = known.and_then(|i| args.get(i + 1)).cloned();
+    if known.is_some() && known_path.is_none() {
+        return Err("--known needs the file with the known overlaps".into());
+    }
+    let args: Vec<String> = match known {
+        Some(i) => args
+            .iter()
+            .enumerate()
+            .filter(|(j, _)| *j != i && *j != i + 1)
+            .map(|(_, a)| a.clone())
+            .collect(),
+        None => args,
+    };
     let root = args.first().ok_or("audit needs the built library folder")?;
-    audit::run(Path::new(root), &args[1..], plans, sizes, scenes)
+    audit::run(
+        Path::new(root),
+        &args[1..],
+        plans,
+        sizes,
+        scenes,
+        known_path.as_deref().map(Path::new),
+    )
 }
 
 fn main() -> ExitCode {
@@ -1086,6 +1350,7 @@ fn main() -> ExitCode {
         Some("unpack") => unpack(&args[1..]),
         Some("render") => render(&args[1..]),
         Some("walls" | "scene") => walls(&args[1..]),
+        Some("section") => scene_section(&args[1..]),
         Some("exact") => exact(&args[1..]),
         Some("audit") => audit(&args[1..]),
         Some("build") => build(&args[1..]),
