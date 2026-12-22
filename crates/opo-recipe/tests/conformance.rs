@@ -64,6 +64,81 @@ fn cmp(out: &mut Vec<String>, what: String, got: Json, want: &Json) {
     }
 }
 
+/// Property sets (proposal 0022): each listed name takes the expression at
+/// `bsi::ifc::prop::<name>` of `opo::ifc.properties` first, else the parameter of that name;
+/// `null` is not written. Also the names with no source (`unsourced_properties`) and the names
+/// with both whose values differ (`shadowed_properties`).
+fn check_property_sets(
+    def: &TypeDefinition,
+    ev: &Evaluation,
+    expected: &Json,
+    out: &mut Vec<String>,
+) {
+    let listed: Vec<(String, String)> = match &def.ifc.property_sets {
+        Some(Json::Object(m)) => m
+            .iter()
+            .flat_map(|(set, names)| {
+                names
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Json::as_str)
+                    .map(|n| (set.clone(), n.to_string()))
+                    .collect::<Vec<_>>()
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    let key_value = |name: &str| -> Option<Json> {
+        let expr = def
+            .ifc
+            .properties
+            .as_ref()?
+            .get(&format!("bsi::ifc::prop::{name}"))?;
+        Some(match expr {
+            Json::String(s) => ev
+                .eval(s)
+                .map(|v| v.to_json())
+                .unwrap_or_else(|e| Json::String(e.to_string())),
+            lit => lit.clone(),
+        })
+    };
+    let param_value = |name: &str| opo_feel::Env::get(&ev.env, name).map(Value::to_json);
+    let source = |name: &str| key_value(name).or_else(|| param_value(name));
+    for (set, props) in obj(expected.get("ifc_property_sets")) {
+        for (name, want) in obj(Some(&props)) {
+            if !listed.contains(&(set.clone(), name.clone())) {
+                out.push(format!(
+                    "property set {set}.{name} is not listed in property_sets"
+                ));
+                continue;
+            }
+            let got = source(&name).unwrap_or(Json::Null);
+            cmp(out, format!("property set {set}.{name}"), got, &want);
+        }
+    }
+    if let Some(Json::Array(want)) = expected.get("unsourced_properties") {
+        let got: Vec<Json> = listed
+            .iter()
+            .filter(|(_, n)| source(n).is_none())
+            .map(|(_, n)| Json::String(n.clone()))
+            .collect();
+        if &got != want {
+            out.push(format!("unsourced properties: want {want:?}, got {got:?}"));
+        }
+    }
+    if let Some(Json::Array(want)) = expected.get("shadowed_properties") {
+        let got: Vec<Json> = listed
+            .iter()
+            .filter(|(_, n)| matches!((key_value(n), param_value(n)), (Some(k), Some(p)) if !close(&k, &p)))
+            .map(|(_, n)| Json::String(n.clone()))
+            .collect();
+        if &got != want {
+            out.push(format!("shadowed properties: want {want:?}, got {got:?}"));
+        }
+    }
+}
+
 fn check_case(def: &TypeDefinition, ev: &Evaluation, expected: &Json, out: &mut Vec<String>) {
     for (name, want) in obj(expected.get("derived")) {
         let got = opo_feel::Env::get(&ev.env, &name)
@@ -90,6 +165,7 @@ fn check_case(def: &TypeDefinition, ev: &Evaluation, expected: &Json, out: &mut 
         };
         cmp(out, format!("property {k}"), got, &want);
     }
+    check_property_sets(def, ev, expected, out);
     let qsets = def.ifc.quantity_sets().unwrap();
     for (k, want) in obj(expected.get("quantities")) {
         let (set, name) = k.split_once('.').unwrap();

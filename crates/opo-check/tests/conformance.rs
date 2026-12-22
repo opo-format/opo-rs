@@ -281,3 +281,38 @@ fn component_objects_must_declare_the_interface() {
         r.errors
     );
 }
+
+#[test]
+fn property_sets_warn_about_names_without_a_source() {
+    // Proposal 0022: `Missing` has neither a key nor a parameter; `depth` has both and their
+    // values differ. Warnings, not errors.
+    let spec = spec_dir();
+    let resolver = DirResolver {
+        prefix: "opo-format.org/".into(),
+        root: spec.join("conformance/fixtures"),
+    };
+    let opts = Options {
+        resolver: &resolver,
+        ifc: None,
+    };
+    let r = check_dir(
+        &spec.join("conformance/fixtures/examples/properties/property-sources"),
+        &opts,
+    );
+    assert!(r.ok(), "{:?}", r.errors);
+    assert!(
+        r.warnings
+            .iter()
+            .any(|w| w.contains("Pset_Sources.Missing has no source")),
+        "{:?}",
+        r.warnings
+    );
+    assert!(
+        r.warnings
+            .iter()
+            .any(|w| w.contains("Pset_Sources.depth is both")),
+        "{:?}",
+        r.warnings
+    );
+    assert_eq!(r.warnings.len(), 2, "{:?}", r.warnings);
+}
