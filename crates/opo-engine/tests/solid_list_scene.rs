@@ -27,6 +27,50 @@ fn areas(layers: &[(opo_engine::Profile, Option<String>)]) -> Vec<f64> {
     layers.iter().map(|(p, _)| p.area()).collect()
 }
 
+/// Two JSON values equal, numbers to 1e-12.
+fn same(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) => {
+            (x.as_f64().unwrap() - y.as_f64().unwrap()).abs() < 1e-12
+        }
+        (Value::Array(x), Value::Array(y)) => {
+            x.len() == y.len() && x.iter().zip(y).all(|(p, q)| same(p, q))
+        }
+        (Value::Object(x), Value::Object(y)) => {
+            x.len() == y.len() && x.iter().all(|(k, v)| y.get(k).is_some_and(|w| same(v, w)))
+        }
+        _ => a == b,
+    }
+}
+
+/// The round bars of a case (`bars`: `start`, `end`, `radius`) are what `opo exact` writes for a
+/// bar: the solids of the entries that have a curved outline are those, in order.
+fn check_bars(case: &Value) {
+    let id = case["id"].as_str().unwrap();
+    let round: Vec<&Value> = case["solids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| &e["solid"])
+        .filter(|s| s["outer"][0]["degree"] == 2)
+        .collect();
+    let bars = case["bars"].as_array().cloned().unwrap_or_default();
+    assert_eq!(round.len(), bars.len(), "{id}: bars");
+    for (solid, bar) in round.iter().zip(&bars) {
+        let p = |k: &str| {
+            let v = floats(&bar[k]);
+            [v[0], v[1], v[2]]
+        };
+        let made =
+            opo_engine::Body::cylinder(p("start"), p("end"), bar["radius"].as_f64().unwrap())
+                .unwrap();
+        assert!(
+            same(&serde_json::to_value(made).unwrap(), solid),
+            "{id}: the bar is not what opo exact writes"
+        );
+    }
+}
+
 fn floats(v: &Value) -> Vec<f64> {
     v.as_array()
         .unwrap()
@@ -55,6 +99,10 @@ fn section_volumes_and_plan_follow_the_list() {
             continue;
         }
         let id = case["id"].as_str().unwrap();
+        check_bars(case);
+        if std::env::var("OPO_CASE").is_ok_and(|o| o != id) {
+            continue;
+        }
         let want = &case["expected"];
         let w = wall(&lib, &object, &doc, &case["solids"]);
         let scene = build_scene(&[&w], &[], Lod::Medium).unwrap_or_else(|e| panic!("{id}: {e}"));
@@ -90,7 +138,9 @@ fn section_volumes_and_plan_follow_the_list() {
                 near(&format!("{id}: {key} layer {k}"), *g, *w, tol);
             }
         }
-        if case["solids"].as_array().is_some_and(|l| !l.is_empty()) {
+        if case["solids"].as_array().is_some_and(|l| !l.is_empty())
+            && want["warnings"].as_array().unwrap().is_empty()
+        {
             // A wall alone in the scene: its layers as cut parts (what `opo section` draws) add up
             // to the wall, and a section drawn from them is the section of the wall.
             assert_eq!(sw.cut.len(), 3, "{id}: cut parts of a lone wall");
@@ -182,6 +232,9 @@ fn the_layers_cut_between_elements_follow_the_list() {
         }
         seen += 1;
         let id = case["id"].as_str().unwrap();
+        if case.get("bars").is_some() {
+            check_bars(case);
+        }
         let want = &case["expected"];
         let r = run(&case["solids"]);
         let (a, b) = (cut_volumes(&none), cut_volumes(&r));

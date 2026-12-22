@@ -305,12 +305,14 @@ fn solids_the_engine_cannot_use_are_refused_not_meshed() {
     let circle = serde_json::to_value(Body::Extrusion {
         outer: opo_recipe::exact::Loop::circle([1.0, 1.0], 0.3, -0.1),
         holes: vec![],
-        direction: [0.0, 0.0, 0.5],
+        direction: [0.2, 0.0, 0.5],
     })
     .unwrap();
     let ev = go(&def, json!([{"op": "subtract", "solid": circle}]));
     assert_eq!(ev.warnings.len(), 1, "{:?}", ev.warnings);
-    assert!(ev.warnings[0].contains("entry 1 (subtract)") && ev.warnings[0].contains("curved"));
+    assert!(
+        ev.warnings[0].contains("entry 1 (subtract)") && ev.warnings[0].contains("right cylinder")
+    );
     near(measure(&ev, "body").1, 4.8);
 }
 
