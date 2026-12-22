@@ -3,7 +3,8 @@
 //! Each object is written at its defaults; with `OPO_IFC_ALL=1` also once for every other
 //! option of each choice and every switch turned over. An object that is hosted is put in a
 //! wall, the others stand free. Each wall type is written with a door and a window.
-//! `FILE.vol` beside each file holds the engine's volume of the object, to compare. Prints
+//! `OPO_FREE=1` stands every object free, hosted ones too (their parts are then listed below
+//! them as for a free object). `FILE.vol` beside each file holds the engine's volume of the object, to compare. Prints
 //! `OK` or `FAIL` for each file and exits 1 when one fails to be written.
 
 use std::path::PathBuf;
@@ -93,7 +94,7 @@ fn main() {
                 continue;
             }
         };
-        let hosted = t.definition().host.is_some();
+        let hosted = t.definition().host.is_some() && std::env::var_os("OPO_FREE").is_none();
         let mut variants: Vec<(String, Map<String, Value>)> = vec![("default".into(), Map::new())];
         for p in t.parameters().into_iter().filter(|_| all) {
             if p.kind == "choice" {
