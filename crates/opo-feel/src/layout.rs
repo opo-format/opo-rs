@@ -64,9 +64,60 @@ pub(crate) fn call(args: &[Value]) -> Result<Value, Error> {
             .map(|(k, v)| (k.to_string(), v.clone()))
             .collect(),
     };
+    if matches!(named.get("sections"), Some(v) if !matches!(v, Value::Null)) {
+        return Ok(sections(length, &named).unwrap_or(Value::Null));
+    }
     Ok(parse(&named)
         .and_then(|a| layout(length, &a))
         .unwrap_or(Value::Null))
+}
+
+/// `layout` with `sections` (proposal 0031 §2): each section is laid out on its own as if it
+/// were the whole length, then bays and lines are joined and numbered on. A join is a `break`
+/// line. `None` if the arguments are invalid.
+fn sections(length: f64, named: &BTreeMap<String, Value>) -> Option<Value> {
+    // `sections` replaces `pattern` and `distribution`, and does not work with `within`.
+    let given = |k: &str| matches!(named.get(k), Some(v) if !matches!(v, Value::Null));
+    if given("pattern") || given("distribution") || given("within") {
+        return None;
+    }
+    let Some(Value::List(list)) = named.get("sections") else {
+        return None;
+    };
+    if list.is_empty() || length <= EPSILON {
+        return None;
+    }
+    let mut bays: Vec<Bay> = Vec::new();
+    let mut joins: Vec<f64> = Vec::new();
+    let mut at = 0.0;
+    for (k, item) in list.iter().enumerate() {
+        let Value::Context(c) = item else { return None };
+        let len = c.get("length")?.as_number().filter(|l| *l > 0.0)?;
+        // A section has the arguments of a layout, not `within` or `sections`.
+        if c.get("within").is_some_and(|v| !matches!(v, Value::Null))
+            || c.get("sections").is_some_and(|v| !matches!(v, Value::Null))
+        {
+            return None;
+        }
+        let mut own = c.clone();
+        own.remove("length");
+        let a = parse(&own)?;
+        for b in interval(len, &a)? {
+            bays.push(Bay {
+                start: b.start + at,
+                end: b.end + at,
+                cls: b.cls,
+            });
+        }
+        at += len;
+        if k + 1 < list.len() {
+            joins.push(at);
+        }
+    }
+    if (at - length).abs() > EPSILON {
+        return None;
+    }
+    Some(result(length, &bays, &joins))
 }
 
 /// Read the arguments; `None` if one has the wrong type.
@@ -156,11 +207,17 @@ fn layout(length: f64, a: &Args) -> Option<Value> {
             });
         }
     }
+    Some(result(length, &bays, &breaks))
+}
+
+/// The result context of a layout: bays and lines, numbered from 0. A line at one of `breaks`
+/// has class `break`.
+fn result(length: f64, bays: &[Bay], breaks: &[f64]) -> Value {
     let ctx = |pairs: Vec<(&str, Value)>| {
         Value::Context(pairs.into_iter().map(|(k, v)| (k.into(), v)).collect())
     };
     let mut lines = vec![(0.0, "border")];
-    for b in &bays {
+    for b in bays {
         let at = b.end;
         let cls = if (at - length).abs() < EPSILON {
             "border"
@@ -195,10 +252,10 @@ fn layout(length: f64, a: &Args) -> Option<Value> {
             ])
         })
         .collect();
-    Some(ctx(vec![
+    ctx(vec![
         ("bays", Value::List(bays)),
         ("lines", Value::List(lines)),
-    ]))
+    ])
 }
 
 /// Equal bays of one class.
@@ -475,5 +532,67 @@ mod tests {
             ev(r#"layout(5, {pattern: [{size: 1.5}], origin: "end"})"#),
             ev(r#"layout(5, [{size: 1.5}], "fixed", "end")"#)
         );
+    }
+
+    const TWO: &str = r#"[{length: 3.3, pattern: [{size: 0.9, cls: "spandrel"}, {size: 2.4, cls: "vision"}], distribution: "fixed"}, {length: 2.4, pattern: [{size: 0.9, cls: "spandrel"}, {size: 1.5, cls: "vision"}], distribution: "fixed"}]"#;
+
+    fn line_cls(s: &str) -> Vec<String> {
+        match ev(&format!("for l in ({s}).lines return l.cls")) {
+            Value::List(l) => l
+                .iter()
+                .map(|v| match v {
+                    Value::String(s) => s.clone(),
+                    _ => panic!(),
+                })
+                .collect(),
+            v => panic!("{v:?}"),
+        }
+    }
+
+    #[test]
+    fn sections_give_rows_of_different_heights() {
+        // Proposal 0031 test 6.
+        let s = format!("layout(5.7, {{sections: {TWO}}})");
+        assert!(close(&at(&s), &[0.0, 0.9, 3.3, 4.2, 5.7]));
+        assert_eq!(
+            line_cls(&s),
+            ["border", "division", "break", "division", "border"]
+        );
+        assert_eq!(cls(&s), ["spandrel", "vision", "spandrel", "vision"]);
+        let idx = ev(&format!("for b in ({s}).bays return b.index"));
+        assert_eq!(
+            idx,
+            Value::List((0..4).map(|i| Value::Number(i as f64)).collect())
+        );
+        let size = ev(&format!("for b in ({s}).bays return b.size"));
+        let Value::List(size) = size else { panic!() };
+        let size: Vec<f64> = size.iter().map(|v| v.as_number().unwrap()).collect();
+        assert!(close(&size, &[0.9, 2.4, 0.9, 1.5]));
+    }
+
+    #[test]
+    fn sections_that_do_not_add_up_or_clash_are_invalid() {
+        // Test 7.
+        let one = r#"{length: 3.3, pattern: [{size: 1}]}"#;
+        for bad in [
+            format!("layout(5.7, {{sections: [{one}, {{length: 2, pattern: [{{size: 1}}]}}]}})"),
+            format!("layout(5.7, {{sections: [{one}, {{length: 0, pattern: [{{size: 1}}]}}]}})"),
+            format!("layout(5.7, {{sections: [{one}, {{length: -1, pattern: [{{size: 1}}]}}]}})"),
+            format!("layout(3.3, {{sections: [{one}], pattern: [{{size: 1}}]}})"),
+            format!("layout(3.3, {{sections: [{one}], distribution: \"fixed\"}})"),
+            format!("layout(3.3, {{sections: [{one}], within: [1]}})"),
+            "layout(3.3, {sections: []})".to_string(),
+        ] {
+            assert_eq!(ev(&bad), Value::Null, "{bad}");
+        }
+    }
+
+    #[test]
+    fn one_section_equals_no_sections() {
+        // Test 8.
+        let with = r#"layout(3.3, {sections: [{length: 3.3, pattern: [{size: 0.9, cls: "spandrel"}, {size: 2.4, cls: "vision"}], distribution: "fixed"}]})"#;
+        let without = r#"layout(3.3, {pattern: [{size: 0.9, cls: "spandrel"}, {size: 2.4, cls: "vision"}], distribution: "fixed"})"#;
+        assert!(close(&at(with), &[0.0, 0.9, 3.3]));
+        assert_eq!(ev(with), ev(without));
     }
 }
