@@ -142,6 +142,8 @@ pub struct Cell {
     /// Class of its row.
     pub row_cls: String,
     component: Value,
+    /// Set by an edit `{cell, component: null}` (proposal 0028): no component is placed here.
+    empty: bool,
     values: Value,
     merged_into: Option<usize>,
     panel: Option<(Vec<V3>, Vec<f64>)>,
@@ -607,6 +609,7 @@ impl Grid {
                     column_cls: cc,
                     row_cls: rc,
                     component: Value::Null,
+                    empty: false,
                     values: Value::Null,
                     merged_into: None,
                     panel: None,
@@ -723,6 +726,7 @@ impl Grid {
             ("normal", v3(run.normal)),
             ("segments", Value::List(ids.iter().map(|i| s(i)).collect())),
             ("component", c.component.clone()),
+            ("empty", Value::Bool(c.empty)),
             ("values", c.values.clone()),
         ])
     }
@@ -766,13 +770,27 @@ impl Grid {
         let Value::List(edits) = overrides else {
             return;
         };
-        for e in edits {
-            let ok = if let Some(id) = text(e, "remove") {
-                self.remove(&id)
-            } else if let Some(id) = text(e, "segment") {
+        // A `remove` that merges cells is applied before the other edits, so a cell edit is read
+        // against the merged cells (proposal 0028 §3); the others follow in list order.
+        let mut unused = vec![false; edits.len()];
+        for (k, e) in edits.iter().enumerate() {
+            if let Some(id) = text(e, "remove") {
+                unused[k] = !self.remove(&id);
+            }
+        }
+        for (k, e) in edits.iter().enumerate() {
+            if text(e, "remove").is_some() {
+                continue;
+            }
+            // `component: null` is written as a key whose value is null.
+            let null_component =
+                matches!(e, Value::Context(c) if matches!(c.get("component"), Some(Value::Null)));
+            let ok = if let Some(id) = text(e, "segment") {
                 match self.seg_index(&id) {
-                    Some(k) => {
-                        let sg = &mut self.segments[k];
+                    // Only a cell can be empty, and `remove` is the way to drop a member.
+                    Some(_) if null_component => false,
+                    Some(i) => {
+                        let sg = &mut self.segments[i];
                         if let Some(c) = text(e, "cls") {
                             sg.cls = c;
                         }
@@ -788,12 +806,18 @@ impl Grid {
                 }
             } else if let Some(id) = text(e, "cell") {
                 match self.cell_index(&id) {
-                    Some(k) => {
-                        let c = &mut self.cells[k];
+                    // Nothing to give values to.
+                    Some(_) if null_component && field(e, "values").is_some() => false,
+                    Some(i) => {
+                        let c = &mut self.cells[i];
                         if let Some(x) = text(e, "cls") {
                             c.cls = x;
                         }
-                        if let Some(x) = field(e, "component") {
+                        if null_component {
+                            c.empty = true;
+                            c.component = Value::Null;
+                        } else if let Some(x) = field(e, "component") {
+                            c.empty = false;
                             c.component = x.clone();
                         }
                         if let Some(v) = field(e, "values") {
@@ -806,7 +830,10 @@ impl Grid {
             } else {
                 false
             };
-            if !ok {
+            unused[k] = !ok;
+        }
+        for (k, e) in edits.iter().enumerate() {
+            if unused[k] {
                 self.unused.push(e.clone());
             }
         }
@@ -1185,6 +1212,7 @@ impl Grid {
                     column_cls: cc,
                     row_cls: rc,
                     component: Value::Null,
+                    empty: false,
                     values: Value::Null,
                     merged_into: None,
                     panel: None,

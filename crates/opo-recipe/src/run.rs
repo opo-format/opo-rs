@@ -599,6 +599,8 @@ impl Runner<'_> {
     ) -> Result<Value, Error> {
         let id = match object {
             Value::String(s) => s.clone(),
+            // No component: nothing is placed (an empty cell of a grid, proposal 0028).
+            Value::Null => return Ok(list_value(Vec::new())),
             other => {
                 return Err(Error::Resolve(format!(
                     "instance: object must be an id, got {other:?}"
