@@ -9,7 +9,7 @@
 //! sloped slab, a roof) is held as convex solids ([`crate::convex`]), and so is any layer it
 //! cuts; such layers are cut, measured and drawn from their solids.
 
-use geo::{Area, BooleanOps, MultiPolygon};
+use geo::{Area, BooleanOps, MultiPolygon, Polygon};
 
 use crate::convex::Convex;
 
@@ -401,20 +401,47 @@ pub fn merge_by_layer<M: PartialEq + Clone>(
         }
     }
     let mut order: Vec<usize> = Vec::new();
-    let mut shapes: Vec<(usize, MultiPolygon<f64>)> = Vec::new();
+    let mut shapes: Vec<(usize, Vec<Polygon<f64>>)> = Vec::new();
     for (i, piece) in pieces.iter().enumerate().take(n) {
         let r = find(&mut parent, i);
         match order.iter().position(|&o| o == r) {
-            Some(k) => shapes[k].1 = shapes[k].1.union(&piece.shape),
+            Some(k) => shapes[k].1.extend(piece.shape.0.iter().cloned()),
             None => {
                 order.push(r);
-                shapes.push((i, piece.shape.clone()));
+                shapes.push((i, piece.shape.0.clone()));
             }
         }
     }
+    // Each area is the union of its pieces in one pass, on a common grid of a micrometre: the
+    // polygon kernel moves the corners of what it returns by a few nanometres, so pieces that
+    // came out of different runs no longer share an edge exactly and a union of unions would
+    // leave a line where they meet.
+    let snap = |v: f64| (v * 1e6).round() / 1e6;
+    let snapped = |ring: &geo::LineString<f64>| {
+        geo::LineString::from(
+            ring.coords()
+                .map(|c| (snap(c.x), snap(c.y)))
+                .collect::<Vec<_>>(),
+        )
+    };
     shapes
         .into_iter()
-        .map(|(i, shape)| (pieces[i].material.clone(), pieces[i].element, shape))
+        .map(|(i, polys)| {
+            let polys: Vec<Polygon<f64>> = polys
+                .iter()
+                .map(|p| {
+                    Polygon::new(
+                        snapped(p.exterior()),
+                        p.interiors().iter().map(snapped).collect(),
+                    )
+                })
+                .collect();
+            (
+                pieces[i].material.clone(),
+                pieces[i].element,
+                geo::unary_union(polys.iter()),
+            )
+        })
         .collect()
 }
 
@@ -1032,5 +1059,30 @@ mod tests {
             &[r[1][0].drawn(DrawingCut::Plan(-0.2)).unsigned_area()],
             &[0.04],
         );
+    }
+
+    #[test]
+    fn pieces_of_one_layer_whose_edges_differ_by_nanometres_are_one_area() {
+        // The polygon kernel moves corners by a few nanometres, so pieces that were united in
+        // different runs touch along edges that no longer coincide exactly. They are still one
+        // area, with no line where they meet.
+        let rect = |x0: f64, x1: f64| {
+            MultiPolygon(vec![Polygon::new(
+                geo::LineString::from(vec![
+                    (x0, 3.54),
+                    (x1, 3.54),
+                    (x1, 3.6),
+                    (x0, 3.6),
+                    (x0, 3.54),
+                ]),
+                vec![],
+            )])
+        };
+        let merged = merge_by_layer([
+            ("slab", 0, 0, rect(-0.4315995, 0.15767479562)),
+            ("slab", 0, 0, rect(0.15767480307, 0.8673140022)),
+        ]);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].2.0.len(), 1, "{:?}", merged[0].2);
     }
 }

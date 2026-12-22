@@ -806,8 +806,7 @@ fn scene_section(args: &[String]) -> Result<bool, String> {
                 continue;
             }
         };
-        use opo_recipe::BooleanOps;
-        let mut shape = opo_recipe::MultiPolygon::<f64>(Vec::new());
+        let mut polys: Vec<opo_recipe::Polygon<f64>> = Vec::new();
         for piece in &pieces {
             let Some(corners) = piece.section(n, c) else {
                 continue;
@@ -837,8 +836,10 @@ fn scene_section(args: &[String]) -> Result<bool, String> {
             let snap = |v: f64| (v * 1e7).round() / 1e7;
             let ring: Vec<(f64, f64)> = pts.iter().map(|p| (snap(p[0]), snap(p[1]))).collect();
             let poly = opo_recipe::Polygon::new(opo_recipe::LineString::from(ring), vec![]);
-            shape = shape.union(&opo_recipe::MultiPolygon(vec![poly]));
+            polys.push(poly);
         }
+        // The pieces are joined when the areas are made, in one pass (`merge_by_layer`).
+        let shape = opo_recipe::MultiPolygon(polys);
         cut.push((part.material.clone(), listed, part.layer, shape));
         defs.insert(listed, def);
     }
