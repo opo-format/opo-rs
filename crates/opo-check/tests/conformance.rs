@@ -58,7 +58,10 @@ fn reference_objects_are_valid() {
         let r = check_dir(&spec.join("library/templates").join(name), &opts);
         problems.extend(r.errors.iter().map(|e| format!("{name}: {e}")));
         let slab_with_centre = name == "IfcSlab" && (r.cases, r.volume_checks) == (20, 20);
-        if (r.cases, r.volume_checks) != (cases, volumes) && !slab_with_centre {
+        // The IfcWall fixture follows the library template (one layer, a volume check per case):
+        // 29 cases and 29 volume checks; the older copy has 27 and 0.
+        let wall_current = name == "IfcWall" && (r.cases, r.volume_checks) == (29, 29);
+        if (r.cases, r.volume_checks) != (cases, volumes) && !slab_with_centre && !wall_current {
             problems.push(format!(
                 "{name}: {} cases, {} volume checks; want {cases}, {volumes}",
                 r.cases, r.volume_checks
@@ -197,6 +200,31 @@ fn provenance_is_checked_and_to_verify_reported() {
     assert!(r.ok(), "{:?}", r.errors);
     assert_eq!(r.to_verify.len(), 1);
 
+    // A path to a whole formula, and to a value (proposals 0002 and 0042). The `@<number>`
+    // form of the first draft of 0042 is gone: a number in a formula gets a name in `values`.
+    let d = copy(&src, "provenance-formula");
+    edit(&d, |a| {
+        let name = a["opo::rules"]["derived"][0]["name"]
+            .as_str()
+            .expect("a derived value in the fixture")
+            .to_owned();
+        a.insert(
+            "opo::provenance".into(),
+            serde_json::json!({
+                format!("rules.derived.{name}.expr"): {"status": "to_verify", "note": "Check."},
+                format!("rules.derived.{name}.expr@0.5"): {"status": "illustrative", "note": "Not a path."}
+            }),
+        );
+    });
+    let r = check_dir(&d, &opts);
+    assert_eq!(r.to_verify.len(), 1, "{:?}", r.to_verify);
+    assert!(
+        r.errors.iter().any(|e| e.contains("expr@0.5")),
+        "{:?}",
+        r.errors
+    );
+    assert_eq!(r.errors.len(), 1, "{:?}", r.errors);
+
     let d = copy(&src, "provenance-bad");
     edit(&d, |a| {
         a.insert(
@@ -315,4 +343,33 @@ fn property_sets_warn_about_names_without_a_source() {
         r.warnings
     );
     assert_eq!(r.warnings.len(), 2, "{:?}", r.warnings);
+}
+
+/// `conformance/provenance/paths.json` (proposal 0042): which provenance paths name a value of
+/// a node, which are refused, and with what message.
+#[test]
+fn provenance_paths_follow_the_conformance_cases() {
+    let file = spec_dir().join("conformance/provenance/paths.json");
+    let text = std::fs::read_to_string(&file).unwrap_or_else(|e| panic!("{}: {e}", file.display()));
+    let suite: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let attrs = suite["node"]["attributes"].as_object().unwrap();
+    let cases = suite["cases"].as_array().unwrap();
+    assert!(cases.len() >= 15);
+    let mut problems = Vec::new();
+    for c in cases {
+        let path = c["path"].as_str().unwrap();
+        let got = match opo_model::check_provenance_path(path) {
+            Err(e) => Some(e),
+            Ok(_) if !opo_check::provenance_names_value(attrs, path) => {
+                Some(format!("provenance '{path}' names no value"))
+            }
+            Ok(_) => None,
+        };
+        match (&c["expected"], got) {
+            (serde_json::Value::String(s), None) if s == "ok" => {}
+            (e, Some(msg)) if e["error"].as_str().is_some_and(|t| msg.contains(t)) => {}
+            (e, got) => problems.push(format!("{}: expected {e}, got {got:?}", c["id"])),
+        }
+    }
+    assert!(problems.is_empty(), "{problems:#?}");
 }

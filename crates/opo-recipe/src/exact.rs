@@ -535,6 +535,7 @@ impl Profile {
 /// A solid.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Body {
     /// The flat area inside `outer` and outside the holes, pulled along `direction` (its
     /// length is the distance).

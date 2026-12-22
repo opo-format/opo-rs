@@ -46,9 +46,18 @@ pub struct Evaluation {
 }
 
 impl Evaluation {
-    /// Evaluate a FEEL expression against the parameters, context and derived values.
+    /// Evaluate a FEEL expression against the parameters, context and derived values, and
+    /// the result of each recipe step by its id (`g.cells` reads the cells of a `grid` step
+    /// `g`). A parameter, slot or derived value of the same name comes first, so a step never
+    /// hides one of them.
     pub fn eval(&self, expr: &str) -> Result<Value, Error> {
-        eval_str(expr, &self.env).map_err(|e| Error::Feel {
+        let mut scope = self.env.clone();
+        for (id, value) in &self.geometry {
+            if scope.get(id).is_none() {
+                scope.set(id.clone(), value.clone());
+            }
+        }
+        eval_str(expr, &scope).map_err(|e| Error::Feel {
             at: expr.into(),
             source: e,
         })
@@ -150,6 +159,11 @@ fn environment(
     context: &Map<String, Json>,
 ) -> Result<Scope, Error> {
     let mut env: Map<String, Json> = Map::new();
+    // Named constants of the type node (proposal 0042); the names are free of parameters,
+    // slots and derived values, so nothing below hides them except a variant's own value.
+    for (k, v) in def.values.iter().flatten() {
+        env.insert(k.clone(), v.clone());
+    }
     for p in &def.parameters {
         // A class map's value is its classes (`component_for` reads it).
         let v = match (&p.classes, &p.default) {
@@ -746,6 +760,19 @@ mod tests {
         let ev = run(&d, &input, &NoNesting).unwrap();
         assert_eq!(ev.eval("half").unwrap(), Value::Number(1.0));
         assert!((volume(&ev, "body") - 8.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn constants_of_the_type_node_are_read_by_name() {
+        let mut d = def(json!([body()]));
+        d.values = Some(json!({"edge": 0.25}).as_object().unwrap().clone());
+        let mut input = Input::default();
+        let ev = run(&d, &input, &NoNesting).unwrap();
+        assert_eq!(ev.eval("edge * 2").unwrap(), Value::Number(0.5));
+        // A value given for the instance wins over the constant.
+        input.values.insert("edge".into(), json!(1.0));
+        let ev = run(&d, &input, &NoNesting).unwrap();
+        assert_eq!(ev.eval("edge").unwrap(), Value::Number(1.0));
     }
 
     #[test]

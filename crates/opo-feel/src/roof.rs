@@ -929,6 +929,12 @@ fn cut_off(roof: &mut Roof, h: f64, eps: f64) {
 
 /// Read the arguments of `roof_planes(boundary, slopes, options)` and make the roof.
 pub fn call(args: &[Value]) -> Result<Roof, String> {
+    if let Some(Value::Context(_)) = args.first() {
+        return Err(
+            "a boundary with arcs is not supported yet (proposal 0041); give a list of [x, y] points"
+                .into(),
+        );
+    }
     let points = args
         .first()
         .and_then(Value::as_list)

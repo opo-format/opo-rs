@@ -120,6 +120,7 @@ pub struct Object {
 
 /// A parameter, for the application's settings panel.
 #[derive(Debug, Clone, PartialEq, Serialize)]
+#[non_exhaustive]
 pub struct Parameter {
     /// Name used in values.
     pub name: String,
@@ -138,6 +139,7 @@ pub struct Parameter {
 
 /// A slot: geometry the user draws (a wall's path).
 #[derive(Debug, Clone, PartialEq, Serialize)]
+#[non_exhaustive]
 pub struct SlotInfo {
     /// Name used in inputs.
     pub name: String,
@@ -287,6 +289,7 @@ impl Part {
 /// the planes it is mirrored across, all in one coordinate system (the object's own, or the
 /// world's after [`Frame::placed`]).
 #[derive(Debug, Clone, PartialEq, Serialize)]
+#[non_exhaustive]
 pub struct Frame {
     /// The insertion point: the type's `insertion.point`, `[0, 0, 0]` if it has none.
     pub origin: [f64; 3],
@@ -339,6 +342,7 @@ impl Frame {
 
 /// One drawing item of a plan: curves to draw or an area to hatch, in plan coordinates.
 #[derive(Debug, Clone, PartialEq, Serialize)]
+#[non_exhaustive]
 pub struct DrawingItem {
     /// Curves (z = 0).
     pub curves: Vec<NurbsCurve>,
@@ -386,7 +390,15 @@ fn material_key(
 
 /// An empty union: a solid already covered by a sibling (see `opo_recipe::exact`).
 fn is_nothing(b: &Body) -> bool {
-    matches!(b, Body::Union { of } if of.is_empty())
+    match b {
+        Body::Union { of } => of.is_empty(),
+        // An extrusion of a loop that encloses no area (a part of zero width) is no solid.
+        Body::Extrusion { outer, .. } => {
+            let a = outer.vector_area();
+            a.iter().map(|x| x * x).sum::<f64>().sqrt() < 1e-12
+        }
+        _ => false,
+    }
 }
 
 impl Evaluated<'_> {
@@ -452,7 +464,8 @@ impl Evaluated<'_> {
         }
     }
 
-    /// Evaluate a FEEL expression in the object's environment (a derived value, a parameter).
+    /// Evaluate a FEEL expression in the object's environment (a derived value, a parameter, or
+    /// the result of a recipe step by its id, such as `g.cells` for a `grid` step `g`).
     pub fn value(&self, expr: &str) -> Result<Json, Error> {
         Ok(self.ev.eval(expr).map_err(err)?.to_json())
     }
@@ -468,7 +481,23 @@ impl Evaluated<'_> {
             .def
             .representation(&id)
             .ok_or_else(|| Error(format!("the object has no {id}")))?;
-        self.parts(&id, rep.items.iter().flatten())
+        self.parts(&id, rep.items.iter().flatten(), false)
+    }
+
+    /// The layer solids of the model at `lod`: the items with `role: layer_solid` (decision 0031).
+    /// They are for hatching, cuts between elements and quantities, never part of the object's
+    /// 3D shape, so [`Evaluated::model`] leaves them out. Empty when the model has none.
+    pub fn layer_parts(&self, lod: Lod) -> Result<Vec<Part>, Error> {
+        let id = format!("model.{}", lod_suffix(lod));
+        let Some(rep) = self.object.def.representation(&id) else {
+            return Ok(Vec::new());
+        };
+        let items = rep
+            .items
+            .iter()
+            .flatten()
+            .filter(|i| i.role.as_deref() == Some("layer_solid"));
+        self.parts(&id, items, true)
     }
 
     /// The exact solids of representation items (voids left out), as parts. `id` names the
@@ -477,10 +506,13 @@ impl Evaluated<'_> {
         &self,
         id: &str,
         items: impl IntoIterator<Item = &'r opo_model::RepresentationItem>,
+        with_layers: bool,
     ) -> Result<Vec<Part>, Error> {
         let mut out = Vec::new();
         for item in items {
-            if item.role.as_deref() == Some("void") {
+            if item.role.as_deref() == Some("void")
+                || (!with_layers && item.role.as_deref() == Some("layer_solid"))
+            {
                 continue;
             }
             for g in self.ev.items(&item.geometry).map_err(err)? {
@@ -532,7 +564,7 @@ impl Evaluated<'_> {
             &table,
         )
         .map_err(err)?;
-        self.parts(&d.from, items)
+        self.parts(&d.from, items, true)
     }
 
     /// The opening this object cuts in its host, as one exact solid, or `None` if it cuts
@@ -671,6 +703,7 @@ impl Evaluated<'_> {
 
 /// A wall of a scene after joining, with the openings of its hosted objects cut out.
 #[derive(Debug, Clone, PartialEq, Serialize)]
+#[non_exhaustive]
 pub struct SceneWall {
     /// The wall as one closed solid (decision 0028).
     pub body: Body,
@@ -693,6 +726,7 @@ pub struct SceneWall {
 /// The layers of a wall and its voids, as a vertical section across the wall needs them
 /// (proposal 0010).
 #[derive(Debug, Clone, PartialEq, Serialize)]
+#[non_exhaustive]
 pub struct WallSection {
     /// The layers front to back with the material key of each.
     pub layers: Vec<(opo_recipe::wrap::WrapLayer, Option<String>)>,
@@ -814,6 +848,7 @@ impl SceneWall {
 
 /// A hosted object of a scene, placed in the world.
 #[derive(Debug, Clone, PartialEq, Serialize)]
+#[non_exhaustive]
 pub struct SceneObject {
     /// Its solids.
     pub parts: Vec<Part>,
@@ -827,6 +862,7 @@ pub struct SceneObject {
 
 /// A scene built: walls and the objects in them, in world coordinates.
 #[derive(Debug, Clone, PartialEq, Serialize)]
+#[non_exhaustive]
 pub struct Scene {
     /// The walls, in the order given.
     pub walls: Vec<SceneWall>,
@@ -839,6 +875,7 @@ pub struct Scene {
 
 /// Where the distance `at` of a [`Placement`] is measured from (proposal 0026).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum Anchor {
     /// The start of the path, along the path (the distance of proposal 0013).
     #[default]
@@ -854,6 +891,7 @@ pub enum Anchor {
 
 /// An object placed in a wall of a scene.
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct Placement<'a, 'b> {
     /// The evaluated object (evaluated with its wall's [`Evaluated::provides`]).
     pub object: &'b Evaluated<'a>,
@@ -887,6 +925,34 @@ impl<'a, 'b> Placement<'a, 'b> {
             offset: 0.0,
             width: None,
         }
+    }
+
+    /// Height of the object's z = 0 above the wall's bottom.
+    #[must_use]
+    pub fn with_height(mut self, height: f64) -> Self {
+        self.height = height;
+        self
+    }
+
+    /// Offset of the object across the wall, added to its seat.
+    #[must_use]
+    pub fn with_offset(mut self, offset: f64) -> Self {
+        self.offset = offset;
+        self
+    }
+
+    /// Where `at` is measured from.
+    #[must_use]
+    pub fn with_from(mut self, from: Anchor) -> Self {
+        self.from = from;
+        self
+    }
+
+    /// The straight width of the opening in a wall along an arc.
+    #[must_use]
+    pub fn with_width(mut self, width: f64) -> Self {
+        self.width = Some(width);
+        self
     }
 }
 
@@ -1788,8 +1854,50 @@ pub fn build_scene_with_elements(
                 for (area, _) in &mut layer_areas[p.wall] {
                     *area = opo_recipe::joins::difference_exact(area, &foot);
                 }
-                if let Some((lo, hi)) = raw_void.as_ref().and_then(opo_recipe::chord::bounds) {
-                    void_boxes[p.wall].push((foot.clone(), lo[2] + lift, hi[2] + lift));
+                match &raw_void {
+                    // An opening with notches: each solid is cut from the pieces by itself.
+                    Some(Body::Union { of }) if of.len() > 1 => {
+                        let size = |b: &Body| {
+                            opo_recipe::chord::bounds(b).map_or(0.0, |(lo, hi)| {
+                                (hi[0] - lo[0]) * (hi[1] - lo[1]) * (hi[2] - lo[2])
+                            })
+                        };
+                        let biggest = of.iter().map(size).fold(0.0, f64::max);
+                        for solid in of {
+                            let Some((lo, hi)) = opo_recipe::chord::bounds(solid) else {
+                                continue;
+                            };
+                            // The opening itself, where the cut height meets it, keeps its
+                            // exact footprint (an arch is not a box).
+                            if size(solid) >= biggest && lo[2] <= h && h <= hi[2] {
+                                void_boxes[p.wall].push((foot.clone(), lo[2] + lift, hi[2] + lift));
+                                continue;
+                            }
+                            let ring: Vec<(f64, f64)> = [
+                                [lo[0], lo[1]],
+                                [hi[0], lo[1]],
+                                [hi[0], hi[1]],
+                                [lo[0], hi[1]],
+                            ]
+                            .iter()
+                            .map(|q| {
+                                let w = place([q[0], q[1], 0.0]);
+                                (w[0], w[1])
+                            })
+                            .collect();
+                            let rect = opo_recipe::MultiPolygon(vec![opo_recipe::Polygon::new(
+                                opo_recipe::LineString::from(ring),
+                                vec![],
+                            )]);
+                            void_boxes[p.wall].push((rect, lo[2] + lift, hi[2] + lift));
+                        }
+                    }
+                    Some(v) => {
+                        if let Some((lo, hi)) = opo_recipe::chord::bounds(v) {
+                            void_boxes[p.wall].push((foot.clone(), lo[2] + lift, hi[2] + lift));
+                        }
+                    }
+                    None => {}
                 }
                 opening = Some((p.wall, foot, o, d));
             }
@@ -1831,49 +1939,50 @@ pub fn build_scene_with_elements(
             openings.push((w, foot, o, d, frame));
         }
         if chord.is_none()
-            && let Some((lo, hi)) = placed_void.as_ref().and_then(opo_recipe::chord::bounds)
+            && let Some(raw) = &raw_void
         {
-            let along: Vec<f64> = [
-                [lo[0], lo[1]],
-                [lo[0], hi[1]],
-                [hi[0], lo[1]],
-                [hi[0], hi[1]],
-            ]
-            .iter()
-            .map(|q| at + (q[0] - o[0]) * d[0] + (q[1] - o[1]) * d[1])
-            .collect();
-            // How far across the wall the void reaches (offsets from the path, to the left) and
-            // its outline in the plane of the wall (an arched head is not a box).
-            let n = [-d[1], d[0]];
-            let across: Vec<f64> = [
-                [lo[0], lo[1]],
-                [lo[0], hi[1]],
-                [hi[0], lo[1]],
-                [hi[0], hi[1]],
-            ]
-            .iter()
-            .map(|q| (q[0] - o[0]) * n[0] + (q[1] - o[1]) * n[1])
-            .collect();
-            let across = [
-                across.iter().copied().fold(f64::INFINITY, f64::min),
-                across.iter().copied().fold(f64::NEG_INFINITY, f64::max),
-            ];
-            let through = across[0] <= wall_back + 1e-6 && across[1] >= wall_front - 1e-6;
-            section_voids[p.wall].push((
-                [
-                    along.iter().copied().fold(f64::INFINITY, f64::min),
-                    along.iter().copied().fold(f64::NEG_INFINITY, f64::max),
-                ],
-                opo_recipe::wrap::SectionVoid {
-                    z: [lo[2], hi[2]],
-                    frame,
-                    across: (!through).then_some(across),
-                    outline: placed_void
-                        .as_ref()
-                        .map(|v| opo_recipe::wrap::void_outline(v, o, d, at))
-                        .unwrap_or_default(),
-                },
-            ));
+            // Each solid of the void is cut from the layers as it is: an opening with notches
+            // for sill boards is not its box. The largest solid is the opening itself (the
+            // layers wrap round it); the others are notches.
+            let mut solids: Vec<&Body> = Vec::new();
+            fn flat<'b>(b: &'b Body, out: &mut Vec<&'b Body>) {
+                match b {
+                    Body::Union { of } => of.iter().for_each(|x| flat(x, out)),
+                    other => out.push(other),
+                }
+            }
+            flat(raw, &mut solids);
+            let size = |b: &Body| {
+                opo_recipe::chord::bounds(b).map_or(0.0, |(lo, hi)| {
+                    (hi[0] - lo[0]) * (hi[1] - lo[1]) * (hi[2] - lo[2])
+                })
+            };
+            let main = solids
+                .iter()
+                .enumerate()
+                .max_by(|a, b| size(a.1).total_cmp(&size(b.1)))
+                .map(|(k, _)| k);
+            for (k, solid) in solids.iter().enumerate() {
+                let Some((lo, hi)) = opo_recipe::chord::bounds(solid) else {
+                    continue;
+                };
+                // Along the wall x of the object is the distance from `at`; across it y is the
+                // offset from the path, towards the front, by the seat.
+                let along = [at + lo[0], at + hi[0]];
+                let across = [lo[1] + seat, hi[1] + seat];
+                let through = across[0] <= wall_back + 1e-6 && across[1] >= wall_front - 1e-6;
+                let is_main = Some(k) == main;
+                section_voids[p.wall].push((
+                    along,
+                    opo_recipe::wrap::SectionVoid {
+                        z: [lo[2] + lift, hi[2] + lift],
+                        frame: if is_main { frame } else { None },
+                        across: (!through).then_some(across),
+                        outline: opo_recipe::wrap::void_outline(&solid.mapped(&place), o, d, at),
+                        notch: !is_main,
+                    },
+                ));
+            }
         }
         let symbols = p
             .object
@@ -2243,4 +2352,37 @@ fn cut_elements(
         .enumerate()
         .map(|(k, r)| elements::result(r, &result[walls.len() + k], &body_of))
         .collect())
+}
+
+#[cfg(test)]
+mod nothing_tests {
+    use super::*;
+
+    #[test]
+    fn an_extrusion_of_a_loop_without_area_is_nothing() {
+        let flat = Loop::polygon(&[
+            [1.0, 0.0, 0.0],
+            [1.0, 2.0, 0.0],
+            [1.0, 2.0, 0.0],
+            [1.0, 0.0, 0.0],
+        ]);
+        let line = Body::Extrusion {
+            outer: flat,
+            holes: Vec::new(),
+            direction: [0.0, 0.0, 1.0],
+        };
+        assert!(is_nothing(&line));
+        let square = Loop::polygon(&[
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+        ]);
+        let solid = Body::Extrusion {
+            outer: square,
+            holes: Vec::new(),
+            direction: [0.0, 0.0, 1.0],
+        };
+        assert!(!is_nothing(&solid));
+    }
 }

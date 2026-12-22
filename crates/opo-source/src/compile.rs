@@ -142,6 +142,34 @@ fn strip(v: &mut Json, path: &str, prov: &mut Map<String, Json>) -> Result<(), E
     Ok(())
 }
 
+/// Add the entries of the top-level `provenance:` map of `object.yaml` (proposal 0042) to those
+/// made from inline `{value, status}` objects. Each entry is checked like an inline one; the
+/// same path given twice is refused. Whether a path names a value is left to `opo check`.
+fn merge_provenance_map(map: Option<Json>, prov: &mut Map<String, Json>) -> Result<(), Error> {
+    let Some(map) = map else {
+        return Ok(());
+    };
+    let Json::Object(map) = map else {
+        return Err(err(
+            "provenance: must be a map from a value path to {source, status, note}",
+        ));
+    };
+    for (path, entry) in map {
+        let parsed: opo_model::ProvenanceEntry = serde_json::from_value(entry.clone())
+            .map_err(|e| err(format!("provenance '{path}': {e}")))?;
+        let single = std::iter::once((path.clone(), parsed)).collect();
+        if let Some(problem) = opo_model::check_provenance(&single).into_iter().next() {
+            return Err(err(problem));
+        }
+        if prov.insert(path.clone(), entry).is_some() {
+            return Err(err(format!(
+                "provenance '{path}' is given inline and in the provenance map"
+            )));
+        }
+    }
+    Ok(())
+}
+
 // ------------------------------------------------------------------ helpers
 
 fn header(base: &str, rel: &str, version: &str, timestamp: &str) -> Header {
@@ -478,9 +506,11 @@ pub fn compile(
     src.remove("template");
     src.remove("id");
     let type_name = src.shift_remove("type_name");
+    let explicit = src.shift_remove("provenance");
     let mut prov = Map::new();
     let mut body = Json::Object(src.clone());
     strip(&mut body, "", &mut prov)?;
+    merge_provenance_map(explicit, &mut prov)?;
     let src = body.as_object().cloned().expect("map");
     let version = src
         .get("version")
@@ -591,6 +621,14 @@ pub fn compile(
     }
     if let Some(v) = src.get("interface") {
         a.insert("opo::interface".into(), v.clone());
+    }
+    if let Some(v) = src.get("values") {
+        if !v.is_object() {
+            return Err(err(
+                "object.yaml: values must be a map from a name to a value",
+            ));
+        }
+        a.insert("opo::values".into(), v.clone());
     }
 
     let def = TypeDefinition::from_attributes(&a).map_err(|e| {
@@ -807,6 +845,35 @@ mod tests {
         ] {
             let mut b = bad;
             assert!(strip(&mut b, "p", &mut Map::new()).is_err());
+        }
+    }
+
+    #[test]
+    fn the_provenance_map_joins_the_inline_entries() {
+        let mut prov = Map::new();
+        let mut v = json!({"h": {"value": 1.0, "status": "illustrative", "note": "n"}});
+        strip(&mut v, "parameters", &mut prov).unwrap();
+        let map = json!({
+            "rules.derived.tube_count.expr": {"status": "illustrative", "note": "Tube pitch."},
+            "parameters.plate_preset.options.eu_86": {"status": "norm", "source": "en-x"}
+        });
+        merge_provenance_map(Some(map), &mut prov).unwrap();
+        assert_eq!(prov.len(), 3);
+        assert_eq!(
+            prov["rules.derived.tube_count.expr"],
+            json!({"status": "illustrative", "note": "Tube pitch."})
+        );
+        merge_provenance_map(None, &mut prov).unwrap();
+        // The same path inline and in the map, a missing note, an unknown key and a bad path.
+        for bad in [
+            json!({"parameters.h": {"status": "to_verify", "note": "n"}}),
+            json!({"values.a": {"status": "to_verify"}}),
+            json!({"values.a": {"status": "norm", "source": "s", "value": 1}}),
+            json!({"values.a@": {"status": "illustrative", "note": "n"}}),
+            json!({"rules.derived.a.expr@0.046": {"status": "illustrative", "note": "n"}}),
+            json!(["values.a"]),
+        ] {
+            assert!(merge_provenance_map(Some(bad), &mut prov.clone()).is_err());
         }
     }
 

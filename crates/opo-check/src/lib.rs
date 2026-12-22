@@ -336,7 +336,12 @@ fn structure(
                             errs.push(format!("{rel}: {} on {}: {e}", k, n.path));
                         }
                         for path in p.keys() {
-                            if provenance_target(comp, &n.path, path).is_none() {
+                            // A malformed path is already reported by `check_provenance`.
+                            if opo_model::check_provenance_path(path).is_ok()
+                                && !comp
+                                    .node(&n.path)
+                                    .is_some_and(|c| provenance_names_value(&c.attributes, path))
+                            {
                                 errs.push(format!(
                                     "{rel}: provenance '{path}' on {} names no value",
                                     n.path
@@ -371,19 +376,27 @@ fn structure(
     }
 }
 
-/// The value a provenance path names on a node: `<attribute>.<key>…` where the first part is
-/// the attribute without `opo::`, objects are entered by key and lists by the `name` or `id`
-/// of an element.
-fn provenance_target<'a>(comp: &'a Composition, node: &str, path: &str) -> Option<&'a Json> {
+/// True if a provenance path names a value of the node (proposals 0002 and 0042).
+///
+/// The path is `<attribute>.<key>…`: the first part is the attribute without `opo::`, objects
+/// are entered by key, lists by the `name` or `id` of an element, and a list of strings (the
+/// `options` of a choice) by the string itself.
+pub fn provenance_names_value(attrs: &Map<String, Json>, path: &str) -> bool {
+    opo_model::check_provenance_path(path).is_ok() && provenance_target(attrs, path).is_some()
+}
+
+fn provenance_target<'a>(attrs: &'a Map<String, Json>, path: &str) -> Option<&'a Json> {
     let mut parts = path.split('.');
-    let attrs = &comp.node(node)?.attributes;
     let mut v = attrs.get(&format!("opo::{}", parts.next()?))?;
     for p in parts {
         v = match v {
             Json::Object(m) => m.get(p)?,
-            Json::Array(a) => a.iter().find(|e| {
-                e.get("name").and_then(Json::as_str) == Some(p)
-                    || e.get("id").and_then(Json::as_str) == Some(p)
+            Json::Array(a) => a.iter().find(|e| match e {
+                Json::String(s) => s == p,
+                _ => {
+                    e.get("name").and_then(Json::as_str) == Some(p)
+                        || e.get("id").and_then(Json::as_str) == Some(p)
+                }
             })?,
             _ => return None,
         };
@@ -478,6 +491,8 @@ impl Names<'_> {
 fn names(def: &TypeDefinition, errs: &mut Vec<String>) {
     let mut known: HashSet<String> = def.parameters.iter().map(|p| p.name.clone()).collect();
     known.extend(def.slots.iter().flatten().map(|s| s.name.clone()));
+    // Named constants of the type node (proposal 0042).
+    known.extend(def.values.iter().flat_map(|v| v.keys().cloned()));
     // The inputs an object accepts through its interface (they may be null).
     known.extend(def.interface.iter().flat_map(|i| i.inputs.iter().cloned()));
     known.extend(CONTEXT_ROOTS.iter().map(|s| s.to_string()));
@@ -717,6 +732,7 @@ fn model_meshes(def: &TypeDefinition, ev: &Evaluation) -> Vec<opo_recipe::Solid>
     def.representation("model.medium")
         .into_iter()
         .flat_map(|r| r.items.iter().flatten())
+        .filter(|it| it.role.as_deref() != Some("layer_solid"))
         .flat_map(|it| {
             ev.items(&it.geometry)
                 .unwrap_or_default()
@@ -733,6 +749,7 @@ fn model_solids(def: &TypeDefinition, ev: &Evaluation) -> Vec<opo_recipe::Solid>
     def.representation("model.medium")
         .into_iter()
         .flat_map(|r| r.items.iter().flatten())
+        .filter(|it| it.role.as_deref() != Some("layer_solid"))
         .flat_map(|it| solids_of(ev, &it.geometry))
         .collect()
 }
@@ -980,6 +997,33 @@ mod tests {
         let mut c = vec![[1.0, 2.0, 3.1], [0.0, 0.0, 0.0]];
         assert!(!same_points(&mut a, &mut c));
         assert!(!same_points(&mut a, &mut vec![[0.0, 0.0, 0.0]]));
+    }
+
+    #[test]
+    fn constants_are_known_names() {
+        let spec = std::env::var_os("OPO_SPEC_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../opo-spec")
+            });
+        let dir = spec.join("conformance/fixtures/library/templates/IfcOpeningElement");
+        let mut def = load_type(&dir).unwrap();
+        def.rules
+            .get_or_insert_with(Default::default)
+            .derived
+            .get_or_insert_with(Vec::new)
+            .push(opo_model::Derived {
+                name: "pitched".into(),
+                expr: serde_json::from_value(json!("tube_pitch * 2")).unwrap(),
+                note: None,
+            });
+        let mut errs = Vec::new();
+        names(&def, &mut errs);
+        assert!(errs.iter().any(|e| e.contains("tube_pitch")), "{errs:?}");
+        def.values = Some(json!({"tube_pitch": 0.046}).as_object().unwrap().clone());
+        let mut errs = Vec::new();
+        names(&def, &mut errs);
+        assert!(!errs.iter().any(|e| e.contains("tube_pitch")), "{errs:?}");
     }
 
     #[test]

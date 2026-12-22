@@ -209,7 +209,9 @@ fn representation<'a>(def: &'a TypeDefinition, id: &str) -> Result<&'a Represent
 fn items_of(rep: &Representation) -> impl Iterator<Item = &RepresentationItem> {
     static TABLE: std::sync::LazyLock<opo_model::LodTable> =
         std::sync::LazyLock::new(opo_model::LodTable::default);
+    // Layer solids (`role: layer_solid`, decision 0031) are for hatching and quantities, not drawn.
     opo_recipe::derive::drawn_items(rep, &TABLE)
+        .filter(|i| i.role.as_deref() != Some("layer_solid"))
 }
 
 /// The material key an expression (an item's `material` or `hatch`) gives for a geometry.
@@ -786,6 +788,181 @@ fn derived_plan(
     Ok(())
 }
 
+/// A vertical section through an object that stands on its own (a wall, a slab, a roof, a
+/// covering), at `at` metres along `axis` (`'x'`: the plane x = `at`, seen looking towards +x;
+/// `'y'`: the plane y = `at`, seen looking towards +y). Each cut layer is hatched with its
+/// material's cut hatch, so the hatch follows the layer set-up (decisions 0028 and 0031): the
+/// layers come from the items of the model `model_id` with `role: layer_solid`, else from the
+/// recipe step `layer_solids`, else from the model's solids. At low detail the cut is one
+/// region filled solid where the material is mass construction. The edges beyond the cut are
+/// drawn as projected lines.
+pub fn section_svg(
+    def: &TypeDefinition,
+    ev: &Evaluation,
+    model_id: &str,
+    axis: char,
+    at: f64,
+    scale: f64,
+) -> Result<String, Error> {
+    let rep = representation(def, model_id)?;
+    let poche = rep.lod == opo_model::Lod::Low;
+    let rec = |e: opo_recipe::Error| Error::Recipe(e.to_string());
+    let layer_items: Vec<RepresentationItem> = rep
+        .items
+        .iter()
+        .flatten()
+        .filter(|i| i.role.as_deref() == Some("layer_solid"))
+        .cloned()
+        .collect();
+    let layer_step = || {
+        ev.items("layer_solids")
+            .map(|g| !g.is_empty())
+            .unwrap_or(false)
+    };
+    let items: Vec<RepresentationItem> = if !layer_items.is_empty() && !poche {
+        layer_items
+    } else if layer_step() && !poche {
+        vec![RepresentationItem {
+            geometry: "layer_solids".into(),
+            material: Some("each.material".into()),
+            hatch: None,
+            class: None,
+            role: None,
+            part: None,
+            category: None,
+        }]
+    } else {
+        rep.items
+            .iter()
+            .flatten()
+            .filter(|i| {
+                i.role.as_deref() != Some("void") && i.role.as_deref() != Some("layer_solid")
+            })
+            .cloned()
+            .collect()
+    };
+    let mut solids: Vec<(opo_recipe::Solid, Option<String>)> = Vec::new();
+    for item in &items {
+        for g in ev.items(&item.geometry).map_err(rec)? {
+            let Some(s) = g.solid() else { continue };
+            let key = match resolve_material(item, &ev.env, &g).map_err(rec)? {
+                Some(Value::String(k)) if !k.is_empty() => Some(k),
+                _ => None,
+            };
+            solids.push((s.clone(), key));
+        }
+    }
+    // Turn each solid so that the cut is horizontal and the view is x to the right, z up.
+    let (turn, h): (fn(&opo_recipe::Solid) -> opo_recipe::Solid, f64) = match axis {
+        'x' => (opo_recipe::host::for_x_section, -at),
+        'y' => (
+            |s| {
+                opo_recipe::Solid::new(
+                    s.points.iter().map(|p| [p[0], p[2], p[1]]).collect(),
+                    s.faces.clone(),
+                )
+            },
+            at,
+        ),
+        other => {
+            return Err(Error::Recipe(format!(
+                "a section axis is x or y, not {other}"
+            )));
+        }
+    };
+    let turned: Vec<_> = solids.iter().map(|(s, k)| (turn(s), k)).collect();
+    let (mut defs, mut body, mut bounds) = (String::new(), String::new(), Bounds::new());
+    let refs: Vec<&opo_recipe::Solid> = turned.iter().map(|(s, _)| s).collect();
+    let pp = pen(Some(LineClass::Projected), None);
+    let mut path = String::new();
+    for [a, b] in opo_recipe::derive::visible_edges_below(&refs, h) {
+        bounds.add(a);
+        bounds.add(b);
+        write!(path, "M{} {}L{} {}", n(a[0]), n(-a[1]), n(b[0]), n(-b[1])).unwrap();
+    }
+    if !path.is_empty() {
+        writeln!(body, "<path d=\"{path}\" {}/>", stroke(&pp, scale)).unwrap();
+    }
+    let p = pen(Some(LineClass::Cut), None);
+    let mut clip = 9000usize;
+    for (s, key) in &turned {
+        let shape = opo_recipe::derive::section(s, h);
+        if shape.0.is_empty() {
+            continue;
+        }
+        let (hatch, mass) = material_look(def, key.as_deref());
+        region_fill(
+            &shape,
+            &mut body,
+            if poche && mass { POCHE } else { "#ffffff" },
+        );
+        region_svg(
+            &shape,
+            if poche { None } else { hatch.as_ref() },
+            &p,
+            scale,
+            &mut defs,
+            &mut body,
+            &mut clip,
+            &mut bounds,
+        );
+    }
+    let mut all = String::new();
+    if !defs.is_empty() {
+        writeln!(all, "<defs>\n{defs}</defs>").unwrap();
+    }
+    all.push_str(&body);
+    Ok(svg_document(bounds, &all, true))
+}
+
+/// One cut region of a section of a scene: its shape in the view (x to the right, z up), and the
+/// material, with the definition of the object that owns the material key.
+#[derive(Debug, Clone)]
+pub struct SectionRegion<'a> {
+    /// The cut area, in view coordinates (metres).
+    pub shape: opo_recipe::MultiPolygon<f64>,
+    /// The object whose `materials` and `hatches` give the look of `material`.
+    pub def: &'a TypeDefinition,
+    /// The material key.
+    pub material: Option<String>,
+}
+
+/// Draw the cut regions of a section through a scene (walls, slabs, roofs…), each hatched with
+/// the cut hatch of its material, so the hatch follows the layer set-up. With `poche`, regions of
+/// mass construction (concrete, masonry, earth) are filled solid and nothing is hatched.
+pub fn regions_section_svg(regions: &[SectionRegion<'_>], poche: bool, scale: f64) -> String {
+    let (mut defs, mut body, mut bounds) = (String::new(), String::new(), Bounds::new());
+    let p = pen(Some(LineClass::Cut), None);
+    let mut clip = 9000usize;
+    for r in regions {
+        if r.shape.0.is_empty() {
+            continue;
+        }
+        let (hatch, mass) = material_look(r.def, r.material.as_deref());
+        region_fill(
+            &r.shape,
+            &mut body,
+            if poche && mass { POCHE } else { "#ffffff" },
+        );
+        region_svg(
+            &r.shape,
+            if poche { None } else { hatch.as_ref() },
+            &p,
+            scale,
+            &mut defs,
+            &mut body,
+            &mut clip,
+            &mut bounds,
+        );
+    }
+    let mut all = String::new();
+    if !defs.is_empty() {
+        writeln!(all, "<defs>\n{defs}</defs>").unwrap();
+    }
+    all.push_str(&body);
+    svg_document(bounds, &all, true)
+}
+
 /// Fill of cut solids in a low-detail derived plan (poché).
 const POCHE: &str = "#3c3c3c";
 
@@ -1063,8 +1240,40 @@ pub fn model_svg(
     ev: &Evaluation,
     representation_id: &str,
 ) -> Result<String, Error> {
+    model_svg_side(def, ev, representation_id, Side::Front)
+}
+
+/// The side of an object a 3D view looks from. `Front` is the default camera; `Back` turns it
+/// half a turn about the vertical axis, to see what the front hides (for example a fixture on
+/// the far face of a host wall). Not part of the format; a preview option only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Side {
+    /// The default camera (azimuth −58°; elevation from the −y side).
+    #[default]
+    Front,
+    /// The camera turned 180° about the vertical axis.
+    Back,
+}
+
+impl Side {
+    /// Degrees to add to the default azimuth.
+    fn turn(self) -> f64 {
+        match self {
+            Side::Front => 0.0,
+            Side::Back => 180.0,
+        }
+    }
+}
+
+/// As [`model_svg`], seen from the given [`Side`].
+pub fn model_svg_side(
+    def: &TypeDefinition,
+    ev: &Evaluation,
+    representation_id: &str,
+    side: Side,
+) -> Result<String, Error> {
     let rep = representation(def, representation_id)?;
-    let (elev, azim) = (24f64.to_radians(), (-58f64).to_radians());
+    let (elev, azim) = (24f64.to_radians(), (-58f64 + side.turn()).to_radians());
     let eye: V3 = [elev.cos() * azim.cos(), elev.cos() * azim.sin(), elev.sin()];
     let right: V3 = [-azim.sin(), azim.cos(), 0.0];
     let up: V3 = [
@@ -1091,15 +1300,28 @@ pub fn elevation_svg(
     elevation_id: Option<&str>,
     scale: f64,
 ) -> Result<String, Error> {
+    elevation_svg_side(def, ev, model_id, elevation_id, scale, Side::Front)
+}
+
+/// As [`elevation_svg`], seen from the given [`Side`] (`Back` looks from the +y side; the 2D
+/// overlay is drawn for the front and is left out from the back).
+pub fn elevation_svg_side(
+    def: &TypeDefinition,
+    ev: &Evaluation,
+    model_id: &str,
+    elevation_id: Option<&str>,
+    scale: f64,
+    side: Side,
+) -> Result<String, Error> {
     let rep = representation(def, model_id)?;
-    let (tris, mut bounds) = view_triangles(
-        def,
-        ev,
-        rep,
-        [0.0, -1.0, 0.0],
-        [1.0, 0.0, 0.0],
-        [0.0, 0.0, 1.0],
-    )?;
+    let back = side == Side::Back;
+    let elevation_id = if back { None } else { elevation_id };
+    let (eye, right) = if back {
+        ([0.0, 1.0, 0.0], [-1.0, 0.0, 0.0])
+    } else {
+        ([0.0, -1.0, 0.0], [1.0, 0.0, 0.0])
+    };
+    let (tris, mut bounds) = view_triangles(def, ev, rep, eye, right, [0.0, 0.0, 1.0])?;
     let mut overlay = String::new();
     if let Some(id) = elevation_id {
         let (defs, body, b) = draw_2d(def, ev, representation(def, id)?, scale, true)?;
@@ -1229,6 +1451,36 @@ pub fn hosted_view_svg(
     view: HostedView,
     scale: f64,
 ) -> Result<String, Error> {
+    hosted_view_svg_side(
+        host_def,
+        host_ev,
+        layer_step,
+        hosted_def,
+        hosted_ev,
+        hosted_model,
+        x,
+        view,
+        scale,
+        Side::Front,
+    )
+}
+
+/// As [`hosted_view_svg`], with the camera of a model or elevation view turned to the given
+/// [`Side`] (relative to the default camera, or to the host's outside face in elevation). A
+/// section ignores it.
+#[allow(clippy::too_many_arguments)]
+pub fn hosted_view_svg_side(
+    host_def: &TypeDefinition,
+    host_ev: &Evaluation,
+    layer_step: &str,
+    hosted_def: &TypeDefinition,
+    hosted_ev: &Evaluation,
+    hosted_model: &str,
+    x: f64,
+    view: HostedView,
+    scale: f64,
+    side: Side,
+) -> Result<String, Error> {
     use opo_model::Lod;
     let lod = representation(hosted_def, hosted_model)?.lod;
     let table = opo_model::LodTable::default();
@@ -1276,7 +1528,7 @@ pub fn hosted_view_svg(
                 .map(|p| (p.solid.clone(), colour(p), glass(p)))
                 .collect();
             let (eye, right, up) = if view == HostedView::Model {
-                let (elev, azim) = (24f64.to_radians(), (-58f64).to_radians());
+                let (elev, azim) = (24f64.to_radians(), (-58f64 + side.turn()).to_radians());
                 (
                     [elev.cos() * azim.cos(), elev.cos() * azim.sin(), elev.sin()],
                     [-azim.sin(), azim.cos(), 0.0],
@@ -1289,7 +1541,8 @@ pub fn hosted_view_svg(
             } else {
                 let host = opo_recipe::host::provides(host_def, host_ev)
                     .map_err(|e| Error::Recipe(e.to_string()))?;
-                if host.get("exterior").and_then(|v| v.as_str()) == Some("back") {
+                let back = host.get("exterior").and_then(|v| v.as_str()) == Some("back");
+                if back != (side == Side::Back) {
                     ([0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0])
                 } else {
                     ([0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0])

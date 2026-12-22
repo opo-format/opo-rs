@@ -542,26 +542,35 @@ pub struct ProvenanceEntry {
 /// `parameters.handle_height.default`, `ruleset.values.min_clear_width`) → entry.
 pub type Provenance = std::collections::BTreeMap<String, ProvenanceEntry>;
 
+/// Check the shape of a provenance path: `attribute.key[.key…]`, the attribute in lower case
+/// and every key of letters, digits and `_`. Returns an error text for a malformed path.
+pub fn check_provenance_path(path: &str) -> Result<(), String> {
+    let mut parts = path.split('.');
+    let head_ok = parts.next().is_some_and(|h| {
+        h.starts_with(|c: char| c.is_ascii_lowercase())
+            && h.chars().all(|c| c.is_ascii_lowercase() || c == '_')
+    });
+    let rest: Vec<&str> = parts.collect();
+    if !head_ok
+        || rest.is_empty()
+        || rest
+            .iter()
+            .any(|s| s.is_empty() || !s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+    {
+        return Err(format!(
+            "provenance path '{path}' is not attribute.key[.key…]"
+        ));
+    }
+    Ok(())
+}
+
 /// Problems in an `opo::provenance` map: path shape, a missing source for `norm` and
 /// `maker`, a missing note for the other statuses, empty texts.
 pub fn check_provenance(p: &Provenance) -> Vec<String> {
     let mut errs = Vec::new();
     for (path, e) in p {
-        let mut parts = path.split('.');
-        let head_ok = parts.next().is_some_and(|h| {
-            h.starts_with(|c: char| c.is_ascii_lowercase())
-                && h.chars().all(|c| c.is_ascii_lowercase() || c == '_')
-        });
-        let rest: Vec<&str> = parts.collect();
-        if !head_ok
-            || rest.is_empty()
-            || rest
-                .iter()
-                .any(|s| s.is_empty() || !s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
-        {
-            errs.push(format!(
-                "provenance path '{path}' is not attribute.key[.key…]"
-            ));
+        if let Err(m) = check_provenance_path(path) {
+            errs.push(m);
         }
         let empty = |t: &Option<String>| t.as_deref().is_some_and(str::is_empty);
         if empty(&e.source) || empty(&e.note) {
