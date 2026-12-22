@@ -324,7 +324,9 @@ pub fn join_tees(
                         .iter()
                         .map(|s| dist_to(s, p))
                         .fold(f64::INFINITY, f64::min);
-                    if near <= MEET {
+                    // On the through wall's path, or anywhere in its thickness (a stem that
+                    // ends on its face or between its face and its core).
+                    if near <= plans[through].thickness / 2.0 + MEET {
                         meets.push(Meets::Tee { stem, end, through });
                         found = true;
                     }

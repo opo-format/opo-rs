@@ -366,3 +366,43 @@ fn an_arc_and_a_straight_wall_with_no_back_finish_join_at_right_angles_either_wa
         }
     }
 }
+
+#[test]
+fn a_stem_that_ends_on_the_face_of_a_wall_or_inside_it_joins_as_a_t_when_one_wall_is_curved() {
+    // Walls of 0.3 m: the face is 0.15 m from the core. A stem ending on the through wall's
+    // core, between core and face, or on its face joined as a T for straight walls; with an arc
+    // in the pair it was refused ("lies along ... not supported").
+    let lib = Library::new(&fixtures());
+    let wall = load(&lib);
+    let check = |name: &str, a: &Evaluated, b: &Evaluated| {
+        let scene =
+            build_scene(&[a, b], &[], Lod::Medium).unwrap_or_else(|e| panic!("{name}: {e}"));
+        for (k, w) in scene.walls.iter().enumerate() {
+            let area: f64 = w.layers.iter().map(|l| l.0.area()).sum();
+            let (v, want) = (w.body.volume(), area * 3.0);
+            assert!(
+                (v - want).abs() < 1e-6 * want,
+                "{name} wall {k}: {v} vs {want}"
+            );
+        }
+    };
+    for y in [0.0, 0.05, 0.15] {
+        // An arc (R = 3, tangent to the y axis at its start) leaves a wall along x.
+        let line = wall_along(&lib, &wall, json!([[-4, 0], [4, 0]]));
+        let arc = wall_along(
+            &lib,
+            &wall,
+            json!({"type": "path", "segments": [
+                {"arc": {"start": [0, y], "end": [3.0, y + 3.0], "center": [3, y], "ccw": false}}]}),
+        );
+        check(&format!("arc on line, y = {y}"), &line, &arc);
+        check(&format!("line then arc, y = {y}"), &arc, &line);
+    }
+    for r in [4.0, 4.1, 4.15] {
+        // A straight stem along the radius at 30 degrees ends at radius r on an arc (R = 4).
+        let (c, s) = (30f64.to_radians().cos(), 30f64.to_radians().sin());
+        let arc = quarter(&lib, &wall, 4.0);
+        let stem = wall_along(&lib, &wall, json!([[7.0 * c, 7.0 * s], [r * c, r * s]]));
+        check(&format!("stem on arc, r = {r}"), &arc, &stem);
+    }
+}
