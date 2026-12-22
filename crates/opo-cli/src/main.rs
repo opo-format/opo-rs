@@ -716,7 +716,11 @@ fn scene_section(args: &[String]) -> Result<bool, String> {
         if part.volume <= 0.0 {
             continue;
         }
-        let Some(pieces) = opo_recipe::convex::from_body(&part.body) else {
+        let Some(pieces) = part
+            .trimmed
+            .clone()
+            .or_else(|| opo_recipe::convex::from_body(&part.body))
+        else {
             eprintln!(
                 "a {} layer is not made of straight-edged solids: left out",
                 part.material.as_deref().unwrap_or("?")
