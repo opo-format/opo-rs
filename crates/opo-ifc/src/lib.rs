@@ -92,6 +92,52 @@ pub struct Info {
     /// the same when elements are added, removed or put in another order. Without one they
     /// come from the element's place in its list.
     pub key: Option<String>,
+    /// Properties the application adds to the element, each in a property set of its name
+    /// (fields a user adds to an object). They come after the object's own, and replace one of
+    /// the same set and name.
+    pub properties: Vec<Property>,
+}
+
+/// A property the application puts on an element, from [`Info::properties`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct Property {
+    /// The property set it goes in (`IfcPropertySet.Name`), made if there is none.
+    pub set: String,
+    /// The property's `Name`.
+    pub name: String,
+    /// Its value.
+    pub value: PropertyValue,
+}
+
+/// The value of a [`Property`]. Lengths are in metres and angles in degrees, as everywhere
+/// (decision 0005); the file gets its own units.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PropertyValue {
+    /// A text (`IfcLabel`).
+    Text(String),
+    /// A length in metres (`IfcLengthMeasure`).
+    Length(f64),
+    /// An angle in degrees (`IfcPlaneAngleMeasure`, in radians in the file).
+    Angle(f64),
+    /// A number without unit (`IfcReal`).
+    Real(f64),
+    /// A whole number (`IfcInteger`).
+    Integer(i64),
+    /// Yes or no (`IfcBoolean`).
+    Bool(bool),
+}
+
+impl PropertyValue {
+    fn measure(&self) -> String {
+        match self {
+            PropertyValue::Text(s) => format!("IFCLABEL({})", text(s)),
+            PropertyValue::Length(v) => format!("IFCLENGTHMEASURE({})", real(*v)),
+            PropertyValue::Angle(v) => format!("IFCPLANEANGLEMEASURE({})", real(v.to_radians())),
+            PropertyValue::Real(v) => format!("IFCREAL({})", real(*v)),
+            PropertyValue::Integer(v) => format!("IFCINTEGER({v})"),
+            PropertyValue::Bool(b) => format!("IFCBOOLEAN({})", if *b { ".T." } else { ".F." }),
+        }
+    }
 }
 
 /// A wall of the building and the storey it stands on.
@@ -101,6 +147,12 @@ pub struct Wall<'a, 'b> {
     pub object: &'b Evaluated<'a>,
     /// Its storey: a place in [`Options::storeys`] (0 when there is only one).
     pub storey: usize,
+    /// The storey whose walls it is joined with, when that is not its own: a wall that stands
+    /// on one storey but belongs to the outer shell of another (an upper wall that meets a
+    /// wall running up through the floor). Its object is then evaluated on that storey's
+    /// level, with a base offset that lifts it to its own, and its heights are measured from
+    /// that storey; the file still puts it in `storey`. `None`: joined with its own storey.
+    pub join_storey: Option<usize>,
     /// Its name, description and tag.
     pub info: Info,
 }
@@ -111,6 +163,7 @@ impl<'a, 'b> Wall<'a, 'b> {
         Wall {
             object,
             storey: 0,
+            join_storey: None,
             info: Info::default(),
         }
     }
@@ -212,6 +265,12 @@ pub struct Free<'a, 'b> {
     pub storey: usize,
     /// Its name, description and tag.
     pub info: Info,
+    /// A placement in 3D, applied to the object's own coordinates before `rotation`, `at` and
+    /// `height`: an affine map as three rows `[a, b, c, t]` (a point `p` goes to `a·p + t`, one
+    /// row for each coordinate). Use it to tilt the object (a sloped beam) or to mirror it (a
+    /// determinant below zero: the solids keep facing outwards). `None`: the object is only
+    /// turned about the vertical.
+    pub transform: Option<[[f64; 4]; 3]>,
 }
 
 impl<'a, 'b> Free<'a, 'b> {
@@ -224,7 +283,63 @@ impl<'a, 'b> Free<'a, 'b> {
             height: 0.0,
             storey: 0,
             info: Info::default(),
+            transform: None,
         }
+    }
+
+    /// The same object with a placement in 3D (see [`Free::transform`]).
+    pub fn with_transform(mut self, rows: [[f64; 4]; 3]) -> Free<'a, 'b> {
+        self.transform = Some(rows);
+        self
+    }
+}
+
+/// A room: a space of the storey, written as an `IfcSpace` with the outline of its floor
+/// (and the holes in it: columns, shafts), its height, its type and its quantities.
+///
+/// Points are metres on the storey, in the order round the outline (either direction).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Room {
+    /// The outline of the floor.
+    pub outline: Vec<[f64; 2]>,
+    /// Holes in the floor, each an outline.
+    pub holes: Vec<Vec<[f64; 2]>>,
+    /// Height of the room above its floor, in metres.
+    pub height: f64,
+    /// Height of the floor above the storey, in metres.
+    pub elevation: f64,
+    /// The storey it belongs to: a place in [`Options::storeys`] (0 when there is only one).
+    pub storey: usize,
+    /// The room's type (`IfcSpaceTypeEnum`: `INTERNAL`, `EXTERNAL`, `PARKING`, `SPACE`,
+    /// `GFA`, `NOTDEFINED`…). `None`: `NOTDEFINED`.
+    pub predefined_type: Option<String>,
+    /// Its long name (what the room is called on a plan: "Living room"). `None`: none.
+    pub long_name: Option<String>,
+    /// Its name (the number on a plan), description and the application's key and properties.
+    pub info: Info,
+}
+
+impl Room {
+    /// Area enclosed by a ring of points, in square metres.
+    fn ring_area(ring: &[[f64; 2]]) -> f64 {
+        let n = ring.len();
+        (0..n)
+            .map(|i| {
+                let (a, b) = (ring[i], ring[(i + 1) % n]);
+                a[0] * b[1] - b[0] * a[1]
+            })
+            .sum::<f64>()
+            / 2.0
+    }
+
+    fn ring_length(ring: &[[f64; 2]]) -> f64 {
+        let n = ring.len();
+        (0..n)
+            .map(|i| {
+                let (a, b) = (ring[i], ring[(i + 1) % n]);
+                ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt()
+            })
+            .sum()
     }
 }
 
@@ -251,6 +366,21 @@ pub fn write_all(
     free: &[Free<'_, '_>],
     options: &Options,
 ) -> Result<String, Error> {
+    write_scene(walls, objects, free, &[], options)
+}
+
+/// [`write_all`] with rooms: each is an `IfcSpace` of its storey, below the storey (an
+/// aggregation, as IFC has it), with its floor outline extruded to its height and the quantities
+/// of `Qto_SpaceBaseQuantities` that the outline gives (`Height`, `GrossFloorArea`,
+/// `NetFloorArea` (holes taken out), `GrossPerimeter`, `NetPerimeter`, `GrossVolume`,
+/// `NetVolume`).
+pub fn write_scene(
+    walls: &[Wall<'_, '_>],
+    objects: &[Hosted<'_, '_>],
+    free: &[Free<'_, '_>],
+    rooms: &[Room],
+    options: &Options,
+) -> Result<String, Error> {
     let storeys: Vec<Storey> = if options.storeys.is_empty() {
         vec![Storey {
             name: options.storey.clone(),
@@ -269,10 +399,26 @@ pub fn write_all(
         if wall.storey >= storeys.len() {
             return Err(too_high("wall", i, wall.storey));
         }
+        if wall.join_storey.is_some_and(|g| g >= storeys.len()) {
+            return Err(too_high("wall", i, wall.join_storey.unwrap_or(0)));
+        }
     }
+    // The storey whose scene a wall is built and joined in.
+    let group = |w: &Wall<'_, '_>| w.join_storey.unwrap_or(w.storey);
     for (i, f) in free.iter().enumerate() {
         if f.storey >= storeys.len() {
             return Err(too_high("free object", i, f.storey));
+        }
+    }
+    for (i, r) in rooms.iter().enumerate() {
+        if r.storey >= storeys.len() {
+            return Err(too_high("room", i, r.storey));
+        }
+        if r.outline.len() < 3 || r.holes.iter().any(|h| h.len() < 3) {
+            return Err(Error(format!("room {i} needs an outline of three points")));
+        }
+        if r.height <= 0.0 || !r.height.is_finite() || Room::ring_area(&r.outline).abs() < 1e-12 {
+            return Err(Error(format!("room {i} has no height or no area")));
         }
     }
     let mut keys = std::collections::BTreeSet::new();
@@ -280,7 +426,8 @@ pub fn write_all(
         .iter()
         .map(|x| &x.info)
         .chain(objects.iter().map(|x| &x.info))
-        .chain(free.iter().map(|x| &x.info));
+        .chain(free.iter().map(|x| &x.info))
+        .chain(rooms.iter().map(|x| &x.info));
     for key in given.filter_map(|i| i.key.as_ref()) {
         if !keys.insert(key) {
             return Err(Error(format!("the key {key:?} is given to two elements")));
@@ -293,7 +440,7 @@ pub fn write_all(
     let mut object_at = vec![(0, 0); objects.len()];
     for s in 0..storeys.len() {
         let mut here: Vec<&Evaluated<'_>> = Vec::new();
-        for (i, wall) in walls.iter().enumerate().filter(|(_, x)| x.storey == s) {
+        for (i, wall) in walls.iter().enumerate().filter(|(_, x)| group(x) == s) {
             wall_at[i] = (s, here.len());
             here.push(wall.object);
         }
@@ -306,7 +453,7 @@ pub fn write_all(
                     p.wall
                 ))
             })?;
-            if wall.storey == s {
+            if group(wall) == s {
                 object_at[i] = (s, placed.len());
                 let mut moved = h.placement;
                 moved.wall = wall_at[p.wall].1;
@@ -383,15 +530,32 @@ pub fn write_all(
     w.relate("aggregates/building", "IFCRELAGGREGATES", &building, &all);
 
     let mut contained: Vec<Vec<String>> = vec![Vec::new(); storeys.len()];
+    // Spaces are aggregated by their storey, not contained in it.
+    let mut spaces: Vec<Vec<String>> = vec![Vec::new(); storeys.len()];
     // Every element with its evaluated object, for the type objects.
     let mut occurrences: Vec<(&Evaluated<'_>, String)> = Vec::new();
 
+    // Placement axes of something built in the scene of storey `g` and put in storey `s`: the
+    // scene's heights are measured from `g`, the file's from `s`.
+    let elevations: Vec<f64> = storeys.iter().map(|x| x.elevation).collect();
+    let shifted = |w: &mut Writer, g: usize, s: usize| -> String {
+        if g == s {
+            return wcs.clone();
+        }
+        let at = w.add(format!(
+            "IFCCARTESIANPOINT((0.,0.,{}))",
+            real(elevations[g] - elevations[s])
+        ));
+        w.add(format!("IFCAXIS2PLACEMENT3D({at},$,$)"))
+    };
     // Walls, their own solids before openings are cut (the openings are their own elements).
     let mut wall_ids = Vec::new();
     for (i, wall) in walls.iter().enumerate() {
-        let (s, j) = wall_at[i];
-        let (info, wall, sw) = (&wall.info, wall.object, &scenes[s].walls[j]);
+        let (g, j) = wall_at[i];
+        let s = wall.storey;
+        let (info, wall, sw) = (&wall.info, wall.object, &scenes[g].walls[j]);
         let storey_pl = &storey_ids[s].1;
+        let wcs = &shifted(&mut w, g, s);
         let solid = match &sw.body {
             Body::Difference { from, .. } => from.as_ref(),
             b => b,
@@ -408,7 +572,7 @@ pub fn write_all(
         let net = sw.body.volume();
         let gross = solid.volume();
         let measured = Measured::of_wall(wall, sw, solid, gross, net);
-        w.psets(&path, wall, &id, &measured)?;
+        w.psets(&path, wall, info, &id, &measured)?;
         w.material(&path, wall, &id, &[])?;
         contained[s].push(id.clone());
         occurrences.push((wall, id.clone()));
@@ -418,28 +582,55 @@ pub fn write_all(
     // Hosted objects, with the openings they cut and fill.
     for (i, h) in objects.iter().enumerate() {
         let (p, info) = (&h.placement, &h.info);
-        let (s, k) = object_at[i];
-        let so = &scenes[s].objects[k];
+        let (g, k) = object_at[i];
+        let s = walls[p.wall].storey;
+        let so = &scenes[g].objects[k];
         let storey_pl = &storey_ids[s].1;
+        let wcs = &shifted(&mut w, g, s);
+        let (wall_id, _wall_pl) = wall_ids[p.wall].clone();
+        let path = element_path("object", i, info);
+        // An object that is itself an opening (a niche, a recess) is the opening element: it
+        // voids the wall, is not in the storey and fills nothing.
+        if p.object.object().definition().ifc.class == "IfcOpeningElement" {
+            if let Some(void) = &so.void {
+                let shape = w.shape(&body_ctx, std::slice::from_ref(void))?;
+                let pl = w.add(format!("IFCLOCALPLACEMENT({storey_pl},{wcs})"));
+                let id = w.element(&path, p.object, info, i, &pl, shape.as_deref())?;
+                w.psets(
+                    &path,
+                    p.object,
+                    info,
+                    &id,
+                    &Measured::of_parts(p.object, &so.parts),
+                )?;
+                occurrences.push((p.object, id.clone()));
+                let gid = w.gid(&format!("{path}/voids"));
+                w.add(format!("IFCRELVOIDSELEMENT({gid},$,$,$,{wall_id},{id})"));
+                continue;
+            }
+        }
         let bodies: Vec<Body> = so.parts.iter().map(|part| part.body.clone()).collect();
         let plan = symbol_items(&so.symbols);
         let shape = w.shape_with_plan(&body_ctx, &bodies, &plan)?;
-        let (wall_id, wall_pl) = wall_ids[p.wall].clone();
         let pl = w.add(format!("IFCLOCALPLACEMENT({storey_pl},{wcs})"));
-        let path = element_path("object", i, info);
         let id = w.element(&path, p.object, info, i, &pl, shape.as_deref())?;
         w.psets(
             &path,
             p.object,
+            info,
             &id,
             &Measured::of_parts(p.object, &so.parts),
         )?;
         w.material(&path, p.object, &id, &so.parts)?;
-        contained[s].push(id.clone());
+        if is_space(p.object) {
+            spaces[s].push(id.clone());
+        } else {
+            contained[s].push(id.clone());
+        }
         occurrences.push((p.object, id.clone()));
         if let Some(void) = &so.void {
             let shape = w.shape(&body_ctx, std::slice::from_ref(void))?;
-            let opening_pl = w.add(format!("IFCLOCALPLACEMENT({wall_pl},{wcs})"));
+            let opening_pl = w.add(format!("IFCLOCALPLACEMENT({storey_pl},{wcs})"));
             let gid = w.gid(&format!("{path}/opening"));
             let opening = w.add(format!(
                 "IFCOPENINGELEMENT({gid},$,'Opening',$,$,{opening_pl},{},$,.OPENING.)",
@@ -458,6 +649,7 @@ pub fn write_all(
     for (i, f) in free.iter().enumerate() {
         let (sin, cos) = f.rotation.to_radians().sin_cos();
         let place = |q: [f64; 3]| {
+            let q = f.transform.map_or(q, |m| apply(&m, q));
             [
                 f.at[0] + q[0] * cos - q[1] * sin,
                 f.at[1] + q[0] * sin + q[1] * cos,
@@ -493,7 +685,19 @@ pub fn write_all(
         let pl = w.add(format!("IFCLOCALPLACEMENT({storey_pl},{wcs})"));
         let path = element_path("free", i, &f.info);
         let id = w.element(&path, f.object, &f.info, i, &pl, shape.as_deref())?;
-        w.psets(&path, f.object, &id, &Measured::of_parts(f.object, &parts))?;
+        // What is measured is measured on the solids as they stand: a tilted extrusion is no
+        // longer a vertical one.
+        let measured = match &f.transform {
+            Some(m) => {
+                let mut stood = parts.clone();
+                for p in &mut stood {
+                    p.body = p.body.transformed(m);
+                }
+                Measured::of_parts(f.object, &stood)
+            }
+            None => Measured::of_parts(f.object, &parts),
+        };
+        w.psets(&path, f.object, &f.info, &id, &measured)?;
         w.material(&path, f.object, &id, &parts)?;
         let mut below = Vec::new();
         for (g, group) in groups.iter().enumerate() {
@@ -503,13 +707,133 @@ pub fn write_all(
                 .map(|k| parts[*k].body.mapped(&place))
                 .collect();
             let shape = w.shape(&body_ctx, &solids)?;
-            below.push(w.part(&format!("{path}/part/{g}"), group, &pl, shape.as_deref()));
+            let part_id = w.part(&format!("{path}/part/{g}"), group, &pl, shape.as_deref());
+            // A flight's volume: its parts together, where they share space counted once.
+            // Only written where that is exact (straight edges only).
+            if group.class == "IFCSTAIRFLIGHT" {
+                let bodies: Vec<&Body> = group.parts.iter().map(|k| &parts[*k].body).collect();
+                if let Some(v) = opo_recipe::convex::union_volume(&bodies) {
+                    w.flight_quantities(&format!("{path}/part/{g}"), &part_id, v);
+                }
+            }
+            below.push(part_id);
         }
         if !below.is_empty() {
             w.relate(&format!("{path}/parts"), "IFCRELAGGREGATES", &id, &below);
         }
-        contained[f.storey].push(id.clone());
+        if is_space(f.object) {
+            spaces[f.storey].push(id.clone());
+        } else {
+            contained[f.storey].push(id.clone());
+        }
         occurrences.push((f.object, id));
+    }
+
+    // Rooms: spaces below their storey.
+    for (i, r) in rooms.iter().enumerate() {
+        let ring = |pts: &[[f64; 2]], flip: bool| {
+            let mut p: Vec<[f64; 3]> = pts.iter().map(|q| [q[0], q[1], r.elevation]).collect();
+            if flip {
+                p.reverse();
+            }
+            Loop::polygon(&p)
+        };
+        // Counter-clockwise outline, clockwise holes.
+        let ccw = Room::ring_area(&r.outline) > 0.0;
+        let body = Body::Extrusion {
+            outer: ring(&r.outline, !ccw),
+            holes: r
+                .holes
+                .iter()
+                .map(|h| ring(h, Room::ring_area(h) > 0.0))
+                .collect(),
+            direction: [0.0, 0.0, r.height],
+        };
+        let shape = w.shape(&body_ctx, std::slice::from_ref(&body))?;
+        let storey_pl = &storey_ids[r.storey].1;
+        let pl = w.add(format!("IFCLOCALPLACEMENT({storey_pl},{wcs})"));
+        let path = element_path("room", i, &r.info);
+        let gid = w.gid(&path);
+        let optional = |v: &Option<String>| v.as_deref().map_or_else(|| "$".into(), text);
+        let name = r
+            .info
+            .name
+            .as_deref()
+            .map_or_else(|| text(&format!("Room {}", i + 1)), text);
+        let predefined = r
+            .predefined_type
+            .as_deref()
+            .filter(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_uppercase() || c == '_'))
+            .map_or_else(|| ".NOTDEFINED.".to_string(), |p| format!(".{p}."));
+        let id = w.add(format!(
+            "IFCSPACE({gid},$,{name},{},$,{pl},{},{},.ELEMENT.,{predefined},$)",
+            optional(&r.info.description),
+            shape.as_deref().unwrap_or("$"),
+            optional(&r.long_name),
+        ));
+        let holes: f64 = r.holes.iter().map(|h| Room::ring_area(h).abs()).sum();
+        let gross = Room::ring_area(&r.outline).abs();
+        let net = gross - holes;
+        let perimeter = Room::ring_length(&r.outline);
+        let inner: f64 = r.holes.iter().map(|h| Room::ring_length(h)).sum();
+        let quantities = [
+            ("Height", r.height),
+            ("GrossFloorArea", gross),
+            ("NetFloorArea", net),
+            ("GrossPerimeter", perimeter),
+            ("NetPerimeter", perimeter + inner),
+            ("GrossVolume", gross * r.height),
+            ("NetVolume", net * r.height),
+        ];
+        let items: Vec<String> = quantities
+            .iter()
+            .map(|(n, x)| {
+                let (class, v) = quantity_kind(n, *x);
+                w.add(format!("{class}({},$,$,{v},$)", text(n)))
+            })
+            .collect();
+        let gid = w.gid(&format!("{path}/qto"));
+        let qto = w.add(format!(
+            "IFCELEMENTQUANTITY({gid},$,'Qto_SpaceBaseQuantities',$,$,({}))",
+            items.join(",")
+        ));
+        let gid = w.gid(&format!("{path}/qto/rel"));
+        w.add(format!(
+            "IFCRELDEFINESBYPROPERTIES({gid},$,$,$,({id}),{qto})"
+        ));
+        let mut sets: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+        for p in &r.info.properties {
+            sets.entry(p.set.clone())
+                .or_default()
+                .insert(p.name.clone(), p.value.measure());
+        }
+        for (set, props) in sets {
+            let values: Vec<String> = props
+                .iter()
+                .map(|(n, v)| w.add(format!("IFCPROPERTYSINGLEVALUE({},$,{v},$)", text(n))))
+                .collect();
+            let gid = w.gid(&format!("{path}/pset/{set}"));
+            let pset = w.add(format!(
+                "IFCPROPERTYSET({gid},$,{},$,({}))",
+                text(&set),
+                values.join(",")
+            ));
+            let gid = w.gid(&format!("{path}/pset/{set}/rel"));
+            w.add(format!(
+                "IFCRELDEFINESBYPROPERTIES({gid},$,$,$,({id}),{pset})"
+            ));
+        }
+        spaces[r.storey].push(id);
+    }
+    for (k, ids) in spaces.iter().enumerate() {
+        if !ids.is_empty() {
+            w.relate(
+                &storey_path(k, "/spaces"),
+                "IFCRELAGGREGATES",
+                &storey_ids[k].0,
+                ids,
+            );
+        }
     }
 
     w.types(&project, &occurrences);
@@ -526,6 +850,15 @@ pub fn write_all(
     Ok(w.finish(options))
 }
 
+/// Whether an object's IFC class is `IfcSpace`, which a storey aggregates.
+fn is_space(ev: &Evaluated<'_>) -> bool {
+    ev.object()
+        .definition()
+        .ifc
+        .class
+        .eq_ignore_ascii_case("IfcSpace")
+}
+
 /// The entities of a file, numbered from 1.
 struct Writer {
     lines: Vec<String>,
@@ -537,6 +870,9 @@ struct Writer {
     /// `IfcMaterial`s made so far, by name, and layer sets, by their key.
     materials: BTreeMap<String, String>,
     layer_sets: BTreeMap<String, String>,
+    /// The largest distance, in metres, between a screw-shaped part and its B-spline
+    /// approximation in the file (proposal 0054); `None` when every part is exact.
+    approximation: Option<f64>,
 }
 
 impl Writer {
@@ -548,6 +884,7 @@ impl Writer {
             plan: None,
             materials: BTreeMap::new(),
             layer_sets: BTreeMap::new(),
+            approximation: None,
         }
     }
 
@@ -728,10 +1065,18 @@ impl Writer {
                 rise,
             } => {
                 if rise.abs() > 1e-12 {
-                    // IFC 4.3 has no solid for a screw motion (proposal 0015 §5).
-                    return Err(Error(
-                        "a revolution with a rise has no IFC solid yet".into(),
-                    ));
+                    // IFC 4.3 has no solid for a screw motion (proposal 0015 §5): an
+                    // advanced B-rep with B-spline faces, within a stated distance of it
+                    // (proposal 0054).
+                    if !holes.is_empty() {
+                        return Err(Error(
+                            "a screw-shaped part with holes has no IFC solid yet".into(),
+                        ));
+                    }
+                    return Ok(Some((
+                        self.screw_brep(outer, *center, *axis, *angle, *rise)?,
+                        SolidKind::Brep,
+                    )));
                 }
                 Some((
                     self.revolution(outer, holes, *center, *axis, *angle)?,
@@ -1015,6 +1360,294 @@ impl Writer {
         Ok(self.add(format!("IFCADVANCEDBREP({closed})")))
     }
 
+    /// A screw-shaped solid (a flat area turned about an axis and moved along it in proportion,
+    /// proposal 0015) as an `IfcAdvancedBrep`: each edge of the profile sweeps a B-spline
+    /// surface (the profile's own degree one way, a cubic the other), and the two ends are
+    /// planar caps. IFC has no exact helix, so each path is a chain of cubic Béziers of at most
+    /// 15 degrees; the largest distance from the true helix is kept in
+    /// `approximation` and written in the file's header (proposal 0054).
+    fn screw_brep(
+        &mut self,
+        outer: &Loop,
+        center: [f64; 3],
+        axis: [f64; 3],
+        angle: f64,
+        rise: f64,
+    ) -> Result<String, Error> {
+        let theta = angle.to_radians();
+        let k = unit(axis).ok_or_else(|| Error("a screw part has no axis".into()))?;
+        let spans = ((theta.abs() / 15f64.to_radians()) - 1e-9).ceil().max(1.0) as usize;
+        let step = theta / spans as f64;
+        let rate = rise / theta;
+        // The point at turn `phi` and its derivative with respect to `phi`.
+        let at = |p: [f64; 3], phi: f64| -> ([f64; 3], [f64; 3]) {
+            let v = sub(p, center);
+            let par = scale(k, dot(v, k));
+            let perp = sub(v, par);
+            let q = cross(k, perp);
+            let pos = add(
+                add(center, par),
+                add(
+                    add(scale(perp, phi.cos()), scale(q, phi.sin())),
+                    scale(k, rate * phi),
+                ),
+            );
+            let d = add(
+                add(scale(perp, -phi.sin()), scale(q, phi.cos())),
+                scale(k, rate),
+            );
+            (pos, d)
+        };
+        // The Bézier control points of the path of one point, and the worst distance.
+        let mut worst: f64 = 0.0;
+        let mut path = |p: [f64; 3]| -> Vec<[f64; 3]> {
+            let mut out = vec![at(p, 0.0).0];
+            for j in 0..spans {
+                let (p0, d0) = at(p, step * j as f64);
+                let (p1, d1) = at(p, step * (j + 1) as f64);
+                let h = step / 3.0;
+                let (c0, c1) = (add(p0, scale(d0, h)), sub(p1, scale(d1, h)));
+                out.extend([c0, c1, p1]);
+                for t in [0.25, 0.5, 0.75] {
+                    let b = |a: [f64; 3], b: [f64; 3], c: [f64; 3], d: [f64; 3]| {
+                        let u = 1.0 - t;
+                        [0, 1, 2].map(|i| {
+                            u * u * u * a[i]
+                                + 3.0 * u * u * t * b[i]
+                                + 3.0 * u * t * t * c[i]
+                                + t * t * t * d[i]
+                        })
+                    };
+                    let approx = b(p0, c0, c1, p1);
+                    let exact = at(p, step * (j as f64 + t)).0;
+                    worst = worst.max(norm(sub(approx, exact)));
+                }
+            }
+            out
+        };
+        // The profile's edges, one per span of each curve (a circle is four arcs), so that a
+        // closed edge never has to be one face's seam.
+        let mut pieces: Vec<NurbsCurve> = Vec::new();
+        for c in &outer.0 {
+            let d = c.degree;
+            if d == 0 || c.points.len() < d + 1 || (c.points.len() - 1) % d != 0 {
+                return Err(Error(
+                    "a screw part's profile has a curve of unknown shape".into(),
+                ));
+            }
+            for i in 0..(c.points.len() - 1) / d {
+                let (a, b) = (c.knots[(i + 1) * d], c.knots[(i + 1) * d + 1]);
+                let mut knots = vec![a; d + 1];
+                knots.extend(vec![b; d + 1]);
+                pieces.push(NurbsCurve {
+                    degree: d,
+                    knots,
+                    points: c.points[i * d..=(i + 1) * d].to_vec(),
+                    weights: c.weights[i * d..=(i + 1) * d].to_vec(),
+                });
+            }
+        }
+        let curves = &pieces;
+        let n = curves.len();
+        if n < 2 {
+            return Err(Error(
+                "a screw part needs a profile of two edges or more".into(),
+            ));
+        }
+        // Everything is in the profile's first position (turn 0) or its last (turn theta).
+        let ends = |phi: f64, w: &mut Writer| -> Vec<String> {
+            curves
+                .iter()
+                .map(|c| {
+                    let p = at(c.ends().0, phi).0;
+                    let pt = w.point3(p);
+                    w.add(format!("IFCVERTEXPOINT({pt})"))
+                })
+                .collect()
+        };
+        let v0 = ends(0.0, self);
+        let v1 = ends(theta, self);
+        // The cubic path of each corner, as an edge from its first position to its last.
+        let (mut mults, mut knots) = (vec![4usize], vec![0.0]);
+        for j in 1..spans {
+            mults.push(3);
+            knots.push(j as f64);
+        }
+        mults.push(4);
+        knots.push(spans as f64);
+        let mults_s: Vec<String> = mults.iter().map(|m| m.to_string()).collect();
+        let knots_s: Vec<String> = knots.iter().map(|x| real(*x)).collect();
+        let mut helix_edges = Vec::new();
+        let mut helix_points: Vec<Vec<[f64; 3]>> = Vec::new();
+        for (c, (a, b)) in curves.iter().zip(v0.iter().zip(&v1)) {
+            let pts = path(c.ends().0);
+            let list: Vec<String> = pts.iter().map(|p| self.point3(*p)).collect();
+            let curve = self.add(format!(
+                "IFCBSPLINECURVEWITHKNOTS(3,({}),.UNSPECIFIED.,.F.,.F.,({}),({}),.UNSPECIFIED.)",
+                list.join(","),
+                mults_s.join(","),
+                knots_s.join(",")
+            ));
+            helix_edges.push(self.add(format!("IFCEDGECURVE({a},{b},{curve},.T.)")));
+            helix_points.push(pts);
+        }
+        // The profile's edges at both ends.
+        let mut profile_edges: [Vec<String>; 2] = [Vec::new(), Vec::new()];
+        for (end, phi) in [0.0, theta].into_iter().enumerate() {
+            let v = if end == 0 { &v0 } else { &v1 };
+            for (i, c) in curves.iter().enumerate() {
+                let pts: Vec<[f64; 3]> = c.points.iter().map(|p| at(*p, phi).0).collect();
+                let curve = self.nurbs_curve(c, &pts);
+                profile_edges[end].push(self.add(format!(
+                    "IFCEDGECURVE({},{},{curve},.T.)",
+                    v[i],
+                    v[(i + 1) % n]
+                )));
+            }
+        }
+        // Which way the profile moves, against its own normal.
+        let area = outer.vector_area();
+        let centroid = {
+            let all: Vec<[f64; 3]> = curves.iter().flat_map(|c| c.points.clone()).collect();
+            scale(
+                all.iter().fold([0.0; 3], |s, p| add(s, *p)),
+                1.0 / all.len() as f64,
+            )
+        };
+        let motion = at(centroid, 0.0).1;
+        let forward = dot(area, scale(motion, theta.signum())) > 0.0;
+        let mut shell = Vec::new();
+        // The side faces.
+        for i in 0..n {
+            let c = &curves[i];
+            let (e0, e1) = (&profile_edges[0][i], &profile_edges[1][i]);
+            let (h_a, h_b) = (&helix_edges[i], &helix_edges[(i + 1) % n]);
+            let oriented = [
+                self.add(format!("IFCORIENTEDEDGE(*,*,{e0},.T.)")),
+                self.add(format!("IFCORIENTEDEDGE(*,*,{h_b},.T.)")),
+                self.add(format!("IFCORIENTEDEDGE(*,*,{e1},.F.)")),
+                self.add(format!("IFCORIENTEDEDGE(*,*,{h_a},.F.)")),
+            ];
+            let edge_loop = self.add(format!("IFCEDGELOOP(({}))", oriented.join(",")));
+            let bound = self.add(format!("IFCFACEOUTERBOUND({edge_loop},.T.)"));
+            // The surface: the edge's control points, each carried along its cubic path.
+            let rows: Vec<String> = c
+                .points
+                .iter()
+                .map(|p| {
+                    let pts = path(*p);
+                    let l: Vec<String> = pts.iter().map(|q| self.point3(*q)).collect();
+                    format!("({})", l.join(","))
+                })
+                .collect();
+            let (um, uk) = knot_runs(&c.knots);
+            let um: Vec<String> = um.iter().map(|m| m.to_string()).collect();
+            let uk: Vec<String> = uk.iter().map(|x| real(*x)).collect();
+            let head = format!(
+                "{},3,({}),.UNSPECIFIED.,.F.,.F.,.F.,({}),({}),({}),({}),.UNSPECIFIED.",
+                c.degree,
+                rows.join(","),
+                um.join(","),
+                mults_s.join(","),
+                uk.join(","),
+                knots_s.join(",")
+            );
+            let surface = if c.weights.iter().all(|w| (w - 1.0).abs() < 1e-15) {
+                self.add(format!("IFCBSPLINESURFACEWITHKNOTS({head})"))
+            } else {
+                let w: Vec<String> = c
+                    .weights
+                    .iter()
+                    .map(|w| {
+                        let row = vec![real(*w); 3 * spans + 1];
+                        format!("({})", row.join(","))
+                    })
+                    .collect();
+                self.add(format!(
+                    "IFCRATIONALBSPLINESURFACEWITHKNOTS({head},({}))",
+                    w.join(",")
+                ))
+            };
+            let sense = if forward { ".T." } else { ".F." };
+            shell.push(self.add(format!("IFCADVANCEDFACE(({bound}),{surface},{sense})")));
+        }
+        // The caps: outward normals along and against the motion; the outline runs counter-
+        // clockwise about the normal.
+        for (end, edges) in profile_edges.iter().enumerate() {
+            let phi = if end == 0 { 0.0 } else { theta };
+            // The profile's normal at this end.
+            let a = {
+                let o = at(add(center, area), phi).0;
+                sub(o, at(center, phi).0)
+            };
+            // Rotation keeps lengths, so `a` is the area vector turned with the profile.
+            let normal_up = (end == 1) == forward;
+            let nrm = unit(if normal_up { a } else { scale(a, -1.0) })
+                .ok_or_else(|| Error("a screw part's profile has no plane".into()))?;
+            // The profile is counter-clockwise about its own normal `a`.
+            let same = normal_up;
+            let mut oriented = Vec::new();
+            if same {
+                for e in edges {
+                    oriented.push(self.add(format!("IFCORIENTEDEDGE(*,*,{e},.T.)")));
+                }
+            } else {
+                for e in edges.iter().rev() {
+                    oriented.push(self.add(format!("IFCORIENTEDEDGE(*,*,{e},.F.)")));
+                }
+            }
+            let edge_loop = self.add(format!("IFCEDGELOOP(({}))", oriented.join(",")));
+            let bound = self.add(format!("IFCFACEOUTERBOUND({edge_loop},.T.)"));
+            let o = at(curves[0].ends().0, phi).0;
+            let first = at(curves[0].ends().1, phi).0;
+            let x = unit(sub(sub(first, o), scale(nrm, dot(sub(first, o), nrm))))
+                .ok_or_else(|| Error("a screw part's profile edge is a point".into()))?;
+            let at_o = self.point3(o);
+            let zd = self.direction(nrm);
+            let xd = self.direction(x);
+            let axes = self.add(format!("IFCAXIS2PLACEMENT3D({at_o},{zd},{xd})"));
+            let plane = self.add(format!("IFCPLANE({axes})"));
+            shell.push(self.add(format!("IFCADVANCEDFACE(({bound}),{plane},.T.)")));
+        }
+        let _ = helix_points;
+        self.approximation = Some(self.approximation.unwrap_or(0.0).max(worst));
+        let closed = self.add(format!("IFCCLOSEDSHELL(({}))", shell.join(",")));
+        Ok(self.add(format!("IFCADVANCEDBREP({closed})")))
+    }
+
+    /// A NURBS curve of the file, from its (moved) control points.
+    fn nurbs_curve(&mut self, c: &NurbsCurve, pts: &[[f64; 3]]) -> String {
+        if c.degree == 1 {
+            let (a, b) = (pts[0], pts[pts.len() - 1]);
+            let d = sub(b, a);
+            let len = norm(d);
+            let origin = self.point3(a);
+            let dir = self.direction(scale(d, 1.0 / len));
+            let vector = self.add(format!("IFCVECTOR({dir},{})", real(len)));
+            return self.add(format!("IFCLINE({origin},{vector})"));
+        }
+        let list: Vec<String> = pts.iter().map(|p| self.point3(*p)).collect();
+        let (mults, knots) = knot_runs(&c.knots);
+        let mults: Vec<String> = mults.iter().map(|m| m.to_string()).collect();
+        let knots: Vec<String> = knots.iter().map(|k| real(*k)).collect();
+        let head = format!(
+            "{},({}),.UNSPECIFIED.,.F.,.F.,({}),({}),.UNSPECIFIED.",
+            c.degree,
+            list.join(","),
+            mults.join(","),
+            knots.join(",")
+        );
+        if c.weights.iter().all(|w| (w - 1.0).abs() < 1e-15) {
+            self.add(format!("IFCBSPLINECURVEWITHKNOTS({head})"))
+        } else {
+            let weights: Vec<String> = c.weights.iter().map(|w| real(*w)).collect();
+            self.add(format!(
+                "IFCRATIONALBSPLINECURVEWITHKNOTS({head},({}))",
+                weights.join(",")
+            ))
+        }
+    }
+
     /// An extruded area solid: the loops placed in their own plane, pulled along `direction`.
     fn extrusion(
         &mut self,
@@ -1169,6 +1802,11 @@ impl Writer {
                 segments.join(",")
             ));
         }
+        // A loop of one curve (an ellipse, a spline) is that curve: a composite of one segment
+        // is valid, but some readers (IfcOpenShell) cannot read a profile made that way.
+        if let [c] = l.0.as_slice() {
+            return self.curve(c, local);
+        }
         let segments: Vec<String> =
             l.0.iter()
                 .map(|c| {
@@ -1281,6 +1919,24 @@ impl Writer {
         ))
     }
 
+    /// `Qto_StairFlightBaseQuantities` of a flight: its gross and net volume (the solids are
+    /// written uncut, so the two are the same).
+    fn flight_quantities(&mut self, path: &str, element: &str, volume: f64) {
+        let (class, value) = quantity_kind("GrossVolume", volume);
+        let gross = self.add(format!("{class}({},$,$,{value},$)", text("GrossVolume")));
+        let (class, value) = quantity_kind("NetVolume", volume);
+        let net = self.add(format!("{class}({},$,$,{value},$)", text("NetVolume")));
+        let gid = self.gid(&format!("{path}/qto/Qto_StairFlightBaseQuantities"));
+        let qto = self.add(format!(
+            "IFCELEMENTQUANTITY({gid},$,{},$,$,({gross},{net}))",
+            text("Qto_StairFlightBaseQuantities")
+        ));
+        let gid = self.gid(&format!("{path}/qto/Qto_StairFlightBaseQuantities/rel"));
+        self.add(format!(
+            "IFCRELDEFINESBYPROPERTIES({gid},$,$,$,({element}),{qto})"
+        ));
+    }
+
     /// An element of the object's IFC class.
     fn element(
         &mut self,
@@ -1308,10 +1964,7 @@ impl Writer {
             .ifc
             .object_type
             .as_ref()
-            .and_then(|e| match feel(ev, e) {
-                Some(Json::String(s)) if !s.is_empty() => Some(text(&s)),
-                _ => None,
-            })
+            .and_then(|e| object_type_text(ev, e))
             .unwrap_or_else(|| "$".into());
         let predefined = predefined.unwrap_or_else(|| "$".into());
         let gid = self.gid(path);
@@ -1356,6 +2009,10 @@ impl Writer {
         for (key, ev, ids, evs) in variants {
             let def = ev.object().definition();
             let class = format!("{}TYPE", def.ifc.class.to_uppercase());
+            // IFC 4.3 has no type for an opening.
+            if class == "IFCOPENINGELEMENTTYPE" {
+                continue;
+            }
             let predefined = def
                 .ifc
                 .predefined_type
@@ -1366,7 +2023,23 @@ impl Writer {
             let name = text(&def.object.name);
             // Owner, name, description, applicable occurrence, property sets, representation
             // maps, tag, element type.
-            let head = format!("{gid},$,{name},$,$,$,$,$,$");
+            let sets = self.lining_and_panel(&format!("type/{key}"), ev);
+            let sets = if sets.is_empty() {
+                "$".to_string()
+            } else {
+                format!("({})", sets.join(","))
+            };
+            // A user-defined type names itself (`ElementType`), as the occurrences do.
+            let element_type = if predefined == ".USERDEFINED." {
+                def.ifc
+                    .object_type
+                    .as_ref()
+                    .and_then(|e| object_type_text(ev, e))
+                    .unwrap_or_else(|| "$".into())
+            } else {
+                "$".into()
+            };
+            let head = format!("{gid},$,{name},$,$,{sets},$,$,{element_type}");
             let ty = self.add(match class.as_str() {
                 // Predefined type, operation or partitioning type, parameter takes
                 // precedence, user-defined one.
@@ -1382,6 +2055,8 @@ impl Writer {
                     };
                     format!("{class}({head},{predefined},{operation},$,$)")
                 }
+                // The place where the furniture is assembled comes before the type.
+                "IFCFURNITURETYPE" => format!("{class}({head},.NOTDEFINED.,{predefined})"),
                 _ => format!("{class}({head},{predefined})"),
             });
             let gid = self.gid(&format!("type/{key}/rel"));
@@ -1542,6 +2217,7 @@ impl Writer {
         &mut self,
         path: &str,
         ev: &Evaluated<'_>,
+        info: &Info,
         element: &str,
         measured: &Measured,
     ) -> Result<(), Error> {
@@ -1608,6 +2284,11 @@ impl Writer {
                 sets.entry(set.into()).or_default().insert(prop.into(), v);
             }
         }
+        for p in &info.properties {
+            sets.entry(p.set.clone())
+                .or_default()
+                .insert(p.name.clone(), p.value.measure());
+        }
         for (set, props) in sets {
             let values: Vec<String> = props
                 .iter()
@@ -1626,21 +2307,23 @@ impl Writer {
                 "IFCRELDEFINESBYPROPERTIES({gid},$,$,$,({element}),{pset})"
             ));
         }
-        self.lining_and_panel(path, ev, element);
         self.quantities(path, ev, element, measured)
     }
 
     /// The lining and panel properties of a door or window (`bsi::ifc::prop::Lining…`,
     /// `Panel…` in `opo::ifc.properties`), each as one predefined property set
     /// (`IfcDoorLiningProperties`, `IfcDoorPanelProperties`, `IfcWindowLiningProperties`,
-    /// `IfcWindowPanelProperties`) that defines the element. A set is written only when the
-    /// object gives at least one of its properties; the others stay unset (`$`).
-    fn lining_and_panel(&mut self, path: &str, ev: &Evaluated<'_>, element: &str) {
+    /// `IfcWindowPanelProperties`). IFC lets these sets define a type only, so they are the
+    /// `HasPropertySets` of the door or window type, not of its occurrences. A set is written
+    /// only when the object gives at least one of its properties; the others stay unset (`$`).
+    /// Returns the sets written.
+    fn lining_and_panel(&mut self, path: &str, ev: &Evaluated<'_>) -> Vec<String> {
+        let mut written = Vec::new();
         use AttrKind::{Enum, Length};
         let door = match ev.object().definition().ifc.class.as_str() {
             "IfcDoor" => true,
             "IfcWindow" => false,
-            _ => return,
+            _ => return written,
         };
         // Name, entity and attributes in IFC order; `None` is an attribute that is not a
         // property (the shape aspect style).
@@ -1716,11 +2399,9 @@ impl Writer {
                 text(name),
                 values.join(",")
             ));
-            let gid = self.gid(&format!("{path}/{name}/rel"));
-            self.add(format!(
-                "IFCRELDEFINESBYPROPERTIES({gid},$,$,$,({element}),{set})"
-            ));
+            written.push(set);
         }
+        written
     }
 
     /// The object's quantity sets (`opo::ifc.quantities`): each quantity of `values` that
@@ -1780,7 +2461,19 @@ impl Writer {
     fn finish(self, options: &Options) -> String {
         let mut s = String::new();
         s.push_str("ISO-10303-21;\nHEADER;\n");
-        s.push_str("FILE_DESCRIPTION(('ViewDefinition [ReferenceView]'),'2;1');\n");
+        match self.approximation {
+            Some(worst) => {
+                let _ = writeln!(
+                    s,
+                    "FILE_DESCRIPTION(('ViewDefinition [ReferenceView]',{}),'2;1');",
+                    text(&format!(
+                        "opo: screw-shaped parts (helical rails, stringers) are approximated by cubic B-spline faces, at most {:.4} mm from the true helix",
+                        worst * 1000.0
+                    ))
+                );
+            }
+            None => s.push_str("FILE_DESCRIPTION(('ViewDefinition [ReferenceView]'),'2;1');\n"),
+        }
         let _ = writeln!(
             s,
             "FILE_NAME({},{},(''),(''),'opo-ifc {v}','opo-ifc {v}','');",
@@ -1892,15 +2585,27 @@ impl Measured {
         if t <= 0.0 {
             return m;
         }
-        // Proposal 0021. The wall has the thickness of its layers all along, so the section of
-        // its gross solid by the middle surface is the gross volume over the thickness.
-        let gross_side = gross / t;
-        m.gross_side_area = Some(gross_side);
+        // Proposal 0021. Where every layer ends on the same line the wall has its thickness all
+        // along and the section of its gross solid by the middle surface is the gross volume
+        // over the thickness. Where layers end at different places (a T, proposal 0007) it is
+        // not: the section is then measured on the middle line itself.
         let [bottom, top] = section.heights;
         let flat =
             section.top_line.is_empty() && section.bottom_line.is_empty() && section.face.is_none();
         let (front, back) = (section.left, section.left - t);
         let mid = section.left - t / 2.0;
+        let chord = match section.path.as_slice() {
+            [p, q] if flat => middle_chord(solid, *p, *q, mid),
+            _ => None,
+        };
+        let mut gross_side = gross / t;
+        let mut stepped = false;
+        if let Some([a, b]) = chord {
+            let on_line = (b - a) * (top - bottom);
+            stepped = (on_line - gross_side).abs() > 1e-9 * gross_side.abs().max(1.0);
+            gross_side = on_line;
+        }
+        m.gross_side_area = Some(gross_side);
         // Along the middle surface the length of the wall is the area over the height.
         let length_along = flat.then(|| gross_side / (top - bottom));
         let voids = &section.voids;
@@ -1910,7 +2615,11 @@ impl Measured {
             v.across
                 .is_none_or(|[a, b]| a.min(b) < mid - 1e-9 && a.max(b) > mid + 1e-9)
         };
-        m.net_side_area = if !niches {
+        m.net_side_area = if stepped {
+            // Layers that end at different places: a void might lie where the wall is thinner
+            // than `t`, so only a wall with nothing cut out is measured.
+            (voids.is_empty() && close_to(net, gross)).then_some(gross_side)
+        } else if !niches {
             // Every void runs through: its volume over the thickness is its area on the surface.
             Some(net / t)
         } else if !voids.iter().any(|(_, v)| reaches(v)) {
@@ -1967,37 +2676,34 @@ impl Measured {
                 None
             };
         }
-        // Weights add up each layer's volume times its material's density. The layers' parts
-        // are measured as their thickness's share of the volume, which is exact for one layer,
-        // and for layers of equal length when every void runs through them all and none wraps.
+        // Weights add up each layer's volume times its material's density. One layer is the
+        // whole volume. Several layers use the engine's volume of each layer's part of the
+        // joined wall (they may differ in length), when no layer wraps, no void is a niche and
+        // the parts add up to the wall.
         let materials = &ev.object().definition().materials;
-        let areas: Vec<f64> = sw
-            .layers
-            .iter()
-            .zip(&section.layers)
-            .map(|((p, _), (l, _))| p.area() / l.thickness)
-            .collect();
-        let equal = areas
-            .windows(2)
-            .all(|w| (w[0] - w[1]).abs() <= 1e-9 * w[0].abs().max(1.0));
-        let exact = section.layers.len() == 1
-            || (equal
+        let close = |a: f64, b: f64| (a - b).abs() <= 1e-9 * b.abs().max(1.0);
+        let parts: Option<Vec<[f64; 2]>> = if section.layers.len() == 1 {
+            Some(vec![[gross, net]])
+        } else {
+            let v = &sw.layer_volumes;
+            (v.len() == section.layers.len()
                 && !niches
                 && section
                     .layers
                     .iter()
-                    .all(|(l, _)| l.wrap == opo_recipe::wrap::Wrap::None));
-        let mut share = exact.then_some((0.0, 0.0));
-        for (layer, key) in &section.layers {
+                    .all(|(l, _)| l.wrap == opo_recipe::wrap::Wrap::None)
+                && close(v.iter().map(|p| p[0]).sum(), gross)
+                && close(v.iter().map(|p| p[1]).sum(), net))
+            .then(|| v.clone())
+        };
+        let mut share = parts.as_ref().map(|_| (0.0, 0.0));
+        for (k, (_, key)) in section.layers.iter().enumerate() {
             let density = key
                 .as_ref()
                 .and_then(|k| materials.iter().flatten().find(|(m, _)| m == k))
                 .and_then(|(_, m)| m.density);
-            share = match (share, density) {
-                (Some((g, n)), Some(d)) => {
-                    let f = layer.thickness / t * d;
-                    Some((g + gross * f, n + net * f))
-                }
+            share = match (share, density, parts.as_ref()) {
+                (Some((g, n)), Some(d), Some(p)) => Some((g + p[k][0] * d, n + p[k][1] * d)),
                 _ => None,
             };
         }
@@ -2425,6 +3131,19 @@ fn feel(ev: &Evaluated<'_>, e: &Json) -> Option<Json> {
 
 /// An IFC enumeration value (`.DOOR.`) from `opo::ifc.predefinedType`. A bare name in
 /// capitals that is not a formula's name (`DOOR`) is taken as the value itself.
+/// An element's `ObjectType` (a type's `ElementType`): the text its expression gives. A bare
+/// name that is no expression of the object (`FIN`) is taken as the text itself.
+fn object_type_text(ev: &Evaluated<'_>, e: &Json) -> Option<String> {
+    match feel(ev, e) {
+        Some(Json::String(s)) if !s.is_empty() => Some(text(&s)),
+        Some(_) => None,
+        None => match e {
+            Json::String(s) if !s.is_empty() => Some(text(s)),
+            _ => None,
+        },
+    }
+}
+
 fn enum_value(ev: &Evaluated<'_>, e: &Json) -> Option<String> {
     let is_enum = |s: &str| {
         !s.is_empty()
@@ -2465,13 +3184,21 @@ fn measure(kind: &str, v: &Json) -> Option<String> {
 
 /// A value typed by the IFC property template of its set where the writer knows it
 /// (proposal 0022 §3): the lining and panel sets of a door. Otherwise by the JSON type.
+///
+/// The types are those of the IFC 4.3 templates: thicknesses that may be 0 (a door with no
+/// threshold, a lining or transom of no thickness) are `IfcNonNegativeLengthMeasure`, the
+/// other lengths `IfcPositiveLengthMeasure`, which cannot hold 0.
 fn template_measure(set: &str, name: &str, v: &Json) -> Option<String> {
     let number = v.as_f64();
     match (set, name, number) {
         (
             "Pset_DoorLiningProperties",
-            "LiningDepth" | "LiningThickness" | "ThresholdDepth" | "ThresholdThickness"
-            | "CasingThickness" | "CasingDepth" | "TransomThickness",
+            "LiningThickness" | "ThresholdThickness" | "TransomThickness",
+            Some(x),
+        ) => Some(format!("IFCNONNEGATIVELENGTHMEASURE({})", real(x))),
+        (
+            "Pset_DoorLiningProperties",
+            "LiningDepth" | "ThresholdDepth" | "CasingThickness" | "CasingDepth",
             Some(x),
         )
         | ("Pset_DoorPanelProperties", "PanelDepth", Some(x)) => {
@@ -2500,6 +3227,69 @@ fn is_box(range: [f64; 2], v: &opo_recipe::wrap::SectionVoid) -> bool {
         })
         .sum();
     v.outline.is_empty() || (area - (range[1] - range[0]) * (v.z[1] - v.z[0])).abs() < 1e-9
+}
+
+/// Whether two numbers are equal to 1e-9 of the larger (or of 1).
+fn close_to(a: f64, b: f64) -> bool {
+    (a - b).abs() <= 1e-9 * a.abs().max(b.abs()).max(1.0)
+}
+
+/// Where the line through the straight path `p`–`q` moved `offset` to its left cuts the plan of
+/// a solid: the distances from `p` along the path where it enters and leaves, if it does so
+/// once. `None` when the solid is not a vertical prism of straight edges, the line passes
+/// through a corner or along an edge (the answer would depend on how the corner is read), or
+/// it cuts the plan more than once.
+fn middle_chord(solid: &Body, p: [f64; 2], q: [f64; 2], offset: f64) -> Option<[f64; 2]> {
+    let Body::Extrusion {
+        outer,
+        holes,
+        direction,
+    } = solid
+    else {
+        return None;
+    };
+    if direction[0].abs() > 1e-9 || direction[1].abs() > 1e-9 {
+        return None;
+    }
+    let len = ((q[0] - p[0]).powi(2) + (q[1] - p[1]).powi(2)).sqrt();
+    if len <= 0.0 {
+        return None;
+    }
+    let d = [(q[0] - p[0]) / len, (q[1] - p[1]) / len];
+    let o = [p[0] - d[1] * offset, p[1] + d[0] * offset];
+    // Position of a point: along the line, and across it (positive to the left).
+    let at = |c: [f64; 3]| {
+        let v = [c[0] - o[0], c[1] - o[1]];
+        (v[0] * d[0] + v[1] * d[1], v[1] * d[0] - v[0] * d[1])
+    };
+    let mut crossings = Vec::new();
+    for l in std::iter::once(outer).chain(holes) {
+        for curve in &l.0 {
+            if curve.degree != 1 {
+                return None;
+            }
+            for w in curve.points.windows(2) {
+                let ((s0, c0), (s1, c1)) = (at(w[0]), at(w[1]));
+                if c0.abs() < 1e-9 || c1.abs() < 1e-9 {
+                    return None;
+                }
+                if (c0 < 0.0) != (c1 < 0.0) {
+                    crossings.push(s0 + (s1 - s0) * c0 / (c0 - c1));
+                }
+            }
+        }
+    }
+    crossings.sort_by(f64::total_cmp);
+    match crossings.as_slice() {
+        [a, b] => Some([*a, *b]),
+        _ => None,
+    }
+}
+
+/// A point moved by an affine map of three rows `[a, b, c, t]`.
+fn apply(m: &[[f64; 4]; 3], p: [f64; 3]) -> [f64; 3] {
+    let row = |r: &[f64; 4]| r[0] * p[0] + r[1] * p[1] + r[2] * p[2] + r[3];
+    [row(&m[0]), row(&m[1]), row(&m[2])]
 }
 
 /// The area of the union of axis-aligned rectangles `[x0, x1, y0, y1]`.
@@ -2838,9 +3628,44 @@ mod tests {
             "{f}"
         );
         assert!(f.contains("'SweptSolid'"));
+        // A climbing one (a screw) is a B-rep with B-spline faces, and the file says it is
+        // approximated (proposal 0054).
+        let f = file_of(&[rev(3.0)]);
+        assert!(f.contains("IFCADVANCEDBREP("), "{f}");
+        assert!(f.contains("IFCBSPLINESURFACEWITHKNOTS("));
+        assert!(f.contains("approximated by cubic B-spline faces"));
+        // With a hole it is still refused.
+        let hole = Loop::polygon(&[
+            [3.95, 0.0, -0.1],
+            [4.05, 0.0, -0.1],
+            [4.05, 0.0, 0.1],
+            [3.95, 0.0, 0.1],
+        ]);
+        let holed = Body::Revolution {
+            outer: outer.clone(),
+            holes: vec![hole],
+            center: [0.0; 3],
+            axis: [0.0, 0.0, 1.0],
+            angle: 90.0,
+            rise: 3.0,
+        };
         let mut w = Writer::new("test");
-        let e = w.shape("#1", &[rev(3.0)]).unwrap_err();
-        assert!(e.0.contains("rise"), "{}", e.0);
+        let e = w.shape("#1", &[holed]).unwrap_err();
+        assert!(e.0.contains("holes"), "{}", e.0);
+    }
+
+    #[test]
+    fn a_profile_of_one_curve_is_that_curve_not_a_composite() {
+        // An ellipse: one rational spline.
+        let circle = NurbsCurve::arc([0.0, 0.0], 0.2, 0.0, std::f64::consts::TAU, 0.0);
+        let ellipse = circle.mapped(&|p| [p[0] * 0.5, p[1], p[2]]);
+        let f = file_of(&[Body::Extrusion {
+            outer: Loop(vec![ellipse]),
+            holes: Vec::new(),
+            direction: [0.0, 0.0, 1.0],
+        }]);
+        assert!(f.contains("IFCRATIONALBSPLINECURVEWITHKNOTS("), "{f}");
+        assert!(!f.contains("IFCCOMPOSITECURVE("), "{f}");
     }
 
     #[test]

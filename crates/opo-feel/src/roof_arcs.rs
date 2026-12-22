@@ -281,6 +281,22 @@ pub struct Segment {
     pub conic: Conic,
 }
 
+impl Medial {
+    /// Whether a segment is a straight line: the point halfway between its nodes is as far from
+    /// the two edges as the nodes are (a curved ridge bows away from its chord).
+    pub fn straight(&self, edges: &[Edge], sg: &Segment) -> bool {
+        let (a, b) = (&self.nodes[sg.a], &self.nodes[sg.b]);
+        let m = [(a.p[0] + b.p[0]) / 2.0, (a.p[1] + b.p[1]) / 2.0];
+        match (
+            edges[sg.edges[0]].foot_distance(m),
+            edges[sg.edges[1]].foot_distance(m),
+        ) {
+            (Some(x), Some(y)) => (x - y).abs() < 1e-7 && (x - (a.t + b.t) / 2.0).abs() < 1e-7,
+            _ => false,
+        }
+    }
+}
+
 /// The medial axis of a convex boundary.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Medial {
@@ -591,6 +607,12 @@ const GAUSS: [(f64, f64); 8] = [
 
 /// The plan area of the cell of edge `i`, and the integral of the distance `t` over it.
 pub fn cell_integrals(edges: &[Edge], medial: &Medial, i: usize) -> (f64, f64) {
+    cell_integrals_capped(edges, medial, i, f64::INFINITY)
+}
+
+/// Like [`cell_integrals`] for the roof cut off flat where the distance is `cap`: the depth of
+/// the cell never goes beyond it.
+pub fn cell_integrals_capped(edges: &[Edge], medial: &Medial, i: usize, cap: f64) -> (f64, f64) {
     let mut cuts = vec![0.0, 1.0];
     for nd in medial.nodes.iter().filter(|n| n.edges.contains(&i)) {
         let u = foot_fraction(&edges[i], nd.p);
@@ -600,6 +622,34 @@ pub fn cell_integrals(edges: &[Edge], medial: &Medial, i: usize) -> (f64, f64) {
     }
     cuts.sort_by(f64::total_cmp);
     cuts.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
+    if cap.is_finite() {
+        // Where the depth of the cell crosses the cap the integrand has a corner.
+        let mut extra = Vec::new();
+        for w in cuts.windows(2) {
+            let n = 64;
+            let f = |u: f64| depth(edges, i, u) - cap;
+            for k in 0..n {
+                let lo = w[0] + (w[1] - w[0]) * k as f64 / n as f64;
+                let hi = w[0] + (w[1] - w[0]) * (k + 1) as f64 / n as f64;
+                let (flo, fhi) = (f(lo), f(hi));
+                if flo * fhi < 0.0 {
+                    let (mut a, mut b) = (lo, hi);
+                    for _ in 0..60 {
+                        let m = 0.5 * (a + b);
+                        if f(m) * flo < 0.0 {
+                            b = m;
+                        } else {
+                            a = m;
+                        }
+                    }
+                    extra.push(0.5 * (a + b));
+                }
+            }
+        }
+        cuts.extend(extra);
+        cuts.sort_by(f64::total_cmp);
+        cuts.dedup_by(|a, b| (*a - *b).abs() < 1e-12);
+    }
     let (mut area, mut moment) = (0.0, 0.0);
     for w in cuts.windows(2) {
         // Split again so that the integrand is smooth enough for 8 points.
@@ -609,7 +659,7 @@ pub fn cell_integrals(edges: &[Edge], medial: &Medial, i: usize) -> (f64, f64) {
             let hi = w[0] + (w[1] - w[0]) * (k + 1) as f64 / parts as f64;
             for (x, wt) in GAUSS {
                 let u = 0.5 * (lo + hi) + 0.5 * (hi - lo) * x;
-                let t = depth(edges, i, u);
+                let t = depth(edges, i, u).min(cap);
                 let k = 0.5 * (hi - lo) * wt;
                 match edges[i] {
                     Edge::Line { a, b } => {
@@ -764,18 +814,28 @@ pub fn call(args: &[crate::value::Value]) -> Result<crate::value::Value, String>
             "the slope angle must be above 0 and below 90 degrees for a roof over arcs".into(),
         );
     }
-    if let Some(Value::Context(o)) = args.get(2) {
-        if !matches!(o.get("cut_height"), None | Some(Value::Null)) {
-            return Err("cut_height is not supported for a roof over arcs yet".into());
-        }
-    }
+    let cut_height = match args.get(2) {
+        None | Some(Value::Null) => None,
+        Some(Value::Context(o)) => match o.get("cut_height") {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                let h = v.as_number().ok_or("cut_height must be a number")?;
+                if h <= 0.0 {
+                    return Err("cut_height must be above the eaves (above 0)".into());
+                }
+                Some(h)
+            }
+        },
+        Some(_) => return Err("the options must be a context such as {cut_height: 1}".into()),
+    };
     let tan = angle.to_radians().tan();
+    let cap = cut_height.map_or(f64::INFINITY, |h| h / tan);
     let cos = angle.to_radians().cos();
     let medial = medial_axis(&edges)?;
     let z = |nd: &Node| nd.t * tan;
     let mut slopes = Vec::new();
     for (i, e) in edges.iter().enumerate() {
-        let (area, moment) = cell_integrals(&edges, &medial, i);
+        let (area, moment) = cell_integrals_capped(&edges, &medial, i, cap);
         let mut c = BTreeMap::new();
         c.insert("edge".to_string(), num((i + 1) as f64));
         c.insert("piece".to_string(), num(1.0));
@@ -798,8 +858,20 @@ pub fn call(args: &[crate::value::Value]) -> Result<crate::value::Value, String>
                 );
                 c.insert("radius".to_string(), num(*r));
                 c.insert("apex_height".to_string(), num(r * tan));
+                if let Edge::Arc { start, sweep, .. } = e {
+                    c.insert("start_angle".to_string(), num(start.to_degrees()));
+                    c.insert("sweep".to_string(), num(sweep.to_degrees()));
+                }
             }
         }
+        // A cell whose outline is straight apart from its eave edge can be built from planes and
+        // sectors of cones; one with a curved ridge needs the conic.
+        let straight = medial
+            .segments
+            .iter()
+            .filter(|sg| sg.edges.contains(&i))
+            .all(|sg| medial.straight(&edges, sg));
+        c.insert("straight".to_string(), Value::Bool(straight));
         c.insert("angle".to_string(), num(angle));
         c.insert("plan_area".to_string(), num(area));
         c.insert("area".to_string(), num(area / cos));
@@ -828,9 +900,39 @@ pub fn call(args: &[crate::value::Value]) -> Result<crate::value::Value, String>
     let mut hips = Vec::new();
     for sg in &medial.segments {
         let (a, b) = (&medial.nodes[sg.a], &medial.nodes[sg.b]);
+        if a.t.min(b.t) >= cap - 1e-9 && (a.t - b.t).abs() > 1e-9 {
+            continue;
+        }
+        if a.t >= cap - 1e-9 && b.t >= cap - 1e-9 {
+            continue;
+        }
         let mut c = BTreeMap::new();
-        c.insert("start".to_string(), pt3(a.p, z(a)));
-        c.insert("end".to_string(), pt3(b.p, z(b)));
+        let both_lines = sg
+            .edges
+            .iter()
+            .all(|e| matches!(edges[*e], Edge::Line { .. }));
+        // A straight hip that the cut crosses ends where it crosses; a curved one is given whole
+        // and marked `clipped`.
+        let (mut sa, mut sb) = ((a.p, a.t), (b.p, b.t));
+        let crossed = a.t.min(b.t) < cap && a.t.max(b.t) > cap + 1e-9;
+        if crossed {
+            if both_lines {
+                let k = (cap - a.t) / (b.t - a.t);
+                let q = [
+                    a.p[0] + k * (b.p[0] - a.p[0]),
+                    a.p[1] + k * (b.p[1] - a.p[1]),
+                ];
+                if b.t > a.t {
+                    sb = (q, cap);
+                } else {
+                    sa = (q, cap);
+                }
+            } else {
+                c.insert("clipped".to_string(), Value::Bool(true));
+            }
+        }
+        c.insert("start".to_string(), pt3(sa.0, sa.1 * tan));
+        c.insert("end".to_string(), pt3(sb.0, sb.1 * tan));
         c.insert(
             "edges".to_string(),
             Value::List(vec![
@@ -842,18 +944,14 @@ pub fn call(args: &[crate::value::Value]) -> Result<crate::value::Value, String>
             "conic".to_string(),
             Value::List(sg.conic.k.iter().map(|x| num(*x)).collect()),
         );
-        let both_lines = sg
-            .edges
-            .iter()
-            .all(|e| matches!(edges[*e], Edge::Line { .. }));
         if both_lines {
-            let d = [b.p[0] - a.p[0], b.p[1] - a.p[1], z(b) - z(a)];
+            let d = [sb.0[0] - sa.0[0], sb.0[1] - sa.0[1], (sb.1 - sa.1) * tan];
             c.insert(
                 "length".to_string(),
                 num((d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt()),
             );
         }
-        if (a.t - b.t).abs() < 1e-9 {
+        if (sa.1 - sb.1).abs() < 1e-9 {
             ridges.push(Value::Context(c));
         } else {
             hips.push(Value::Context(c));
@@ -866,8 +964,31 @@ pub fn call(args: &[crate::value::Value]) -> Result<crate::value::Value, String>
     m.insert("valleys".to_string(), Value::List(vec![]));
     m.insert("gables".to_string(), Value::List(vec![]));
     m.insert("unused_edges".to_string(), Value::List(vec![]));
-    m.insert("top".to_string(), Value::Null);
-    m.insert("tops".to_string(), Value::List(vec![]));
+    // The flat top left by `cut_height`: what the slopes do not cover.
+    let top = match cut_height {
+        Some(h) if cap < medial.nodes.iter().map(|n| n.t).fold(0.0, f64::max) - 1e-9 => {
+            let whole: f64 = (0..edges.len())
+                .map(|i| cell_integrals(&edges, &medial, i).0)
+                .sum();
+            let covered: f64 = (0..edges.len())
+                .map(|i| cell_integrals_capped(&edges, &medial, i, cap).0)
+                .sum();
+            let mut t = BTreeMap::new();
+            t.insert("z".to_string(), num(h));
+            t.insert("area".to_string(), num(whole - covered));
+            Value::Context(t)
+        }
+        _ => Value::Null,
+    };
+    m.insert(
+        "tops".to_string(),
+        Value::List(if top == Value::Null {
+            vec![]
+        } else {
+            vec![top.clone()]
+        }),
+    );
+    m.insert("top".to_string(), top);
     m.insert(
         "nodes".to_string(),
         Value::List(medial.nodes.iter().map(|n| pt3(n.p, z(n))).collect()),

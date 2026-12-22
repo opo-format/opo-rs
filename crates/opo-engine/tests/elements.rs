@@ -325,3 +325,31 @@ fn touching_regions_of_one_material_merge_and_others_keep_their_line() {
     assert_eq!(merged[1].1, brick);
     near(merged[1].0.area(), 0.12);
 }
+
+#[test]
+fn layers_of_one_element_are_never_merged_but_the_same_layer_in_pieces_is() {
+    use opo_engine::{Profile, merge_by_layer};
+    let sq = |x: f64| {
+        Profile::polygons(&opo_recipe::MultiPolygon(vec![opo_recipe::Polygon::new(
+            opo_recipe::LineString::from(vec![
+                (x, 0.0),
+                (x + 1.0, 0.0),
+                (x + 1.0, 1.0),
+                (x, 1.0),
+                (x, 0.0),
+            ]),
+            vec![],
+        )]))
+    };
+    let m = Some("plasterboard".to_string());
+    // Element 0: two layers, the second in two pieces. Element 1: one layer of the same material.
+    let regions = [
+        (sq(0.0), m.clone(), 0, 0),
+        (sq(1.0), m.clone(), 0, 1),
+        (sq(2.0), m.clone(), 0, 1),
+        (sq(3.0), m.clone(), 1, 0),
+    ];
+    let merged = merge_by_layer(&regions);
+    // Two groups: the first layer (with the other element's), and the second layer.
+    assert_eq!(merged.len(), 2);
+}

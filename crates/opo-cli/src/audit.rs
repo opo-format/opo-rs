@@ -4,9 +4,11 @@
 //! reported as warnings.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use opo_engine::{Body, Library, Part, Placement, build_scene};
 use opo_model::Lod;
+use opo_recipe::convex::{self, Convex};
 use serde_json::{Map, Value, json};
 
 type Bounds = ([f64; 3], [f64; 3]);
@@ -43,12 +45,21 @@ fn points(b: &Body, out: &mut Vec<[f64; 3]>) -> bool {
         }
         Body::Union { of } => of.iter().all(|x| points(x, out)),
         Body::Difference { from, .. } => points(from, out),
+        Body::Revolution { .. } => match revolution_pieces(b) {
+            Some(p) => {
+                for c in &p {
+                    out.extend(c.bounds());
+                }
+                true
+            }
+            None => false,
+        },
         _ => false,
     }
 }
 
 /// The box around a body; `None` for a body with no known extent (a revolution).
-fn bounds(b: &Body) -> Option<Bounds> {
+pub(crate) fn bounds(b: &Body) -> Option<Bounds> {
     let mut v = Vec::new();
     if !points(b, &mut v) || v.is_empty() {
         return None;
@@ -69,8 +80,191 @@ fn gap(a: &Bounds, b: &Bounds) -> f64 {
     (0..3).fold(f64::MIN, |g, i| g.max(a.0[i] - b.1[i]).max(b.0[i] - a.1[i]))
 }
 
-/// The volume two solids share, or `None` when it cannot be measured.
+/// The convex pieces of a solid (a difference is cut piece by piece; a curved edge is cut
+/// into chords), or `None` for a body that cannot be cut up.
+fn pieces(b: &Body) -> Option<Vec<Convex>> {
+    match b {
+        Body::Difference { from, minus } => {
+            let mut left = pieces(from)?;
+            for m in minus {
+                for c in pieces(m)? {
+                    left = left.iter().flat_map(|p| p.minus(&c)).collect();
+                }
+            }
+            Some(left)
+        }
+        // The parts of a union that overlap are counted once: each is cut by those before it.
+        Body::Union { of } => {
+            let mut all: Vec<Convex> = Vec::new();
+            for x in of {
+                let mut fresh = pieces(x)?;
+                for old in &all {
+                    fresh = fresh.iter().flat_map(|p| p.minus(old)).collect();
+                }
+                all.extend(fresh);
+            }
+            Some(all)
+        }
+        // A surface has no volume.
+        Body::Face { .. } => Some(Vec::new()),
+        Body::Revolution { .. } => revolution_pieces(b).and_then(|p| checked(b, p)),
+        Body::Loft { sections } => [1, 4, 16, 64]
+            .iter()
+            .find_map(|k| loft_pieces(sections, *k).and_then(|p| checked(b, p))),
+        _ => convex::from_body(b).or_else(|| convex::from_body(&b.faceted(32))),
+    }
+}
+
+/// The pieces of a curved body if their volume is within 3 % of the body's own: a measure
+/// that does not add up is not used (the pair is then reported as unmeasured).
+fn checked(b: &Body, p: Vec<Convex>) -> Option<Vec<Convex>> {
+    let v: f64 = p.iter().map(Convex::volume).sum();
+    let exact = b.volume();
+    ((v - exact).abs() <= 0.03 * exact.abs().max(1e-9)).then_some(p)
+}
+
+/// A revolved or screwed profile as small convex pieces: each triangle of the profile
+/// carried through a step of at most 5°, as the hull of its two positions (the surface is
+/// within a few mm³ of the true one for bodies the size of a stair).
+pub(crate) fn revolution_pieces(b: &Body) -> Option<Vec<Convex>> {
+    let Body::Revolution {
+        outer,
+        holes,
+        center,
+        axis,
+        angle,
+        rise,
+    } = b
+    else {
+        return None;
+    };
+    if !holes.is_empty() {
+        return None;
+    }
+    let pts: Vec<[f64; 3]> = outer
+        .faceted(12)
+        .0
+        .iter()
+        .flat_map(|c| c.points.iter().copied())
+        .collect();
+    let tris = convex::flat_triangles(&pts)?;
+    let steps = ((angle.abs() / 5.0).ceil() as usize).max(2);
+    let a = {
+        let l = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
+        [axis[0] / l, axis[1] / l, axis[2] / l]
+    };
+    let at = |p: [f64; 3], f: f64| {
+        let th = angle.to_radians() * f;
+        let d = [p[0] - center[0], p[1] - center[1], p[2] - center[2]];
+        let k = [
+            a[1] * d[2] - a[2] * d[1],
+            a[2] * d[0] - a[0] * d[2],
+            a[0] * d[1] - a[1] * d[0],
+        ];
+        let dot = a[0] * d[0] + a[1] * d[1] + a[2] * d[2];
+        let (s, c) = th.sin_cos();
+        [
+            center[0] + d[0] * c + k[0] * s + a[0] * dot * (1.0 - c) + a[0] * rise * f,
+            center[1] + d[1] * c + k[1] * s + a[1] * dot * (1.0 - c) + a[1] * rise * f,
+            center[2] + d[2] * c + k[2] * s + a[2] * dot * (1.0 - c) + a[2] * rise * f,
+        ]
+    };
+    let mut out = Vec::new();
+    for i in 0..steps {
+        let (f0, f1) = (i as f64 / steps as f64, (i + 1) as f64 / steps as f64);
+        for t in &tris {
+            let six: Vec<[f64; 3]> = t
+                .iter()
+                .map(|p| at(*p, f0))
+                .chain(t.iter().map(|p| at(*p, f1)))
+                .collect();
+            if let Some(h) = Convex::hull(&six) {
+                out.push(h);
+            }
+        }
+    }
+    Some(out)
+}
+
+/// A loft as the hulls of each triangle of its first section with the same triangle in the
+/// next section.
+fn loft_pieces(sections: &[Vec<[f64; 3]>], slices: usize) -> Option<Vec<Convex>> {
+    let first = sections.first()?;
+    let tris = convex::flat_triangles(first)?;
+    let index = |p: &[f64; 3]| {
+        first
+            .iter()
+            .position(|q| (0..3).all(|k| (q[k] - p[k]).abs() < 1e-9))
+    };
+    let tri_ix: Vec<[usize; 3]> = tris
+        .iter()
+        .map(|t| Some([index(&t[0])?, index(&t[1])?, index(&t[2])?]))
+        .collect::<Option<_>>()?;
+    let mut out = Vec::new();
+    for w in sections.windows(2) {
+        // The ruled surfaces are straight between the sections: cut the loft into slices
+        // (sections in between), each the hull of its two ends.
+        let at = |i: usize, f: f64| -> [f64; 3] {
+            let (a, b) = (w[0][i], w[1][i]);
+            [
+                a[0] + (b[0] - a[0]) * f,
+                a[1] + (b[1] - a[1]) * f,
+                a[2] + (b[2] - a[2]) * f,
+            ]
+        };
+        for k in 0..slices {
+            let (f0, f1) = (k as f64 / slices as f64, (k + 1) as f64 / slices as f64);
+            for t in &tri_ix {
+                let six: Vec<[f64; 3]> = t
+                    .iter()
+                    .map(|&i| at(i, f0))
+                    .chain(t.iter().map(|&i| at(i, f1)))
+                    .collect();
+                if let Some(h) = Convex::hull(&six) {
+                    out.push(h);
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Whether a body is made of revolutions or lofts, which are measured by pieces that follow
+/// the surface to within 3 % of the body's volume.
+fn is_curved(b: &Body) -> bool {
+    match b {
+        Body::Revolution { .. } | Body::Loft { .. } => true,
+        Body::Union { of } => of.iter().any(is_curved),
+        Body::Difference { from, minus } => is_curved(from) || minus.iter().any(is_curved),
+        _ => false,
+    }
+}
+
+/// How far a measure of the volume two solids share can be out: 0 for straight-edged solids,
+/// else 3 % of the smaller solid (the pieces of a curved solid follow it to within 3 % of its
+/// volume). A share inside it is reported as a warning, not an error.
+fn error_margin(a: &Body, b: &Body) -> f64 {
+    if is_curved(a) || is_curved(b) {
+        0.03 * a.volume().abs().min(b.volume().abs())
+    } else {
+        0.0
+    }
+}
+
+/// How many pairs of solids were measured, and how many could not be.
+static MEASURED: AtomicUsize = AtomicUsize::new(0);
+static UNMEASURED: AtomicUsize = AtomicUsize::new(0);
+
+/// The volume two solids share, or `None` when it cannot be measured (counted: the audit
+/// reports every pair it could not measure as an error, and how many it measured).
 fn shared(a: &Body, b: &Body) -> Option<f64> {
+    let v = measure(a, b);
+    let counter = if v.is_some() { &MEASURED } else { &UNMEASURED };
+    counter.fetch_add(1, Ordering::Relaxed);
+    v
+}
+
+fn measure(a: &Body, b: &Body) -> Option<f64> {
     let cut = |a: &Body, b: &Body| Body::Difference {
         from: Box::new(a.clone()),
         minus: vec![b.clone()],
@@ -78,11 +272,24 @@ fn shared(a: &Body, b: &Body) -> Option<f64> {
     if let Ok(left) = cut(a, b).exact_volume() {
         return Some(a.volume() - left);
     }
-    let (fa, fb) = (a.faceted(32), b.faceted(32));
-    cut(&fa, &fb).exact_volume().ok().map(|l| fa.volume() - l)
+    let (pa, pb) = (pieces(a)?, pieces(b)?);
+    let boxes = |p: &[Convex]| p.iter().map(Convex::bounds).collect::<Vec<_>>();
+    let (ba, bb) = (boxes(&pa), boxes(&pb));
+    let mut total = 0.0;
+    for (i, x) in pa.iter().enumerate() {
+        for (j, y) in pb.iter().enumerate() {
+            if (0..3).any(|k| ba[i][0][k] >= bb[j][1][k] || bb[j][0][k] >= ba[i][1][k]) {
+                continue;
+            }
+            if let Some(m) = x.meet(y) {
+                total += m.volume();
+            }
+        }
+    }
+    Some(total)
 }
 
-fn name(p: &Part) -> String {
+pub(crate) fn name(p: &Part) -> String {
     format!(
         "{}/{}",
         p.part.clone().unwrap_or_default(),
@@ -91,7 +298,7 @@ fn name(p: &Part) -> String {
 }
 
 /// The ways an object is built: its defaults, and each choice and flipped switch alone.
-fn variants(obj: &opo_engine::Object) -> Vec<(String, Map<String, Value>)> {
+pub(crate) fn variants(obj: &opo_engine::Object) -> Vec<(String, Map<String, Value>)> {
     let mut out = vec![("default".to_string(), Map::new())];
     for p in obj.parameters() {
         for o in &p.options {
@@ -165,14 +372,32 @@ fn check_parts(parts: &[Part], base: &Value) -> Vec<(bool, Value)> {
     for a in 0..solids.len() {
         for b in a + 1..solids.len() {
             let (Some(ba), Some(bb)) = (&solids[a].1, &solids[b].1) else {
+                // A body with no known extent (a revolution) cannot be placed against the
+                // others: say so.
+                out.push((
+                    true,
+                    add(
+                        "unmeasured",
+                        json!({ "a": name(solids[a].0), "b": name(solids[b].0), "why": "a part has no known extent" }),
+                    ),
+                ));
+                UNMEASURED.fetch_add(1, Ordering::Relaxed);
                 continue;
             };
             if gap(ba, bb) > -1e-7 {
                 continue;
             }
-            if let Some(v) = shared(&solids[a].0.body, &solids[b].0.body)
-                && v > OVERLAP
-            {
+            let Some(v) = shared(&solids[a].0.body, &solids[b].0.body) else {
+                out.push((
+                    true,
+                    add(
+                        "unmeasured",
+                        json!({ "a": name(solids[a].0), "b": name(solids[b].0), "why": "the volume they share cannot be measured" }),
+                    ),
+                ));
+                continue;
+            };
+            if v > OVERLAP {
                 let f = json!({
                     "a": name(solids[a].0), "b": name(solids[b].0), "m3": v,
                     "a_box": [ba.0, ba.1], "b_box": [bb.0, bb.1],
@@ -195,11 +420,19 @@ fn check_parts(parts: &[Part], base: &Value) -> Vec<(bool, Value)> {
                     })
                 };
                 let (pa, pb) = (solids[a].0, solids[b].0);
+                let margin = error_margin(&pa.body, &pb.body);
                 let set_in = fitting(pa)
                     || fitting(pb)
+                    || v <= margin
                     || ((set_into(pa) || set_into(pb)) && v <= SET_IN)
                     || v <= JOINT;
-                let kind = if set_in { "set-in-overlap" } else { "overlap" };
+                let kind = if v <= margin {
+                    "overlap-within-measure-error"
+                } else if set_in {
+                    "set-in-overlap"
+                } else {
+                    "overlap"
+                };
                 out.push((!set_in, add(kind, f)));
             }
         }
@@ -235,6 +468,470 @@ fn check_parts(parts: &[Part], base: &Value) -> Vec<(bool, Value)> {
     out
 }
 
+/// Walls the hosted objects are tried in: `(label, wall id, inputs, placement at, second wall)`.
+/// Straight, along an arc, under a sloped top, round a corner and near a T join, and two
+/// openings close together.
+fn scene_walls() -> Vec<(&'static str, Value, Vec<f64>, bool)> {
+    let arc = json!({"type": "path", "segments": [
+        {"arc": {"start": [4.0, 0.0], "end": [0.0, 4.0], "center": [0.0, 0.0], "ccw": true}}]});
+    vec![
+        (
+            "straight",
+            json!({"path": [[0.0, 0.0], [6.0, 0.0]]}),
+            vec![2.5],
+            true,
+        ),
+        (
+            "t-join",
+            json!({"path": [[0.0, 0.0], [6.0, 0.0]]}),
+            vec![2.0],
+            true,
+        ),
+        (
+            "near-end",
+            json!({"path": [[0.0, 0.0], [6.0, 0.0]]}),
+            vec![1.5],
+            true,
+        ),
+        (
+            "two-close",
+            json!({"path": [[0.0, 0.0], [8.0, 0.0]]}),
+            vec![2.5, 4.4],
+            true,
+        ),
+        (
+            "sloped-top",
+            json!({"path": [[0.0, 0.0], [6.0, 0.0]], "top_line": [[0.0, 2.8], [6.0, 4.2]]}),
+            vec![2.5],
+            true,
+        ),
+        (
+            "corner",
+            json!({"path": [[0.0, 0.0], [6.0, 0.0], [6.0, 4.0]]}),
+            vec![4.5],
+            true,
+        ),
+        ("arc", json!({"path": arc}), vec![3.1], false),
+    ]
+}
+
+/// The object as drawn, and with each way of flipping it (hinge side, swing side, both).
+fn flip_variants(obj: &opo_engine::Object) -> Vec<(String, Map<String, Value>)> {
+    let mut out = vec![("default".to_string(), Map::new())];
+    let Some(flip) = obj.definition().host.as_ref().and_then(|h| h.flip.as_ref()) else {
+        return out;
+    };
+    let second = |axis: &str| {
+        flip.get(axis)
+            .and_then(|a| a.get("values"))
+            .and_then(Value::as_array)
+            .and_then(|v| v.get(1))
+            .cloned()
+    };
+    let (x, y) = (second("x"), second("y"));
+    for (label, fx, fy) in [
+        ("flip x", &x, &None),
+        ("flip y", &None, &y),
+        ("flip x and y", &x, &y),
+    ] {
+        if (fx.is_some() || fy.is_some())
+            && (label != "flip x and y" || (x.is_some() && y.is_some()))
+        {
+            let mut f = Map::new();
+            if let Some(v) = fx {
+                f.insert("x".into(), v.clone());
+            }
+            if let Some(v) = fy {
+                f.insert("y".into(), v.clone());
+            }
+            out.push((
+                label.to_string(),
+                Map::from_iter([("flip".to_string(), Value::Object(f))]),
+            ));
+        }
+    }
+    out
+}
+
+/// A house's first storey under a pitched roof, as in the example house: the walls end on the
+/// roof's underside (a plane under the eaves, a line up to the ridge at the gables). No wall
+/// may share space with a roof part, and each wall's top must meet the roof, not stop short.
+fn roof_scene(lib: &Library, built: &Path, report: &mut impl FnMut((bool, Value))) {
+    const ANGLE: f64 = 30.0;
+    const OVERHANG: f64 = 0.3;
+    let (Ok(wall_t), Ok(roof_t)) = (
+        lib.load(&built.join("wall-brick-cavity")),
+        lib.load(&built.join("roof-pitched")),
+    ) else {
+        return;
+    };
+    let none = Map::new();
+    let ctx = |z: f64| opo_engine::Context {
+        level_elevation: z,
+        ..Default::default()
+    };
+    let outline = json!([
+        [-OVERHANG, -OVERHANG],
+        [10.0 + OVERHANG, -OVERHANG],
+        [10.0 + OVERHANG, 7.0 + OVERHANG],
+        [-OVERHANG, 7.0 + OVERHANG]
+    ]);
+    let roof = match roof_t.evaluate_in(
+        lib,
+        &none,
+        json!({ "boundary": outline }).as_object().unwrap_or(&none),
+        None,
+        &ctx(6.0),
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            report((
+                false,
+                json!({"kind": "scene-evaluate-error", "scene": "house-roof", "id": "roof-pitched", "message": e.to_string()}),
+            ));
+            return;
+        }
+    };
+    // The underside of the roof above the eaves line: the lowest point of the roof, seen from
+    // the walls' storey (the roof's own storey is 3 m higher).
+    let Ok(roof_parts) = roof.model(Lod::High) else {
+        return;
+    };
+    let eaves_underside = roof_parts
+        .iter()
+        .filter(|p| p.kind() == "solid")
+        .filter_map(|p| bounds(&p.body))
+        .map(|b| b.0[2] + 3.0)
+        .fold(f64::MAX, f64::min);
+    let tan = f64::to_radians(ANGLE).tan();
+    let at_axis = eaves_underside + OVERHANG * tan;
+    let ridge = at_axis + 3.5 * tan;
+    let eaves = json!({
+        "is_external": true, "top_face_on": true, "top_face_height": at_axis,
+        "top_face_slope_along": 0.0, "top_face_slope_across": ANGLE,
+    });
+    let gable =
+        json!({"is_external": true, "top_line": [[0.0, at_axis], [3.5, ridge], [7.0, at_axis]]});
+    let specs = [
+        ("south", json!([[0, 0], [10, 0]]), &eaves),
+        ("east", json!([[10, 0], [10, 7]]), &gable),
+        ("north", json!([[10, 7], [0, 7]]), &eaves),
+        ("west", json!([[0, 7], [0, 0]]), &gable),
+    ];
+    let mut walls = Vec::new();
+    for (name, path, values) in &specs {
+        let inputs = json!({ "path": path });
+        match wall_t.evaluate_in(
+            lib,
+            values.as_object().unwrap_or(&none),
+            inputs.as_object().unwrap_or(&none),
+            None,
+            &ctx(3.0),
+        ) {
+            Ok(w) => walls.push((*name, w)),
+            Err(e) => {
+                report((
+                    false,
+                    json!({"kind": "scene-wall-error", "scene": "house-roof", "wall": name, "message": e.to_string()}),
+                ));
+                return;
+            }
+        }
+    }
+    let refs: Vec<&opo_engine::Evaluated> = walls.iter().map(|(_, w)| w).collect();
+    let scene = match build_scene(&refs, &[], Lod::High) {
+        Ok(s) => s,
+        Err(e) => {
+            report((
+                true,
+                json!({"kind": "scene-error", "scene": "house-roof", "message": e.to_string()}),
+            ));
+            return;
+        }
+    };
+    let Ok(parts) = roof.model(Lod::High) else {
+        return;
+    };
+    // The roof is a storey above the walls' own: its coordinates start 3 m higher.
+    let parts: Vec<Part> = parts
+        .into_iter()
+        .map(|mut p| {
+            p.body = p.body.mapped(&|q| [q[0], q[1], q[2] + 3.0]);
+            p
+        })
+        .collect();
+    // The floor slab the walls stand on: no wall may share space with it, and each wall's
+    // foot must meet it (a wall pushed down 2 mm reaches the slab).
+    let slab_folder = built.join("../templates/IfcSlab");
+    match lib.load(&slab_folder) {
+        Err(e) => report((
+            true,
+            json!({"kind": "unmeasured", "scene": "house-roof", "id": "IfcSlab", "message": e.to_string()}),
+        )),
+        Ok(slab_t) => {
+            let foot = json!([[0, 0], [10, 0], [10, 7], [0, 7]]);
+            let inputs = json!({ "boundary": foot });
+            match slab_t.evaluate_in(
+                lib,
+                &none,
+                inputs.as_object().unwrap_or(&none),
+                None,
+                &ctx(3.0),
+            ) {
+                Ok(slab) => {
+                    let slab_parts = slab.model(Lod::High).unwrap_or_default();
+                    if !slab_parts.iter().any(|p| p.kind() == "solid") {
+                        report((
+                            true,
+                            json!({"kind": "unmeasured", "scene": "house-roof", "id": "IfcSlab", "message": "no solid"}),
+                        ));
+                    }
+                    for ((name, _), sw) in walls.iter().zip(&scene.walls) {
+                        let down = sw.body.mapped(&|q| [q[0], q[1], q[2] - 0.002]);
+                        let mut touching = false;
+                        for p in slab_parts.iter().filter(|p| p.kind() == "solid") {
+                            match shared(&sw.body, &p.body) {
+                                Some(v) if v > OVERLAP => report((
+                                    true,
+                                    json!({"kind": "wall-in-slab", "scene": "house-roof", "wall": name, "part": self::name(p), "m3": v}),
+                                )),
+                                Some(_) => {}
+                                None => report((
+                                    true,
+                                    json!({"kind": "unmeasured", "scene": "house-roof", "wall": name, "part": self::name(p)}),
+                                )),
+                            }
+                            if shared(&down, &p.body).is_some_and(|v| v > OVERLAP) {
+                                touching = true;
+                            }
+                        }
+                        if !touching {
+                            report((
+                                false,
+                                json!({"kind": "wall-floats-above-slab", "scene": "house-roof", "wall": name}),
+                            ));
+                        }
+                    }
+                }
+                Err(e) => report((
+                    false,
+                    json!({"kind": "scene-evaluate-error", "scene": "house-roof", "id": "IfcSlab", "message": e.to_string()}),
+                )),
+            }
+        }
+    }
+    let solids: Vec<&Part> = parts.iter().filter(|p| p.kind() == "solid").collect();
+    for ((name, _), sw) in walls.iter().zip(&scene.walls) {
+        let mut touching = false;
+        // The wall pushed up 2 mm must reach the roof if its top meets the roof's underside.
+        let up = sw.body.mapped(&|q| [q[0], q[1], q[2] + 0.002]);
+        for p in &solids {
+            match shared(&sw.body, &p.body) {
+                Some(v) if v > OVERLAP => report((
+                    true,
+                    json!({"kind": "wall-in-roof", "scene": "house-roof", "wall": name, "part": self::name(p), "m3": v}),
+                )),
+                Some(_) => {}
+                None => report((
+                    true,
+                    json!({"kind": "unmeasured", "scene": "house-roof", "wall": name, "part": self::name(p)}),
+                )),
+            }
+            if shared(&up, &p.body).is_some_and(|v| v > OVERLAP) {
+                touching = true;
+            }
+        }
+        if !touching {
+            report((
+                false,
+                json!({"kind": "wall-stops-short-of-roof", "scene": "house-roof", "wall": name}),
+            ));
+        }
+    }
+}
+
+/// Hosted objects in walls of several kinds: the opening is cut, no part stands in the wall
+/// that is left, and (in straight walls) the object's parts touch the wall at both sides and
+/// the head, so nothing floats in its opening.
+fn scenes(lib: &Library, built: &Path, ids: &[&String], report: &mut impl FnMut((bool, Value))) {
+    for wall in ["wall-block", "wall-brick-cavity", "wall-stud-partition"] {
+        let Ok(w) = lib.load(&built.join(wall)) else {
+            continue;
+        };
+        for (label, inputs, ats, straight) in scene_walls() {
+            let Some(inputs) = inputs.as_object() else {
+                continue;
+            };
+            let wev = match w.evaluate(lib, &Map::new(), inputs, None) {
+                Ok(e) => e,
+                Err(e) => {
+                    report((
+                        false,
+                        json!({"kind": "scene-wall-error", "wall": wall, "scene": label, "message": e.to_string()}),
+                    ));
+                    continue;
+                }
+            };
+            let provides = match wev.provides() {
+                Ok(p) => p,
+                Err(e) => {
+                    report((
+                        false,
+                        json!({"kind": "scene-wall-error", "wall": wall, "scene": label, "message": e.to_string()}),
+                    ));
+                    continue;
+                }
+            };
+            // A second wall butts into the first at 3.4 m.
+            let t_wall = (label == "t-join")
+                .then(|| {
+                    let p = json!({"path": [[3.4, 0.0], [3.4, 4.0]]});
+                    w.evaluate(lib, &Map::new(), p.as_object()?, None).ok()
+                })
+                .flatten();
+            for id in ids {
+                // Surface-mounted and pocket doors have no jambs in the opening; a garage door
+                // does not fit twice in a wall that short.
+                let skip_touch = id.as_str() == "door-sliding";
+                if (id.as_str() == "door-sliding" && label == "arc")
+                    || (id.as_str() == "door-garage" && label == "two-close")
+                {
+                    continue;
+                }
+                let Ok(o) = lib.load(&built.join(id.as_str())) else {
+                    continue;
+                };
+                for (variant, values) in flip_variants(&o) {
+                    let base =
+                        json!({ "id": id, "variant": variant, "wall": wall, "scene": label });
+                    let oev = match o.evaluate(lib, &values, &Map::new(), Some(&provides)) {
+                        Ok(e) => e,
+                        Err(e) => {
+                            let mut f = base;
+                            f["kind"] = json!("scene-evaluate-error");
+                            f["message"] = json!(e.to_string());
+                            report((false, f));
+                            continue;
+                        }
+                    };
+                    let placements: Vec<Placement> =
+                        ats.iter().map(|at| Placement::new(&oev, 0, *at)).collect();
+                    let walls: Vec<&opo_engine::Evaluated> = match &t_wall {
+                        Some(t) => vec![&wev, t],
+                        None => vec![&wev],
+                    };
+                    let scene = match build_scene(&walls, &placements, Lod::High) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            let mut f = base;
+                            f["kind"] = json!("scene-error");
+                            f["message"] = json!(e.to_string());
+                            report((false, f));
+                            continue;
+                        }
+                    };
+                    if straight && label == "straight" {
+                        // The section across the wall must be the 3D wall cut by the same
+                        // plane, along the whole opening (the cut is the exact void, not
+                        // its box).
+                        for k in 0..=40 {
+                            let at = 2.5 - 0.8 + 0.04 * k as f64 + 0.0123;
+                            let slab = Body::cuboid([at, -1.0, -1.0], [at + 1e-3, 1.0, 6.0]);
+                            let Some(v) = shared(&scene.walls[0].body, &slab) else {
+                                continue;
+                            };
+                            let in_3d = v / 1e-3;
+                            let in_section: f64 = scene.walls[0]
+                                .section(at + 5e-4)
+                                .iter()
+                                .map(|(p, _)| p.area())
+                                .sum();
+                            if (in_3d - in_section).abs() > 1e-3 {
+                                let mut f = base.clone();
+                                f["kind"] = json!("section-differs-from-model");
+                                f["at"] = json!(at);
+                                f["model_m2"] = json!(in_3d);
+                                f["section_m2"] = json!(in_section);
+                                report((true, f));
+                            }
+                        }
+                    }
+                    for obj in &scene.objects {
+                        let solids: Vec<&Part> =
+                            obj.parts.iter().filter(|p| p.kind() == "solid").collect();
+                        // Trim laid flat on a curved wall face stands in it by the sag of the arc.
+                        let trim = |p: &Part| {
+                            p.part.as_deref().is_some_and(|n| {
+                                [
+                                    "Casing",
+                                    "Surround",
+                                    "Sill",
+                                    "Architrave",
+                                    "Trim",
+                                    "Cover",
+                                    "Track",
+                                ]
+                                .iter()
+                                .any(|k| n.starts_with(k))
+                            })
+                        };
+                        for p in solids.iter().filter(|p| straight || !trim(p)) {
+                            match shared(&scene.walls[0].body, &p.body) {
+                                Some(v) if v > OVERLAP => {
+                                    let mut f = base.clone();
+                                    f["kind"] = json!("part-in-wall");
+                                    f["part"] = json!(name(p));
+                                    f["m3"] = json!(v);
+                                    report((true, f));
+                                }
+                                Some(_) => {}
+                                None => {
+                                    let mut f = base.clone();
+                                    f["kind"] = json!("unmeasured");
+                                    f["part"] = json!(name(p));
+                                    report((true, f));
+                                }
+                            }
+                        }
+                        if !straight || skip_touch || solids.is_empty() {
+                            continue;
+                        }
+                        // Touching: the parts moved 1 mm towards a side of the opening reach
+                        // into the wall there.
+                        let low = id.starts_with("window-") || id.starts_with("opening-");
+                        for (side, d) in [
+                            ("left", [-1e-3, 0.0, 0.0]),
+                            ("right", [1e-3, 0.0, 0.0]),
+                            ("head", [0.0, 0.0, 1e-3]),
+                            ("sill", [0.0, 0.0, -1e-3]),
+                        ] {
+                            if (side == "sill" && !low)
+                                || (side == "left" && id.as_str() == "door-pocket")
+                            {
+                                continue;
+                            }
+                            let hit = solids
+                                .iter()
+                                .filter_map(|p| {
+                                    let moved =
+                                        p.body.mapped(&|q| [q[0] + d[0], q[1] + d[1], q[2] + d[2]]);
+                                    shared(&scene.walls[0].body, &moved)
+                                })
+                                .fold(f64::MIN, f64::max);
+                            if hit <= 1e-9 {
+                                let mut f = base.clone();
+                                f["kind"] = json!("not-touching-wall");
+                                f["side"] = json!(side);
+                                report((false, f));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// The plan-view box (x, y) of points.
 fn xy_box(pts: impl Iterator<Item = [f64; 3]>) -> Option<[f64; 4]> {
     let mut b = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
@@ -249,16 +946,27 @@ fn xy_box(pts: impl Iterator<Item = [f64; 3]>) -> Option<[f64; 4]> {
     any.then_some(b)
 }
 
-fn curve_points(c: &opo_engine::NurbsCurve) -> Vec<[f64; 3]> {
+pub(crate) fn curve_points(c: &opo_engine::NurbsCurve) -> Vec<[f64; 3]> {
     let (t0, t1) = (c.knots[c.degree], c.knots[c.points.len()]);
-    (0..=16)
-        .map(|k| c.point_at(t0 + (t1 - t0) * k as f64 / 16.0))
+    (0..=64)
+        .map(|k| c.point_at(t0 + (t1 - t0) * k as f64 / 64.0))
         .collect()
+}
+
+/// Points along the outer boundaries of a profile that is not all straight lines (a difference
+/// counts as its first profile: a box that may be a little too big, for a warning).
+fn profile_points(p: &opo_engine::Profile) -> Vec<[f64; 3]> {
+    use opo_engine::Profile;
+    match p {
+        Profile::Area { outer, .. } => outer.0.iter().flat_map(curve_points).collect(),
+        Profile::Union { of } => of.iter().flat_map(profile_points).collect(),
+        Profile::Difference { from, .. } => profile_points(from),
+    }
 }
 
 /// Where an object's plan reaches (x, y) at a level of detail: what is cut from the 3D and
 /// the symbols that are not swings or opening lines. `None` when there is no plan.
-fn plan_box(ev: &opo_engine::Evaluated, lod: Lod) -> Option<[f64; 4]> {
+pub(crate) fn plan_box(ev: &opo_engine::Evaluated, lod: Lod) -> Option<[f64; 4]> {
     let mut pts: Vec<[f64; 3]> = Vec::new();
     for part in ev.plan_cut(lod).ok()? {
         if let Some((lo, hi)) = bounds(&part.body) {
@@ -274,10 +982,14 @@ fn plan_box(ev: &opo_engine::Evaluated, lod: Lod) -> Option<[f64; 4]> {
             pts.extend(curve_points(c));
         }
         if let Some(area) = &item.area {
-            if let Some(mp) = area.to_polygons() {
-                for poly in &mp.0 {
-                    pts.extend(poly.exterior().coords().map(|c| [c.x, c.y, 0.0]));
+            match area.to_polygons() {
+                Some(mp) => {
+                    for poly in &mp.0 {
+                        pts.extend(poly.exterior().coords().map(|c| [c.x, c.y, 0.0]));
+                    }
                 }
+                // An area with a curved edge (a round table top): its outer boundary.
+                None => pts.extend(profile_points(area)),
             }
         }
     }
@@ -315,11 +1027,66 @@ fn check_plan(
     out
 }
 
+/// One entry of the known-overlaps list: an overlap that is not yet fixed.
+struct Known {
+    id: String,
+    a: String,
+    b: String,
+    /// The largest overlap (m³) listed: the audit fails if it grows.
+    m3: f64,
+}
+
+/// Parse the known-overlaps list: one entry per line, `object | part | part | cm3 | reason`;
+/// blank lines and lines starting with `#` are ignored.
+fn parse_known(text: &str) -> Result<Vec<Known>, String> {
+    let mut out = Vec::new();
+    for (n, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let f: Vec<&str> = line.split('|').map(str::trim).collect();
+        if f.len() < 5 || f[4].is_empty() {
+            return Err(format!(
+                "known list line {}: expected `object | part | part | cm3 | reason`",
+                n + 1
+            ));
+        }
+        let cm3: f64 = f[3]
+            .parse()
+            .map_err(|_| format!("known list line {}: '{}' is not a number", n + 1, f[3]))?;
+        out.push(Known {
+            id: f[0].into(),
+            a: f[1].into(),
+            b: f[2].into(),
+            m3: cm3 * 1e-6,
+        });
+    }
+    Ok(out)
+}
+
 /// Audit the built objects under `root/library/objects` (all, or those named).
+/// With `in_scenes`, instead try the hosted objects in walls of several kinds ([`scenes`]).
 /// With `sizes`, build only each length at half and twice its default instead.
 /// With `plans`, also compare each plan with the 3D model (warnings only: a plan may show
 /// clearances, swings and simplified shapes on purpose).
-pub fn run(root: &Path, only: &[String], plans: bool, sizes: bool) -> Result<bool, String> {
+pub fn run(
+    root: &Path,
+    only: &[String],
+    plans: bool,
+    sizes: bool,
+    in_scenes: bool,
+    known: Option<&Path>,
+) -> Result<bool, String> {
+    let use_known = known.is_some();
+    let known = match known {
+        Some(p) => {
+            parse_known(&std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?)?
+        }
+        None => Vec::new(),
+    };
+    // Largest overlap seen per (object, part, part): what the known list is checked against.
+    let mut seen: std::collections::BTreeMap<(String, String, String), f64> = Default::default();
     let built = root.join("library/objects");
     let lib = Library::new(root);
     let mut ids: Vec<String> = std::fs::read_dir(&built)
@@ -330,6 +1097,17 @@ pub fn run(root: &Path, only: &[String], plans: bool, sizes: bool) -> Result<boo
     ids.sort();
     let (mut errors, mut warnings) = (0, 0);
     let mut report = |(is_error, f): (bool, Value)| {
+        if is_error && use_known && f["kind"] == "overlap" {
+            let key = (
+                f["id"].as_str().unwrap_or("").to_string(),
+                f["a"].as_str().unwrap_or("").to_string(),
+                f["b"].as_str().unwrap_or("").to_string(),
+            );
+            let v = f["m3"].as_f64().unwrap_or(0.0);
+            let e = seen.entry(key).or_insert(0.0);
+            *e = e.max(v);
+            return;
+        }
         if is_error {
             errors += 1;
         } else {
@@ -337,7 +1115,7 @@ pub fn run(root: &Path, only: &[String], plans: bool, sizes: bool) -> Result<boo
         }
         println!("{} {f}", if is_error { "error" } else { "warning" });
     };
-    for id in &ids {
+    for id in ids.iter().filter(|_| !in_scenes) {
         let obj = lib
             .load(&built.join(id))
             .map_err(|e| format!("{id}: {e}"))?;
@@ -382,6 +1160,22 @@ pub fn run(root: &Path, only: &[String], plans: bool, sizes: bool) -> Result<boo
             }
         }
     }
+    if in_scenes {
+        let hosted: Vec<&String> = ids
+            .iter()
+            .filter(|i| {
+                (i.starts_with("window-") || i.starts_with("door-") || i.starts_with("opening-"))
+                    && i.as_str() != "window-roof"
+            })
+            .collect();
+        scenes(&lib, &built, &hosted, &mut report);
+        roof_scene(&lib, &built, &mut report);
+        println!(
+            "audited {} hosted objects in scenes: {errors} errors, {warnings} warnings",
+            hosted.len()
+        );
+        return Ok(errors == 0);
+    }
     // Hosted objects stand in a wall at their defaults: none of their parts may share space
     // with the wall that is left after the opening is cut.
     let hosted: Vec<&String> = ids
@@ -414,18 +1208,58 @@ pub fn run(root: &Path, only: &[String], plans: bool, sizes: bool) -> Result<boo
                 .iter()
                 .filter(|p| p.kind() == "solid")
             {
-                if let Some(v) = shared(&scene.walls[0].body, &p.body)
-                    && v > OVERLAP
-                {
-                    let f = json!({ "kind": "part-in-wall", "id": id, "wall": wall, "part": name(p), "m3": v });
-                    report((true, f));
+                match shared(&scene.walls[0].body, &p.body) {
+                    Some(v) if v > OVERLAP => {
+                        let f = json!({ "kind": "part-in-wall", "id": id, "wall": wall, "part": name(p), "m3": v });
+                        report((true, f));
+                    }
+                    Some(_) => {}
+                    None => report((
+                        true,
+                        json!({ "kind": "unmeasured", "id": id, "wall": wall, "part": name(p) }),
+                    )),
                 }
             }
         }
     }
+    if use_known {
+        for ((id, a, b), v) in &seen {
+            let entry = known.iter().find(|k| &k.id == id && &k.a == a && &k.b == b);
+            match entry {
+                None => {
+                    errors += 1;
+                    println!(
+                        "error {}",
+                        json!({ "kind": "overlap", "id": id, "a": a, "b": b, "m3": v })
+                    );
+                }
+                Some(k) if *v > k.m3 * 1.01 + 1e-9 => {
+                    errors += 1;
+                    println!(
+                        "error {}",
+                        json!({ "kind": "overlap-grew", "id": id, "a": a, "b": b, "m3": v, "listed": k.m3 })
+                    );
+                }
+                Some(_) => warnings += 1,
+            }
+        }
+        for k in &known {
+            let audited = ids.contains(&k.id);
+            if audited && !seen.contains_key(&(k.id.clone(), k.a.clone(), k.b.clone())) {
+                errors += 1;
+                println!(
+                    "error {}",
+                    json!({ "kind": "known-overlap-fixed", "id": k.id, "a": k.a, "b": k.b,
+                            "message": "no longer overlaps: remove it from the known list" })
+                );
+            }
+        }
+    }
     println!(
-        "audited {} objects: {errors} errors, {warnings} warnings",
-        ids.len()
+        "audited {} objects: {errors} errors, {warnings} warnings; {} pairs measured, {} not measured",
+        ids.len(),
+        MEASURED.load(Ordering::Relaxed),
+        UNMEASURED.load(Ordering::Relaxed)
     );
     Ok(errors == 0)
 }
@@ -433,6 +1267,23 @@ pub fn run(root: &Path, only: &[String], plans: bool, sizes: bool) -> Result<boo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_known_list_is_read_with_its_reasons() {
+        let k =
+            parse_known("# c\n\nstair | Railing/steel | Step/oak | 12.5 | posts set into steps\n")
+                .unwrap();
+        assert_eq!(
+            (k[0].id.as_str(), k[0].a.as_str(), k[0].b.as_str()),
+            ("stair", "Railing/steel", "Step/oak")
+        );
+        assert!((k[0].m3 - 12.5e-6).abs() < 1e-12);
+        assert!(
+            parse_known("stair | a | b | 1 |").is_err(),
+            "a reason is required"
+        );
+        assert!(parse_known("stair | a | b | many | why").is_err());
+    }
 
     #[test]
     fn two_boxes_that_share_space_are_found() {
@@ -445,6 +1296,99 @@ mod tests {
         assert!(shared(&a, &c).unwrap().abs() < 1e-9);
         assert!(gap(&bounds(&a).unwrap(), &bounds(&c).unwrap()).abs() < 1e-12);
         assert!(gap(&bounds(&a).unwrap(), &bounds(&b).unwrap()) < 0.0);
+    }
+
+    #[test]
+    fn a_wall_with_an_opening_can_be_measured() {
+        // A wall with a hole through it (a difference cannot be cut from) and a box that
+        // stands 1 cm in it.
+        let wall = Body::Difference {
+            from: Box::new(Body::cuboid([0.0, 0.0, 0.0], [4.0, 0.3, 3.0])),
+            minus: vec![Body::cuboid([1.0, -1.0, 0.0], [2.0, 1.0, 2.0])],
+        };
+        let frame = Body::cuboid([0.99, 0.0, 0.0], [1.0, 0.3, 2.0]);
+        let v = shared(&wall, &frame).unwrap();
+        assert!((v - 0.01 * 0.3 * 2.0).abs() < 1e-9, "{v}");
+        let clear = Body::cuboid([1.0, 0.0, 0.0], [2.0, 0.3, 2.0]);
+        assert!(shared(&wall, &clear).unwrap().abs() < 1e-9);
+    }
+
+    #[test]
+    fn overlapping_pieces_of_a_union_are_counted_once() {
+        // Two boxes that overlap by 0.5 and a wall with a hole, so the measure goes by pieces:
+        // the union is 3 long, and the box cut through it shares 3 x 0.2 x 1 with it.
+        let union = Body::Union {
+            of: vec![
+                Body::cuboid([0.0, 0.0, 0.0], [2.0, 1.0, 1.0]),
+                Body::cuboid([1.5, 0.0, 0.0], [3.0, 1.0, 1.0]),
+            ],
+        };
+        let wall = Body::Difference {
+            from: Box::new(Body::cuboid([-1.0, 0.0, 0.0], [4.0, 0.2, 1.0])),
+            minus: vec![Body::cuboid([5.0, 0.0, 0.0], [6.0, 1.0, 1.0])],
+        };
+        let hole = Body::Difference {
+            from: Box::new(wall),
+            minus: vec![Body::cuboid([-2.0, -1.0, 2.0], [-1.0, 1.0, 3.0])],
+        };
+        let v = shared(&hole, &union).unwrap();
+        assert!((v - 3.0 * 0.2 * 1.0).abs() < 1e-9, "{v}");
+    }
+
+    #[test]
+    fn revolutions_and_lofts_are_measured_by_pieces() {
+        let ring = Body::Revolution {
+            outer: opo_engine::Loop::polygon(&[
+                [1.0, 0.0, 0.0],
+                [2.0, 0.0, 0.0],
+                [2.0, 0.0, 1.0],
+                [1.0, 0.0, 1.0],
+            ]),
+            holes: vec![],
+            center: [0.0; 3],
+            axis: [0.0, 0.0, 1.0],
+            angle: 360.0,
+            rise: 0.0,
+        };
+        let v: f64 = pieces(&ring).unwrap().iter().map(Convex::volume).sum();
+        let exact = std::f64::consts::PI * 3.0;
+        assert!((v - exact).abs() / exact < 0.02, "{v} {exact}");
+        // A box as a loft, against a box that shares half of it.
+        let sq = |z: f64| vec![[0.0, 0.0, z], [1.0, 0.0, z], [1.0, 1.0, z], [0.0, 1.0, z]];
+        let loft = Body::Loft {
+            sections: vec![sq(0.0), sq(1.0)],
+        };
+        let half = Body::cuboid([0.5, 0.0, 0.0], [1.5, 1.0, 1.0]);
+        let s = shared(&loft, &half).unwrap();
+        assert!((s - 0.5).abs() < 1e-9, "{s}");
+    }
+
+    #[test]
+    fn a_cone_of_a_curved_roof_has_pieces_a_section_can_cut() {
+        // The corner of a roof: a parallelogram profile turned 90 degrees about the corner's
+        // centre, as `layer_cones` of roof-pitched makes it.
+        let cone = Body::Revolution {
+            outer: opo_engine::Loop::polygon(&[
+                [0.0, 0.0, 1.2],
+                [1.0, 0.0, 0.6],
+                [1.0, 0.0, 0.2],
+                [0.0, 0.0, 0.8],
+            ]),
+            holes: vec![],
+            center: [0.0; 3],
+            axis: [0.0, 0.0, 1.0],
+            angle: 90.0,
+            rise: 0.0,
+        };
+        let p = revolution_pieces(&cone).unwrap();
+        let v: f64 = p.iter().map(Convex::volume).sum();
+        assert!((v - cone.volume()).abs() / cone.volume() < 0.02, "{v}");
+        // A vertical plane through the cone's centre cuts it in a flat parallelogram.
+        let cut: Vec<_> = p
+            .iter()
+            .filter_map(|c| c.section([0.0, 1.0, 0.0], 0.5))
+            .collect();
+        assert!(!cut.is_empty());
     }
 
     #[test]
@@ -473,5 +1417,42 @@ mod tests {
         ];
         let f = check_parts(&over, &base);
         assert!(f.len() == 1 && f[0].0 && f[0].1["kind"] == "overlap");
+    }
+
+    /// A round area (a table top) reaches its whole circle in plan, not nothing.
+    #[test]
+    fn a_circle_area_gives_its_whole_box() {
+        let top = opo_engine::Profile::Area {
+            outer: opo_engine::Loop::circle([0.0, 0.8], 0.8, 0.0),
+            holes: Vec::new(),
+        };
+        assert!(top.to_polygons().is_none(), "a circle is not made of lines");
+        let b = xy_box(profile_points(&top).into_iter()).unwrap();
+        for (got, want) in b.iter().zip([-0.8, 0.0, 0.8, 1.6]) {
+            assert!((got - want).abs() < 1e-9, "box {b:?}");
+        }
+    }
+
+    /// A union counts every part; a difference its first.
+    #[test]
+    fn a_union_counts_every_part() {
+        let disc = |x: f64| opo_engine::Profile::Area {
+            outer: opo_engine::Loop::circle([x, 0.0], 0.5, 0.0),
+            holes: Vec::new(),
+        };
+        let both = opo_engine::Profile::Union {
+            of: vec![disc(0.0), disc(2.0)],
+        };
+        let b = xy_box(profile_points(&both).into_iter()).unwrap();
+        assert!(
+            (b[0] + 0.5).abs() < 1e-9 && (b[2] - 2.5).abs() < 1e-9,
+            "box {b:?}"
+        );
+        let cut = opo_engine::Profile::Difference {
+            from: Box::new(disc(0.0)),
+            minus: vec![disc(2.0)],
+        };
+        let b = xy_box(profile_points(&cut).into_iter()).unwrap();
+        assert!((b[2] - 0.5).abs() < 1e-9, "box {b:?}");
     }
 }

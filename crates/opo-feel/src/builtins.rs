@@ -524,6 +524,82 @@ mod tests {
     }
 
     #[test]
+    fn roof_planes_over_arcs_cut_off_flat() {
+        let num = |v: &Value| v.as_number().unwrap();
+        let c = "{circle: {centre: [0, 0], radius: 5}}";
+        let t0 = 1.0 / 30f64.to_radians().tan();
+        let pi = std::f64::consts::PI;
+        let a = ev(&format!(
+            "roof_planes({c}, 30, {{cut_height: 1}}).slopes[1].plan_area"
+        ));
+        assert!(
+            (num(&a) - pi * (25.0 - (5.0 - t0).powi(2))).abs() < 1e-6,
+            "{a:?}"
+        );
+        let top = ev(&format!("roof_planes({c}, 30, {{cut_height: 1}}).top.area"));
+        assert!(
+            (num(&top) - pi * (5.0 - t0).powi(2)).abs() < 1e-6,
+            "{top:?}"
+        );
+        // A cut above the roof leaves it whole.
+        assert_eq!(
+            ev(&format!("roof_planes({c}, 30, {{cut_height: 9}}).top")),
+            Value::Null
+        );
+        // 10 x 6 m rectangle drawn as a curve, cut at 1 m: hips are cut where they cross.
+        let r = "{start: [0, 0], closed: true, segments: [{line: {to: [10, 0]}}, {line: {to: [10, 6]}}, {line: {to: [0, 6]}}]}";
+        let z = ev(&format!(
+            "roof_planes({r}, 30, {{cut_height: 1}}).hips[1].end[3]"
+        ));
+        assert!((num(&z) - 1.0).abs() < 1e-9, "{z:?}");
+        let tp = ev(&format!("roof_planes({r}, 30, {{cut_height: 1}}).top.area"));
+        let t = 1.0 / 30f64.to_radians().tan();
+        assert!(
+            (num(&tp) - (10.0 - 2.0 * t) * (6.0 - 2.0 * t)).abs() < 1e-6,
+            "{tp:?}"
+        );
+    }
+
+    #[test]
+    fn roof_planes_over_arcs_says_when_a_cell_is_straight() {
+        // Rounded corners of 1 m on 10 x 6 m: every cell is a polygon or a sector.
+        let r = "{start: [1, 0], closed: true, segments: [\
+            {line: {to: [9, 0]}}, {arc: {through: [9.7071067811865, 0.2928932188135], to: [10, 1]}},\
+            {line: {to: [10, 5]}}, {arc: {through: [9.7071067811865, 5.7071067811865], to: [9, 6]}},\
+            {line: {to: [1, 6]}}, {arc: {through: [0.2928932188135, 5.7071067811865], to: [0, 5]}},\
+            {line: {to: [0, 1]}}, {arc: {through: [0.2928932188135, 0.2928932188135], to: [1, 0]}}]}";
+        assert_eq!(
+            ev(&format!(
+                "sum(for s in roof_planes({r}, 30).slopes return if s.straight then 0 else 1)"
+            )),
+            ev("0")
+        );
+        let cone = ev(&format!("roof_planes({r}, 30).slopes[2].sweep"));
+        assert!((cone.as_number().unwrap() - 90.0).abs() < 1e-9, "{cone:?}");
+        // Corners of 1.4 m on a 3 m wide strip: the corner cones meet the far edge in a curve.
+        let q = "{start: [1.4, 0], closed: true, segments: [\
+            {line: {to: [8.6, 0]}}, {arc: {through: [9.5899494936612, 0.4100505063388], to: [10, 1.4]}},\
+            {line: {to: [10, 1.6]}}, {arc: {through: [9.5899494936612, 2.5899494936612], to: [8.6, 3]}},\
+            {line: {to: [1.4, 3]}}, {arc: {through: [0.4100505063388, 2.5899494936612], to: [0, 1.6]}},\
+            {line: {to: [0, 1.4]}}, {arc: {through: [0.4100505063388, 0.4100505063388], to: [1.4, 0]}}]}";
+        assert_eq!(
+            ev(&format!(
+                "sum(for s in roof_planes({q}, 30).slopes return if s.straight then 0 else 1)"
+            )),
+            ev("3")
+        );
+        // Their areas still add up to the plan: 10 x 3 less four corners of 1.4 m.
+        let plan = ev(&format!(
+            "sum(for s in roof_planes({q}, 30).slopes return s.plan_area)"
+        ));
+        let want = 30.0 - 4.0 * 1.96 * (1.0 - std::f64::consts::FRAC_PI_4);
+        assert!(
+            (plan.as_number().unwrap() - want).abs() < 1e-6,
+            "{plan:?} {want}"
+        );
+    }
+
+    #[test]
     fn roof_planes_refuses_a_boundary_with_arcs_for_now() {
         let q = "roof_planes_problem({segments: []}, 30)";
         assert!(matches!(ev(q), Value::String(_)));

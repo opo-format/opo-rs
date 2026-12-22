@@ -444,3 +444,233 @@ fn exact_scene_on_a_storey() {
         "{dir}"
     );
 }
+
+#[test]
+fn exact_scene_with_an_object_in_a_slab() {
+    // Proposal 0048: a terminal that names the slab as its host cuts it; the 0.4 m square is
+    // cut right through 0.26 m of slab.
+    let spec = spec_dir().join("conformance/fixtures");
+    let file = std::env::temp_dir().join(format!("opo-exact-area-{}.json", std::process::id()));
+    let scene = serde_json::json!({
+        "root": spec,
+        "elements": [{
+            "folder": "library/templates/IfcSlab",
+            "values": {
+                "layers": [
+                    {"material": "plaster", "thickness": 0.06, "function": "finish"},
+                    {"material": "concrete", "thickness": 0.2, "function": "structure", "core": true}
+                ],
+                "elevation_offset": 3.0
+            },
+            "inputs": {"boundary": [[0, 0], [6, 0], [6, 4], [0, 4]]}
+        }],
+        "objects": [{
+            "folder": "examples/hosted/ceiling-terminal",
+            "element": 0,
+            "at": [3, 2],
+            "values": {"through": true}
+        }]
+    });
+    std::fs::write(&file, scene.to_string()).unwrap();
+    let out = opo().arg("exact").arg(&file).output().unwrap();
+    let ifc = opo()
+        .arg("exact")
+        .arg(&file)
+        .arg("-o")
+        .arg(file.with_extension("ifc"))
+        .output()
+        .unwrap();
+    std::fs::remove_file(&file).ok();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let j: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(j["objects"].as_array().map(Vec::len), Some(1), "{j}");
+    assert!(j["objects"][0]["void"].is_object());
+    assert!(
+        j["elements"][0]["body"]
+            .to_string()
+            .to_lowercase()
+            .contains("difference"),
+        "{}",
+        j["elements"][0]["body"]
+    );
+    // IFC is not written for elements yet, and says so.
+    assert!(!ifc.status.success());
+    assert!(String::from_utf8_lossy(&ifc.stderr).contains("not written to IFC yet"));
+}
+
+#[test]
+fn a_section_of_a_slab_hatches_each_layer() {
+    let fixtures = spec_dir().join("conformance/fixtures");
+    let out = opo()
+        .args(["render"])
+        .arg(fixtures.join("library/templates/IfcSlab"))
+        .args(["--root"])
+        .arg(&fixtures)
+        .args(["--view", "section", "--axis", "x", "--at", "1"])
+        .args(["--representation", "model.medium"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let svg = String::from_utf8_lossy(&out.stdout);
+    // The slab template has a finish, insulation and structure layer: one clipped hatch each,
+    // cut from the layer solids, not one region for the whole body.
+    assert!(svg.matches("<clipPath").count() >= 2, "{svg}");
+}
+
+#[test]
+fn a_section_through_a_wall_and_a_slab_cuts_both() {
+    let fixtures = spec_dir().join("conformance/fixtures");
+    let file = std::env::temp_dir().join(format!("opo-section-{}.json", std::process::id()));
+    let scene = serde_json::json!({
+        "root": fixtures,
+        "context": {"level_height": 3.0},
+        "walls": [{
+            "folder": "library/templates/IfcWall",
+            "inputs": {"path": [[0, 0], [4, 0]]}
+        }],
+        "elements": [{
+            "folder": "library/templates/IfcSlab",
+            "values": {"elevation_offset": 2.8},
+            "inputs": {"boundary": [[0, -1.5], [4, -1.5], [4, 1.5], [0, 1.5]]}
+        }]
+    });
+    std::fs::write(&file, scene.to_string()).unwrap();
+    let out = opo()
+        .arg("section")
+        .arg(&file)
+        .args(["--axis", "x", "--at", "2"])
+        .output()
+        .unwrap();
+    std::fs::remove_file(&file).ok();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let svg = String::from_utf8_lossy(&out.stdout);
+    assert!(svg.starts_with("<?xml") && svg.contains("<svg"));
+    // Regions of the wall's layers and of the slab's, each filled white under its hatch.
+    assert!(svg.matches("fill=\"#ffffff\"").count() >= 4, "{svg}");
+}
+
+#[test]
+fn a_section_through_a_wall_under_a_top_line_reaches_the_line() {
+    let fixtures = spec_dir().join("conformance/fixtures");
+    let file = std::env::temp_dir().join(format!("opo-section-top-{}.json", std::process::id()));
+    // The wall is 3 m high flat and 4.5 m at the middle of its top line; the slab is far from it,
+    // so nothing cuts the wall. Its section at the middle must still be 4.5 m high.
+    let scene = serde_json::json!({
+        "root": fixtures,
+        "context": {"level_height": 3.0},
+        "walls": [{
+            "folder": "library/templates/IfcWall",
+            "inputs": {"path": [[0, 0], [4, 0]], "top_line": [[0, 3], [2, 4.5], [4, 3]]}
+        }],
+        "elements": [{
+            "folder": "library/templates/IfcSlab",
+            "values": {"elevation_offset": 0.0},
+            "inputs": {"boundary": [[10, 10], [14, 10], [14, 12], [10, 12]]}
+        }]
+    });
+    std::fs::write(&file, scene.to_string()).unwrap();
+    let out = opo()
+        .arg("section")
+        .arg(&file)
+        .args(["--axis", "x", "--at", "2"])
+        .output()
+        .unwrap();
+    std::fs::remove_file(&file).ok();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let svg = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        svg.contains("-4.5"),
+        "the wall stops short of its top line: {svg}"
+    );
+}
+
+#[test]
+fn two_equal_layers_side_by_side_keep_the_line_between_them_in_a_section() {
+    // The hatch follows the layers as they are set up: double plasterboard is two layers, so two
+    // areas with a line between them, in a wall and in a slab.
+    let fixtures = spec_dir().join("conformance/fixtures");
+    let file = std::env::temp_dir().join(format!("opo-two-equal-{}.json", std::process::id()));
+    let layer = |m: &str, t: f64| serde_json::json!({"material": m, "thickness": t, "function": "structure", "core": true});
+    let scene = serde_json::json!({
+        "root": fixtures,
+        "context": {"level_height": 3.0},
+        "walls": [{
+            "folder": "library/templates/IfcWall",
+            "values": {"layers": [layer("concrete", 0.1), layer("concrete", 0.1)]},
+            "inputs": {"path": [[0, 0], [4, 0]]}
+        }],
+        "elements": [{
+            "folder": "library/templates/IfcSlab",
+            "values": {"elevation_offset": 5.8, "layers": [layer("brick", 0.1), layer("brick", 0.1)]},
+            "inputs": {"boundary": [[0, -1.5], [4, -1.5], [4, 1.5], [0, 1.5]]}
+        }]
+    });
+    std::fs::write(&file, scene.to_string()).unwrap();
+    let out = opo()
+        .arg("section")
+        .arg(&file)
+        .args(["--axis", "x", "--at", "2"])
+        .output()
+        .unwrap();
+    std::fs::remove_file(&file).ok();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let svg = String::from_utf8_lossy(&out.stdout);
+    // Two areas for the wall and two for the slab, each filled white under its hatch.
+    assert_eq!(svg.matches("fill=\"#ffffff\"").count(), 4, "{svg}");
+}
+
+#[test]
+fn two_equal_layers_of_a_wall_keep_their_line_in_the_plan_too() {
+    // The plan and the section draw the same layers: one layer of concrete is one area, two
+    // layers of concrete are two.
+    let fixtures = spec_dir().join("conformance/fixtures");
+    let paths = |layers: serde_json::Value, name: &str| {
+        let file =
+            std::env::temp_dir().join(format!("opo-plan-{name}-{}.json", std::process::id()));
+        let scene = serde_json::json!({
+            "root": fixtures,
+            "context": {"level_height": 3.0},
+            "walls": [{
+                "folder": "library/templates/IfcWall",
+                "values": {"layers": layers},
+                "inputs": {"path": [[0, 0], [4, 0]]}
+            }],
+            "elements": []
+        });
+        std::fs::write(&file, scene.to_string()).unwrap();
+        let out = opo().arg("scene").arg(&file).output().unwrap();
+        std::fs::remove_file(&file).ok();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout)
+            .matches("<path")
+            .count()
+    };
+    let layer = |t: f64| serde_json::json!({"material": "concrete", "thickness": t, "function": "structure", "core": true});
+    let one = paths(serde_json::json!([layer(0.2)]), "one");
+    let two = paths(serde_json::json!([layer(0.1), layer(0.1)]), "two");
+    assert!(two > one, "{two} paths for two layers, {one} for one");
+}

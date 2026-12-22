@@ -6,7 +6,15 @@ The rules for what is listed and when it may break are in [BREAKING-CHANGES.md](
 
 For a longer walk through a move, see [upgrading-the-engine.md](https://github.com/opo-format/opo/blob/main/docs/applications/upgrading-the-engine.md) in the standard.
 
-## Unreleased (the next version raises `y`: breaking)
+## Unreleased
+
+- Added and subtracted solids (proposal 0047, stage 2). A new slot kind `solid_list` holds a list of `{op: add|subtract, solid}` entries. The engine applies the list after the recipe, to the body and to the layer solids, so the model, IFC and quantities follow the result. An entry that cannot be used (open, curved, flat, nothing left) is left out and reported: `Evaluated::warnings()` is new and a scene wall's `notes` carry the text. `opo_model::SlotType` has a new variant `SolidList` (a `match` on it without a catch-all arm needs one); `opo_recipe::exact::Body` now implements `Deserialize`. An object without a list gives the result it gave before. `SceneWall::layer_volumes` is empty for a wall with an added solid.
+- `opo check` now warns when an object passes a value or input to a nested object (an `instance` step or call, or `reported`) that the nested object does not declare, and suggests the closest declared name. `opo_recipe::Evaluation` has a new field `warnings` (filled by `run`); end a struct literal with `warnings: Vec::new()`.
+- `AreaPlacement` and `build_scene_with_areas` (proposal 0048): an object placed in a slab, covering or roof of the scene (by its position in `others`) cuts that element by its own void, as far as the void goes: a void that stops inside makes a pocket, one that passes through makes a hole, in the element's layers, body, volumes and plan areas. The object is evaluated with the host's `Evaluated::provides` (`top`, `bottom`, `thickness`). The new objects come in `Scene::objects` after those placed in walls. `build_scene_with_elements` is unchanged.
+- A hosted object's input with `from: "<name>"` is now read from the host's value of that name (`opo_recipe::host::host_for`): an input `underside` with `from: "bottom"` is `host.underside`. An input whose name is its `from`, as every wall-hosted object has, reads as before.
+- `opo exact` takes `elements` and objects with `element`, `at` and `angle` (JSON output; IFC output says it is not written yet).
+
+## 0.4.0 (breaking)
 
 ### Breaking for applications
 
@@ -14,12 +22,28 @@ These types are now `#[non_exhaustive]`, so that adding a field or a variant lat
 
 - You can no longer write a struct of these types out in full, or match one without `..`. **Do:** for a placement, `Placement::new(object, wall, at)` with `.with_height()`, `.with_offset()`, `.with_from()` and `.with_width()`. A value you already hold can still have its fields changed.
 - A `match` on `Body` (or on `Anchor`) needs a catch-all arm. **Do:** make that arm report the part you do not know (an error, or a message to the user). Never skip it silently: the part would vanish from the model.
+- `opo_ifc::Free` has a new field `transform` (a placement in 3D). **Do:** end a literal with `..Free::new(object, at)`.
+- `opo_ifc::Info` has a new field `properties` (property sets the application adds to an element). **Do:** end a literal with `..Info::default()`.
+- `TypeDefinition` has a new field `values: Option<Map<String, Json>>` (the type node's `opo::values`, proposal 0042). **Do:** if you write the struct out in full, add `values: None`. `TypeDefinition::from_attributes` reads it.
 
 Upgrade once, from your pin straight to this version, not through 0.3.0.
 
+### Added
+
+- Layer solids (decision 0031): a representation item with `role: layer_solid` is left out of `Evaluated::model` (and so of the 3D shape and the IFC body); read it with `Evaluated::layer_parts`. `opo_render::section_svg` and `regions_section_svg` draw vertical sections with each layer hatched, and `opo section` does it for a scene of walls and slabs or roofs.
+
 ### Added (not breaking)
 
-- Provenance for numbers inside formulas and for options of a choice (proposal 0042): `opo::provenance` paths may end in `@<number>` or `@<number>#<n>`, and `parameters.<name>.options.<value>` names an option. New in `opo_model`: `split_provenance_path`, `numeric_literals`, `LiteralSelector`; in `opo_check`: `provenance_names_value`. `opo build` copies a top-level `provenance:` map of `object.yaml` into `opo::provenance`. `opo check --sources` lists every value to verify.
+- Walls of another storey no longer change how walls join (opo-rs#293): the repair of gaps at corners of three or more walls is made for the walls that share height, at each height, instead of over every wall. Results change only for scenes that mix heights; one storey alone joins as before.
+- Two layers of one element keep the line between them in drawings (decision 0032): `CutPart::layer` says which layer a solid belongs to, and `merge_by_layer` joins regions by material across elements but never two layers of one element (a roof layer is many solids). `merge_by_material` is unchanged. `opo scene` and `opo section` use it.
+- `opo section` draws the cones of a curved roof (a revolved layer, as in roof-pitched 0.13) as small straight pieces, so each layer of a rounded corner is hatched. Only the drawing is approximate; volumes and IFC stay exact.
+- `opo_ifc::Free::transform` and `Free::with_transform`: a free object with a placement in 3D, a tilt or a mirror, before its turn about the vertical (opo-rs#118).
+- `SceneWall::layer_volumes`: each layer's volume, gross and net, in m³ (proposal 0021: weights by layer for layers of different length).
+- IFC: a screw-shaped part (a revolve with a rise: helical handrail, spiral stringer) is written as an `IfcAdvancedBrep` with B-spline faces within about 0.01 mm of the true helix, and the file's header says so (decision 0054). Before, the whole file was refused.
+- Walls with a top line, a bottom line or a top face are cut against slabs, roofs and other elements as the solid they are, not as a prism to their flat height. A gable wall under a pitched roof now ends at the roof's underside and shares no space with it. `CutPart` has a new field `trimmed` (the layer as straight-edged solids, for sections).
+- `opo_ifc::Room` and `write_scene`: rooms as `IfcSpace` (floor outline with holes, height, type, long name, `Qto_SpaceBaseQuantities`), below their storey (opo-rs#242). `write_all` is unchanged.
+- `opo_ifc::Property` and `PropertyValue`: text, length (m), angle (degrees), real, integer and boolean properties in property sets of the application's choosing, on walls, hosted objects and free objects.
+- Provenance for a number inside a formula and for options of a choice (proposal 0042): the type node's `opo::values` holds named constants that formulas and recipe arguments read by name; their provenance path is `values.<name>`. `parameters.<name>.options.<value>` names an option. `opo build` copies a top-level `values:` and a top-level `provenance:` map of `object.yaml` into `opo::values` and `opo::provenance`. `opo check --sources` lists every value to verify. (The `@<number>` path selectors of the first draft were never released and are gone.) New in `opo_model`: `check_provenance_path`; in `opo_check`: `provenance_names_value`.
 
 ## 0.2.0 and 0.3.0 (compared with 0.1.0)
 

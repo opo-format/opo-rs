@@ -74,6 +74,34 @@ pub fn hosted_context(host: &Map<String, Json>) -> Map<String, Json> {
     c
 }
 
+/// The host's values with each declared input of the hosted object read by its own name: an
+/// input `underside` with `from: "bottom"` (proposal 0048) is `host.underside`, the value the
+/// host provides as `bottom`. An input with no `from`, or whose `from` the host does not
+/// provide, is left as it is (the host gives it by its own name, or the object's default
+/// stands).
+pub fn host_for(def: &TypeDefinition, host: &Map<String, Json>) -> Map<String, Json> {
+    match def.host.as_ref().and_then(|h| h.inputs.as_ref()) {
+        Some(inputs) => read_inputs(inputs, host),
+        None => host.clone(),
+    }
+}
+
+/// [`host_for`] for the declared inputs themselves.
+fn read_inputs(inputs: &Map<String, Json>, host: &Map<String, Json>) -> Map<String, Json> {
+    let mut out = host.clone();
+    for (name, decl) in inputs {
+        if let Some(v) = decl
+            .get("from")
+            .and_then(Json::as_str)
+            .filter(|f| *f != name)
+            .and_then(|f| host.get(f))
+        {
+            out.insert(name.clone(), v.clone());
+        }
+    }
+    out
+}
+
 /// The first declared value of a flip axis of a hosted object (`opo::host.flip`): the way the
 /// object is drawn.
 fn first_flip_value(def: &TypeDefinition, axis: &str) -> Option<Json> {
@@ -153,10 +181,11 @@ pub fn hosted_context_for(
     values: &Map<String, Json>,
     host: &Map<String, Json>,
 ) -> Map<String, Json> {
+    let host = host_for(def, host);
     if flips_in(def, values.get("flip"))[1] {
-        hosted_context(&swapped(host))
+        hosted_context(&swapped(&host))
     } else {
-        hosted_context(host)
+        hosted_context(&host)
     }
 }
 
@@ -393,10 +422,13 @@ pub fn hosted_model(
     // Every void solid on its own (its box, in host coordinates): the host is cut by each
     // one, not by the box around all of them, so notches stay notches.
     let mut voids: Vec<[f64; 6]> = Vec::new();
+    // Each void's solid in host coordinates, to cut the host by its true outline.
+    let mut shapes: Vec<Option<Solid>> = Vec::new();
     for g in hosted_ev.items(void_step)? {
         if let Some(s) = g.solid() {
             let mut b = [f64::INFINITY; 3].to_vec();
             b.extend([f64::NEG_INFINITY; 3]);
+            shapes.push(Some(translated(s, [x, seat, 0.0])));
             for p in &translated(s, [x, seat, 0.0]).points {
                 for k in 0..3 {
                     b[k] = b[k].min(p[k]);
@@ -459,7 +491,7 @@ pub fn hosted_model(
     }
     let slab = |face: MultiPolygon<f64>, y0: f64, y1: f64| -> Result<Vec<Solid>, Error> {
         let mut out = Vec::new();
-        for (face, a, b) in cut_slices(&face, y0, y1, &voids) {
+        for (face, a, b) in cut_slices(&face, y0, y1, &voids, &shapes) {
             let region = crate::geometry::Geometry::new(crate::geometry::Shape::Region {
                 plane: crate::geometry::Plane::Xz,
                 shape: face,
@@ -546,6 +578,7 @@ fn cut_slices(
     y0: f64,
     y1: f64,
     voids: &[[f64; 6]],
+    shapes: &[Option<Solid>],
 ) -> Vec<(MultiPolygon<f64>, f64, f64)> {
     const EPS: f64 = 1e-9;
     if face.0.is_empty() || y1 - y0 < EPS {
@@ -578,11 +611,28 @@ fn cut_slices(
             let mut f = face.clone();
             for i in set {
                 let v = voids[i];
-                f = f.difference(&rectangle(v[0], v[2], v[3], v[5]));
+                // The void's true outline in x and z where this slice cuts it (an arched head
+                // leaves an arched opening); its box if the solid gives no outline.
+                let outline = shapes
+                    .get(i)
+                    .and_then(Option::as_ref)
+                    .map(|s| xz_outline(s, (a + b) / 2.0))
+                    .filter(|o| !o.0.is_empty());
+                f = f.difference(&outline.unwrap_or_else(|| rectangle(v[0], v[2], v[3], v[5])));
             }
             (!f.0.is_empty()).then_some((f, a, b))
         })
         .collect()
+}
+
+/// Where the plane y = `y` cuts a solid, as polygons in x and z: (x, y, z) is turned to
+/// (x, z, −y), a proper rotation, so that the horizontal cut at −`y` is the one wanted.
+fn xz_outline(s: &Solid, y: f64) -> MultiPolygon<f64> {
+    let turned = Solid::new(
+        s.points.iter().map(|p| [p[0], p[2], -p[1]]).collect(),
+        s.faces.clone(),
+    );
+    crate::derive::section(&turned, -y)
 }
 
 fn rectangle(x0: f64, y0: f64, x1: f64, y1: f64) -> MultiPolygon<f64> {
@@ -624,6 +674,28 @@ mod tests {
         assert_eq!(plane_y("core_front", &h), 0.12);
         assert_eq!(plane_y("core_back", &h), -0.03);
         assert!((plane_y("core_centre", &h) - 0.045).abs() < 1e-12);
+    }
+
+    #[test]
+    fn an_input_is_read_from_the_value_it_names() {
+        let inputs = json!({
+            "underside": {"type": "length", "from": "bottom", "default": null},
+            "thickness": {"type": "length", "from": "thickness", "default": 0.0},
+            "kept": {"type": "length", "from": "missing", "default": 1.0}
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let slab = json!({"thickness": 0.26, "bottom": 2.74, "top": 3.0})
+            .as_object()
+            .unwrap()
+            .clone();
+        let h = read_inputs(&inputs, &slab);
+        assert_eq!(h["underside"], json!(2.74));
+        assert_eq!(h["bottom"], json!(2.74));
+        assert_eq!(h["thickness"], json!(0.26));
+        // A name the host does not provide is not invented.
+        assert!(!h.contains_key("kept"));
     }
 
     #[test]
@@ -696,12 +768,41 @@ mod tests {
             [1.0, -0.1, 1.0, 3.0, 0.1, 2.0],
             [0.98, 0.0, 0.98, 3.02, 0.1, 1.0],
         ];
-        let s = cut_slices(&face, -0.1, 0.1, &voids);
+        let s = cut_slices(&face, -0.1, 0.1, &voids, &[]);
         assert_eq!(s.len(), 2, "back half and front half");
         assert!((s[0].2 - 0.0).abs() < 1e-12 && (s[1].1 - 0.0).abs() < 1e-12);
         assert!((s[0].0.unsigned_area() - 10.0).abs() < 1e-9);
         assert!((s[1].0.unsigned_area() - (10.0 - 2.04 * 0.02)).abs() < 1e-9);
-        assert_eq!(cut_slices(&face, -0.1, 0.1, &[]).len(), 1, "no void");
+        assert_eq!(cut_slices(&face, -0.1, 0.1, &[], &[]).len(), 1, "no void");
+    }
+
+    #[test]
+    fn a_void_cuts_the_host_by_its_true_outline() {
+        use geo::{Area, LineString, Polygon};
+        let face = rectangle(0.0, 0.0, 4.0, 3.0);
+        // A triangular opening: (1, 0), (3, 0), (1, 2) in x and z, through y -0.1..0.1.
+        let tri = MultiPolygon(vec![Polygon::new(
+            LineString::from(vec![(1.0, 0.0), (3.0, 0.0), (1.0, 2.0), (1.0, 0.0)]),
+            vec![],
+        )]);
+        let region = crate::geometry::Geometry::new(crate::geometry::Shape::Region {
+            plane: crate::geometry::Plane::Xz,
+            shape: tri,
+        })
+        .into_value();
+        let v = crate::ops::extrude(&region, -0.1, 0.1).unwrap();
+        let solid = crate::geometry::flatten(&v)
+            .unwrap()
+            .iter()
+            .find_map(|g| g.solid().cloned())
+            .unwrap();
+        let voids = [[1.0, -0.1, 0.0, 3.0, 0.1, 2.0]];
+        let s = cut_slices(&face, -0.1, 0.1, &voids, &[Some(solid)]);
+        assert_eq!(s.len(), 1);
+        // The wall loses the triangle (area 2), not the box around it (area 4).
+        assert!((s[0].0.unsigned_area() - 10.0).abs() < 1e-6);
+        let boxed = cut_slices(&face, -0.1, 0.1, &voids, &[]);
+        assert!((boxed[0].0.unsigned_area() - 8.0).abs() < 1e-9);
     }
 
     #[test]

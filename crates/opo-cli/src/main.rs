@@ -1,6 +1,7 @@
 //! The `opo` command.
 
 mod audit;
+mod changes;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -23,12 +24,15 @@ Usage:
   opo catalogue --library ROOT [-o FILE.md]
   opo coverage --library ROOT --ifc DIR [-o FILE.md]
   opo compare FOLDER_A FOLDER_B [--ignore-generator]
-  opo render FOLDER [--root DIR] [--view plan|model|elevation] [--representation ID]
-             [--scale N] [--values JSON] [--inputs JSON] [-o FILE.svg]
+  opo render FOLDER [--root DIR] [--view plan|model|elevation|section] [--axis x|y] [--representation ID]
+             [--side front|back] [--scale N] [--values JSON] [--inputs JSON] [-o FILE.svg]
              [--in HOST_FOLDER [--at X] [--host-values JSON] [--host-inputs JSON]]
   opo scene SPEC.json [-o FILE.svg]
+  opo section SPEC.json [--axis x|y] [--at N] [-o FILE.svg]
   opo exact SPEC.json [-o FILE.json|FILE.ifc]
-  opo audit [--plans] [--sizes] BUILT_ROOT [OBJECT...]
+  opo fingerprint BUILT_ROOT [-o FILE.json] [OBJECT...]
+  opo changes BEFORE.json AFTER.json [-o FILE.md]
+  opo audit [--plans] [--sizes] [--scenes] [--known FILE] BUILT_ROOT [OBJECT...]
 
 Commands:
   check   Validate unpacked object folders (object.ifcx + layers/): schema, names,
@@ -60,6 +64,13 @@ Commands:
           its archetype, template, predefined types and library objects, from the IFC
           data in DIR, <ROOT>/templates/classes.yaml and <ROOT>/objects; exit 1 if the
           per-class table names a class that is not a concrete element class.
+  fingerprint
+          Measure every built object at its defaults and at each option alone (3D volume,
+          box and parts; plan box and lines) and write JSON. Quick: no overlap measuring.
+  changes Compare two fingerprints (before and after a library change or an engine
+          change) and list the existing objects that changed and by how much, as
+          Markdown. Always exits 0 unless a file cannot be read; it ends with
+          a last line CHANGED n (existing objects changed or removed).
   compare Compare two object folders (type node attributes, parameter order, baked
           parts, layer nodes); exit 1 on any difference.
   render  Draw an object as SVG: a hatched plan (default plan.medium at 1:50) or a
@@ -80,6 +91,9 @@ Commands:
           {\"context\": {\"level_elevation\": M, \"level_height\": M, \"cut_height\": M}}
           (default: a 3 m storey at 0, cut at 1.2 m). With -o FILE.ifc, write the scene as
           an IFC 4.3 file instead (walls, openings and objects, exact solids, property sets).
+          \"elements\" (slabs, coverings, roofs: folder, values, inputs) may be added, and objects
+          with \"element\" (a position in elements), \"at\": [x, y] and \"angle\" in degrees are
+          placed in them and cut them by their void (proposal 0048; JSON output only).
 
 Options:
   --root DIR   Folder that object ids 'opo-format.org/<path>' resolve under (default: .)
@@ -292,13 +306,29 @@ fn render(args: &[String]) -> Result<bool, String> {
     );
     let (mut host, mut host_values, mut host_inputs, mut at) =
         (None::<PathBuf>, None::<String>, None::<String>, 0.0);
+    let mut side = opo_render::Side::Front;
+    let mut axis = 'x';
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         let mut next = |what: &str| it.next().cloned().ok_or(format!("{arg} needs {what}"));
         match arg.as_str() {
             "--root" => root = next("a folder")?.into(),
-            "--view" => view = next("plan, model or elevation")?,
+            "--view" => view = next("plan, model, elevation or section")?,
+            "--axis" => {
+                axis = match next("x or y")?.as_str() {
+                    "x" => 'x',
+                    "y" => 'y',
+                    other => return Err(format!("--axis must be x or y, not {other}")),
+                }
+            }
             "--representation" => rep = Some(next("an id")?),
+            "--side" => {
+                side = match next("front or back")?.as_str() {
+                    "front" => opo_render::Side::Front,
+                    "back" => opo_render::Side::Back,
+                    other => return Err(format!("--side must be front or back, not {other}")),
+                }
+            }
             "--scale" => {
                 scale = next("a number")?
                     .parse()
@@ -376,7 +406,7 @@ fn render(args: &[String]) -> Result<bool, String> {
                         ));
                     }
                 };
-                opo_render::hosted_view_svg(
+                opo_render::hosted_view_svg_side(
                     &hdef,
                     &hev,
                     "layer_solids",
@@ -386,6 +416,7 @@ fn render(args: &[String]) -> Result<bool, String> {
                     at,
                     kind,
                     scale,
+                    side,
                 )
             }
         }
@@ -399,7 +430,9 @@ fn render(args: &[String]) -> Result<bool, String> {
     let ev = opo_recipe::run(&def, &input, &resolver).map_err(|e| e.to_string())?;
     let svg = match view.as_str() {
         "plan" => opo_render::plan_svg(&def, &ev, rep.as_deref().unwrap_or("plan.medium"), scale),
-        "model" => opo_render::model_svg(&def, &ev, rep.as_deref().unwrap_or("model.medium")),
+        "model" => {
+            opo_render::model_svg_side(&def, &ev, rep.as_deref().unwrap_or("model.medium"), side)
+        }
         "elevation" => {
             // The 3D model seen from the front, with the first elevation representation that
             // has 2D items (opening symbols) drawn over it.
@@ -414,17 +447,26 @@ fn render(args: &[String]) -> Result<bool, String> {
                 def.representation(id)
                     .is_some_and(|r| r.items.as_ref().is_some_and(|i| !i.is_empty()))
             });
-            opo_render::elevation_svg(
+            opo_render::elevation_svg_side(
                 &def,
                 &ev,
                 rep.as_deref().unwrap_or("model.medium"),
                 overlay,
                 scale,
+                side,
             )
         }
+        "section" => opo_render::section_svg(
+            &def,
+            &ev,
+            rep.as_deref().unwrap_or("model.medium"),
+            axis,
+            at,
+            scale,
+        ),
         other => {
             return Err(format!(
-                "--view must be plan, model or elevation, not {other}"
+                "--view must be plan, model, elevation or section, not {other}"
             ));
         }
     }
@@ -535,6 +577,232 @@ fn walls(args: &[String]) -> Result<bool, String> {
     Ok(true)
 }
 
+/// `opo section SPEC.json [--axis x|y] [--at N] [-o FILE.svg]`: a vertical section through a
+/// scene of walls and other layered elements (slabs, roofs…), at the plane x = N (seen looking
+/// towards +x) or y = N (seen looking towards +y). The spec is that of `opo exact`, with an
+/// optional `elements` list (`folder`, `values`, `inputs`). Every layer is cut by the rules
+/// between elements (proposal 0011) and hatched with the cut hatch of its material. Layers
+/// that are not straight-edged solids are left out and named on stderr.
+fn scene_section(args: &[String]) -> Result<bool, String> {
+    let (mut spec, mut out) = (None::<PathBuf>, None::<PathBuf>);
+    let (mut axis, mut at, mut scale) = ('x', 0.0f64, 50.0f64);
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        let mut next = |what: &str| it.next().cloned().ok_or(format!("{arg} needs {what}"));
+        match arg.as_str() {
+            "-o" => out = Some(next("a file")?.into()),
+            "--axis" => {
+                axis = match next("x or y")?.as_str() {
+                    "x" => 'x',
+                    "y" => 'y',
+                    other => return Err(format!("--axis must be x or y, not {other}")),
+                }
+            }
+            "--at" => {
+                at = next("a number")?
+                    .parse()
+                    .map_err(|_| "--at needs a number".to_owned())?
+            }
+            "--scale" => {
+                scale = next("a number")?
+                    .parse()
+                    .map_err(|_| "--scale needs a number".to_owned())?
+            }
+            s if s.starts_with('-') => return Err(format!("unknown option {s}")),
+            s if spec.is_none() => spec = Some(s.into()),
+            s => return Err(format!("unexpected argument {s}")),
+        }
+    }
+    let spec = spec.ok_or("section needs a SPEC.json")?;
+    let text = std::fs::read_to_string(&spec).map_err(|e| format!("{}: {e}", spec.display()))?;
+    let j: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("{}: {e}", spec.display()))?;
+    let root = PathBuf::from(j.get("root").and_then(|v| v.as_str()).unwrap_or("."));
+    let lib = opo_engine::Library::new(&root);
+    let lod = match j.get("lod").and_then(|v| v.as_str()).unwrap_or("medium") {
+        "low" => opo_model::Lod::Low,
+        "high" => opo_model::Lod::High,
+        _ => opo_model::Lod::Medium,
+    };
+    let list = |k: &str| {
+        j.get(k)
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default()
+    };
+    let context: opo_engine::Context = match j.get("context") {
+        Some(c) => serde_json::from_value(c.clone()).map_err(|e| format!("context: {e}"))?,
+        None => Default::default(),
+    };
+    let load = |kind: &str| -> Result<Vec<(opo_engine::Object, serde_json::Value)>, String> {
+        list(kind)
+            .into_iter()
+            .map(|e| {
+                let folder = e
+                    .get("folder")
+                    .and_then(|v| v.as_str())
+                    .ok_or("each entry needs a folder")?;
+                let o = lib.load(&root.join(folder)).map_err(|e| e.to_string())?;
+                Ok((o, e))
+            })
+            .collect()
+    };
+    let wall_types = load("walls")?;
+    let element_types = load("elements")?;
+    fn eval<'a>(
+        lib: &opo_engine::Library,
+        context: &opo_engine::Context,
+        t: &'a (opo_engine::Object, serde_json::Value),
+    ) -> Result<opo_engine::Evaluated<'a>, String> {
+        let obj = |v: Option<&serde_json::Value>| match v {
+            Some(serde_json::Value::Object(m)) => m.clone(),
+            _ => Default::default(),
+        };
+        t.0.evaluate_in(
+            lib,
+            &obj(t.1.get("values")),
+            &obj(t.1.get("inputs")),
+            None,
+            context,
+        )
+        .map_err(|e| e.to_string())
+    }
+    let walls = wall_types
+        .iter()
+        .map(|t| eval(&lib, &context, t))
+        .collect::<Result<Vec<_>, _>>()?;
+    let elements = element_types
+        .iter()
+        .map(|t| eval(&lib, &context, t))
+        .collect::<Result<Vec<_>, _>>()?;
+    let wall_refs: Vec<_> = walls.iter().collect();
+    let element_refs: Vec<_> = elements.iter().collect();
+    let scene =
+        opo_engine::build_scene_with_elements(&wall_refs, &[], &element_refs, lod, &[], &[])
+            .map_err(|e| e.to_string())?;
+    // The view: for x, (u, v) = (-y, z) looking towards +x; for y, (x, z).
+    let (n, c) = if axis == 'x' {
+        ([1.0, 0.0, 0.0], at)
+    } else {
+        ([0.0, 1.0, 0.0], at)
+    };
+    let mut regions: Vec<opo_render::SectionRegion<'_>> = Vec::new();
+    // Where parts of different elements overlap and both stay whole, the overlap is drawn as
+    // part of one only (proposal 0023): a core layer before a finish layer, then the element
+    // listed first. The one drawn last is on top, so the others come first.
+    let core_flags = |ev: &opo_engine::Evaluated<'_>| -> Vec<bool> {
+        match ev.value("layers") {
+            Ok(serde_json::Value::Array(ls)) => ls
+                .iter()
+                .map(|l| {
+                    l.get("core").and_then(|c| c.as_bool()) == Some(true)
+                        || l.get("function").and_then(|f| f.as_str()) == Some("structure")
+                })
+                .collect(),
+            _ => Vec::new(),
+        }
+    };
+    type Part<'a> = (
+        bool,
+        usize,
+        &'a opo_engine::CutPart,
+        &'a opo_model::TypeDefinition,
+    );
+    let mut parts: Vec<Part<'_>> = Vec::new();
+    let mut listed = 0usize;
+    for (w, ev) in scene.walls.iter().zip(&walls) {
+        let core = core_flags(ev);
+        for p in &w.cut {
+            let c = core.get(p.layer).copied().unwrap_or(false);
+            parts.push((c, listed, p, ev.object().definition()));
+        }
+        listed += 1;
+    }
+    for (e, ev) in scene.elements.iter().zip(&elements) {
+        let core = core_flags(ev);
+        for p in &e.layers {
+            let c = core.get(p.layer).copied().unwrap_or(false);
+            parts.push((c, listed, p, ev.object().definition()));
+        }
+        listed += 1;
+    }
+    parts.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+    // A layer of a roof is made of many solids (a plane for each slope, a cone for each rounded
+    // corner); the pieces of one layer of one element are one area, with no line between them.
+    // Which layer a piece belongs to is told by the element, never guessed from its material,
+    // so two equal layers side by side keep the line between them.
+    let mut cut = Vec::new();
+    let mut defs = std::collections::HashMap::new();
+    for (_core, listed, part, def) in parts {
+        if part.volume <= 0.0 {
+            continue;
+        }
+        let Some(pieces) = part
+            .trimmed
+            .clone()
+            .or_else(|| opo_recipe::convex::from_body(&part.body))
+            // A cone of a curved roof, drawn as small straight pieces (a drawing, not a measure).
+            .or_else(|| audit::revolution_pieces(&part.body))
+        else {
+            eprintln!(
+                "a {} layer is not made of straight-edged solids: left out",
+                part.material.as_deref().unwrap_or("?")
+            );
+            continue;
+        };
+        use opo_recipe::BooleanOps;
+        let mut shape = opo_recipe::MultiPolygon::<f64>(Vec::new());
+        for piece in &pieces {
+            let Some(corners) = piece.section(n, c) else {
+                continue;
+            };
+            let mut pts: Vec<[f64; 2]> = corners
+                .iter()
+                .map(|p| {
+                    if axis == 'x' {
+                        [-p[1], p[2]]
+                    } else {
+                        [p[0], p[2]]
+                    }
+                })
+                .collect();
+            let (cx, cy) = (
+                pts.iter().map(|p| p[0]).sum::<f64>() / pts.len() as f64,
+                pts.iter().map(|p| p[1]).sum::<f64>() / pts.len() as f64,
+            );
+            pts.sort_by(|a, b| {
+                (a[1] - cy)
+                    .atan2(a[0] - cx)
+                    .total_cmp(&(b[1] - cy).atan2(b[0] - cx))
+            });
+            // Pieces of one solid meet along edges that differ in the last digits; snapping to
+            // a 0.1 micrometre grid lets the union dissolve those edges instead of drawing
+            // them as a layer line.
+            let snap = |v: f64| (v * 1e7).round() / 1e7;
+            let ring: Vec<(f64, f64)> = pts.iter().map(|p| (snap(p[0]), snap(p[1]))).collect();
+            let poly = opo_recipe::Polygon::new(opo_recipe::LineString::from(ring), vec![]);
+            shape = shape.union(&opo_recipe::MultiPolygon(vec![poly]));
+        }
+        cut.push((part.material.clone(), listed, part.layer, shape));
+        defs.insert(listed, def);
+    }
+    // One area for each layer, joined with the same material of other elements, never with
+    // another layer of its own element (decision 0032).
+    for (material, element, shape) in opo_recipe::cuts::merge_by_layer(cut) {
+        regions.push(opo_render::SectionRegion {
+            shape,
+            def: defs[&element],
+            material,
+        });
+    }
+    let svg = opo_render::regions_section_svg(&regions, lod == opo_model::Lod::Low, scale);
+    match out {
+        Some(f) => std::fs::write(&f, svg).map_err(|e| format!("{}: {e}", f.display()))?,
+        None => print!("{svg}"),
+    }
+    Ok(true)
+}
+
 /// `opo exact SPEC.json [-o FILE]`: a scene's exact geometry as JSON.
 fn exact(args: &[String]) -> Result<bool, String> {
     let (mut spec, mut out) = (None::<PathBuf>, None::<PathBuf>);
@@ -597,7 +865,9 @@ fn exact(args: &[String]) -> Result<bool, String> {
             .map_err(|e| e.to_string())
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let objects = list("objects");
+    let (area_objects, objects): (Vec<_>, Vec<_>) = list("objects")
+        .into_iter()
+        .partition(|o| o.get("element").is_some());
     let object_types = objects
         .iter()
         .map(|o| lib.load(&folder(o)?).map_err(|e| e.to_string()))
@@ -651,10 +921,78 @@ fn exact(args: &[String]) -> Result<bool, String> {
         })
         .collect();
     let wall_refs: Vec<_> = walls.iter().collect();
+    // Slabs, coverings and roofs, and the objects placed in them (proposal 0048): an object
+    // with `element` (its position in `elements`), `at` as `[x, y]` and `angle` in degrees.
+    let element_types = list("elements")
+        .iter()
+        .map(|w| lib.load(&folder(w)?).map_err(|e| e.to_string()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let elements = list("elements")
+        .iter()
+        .zip(&element_types)
+        .map(|(w, t)| {
+            t.evaluate_in(
+                &lib,
+                &obj(w.get("values")),
+                &obj(w.get("inputs")),
+                None,
+                &context,
+            )
+            .map_err(|e| e.to_string())
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let area_types = area_objects
+        .iter()
+        .map(|o| lib.load(&folder(o)?).map_err(|e| e.to_string()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut area_evaluated = Vec::new();
+    let mut area_at = Vec::new();
+    for (o, t) in area_objects.iter().zip(&area_types) {
+        let element =
+            o.get("element")
+                .and_then(|v| v.as_u64())
+                .ok_or("`element` is the position of the host in `elements`")? as usize;
+        let host = elements
+            .get(element)
+            .ok_or_else(|| format!("an object names element {element}, which is not in the scene"))?
+            .provides()
+            .map_err(|e| e.to_string())?;
+        area_evaluated.push(
+            t.evaluate_in(
+                &lib,
+                &obj(o.get("values")),
+                &obj(o.get("inputs")),
+                Some(&host),
+                &context,
+            )
+            .map_err(|e| e.to_string())?,
+        );
+        let at = match o.get("at").and_then(|v| v.as_array()).map(Vec::as_slice) {
+            Some([x, y]) => [x.as_f64().unwrap_or(0.0), y.as_f64().unwrap_or(0.0)],
+            None => [0.0, 0.0],
+            _ => return Err("an object in an element has `at` as [x, y]".into()),
+        };
+        let angle = o.get("angle").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        area_at.push((element, at, angle));
+    }
+    let area_placements: Vec<_> = area_evaluated
+        .iter()
+        .zip(&area_at)
+        .map(|(e, (element, at, angle))| {
+            opo_engine::AreaPlacement::new(e, *element, *at).with_angle(*angle)
+        })
+        .collect();
+    let element_refs: Vec<_> = elements.iter().collect();
     let text = if out
         .as_ref()
         .is_some_and(|f| f.extension().is_some_and(|x| x.eq_ignore_ascii_case("ifc")))
     {
+        if !elements.is_empty() || !area_placements.is_empty() {
+            return Err(
+                "elements and objects placed in them are not written to IFC yet (proposal 0048)"
+                    .into(),
+            );
+        }
         let options = opo_ifc::Options {
             context,
             lod,
@@ -662,8 +1000,16 @@ fn exact(args: &[String]) -> Result<bool, String> {
         };
         opo_ifc::write(&wall_refs, &placements, &options).map_err(|e| e.to_string())?
     } else {
-        let scene =
-            opo_engine::build_scene(&wall_refs, &placements, lod).map_err(|e| e.to_string())?;
+        let scene = opo_engine::build_scene_with_areas(
+            &wall_refs,
+            &placements,
+            &element_refs,
+            &area_placements,
+            lod,
+            &[],
+            &[],
+        )
+        .map_err(|e| e.to_string())?;
         serde_json::to_string_pretty(&scene).map_err(|e| e.to_string())?
     };
     match out {
@@ -1047,17 +1393,91 @@ fn coverage(args: &[String]) -> Result<bool, String> {
     Ok(cov.unknown.is_empty())
 }
 
-/// `opo audit [--plans] [--sizes] BUILT_ROOT [OBJECT...]`: see [`audit::run`].
+/// `opo audit [--plans] [--sizes] [--scenes] [--known FILE] BUILT_ROOT [OBJECT...]`: see [`audit::run`].
+/// `opo fingerprint BUILT_ROOT [-o FILE.json] [OBJECT...]`.
+fn fingerprint(args: &[String]) -> Result<bool, String> {
+    let (mut out, mut rest) = (None::<PathBuf>, Vec::new());
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "-o" => out = Some(it.next().ok_or("-o needs a file")?.into()),
+            s if s.starts_with('-') => return Err(format!("unknown option {s}")),
+            s => rest.push(s.to_string()),
+        }
+    }
+    let root = rest
+        .first()
+        .ok_or("fingerprint needs the built library folder")?;
+    let v = changes::fingerprint(Path::new(root), &rest[1..])?;
+    let text = serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?;
+    match out {
+        Some(p) => std::fs::write(&p, text).map_err(|e| format!("{}: {e}", p.display()))?,
+        None => println!("{text}"),
+    }
+    Ok(true)
+}
+
+/// `opo changes BEFORE.json AFTER.json [-o FILE.md]`.
+fn changes(args: &[String]) -> Result<bool, String> {
+    let (mut out, mut files) = (None::<PathBuf>, Vec::new());
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "-o" => out = Some(it.next().ok_or("-o needs a file")?.into()),
+            s if s.starts_with('-') => return Err(format!("unknown option {s}")),
+            s => files.push(PathBuf::from(s)),
+        }
+    }
+    let [a, b] = files.as_slice() else {
+        return Err("changes needs two fingerprint files".into());
+    };
+    let read = |p: &PathBuf| -> Result<serde_json::Value, String> {
+        serde_json::from_str(
+            &std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?,
+        )
+        .map_err(|e| format!("{}: {e}", p.display()))
+    };
+    let (md, n) = changes::compare(&read(a)?, &read(b)?);
+    let text = format!("{md}\nCHANGED {n}\n");
+    match out {
+        Some(p) => std::fs::write(&p, &text).map_err(|e| format!("{}: {e}", p.display()))?,
+        None => print!("{text}"),
+    }
+    Ok(true)
+}
+
 fn audit(args: &[String]) -> Result<bool, String> {
     let plans = args.iter().any(|a| a == "--plans");
     let sizes = args.iter().any(|a| a == "--sizes");
+    let scenes = args.iter().any(|a| a == "--scenes");
     let args: Vec<String> = args
         .iter()
-        .filter(|a| *a != "--plans" && *a != "--sizes")
+        .filter(|a| *a != "--plans" && *a != "--sizes" && *a != "--scenes")
         .cloned()
         .collect();
+    let known = args.iter().position(|a| a == "--known");
+    let known_path = known.and_then(|i| args.get(i + 1)).cloned();
+    if known.is_some() && known_path.is_none() {
+        return Err("--known needs the file with the known overlaps".into());
+    }
+    let args: Vec<String> = match known {
+        Some(i) => args
+            .iter()
+            .enumerate()
+            .filter(|(j, _)| *j != i && *j != i + 1)
+            .map(|(_, a)| a.clone())
+            .collect(),
+        None => args,
+    };
     let root = args.first().ok_or("audit needs the built library folder")?;
-    audit::run(Path::new(root), &args[1..], plans, sizes)
+    audit::run(
+        Path::new(root),
+        &args[1..],
+        plans,
+        sizes,
+        scenes,
+        known_path.as_deref().map(Path::new),
+    )
 }
 
 fn main() -> ExitCode {
@@ -1073,8 +1493,11 @@ fn main() -> ExitCode {
         Some("unpack") => unpack(&args[1..]),
         Some("render") => render(&args[1..]),
         Some("walls" | "scene") => walls(&args[1..]),
+        Some("section") => scene_section(&args[1..]),
         Some("exact") => exact(&args[1..]),
         Some("audit") => audit(&args[1..]),
+        Some("fingerprint") => fingerprint(&args[1..]),
+        Some("changes") => changes(&args[1..]),
         Some("build") => build(&args[1..]),
         Some("export") => export(&args[1..]),
         Some("generate") => generate(&args[1..]),

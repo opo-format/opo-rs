@@ -13,6 +13,7 @@
 
 mod arc_cut;
 pub mod chord;
+mod clip;
 pub mod convex;
 pub mod curve_join;
 mod curve_ops;
@@ -30,6 +31,7 @@ mod ops;
 mod poly;
 mod run;
 mod slot_check;
+pub mod solids;
 pub mod top_line;
 pub mod wrap;
 

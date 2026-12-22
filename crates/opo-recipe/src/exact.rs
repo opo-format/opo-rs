@@ -12,12 +12,12 @@
 //!   boolean results, and onto any B-rep modeller.
 
 use geo::{MultiPolygon, Polygon};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::geometry::Plane;
 
 /// A clamped NURBS curve in 3D (2D curves have z = 0 in their plane's coordinates).
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NurbsCurve {
     /// Degree.
     pub degree: usize,
@@ -151,7 +151,7 @@ const GAUSS: [(f64, f64); 5] = [
 ];
 
 /// A closed loop of curves, each starting where the one before ends.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Loop(pub Vec<NurbsCurve>);
 
 impl Loop {
@@ -533,7 +533,7 @@ impl Profile {
 }
 
 /// A solid.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum Body {
@@ -760,6 +760,32 @@ impl Body {
         let Body::Difference { from, minus } = self else {
             return Ok(self.volume());
         };
+        // A difference cut from a difference is the first one with the cutters of both.
+        if let Body::Difference {
+            from: inner,
+            minus: first,
+        } = &**from
+        {
+            // Only a curved cutter is measured apart from the others, and then each takes its
+            // volume out whole: cutters that share space would be counted twice. Straight-edged
+            // cutters are taken one after the other and need no such care.
+            let curved = |b: &Body| crate::convex::from_body(b).is_none();
+            if (first.iter().any(curved) || minus.iter().any(curved))
+                && cutters_overlap(first, minus)
+            {
+                return Err(
+                    "a body cut twice by cutters that share space, one of them curved, is not measured exactly"
+                        .to_string(),
+                );
+            }
+            let mut all = first.clone();
+            all.extend(minus.iter().cloned());
+            return Body::Difference {
+                from: inner.clone(),
+                minus: all,
+            }
+            .exact_volume();
+        }
         if matches!(**from, Body::Revolution { .. }) {
             return crate::arc_cut::revolution_minus_volume(from, minus);
         }
@@ -770,15 +796,56 @@ impl Body {
         };
         let mut left = pieces.clone();
         let mut curved = Vec::new();
-        for m in minus {
+        // A cutter that is a union is its members: a straight member is cut exactly and a
+        // curved one passes through, instead of the whole union being cut as 512 slices a curve.
+        let mut cutters: Vec<&Body> = Vec::new();
+        let mut stack: Vec<&Body> = minus.iter().rev().collect();
+        while let Some(m) = stack.pop() {
+            match m {
+                Body::Union { of } => stack.extend(of.iter().rev()),
+                _ => cutters.push(m),
+            }
+        }
+        let mut groups: Vec<Vec<crate::convex::Convex>> = Vec::new();
+        for m in cutters {
             match crate::convex::from_body(m) {
-                Some(cutter) => {
-                    for c in &cutter {
-                        left = left.iter().flat_map(|p| p.minus(c)).collect();
-                    }
-                }
+                Some(cutter) => groups.push(cutter),
                 None => curved.push(m),
             }
+        }
+        // Cutters that share no space (the slices of one cutter never do) take out the sum of
+        // what each takes: nothing is cut into fragments, so a curved opening faceted into
+        // hundreds of slices stays quick.
+        if cutters_are_disjoint(&groups) {
+            let mut v: f64 = pieces.iter().map(crate::convex::Convex::volume).sum();
+            for c in groups.iter().flatten() {
+                let cb = c.bounds();
+                for p in &pieces {
+                    if boxes_apart(&p.bounds(), &cb) {
+                        continue;
+                    }
+                    if let Some(m) = p.meet(c) {
+                        v -= m.volume();
+                    }
+                }
+            }
+            for m in curved {
+                v -= through_volume(from, &pieces, m)?;
+            }
+            return Ok(v);
+        }
+        for c in groups.iter().flatten() {
+            // Pieces that do not reach this slice are kept as they are.
+            let cb = c.bounds();
+            let mut next = Vec::with_capacity(left.len() + 8);
+            for p in left {
+                if boxes_apart(&p.bounds(), &cb) {
+                    next.push(p);
+                } else {
+                    next.extend(p.minus(c));
+                }
+            }
+            left = next;
         }
         let mut v: f64 = left.iter().map(crate::convex::Convex::volume).sum();
         for m in curved {
@@ -1024,6 +1091,32 @@ fn through_volume(
     Ok(through(cutter))
 }
 
+/// Whether two boxes `[lowest, highest]` do not share volume.
+fn boxes_apart(a: &[[f64; 3]; 2], b: &[[f64; 3]; 2]) -> bool {
+    (0..3).any(|i| a[0][i] >= b[1][i] - 1e-9 || b[0][i] >= a[1][i] - 1e-9)
+}
+
+/// Whether the groups of convex pieces share no volume with each other (the pieces of one
+/// group come from one extrusion and never do).
+fn cutters_are_disjoint(groups: &[Vec<crate::convex::Convex>]) -> bool {
+    for (i, a) in groups.iter().enumerate() {
+        for b in &groups[i + 1..] {
+            for x in a {
+                let xb = x.bounds();
+                for y in b {
+                    if boxes_apart(&xb, &y.bounds()) {
+                        continue;
+                    }
+                    if x.meet(y).is_some_and(|m| m.volume() > 1e-12) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
 /// A face of a loft body (proposal 0027), looking outwards.
 #[derive(Debug, Clone, PartialEq)]
 pub enum LoftFace {
@@ -1254,6 +1347,42 @@ fn curved_prism_minus_boxes(from: &Body, minus: &[Body]) -> Option<f64> {
     Some(from.volume() - taken)
 }
 
+/// Whether any cutter of `a` shares space with any cutter of `b`: found on the straight-edged
+/// approximation of curved cutters where it can be made, else by the boxes around them (a box
+/// is a yes where the cutters might meet, so a refusal is never wrong, only early).
+fn cutters_overlap(a: &[Body], b: &[Body]) -> bool {
+    let pieces = |x: &Body| crate::convex::from_body(&x.faceted(24));
+    for x in a {
+        for y in b {
+            match (pieces(x), pieces(y)) {
+                (Some(px), Some(py)) => {
+                    for p in &px {
+                        for c in &py {
+                            let left: f64 =
+                                p.minus(c).iter().map(crate::convex::Convex::volume).sum();
+                            if p.volume() - left > 1e-9 {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    if let (Some((lo1, hi1)), Some((lo2, hi2))) =
+                        (crate::chord::bounds(x), crate::chord::bounds(y))
+                    {
+                        if (0..3).all(|k| lo1[k] < hi2[k] - 1e-9 && lo2[k] < hi1[k] - 1e-9) {
+                            return true;
+                        }
+                    } else {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1279,6 +1408,33 @@ mod tests {
         };
         assert!(slanted.surface_area().is_none());
         assert!(Body::Union { of: vec![b] }.surface_area().is_none());
+    }
+
+    #[test]
+    fn a_wall_with_a_round_and_a_square_opening_is_measured_quickly() {
+        // A 12 x 0.3 x 3 m wall; a round opening (radius 0.5, axis across the wall) and a
+        // square one beside it, as one cutter. Faceted into hundreds of slices, cutting the
+        // wall by each in turn took seconds; the volume is the sum, in well under one.
+        let wall = Body::cuboid([0.0, 0.0, 0.0], [12.0, 0.3, 3.0]);
+        let round = Body::Extrusion {
+            outer: Loop::circle([6.0, 1.5], 0.5, -0.1),
+            holes: vec![],
+            direction: [0.0, 0.0, 0.5],
+        }
+        // (x, y, z) to (x, z, y): the axis runs across the wall.
+        .mapped(&|p| [p[0], p[2], p[1]]);
+        let square = Body::cuboid([8.0, -0.1, 0.5], [9.0, 0.4, 2.0]);
+        let cut = Body::Difference {
+            from: Box::new(wall),
+            minus: vec![Body::Union {
+                of: vec![round, square],
+            }],
+        };
+        let want = 12.0 * 0.3 * 3.0 - std::f64::consts::PI * 0.25 * 0.3 - 1.0 * 0.3 * 1.5;
+        let start = std::time::Instant::now();
+        let v = cut.volume();
+        assert!(start.elapsed().as_secs_f64() < 1.0, "{:?}", start.elapsed());
+        assert!((v - want).abs() < 1e-5 * want, "{v} {want}");
     }
 
     /// A unit cube as a loft body: the square at z = 0 and at z = 1, counter-clockwise

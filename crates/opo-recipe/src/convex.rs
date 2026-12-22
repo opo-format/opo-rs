@@ -54,6 +54,11 @@ fn face_normal(f: &[V]) -> V {
 }
 
 impl Convex {
+    /// The faces: flat polygons of corners, counter-clockwise seen from outside.
+    pub(crate) fn faces(&self) -> &[Vec<V>] {
+        &self.faces
+    }
+
     /// A triangle swept along `d`.
     pub fn prism(t: [V; 3], d: V) -> Convex {
         let u: Vec<V> = t.iter().map(|p| add(*p, d)).collect();
@@ -74,6 +79,67 @@ impl Convex {
             }
         }
         Convex { faces }
+    }
+
+    /// The convex hull of a few points (at most a dozen: every triple is tried as a face), or
+    /// `None` if they lie in one plane. For measuring bodies that are nearly convex pieces, a
+    /// slice of a revolution or of a loft.
+    pub fn hull(points: &[V]) -> Option<Convex> {
+        let mut pts: Vec<V> = Vec::new();
+        for p in points {
+            if !pts.iter().any(|q| norm(sub(*q, *p)) < 1e-9) {
+                pts.push(*p);
+            }
+        }
+        let n = pts.len();
+        let mut seen: Vec<Vec<usize>> = Vec::new();
+        let mut faces: Vec<Vec<V>> = Vec::new();
+        for i in 0..n {
+            for j in i + 1..n {
+                for k in j + 1..n {
+                    let nv = cross(sub(pts[j], pts[i]), sub(pts[k], pts[i]));
+                    let len = norm(nv);
+                    if len < 1e-12 {
+                        continue;
+                    }
+                    let nv = scale(nv, 1.0 / len);
+                    let side = |p: &V| dot(nv, sub(*p, pts[i]));
+                    let (above, below) = (
+                        pts.iter().any(|p| side(p) > 1e-9),
+                        pts.iter().any(|p| side(p) < -1e-9),
+                    );
+                    if above && below {
+                        continue;
+                    }
+                    let on: Vec<usize> = (0..n).filter(|&m| side(&pts[m]).abs() <= 1e-9).collect();
+                    if seen.contains(&on) {
+                        continue;
+                    }
+                    seen.push(on.clone());
+                    // Outward normal: away from the other points.
+                    let out = if above { scale(nv, -1.0) } else { nv };
+                    let c = scale(
+                        on.iter().fold([0.0; 3], |a, &m| add(a, pts[m])),
+                        1.0 / on.len() as f64,
+                    );
+                    let u = {
+                        let e = sub(pts[on[0]], c);
+                        scale(e, 1.0 / norm(e).max(1e-12))
+                    };
+                    let v = cross(out, u);
+                    let mut ring: Vec<(f64, V)> = on
+                        .iter()
+                        .map(|&m| {
+                            let d = sub(pts[m], c);
+                            (dot(d, v).atan2(dot(d, u)), pts[m])
+                        })
+                        .collect();
+                    ring.sort_by(|a, b| a.0.total_cmp(&b.0));
+                    faces.push(ring.into_iter().map(|(_, p)| p).collect());
+                }
+            }
+        }
+        (faces.len() >= 4).then_some(Convex { faces })
     }
 
     /// The volume.
@@ -114,6 +180,11 @@ impl Convex {
     /// The corners of the solid.
     pub fn points(&self) -> impl Iterator<Item = V> + '_ {
         self.faces.iter().flatten().copied()
+    }
+
+    /// The part with `n·p <= c`, if it has volume.
+    pub fn clipped(&self, n: V, c: f64) -> Option<Convex> {
+        self.clip(n, c)
     }
 
     /// The part with `n·p <= c`, if it has volume.
@@ -200,6 +271,12 @@ impl Convex {
     /// What of `self` is not in `other`: convex pieces that fill it. The solids share space
     /// only where they overlap in volume; touching faces leave `self` whole.
     pub fn minus(&self, other: &Convex) -> Vec<Convex> {
+        // Boxes that do not reach each other cannot share space (a wall cut by the many slices
+        // of an arch leaves most of its pieces far from most slices).
+        let (a, b) = (self.bounds(), other.bounds());
+        if (0..3).any(|i| a[0][i] >= b[1][i] - EPS || b[0][i] >= a[1][i] - EPS) {
+            return vec![self.clone()];
+        }
         let planes = other.planes();
         // Does anything of self lie inside other?
         let mut inside = Some(self.clone());
@@ -266,6 +343,40 @@ impl Convex {
     }
 }
 
+/// The triangles of a flat polygon given by its corners in 3D (no holes), or `None` if it is
+/// not flat or has no area.
+pub fn flat_triangles(pts: &[V]) -> Option<Vec<[V; 3]>> {
+    if pts.len() < 3 {
+        return None;
+    }
+    let n = face_normal(pts);
+    let len = norm(n);
+    if len < EPS * EPS {
+        return None;
+    }
+    let n = scale(n, 1.0 / len);
+    let p0 = pts[0];
+    let e = pts.iter().map(|p| sub(*p, p0)).find(|e| norm(*e) > 1e-9)?;
+    let u = scale(e, 1.0 / norm(e));
+    let v = cross(n, u);
+    if pts.iter().any(|p| dot(sub(*p, p0), n).abs() > 1e-6) {
+        return None;
+    }
+    let to2 = |p: &V| Coord {
+        x: dot(sub(*p, p0), u),
+        y: dot(sub(*p, p0), v),
+    };
+    let poly = Polygon::new(LineString::new(pts.iter().map(to2).collect()), vec![]);
+    let t = crate::mesh::triangulate(&poly).ok()?;
+    let from2 = |q: [f64; 2]| add(p0, add(scale(u, q[0]), scale(v, q[1])));
+    Some(
+        t.tris
+            .iter()
+            .map(|&[a, b, c]| [from2(t.verts[a]), from2(t.verts[b]), from2(t.verts[c])])
+            .collect(),
+    )
+}
+
 /// A flat straight-edged loop as 3D points, or `None` if a curve is not a line.
 fn loop_points(l: &Loop) -> Option<Vec<V>> {
     let mut pts = Vec::new();
@@ -276,6 +387,60 @@ fn loop_points(l: &Loop) -> Option<Vec<V>> {
         pts.push(c.points[0]);
     }
     (pts.len() >= 3).then_some(pts)
+}
+
+/// The convex pieces of a solid of straight edges, with differences cut out piece by piece and
+/// the parts of a union that overlap counted once: each is cut by those before it. `None` for
+/// anything with a curve, a loft or a revolution, which are not measured exactly this way.
+pub fn exact_pieces(body: &Body) -> Option<Vec<Convex>> {
+    match body {
+        Body::Difference { from, minus } => {
+            let mut left = exact_pieces(from)?;
+            for m in minus {
+                for c in exact_pieces(m)? {
+                    left = left.iter().flat_map(|p| p.minus(&c)).collect();
+                }
+            }
+            Some(left)
+        }
+        Body::Union { of } => {
+            let mut all: Vec<Convex> = Vec::new();
+            for x in of {
+                let mut fresh = exact_pieces(x)?;
+                for old in &all {
+                    fresh = fresh.iter().flat_map(|p| p.minus(old)).collect();
+                }
+                all.extend(fresh);
+            }
+            Some(all)
+        }
+        Body::Face { .. } => Some(Vec::new()),
+        _ => from_body(body),
+    }
+}
+
+/// The volume of several solids together, where space they share counts once. Exact (to
+/// rounding) because every solid is cut into convex pieces with straight faces; `None` as soon
+/// as one solid has a curved edge or is a loft or a revolution.
+pub fn union_volume(bodies: &[&Body]) -> Option<f64> {
+    let mut all: Vec<Convex> = Vec::new();
+    for b in bodies {
+        let mut fresh = exact_pieces(b)?;
+        // The pieces must add up to the solid's own volume; a cut that does not is not used.
+        let want = match b {
+            Body::Difference { .. } => b.exact_volume().ok()?,
+            _ => b.volume(),
+        };
+        let got: f64 = fresh.iter().map(Convex::volume).sum();
+        if (got - want).abs() > 1e-9 * want.abs().max(1e-3) {
+            return None;
+        }
+        for old in &all {
+            fresh = fresh.iter().flat_map(|p| p.minus(old)).collect();
+        }
+        all.extend(fresh);
+    }
+    Some(all.iter().map(Convex::volume).sum())
 }
 
 /// The convex pieces of a solid made of extrusions of flat straight-edged loops (with holes)
@@ -332,6 +497,14 @@ pub fn from_body(body: &Body) -> Option<Vec<Convex>> {
             Some(
                 t.tris
                     .iter()
+                    .filter(|&&[a, b, c]| {
+                        // Three corners in a line (the nosings of a stair's stringer) make a
+                        // triangle with no area, whose prism has no volume but whose faces
+                        // would be given a wrong side: it is left out.
+                        let (p, q, r) = (t.verts[a], t.verts[b], t.verts[c]);
+                        let twice = (q[0] - p[0]) * (r[1] - p[1]) - (r[0] - p[0]) * (q[1] - p[1]);
+                        twice.abs() > 1e-12
+                    })
                     .map(|&[a, b, c]| {
                         Convex::prism(
                             [from2(t.verts[a]), from2(t.verts[b]), from2(t.verts[c])],
@@ -342,6 +515,30 @@ pub fn from_body(body: &Body) -> Option<Vec<Convex>> {
                     .collect(),
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod hull_tests {
+    use super::*;
+
+    #[test]
+    fn the_hull_of_a_cube_and_of_a_wedge() {
+        let cube: Vec<V> = (0..8)
+            .map(|i| [(i & 1) as f64, ((i >> 1) & 1) as f64, ((i >> 2) & 1) as f64])
+            .collect();
+        let h = Convex::hull(&cube).unwrap();
+        assert!((h.volume() - 1.0).abs() < 1e-9, "{}", h.volume());
+        let wedge = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 2.0],
+            [1.0, 0.0, 2.0],
+            [0.0, 1.0, 2.0],
+        ];
+        assert!((Convex::hull(&wedge).unwrap().volume() - 1.0).abs() < 1e-9);
+        assert!(Convex::hull(&cube[..4]).is_none());
     }
 }
 
@@ -360,6 +557,88 @@ mod tests {
 
     fn vol(v: &[Convex]) -> f64 {
         v.iter().map(Convex::volume).sum()
+    }
+
+    fn cube_body(x: f64, y: f64, z: f64, s: f64) -> Body {
+        Body::Extrusion {
+            outer: Loop::polygon(&[[x, y, z], [x + s, y, z], [x + s, y + s, z], [x, y + s, z]]),
+            holes: vec![],
+            direction: [0.0, 0.0, s],
+        }
+    }
+
+    #[test]
+    fn solids_together_count_shared_space_once() {
+        let (a, b) = (cube_body(0.0, 0.0, 0.0, 2.0), cube_body(1.0, 1.0, 1.0, 2.0));
+        // 8 + 8 less the 1 they share.
+        assert!((union_volume(&[&a, &b]).unwrap() - 15.0).abs() < 1e-9);
+        // Apart or touching: the sum.
+        let c = cube_body(2.0, 0.0, 0.0, 2.0);
+        assert!((union_volume(&[&a, &c]).unwrap() - 16.0).abs() < 1e-9);
+        // One cut by another.
+        let d = Body::Difference {
+            from: Box::new(a.clone()),
+            minus: vec![cube_body(1.0, 1.0, 1.0, 1.0)],
+        };
+        assert!((union_volume(&[&d]).unwrap() - 7.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_curved_solid_is_not_measured() {
+        let round = Body::Revolution {
+            outer: Loop::polygon(&[
+                [1.0, 0.0, 0.0],
+                [2.0, 0.0, 0.0],
+                [2.0, 0.0, 1.0],
+                [1.0, 0.0, 1.0],
+            ]),
+            holes: vec![],
+            center: [0.0, 0.0, 0.0],
+            axis: [0.0, 0.0, 1.0],
+            angle: 90.0,
+            rise: 0.0,
+        };
+        assert!(union_volume(&[&round]).is_none());
+    }
+
+    #[test]
+    fn corners_in_a_line_leave_no_phantom_volume() {
+        // The side of a stair's stringer: a sawtooth whose nosings lie on one line.
+        let pts: Vec<V> = vec![
+            [3.24, 0.49999999999999994, 1.5882352941176472],
+            [3.24, 0.49999999999999994, 1.4382352941176473],
+            [3.24, 0.5433254343282882, 1.4382352941176473],
+            [3.24, 2.74, 2.8226940539947765],
+            [3.24, 2.74, 3.0],
+            [3.24, 2.46, 3.0],
+            [3.24, 2.46, 2.823529411764706],
+            [3.24, 2.18, 2.823529411764706],
+            [3.24, 2.18, 2.647058823529412],
+            [3.24, 1.9000000000000001, 2.647058823529412],
+            [3.24, 1.9000000000000001, 2.4705882352941178],
+            [3.24, 1.62, 2.4705882352941178],
+            [3.24, 1.62, 2.294117647058824],
+            [3.24, 1.34, 2.294117647058824],
+            [3.24, 1.34, 2.1176470588235294],
+            [3.24, 1.06, 2.1176470588235294],
+            [3.24, 1.06, 1.9411764705882355],
+            [3.24, 0.78, 1.9411764705882355],
+            [3.24, 0.78, 1.7647058823529413],
+            [3.24, 0.49999999999999994, 1.7647058823529413],
+        ];
+        let body = Body::Extrusion {
+            outer: Loop::polygon(&pts),
+            holes: vec![],
+            direction: [-1.0, 0.0, 0.0],
+        };
+        let pieces = from_body(&body).unwrap();
+        assert!(
+            (vol(&pieces) - body.volume()).abs() < 1e-9,
+            "{} {}",
+            vol(&pieces),
+            body.volume()
+        );
+        assert!((union_volume(&[&body]).unwrap() - body.volume()).abs() < 1e-9);
     }
 
     #[test]

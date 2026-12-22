@@ -87,6 +87,12 @@ fn a_stair_has_a_flight_a_landing_and_a_handrail_below_it() {
     assert_eq!(count(&f, "IFCSTAIRFLIGHT"), 1);
     assert_eq!(count(&f, "IFCRAILING"), 1);
     assert!(f.contains(",.LANDING.);") && f.contains(",.HANDRAIL.);"));
+    // The flight's volume is written (its solid has straight edges), in its own quantity set.
+    let qto = f
+        .lines()
+        .find(|l| l.contains("'Qto_StairFlightBaseQuantities'"))
+        .expect("the flight's quantity set");
+    assert!(qto.contains("IFCELEMENTQUANTITY("), "{qto}");
     assert!(
         f.lines()
             .any(|l| l.contains("=IFCSLAB(") && l.contains("'Landing 1'"))

@@ -1,5 +1,6 @@
 //! Running an object: environment, derived values, recipe steps, nested objects.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 use opo_feel::{Env, Scope, Value, eval_str};
@@ -43,6 +44,10 @@ pub struct Evaluation {
     pub env: Scope,
     /// Geometry of each recipe step by id (`null` for a step whose `when` was false).
     pub geometry: BTreeMap<String, Value>,
+    /// Problems that do not stop the run: a nested object given a value or input it does not
+    /// declare (`unknown_arguments`). Filled on the outermost evaluation only, and covers
+    /// every nested object it ran.
+    pub warnings: Vec<String>,
 }
 
 impl Evaluation {
@@ -81,12 +86,106 @@ pub fn run(
     input: &Input,
     resolver: &dyn Resolver,
 ) -> Result<Evaluation, Error> {
-    Runner {
+    let warnings = RefCell::new(Vec::new());
+    let mut ev = Runner {
         resolver,
         context: &input.context,
         depth: 0,
+        owner: &def.object.id,
+        warnings: &warnings,
     }
-    .run(def, &input.values, &input.inputs)
+    .run(def, &input.values, &input.inputs)?;
+    let mut found = warnings.into_inner();
+    found.dedup();
+    ev.warnings = found;
+    Ok(ev)
+}
+
+/// The declared name closest to `name` (edit distance of at most 2, or one containing the
+/// other), for a "did you mean" hint.
+fn closest<'a>(name: &str, declared: &[&'a str]) -> Option<&'a str> {
+    fn distance(a: &str, b: &str) -> usize {
+        let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+        let mut row: Vec<usize> = (0..=b.len()).collect();
+        for (i, ca) in a.iter().enumerate() {
+            let mut prev = row[0];
+            row[0] = i + 1;
+            for (j, cb) in b.iter().enumerate() {
+                let next = (row[j + 1] + 1)
+                    .min(row[j] + 1)
+                    .min(prev + usize::from(ca != cb));
+                prev = row[j + 1];
+                row[j + 1] = next;
+            }
+        }
+        row[b.len()]
+    }
+    declared
+        .iter()
+        .copied()
+        .filter(|d| {
+            distance(name, d) <= 2
+                || (name.len() >= 2 && d.contains(name))
+                || (d.len() >= 3 && name.contains(*d))
+        })
+        .min_by_key(|d| distance(name, d))
+}
+
+/// The values and inputs given to a nested object that it does not declare: a value must be
+/// a parameter (or `flip`); an input a slot or an input of its interface. One warning for
+/// each, naming the object that makes the instance, the instance and a close declared name.
+fn unknown_arguments(
+    owner: &str,
+    site: &str,
+    id: &str,
+    def: &TypeDefinition,
+    values: &Map<String, Json>,
+    inputs: &Map<String, Json>,
+) -> Vec<String> {
+    let mut parameters: Vec<&str> = def.parameters.iter().map(|p| p.name.as_str()).collect();
+    parameters.push("flip");
+    let mut slots: Vec<&str> = def
+        .slots
+        .iter()
+        .flatten()
+        .map(|s| s.name.as_str())
+        .collect();
+    slots.extend(
+        def.interface
+            .iter()
+            .flat_map(|i| i.inputs.iter().map(String::as_str)),
+    );
+    let mut out = Vec::new();
+    for (kind, given, declared, other) in [
+        ("value", values, &parameters, &slots),
+        ("input", inputs, &slots, &parameters),
+    ] {
+        for name in given.keys().filter(|k| !declared.contains(&k.as_str())) {
+            let hint = if other.contains(&name.as_str()) {
+                format!(
+                    " (it is declared as a {}; did you mean to pass it there?)",
+                    if kind == "value" {
+                        "slot or input"
+                    } else {
+                        "parameter"
+                    }
+                )
+            } else {
+                match closest(name, declared) {
+                    Some(c) => format!(" (did you mean `{c}`?)"),
+                    None => {
+                        let mut names: Vec<&str> = declared.to_vec();
+                        names.truncate(12);
+                        format!(" (declared: {})", names.join(", "))
+                    }
+                }
+            };
+            out.push(format!(
+                "{owner}: {site} passes {kind} `{name}` that {id} does not declare; it is ignored{hint}"
+            ));
+        }
+    }
+    out
 }
 
 /// The plan coordinates of a slot's points, if they are all lists of numbers.
@@ -159,6 +258,11 @@ fn environment(
     context: &Map<String, Json>,
 ) -> Result<Scope, Error> {
     let mut env: Map<String, Json> = Map::new();
+    // Named constants of the type node (proposal 0042); the names are free of parameters,
+    // slots and derived values, so nothing below hides them except a variant's own value.
+    for (k, v) in def.values.iter().flatten() {
+        env.insert(k.clone(), v.clone());
+    }
     for p in &def.parameters {
         // A class map's value is its classes (`component_for` reads it).
         let v = match (&p.classes, &p.default) {
@@ -280,6 +384,10 @@ struct Runner<'a> {
     resolver: &'a dyn Resolver,
     context: &'a Map<String, Json>,
     depth: usize,
+    /// Id of the object whose recipe runs, for warnings.
+    owner: &'a str,
+    /// Warnings of the whole run, shared with nested runners.
+    warnings: &'a RefCell<Vec<String>>,
 }
 
 /// Names visible to a recipe step: `for_each` variables, then step results, then the
@@ -312,6 +420,7 @@ impl Env for StepEnv<'_> {
                     _ => "model.medium".into(),
                 };
                 self.runner.instance(
+                    "inline instance()",
                     args.first().unwrap_or(&Value::Null),
                     args.get(1).unwrap_or(&Value::Null),
                     args.get(2).unwrap_or(&Value::Null),
@@ -457,7 +566,7 @@ impl Runner<'_> {
                     let rep = arg("representation")
                         .and_then(Json::as_str)
                         .unwrap_or("model.medium");
-                    self.instance(&object, &vals, &ins, rep)?
+                    self.instance(&format!("step {}", step.id), &object, &vals, &ins, rep)?
                 }
                 op => {
                     let (required, optional) = op.arguments();
@@ -480,7 +589,16 @@ impl Runner<'_> {
             };
             geometry.insert(step.id.clone(), value);
         }
-        Ok(Evaluation { env, geometry })
+        // Added and subtracted solids (proposal 0047): after the recipe, before anything reads
+        // the geometry. An object without a list is left exactly as it is.
+        let mut problems = Vec::new();
+        crate::solids::apply(def, &env, &mut geometry, &mut problems);
+        self.warnings.borrow_mut().extend(problems);
+        Ok(Evaluation {
+            env,
+            geometry,
+            warnings: Vec::new(),
+        })
     }
 
     /// Run a `grid` step (proposal 0001 §2): lay out, apply the class rules and the instance
@@ -595,6 +713,14 @@ impl Runner<'_> {
         if self.depth >= MAX_DEPTH {
             return Err(Error::Op(format!("objects nested deeper than {MAX_DEPTH}")));
         }
+        self.warnings.borrow_mut().extend(unknown_arguments(
+            self.owner,
+            &format!("reported({id}, {name})"),
+            id,
+            &def,
+            &to_json_map(values),
+            &to_json_map(inputs),
+        ));
         // Reported values are derived values: the nested recipe does not run.
         let env = environment(
             &def,
@@ -608,6 +734,7 @@ impl Runner<'_> {
     /// Place a nested object and return the items of one of its representations.
     fn instance(
         &self,
+        site: &str,
         object: &Value,
         values: &Value,
         inputs: &Value,
@@ -637,10 +764,20 @@ impl Runner<'_> {
                 )));
             }
         }
+        self.warnings.borrow_mut().extend(unknown_arguments(
+            self.owner,
+            site,
+            &id,
+            &def,
+            &to_json_map(values),
+            &to_json_map(inputs),
+        ));
         let sub = Runner {
             resolver: self.resolver,
             context: self.context,
             depth: self.depth + 1,
+            owner: &def.object.id,
+            warnings: self.warnings,
         }
         .run(&def, &to_json_map(values), &to_json_map(inputs))?;
         let rep = def.representation(representation).ok_or_else(|| {
@@ -755,6 +892,64 @@ mod tests {
         let ev = run(&d, &input, &NoNesting).unwrap();
         assert_eq!(ev.eval("half").unwrap(), Value::Number(1.0));
         assert!((volume(&ev, "body") - 8.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn constants_of_the_type_node_are_read_by_name() {
+        let mut d = def(json!([body()]));
+        d.values = Some(json!({"edge": 0.25}).as_object().unwrap().clone());
+        let mut input = Input::default();
+        let ev = run(&d, &input, &NoNesting).unwrap();
+        assert_eq!(ev.eval("edge * 2").unwrap(), Value::Number(0.5));
+        // A value given for the instance wins over the constant.
+        input.values.insert("edge".into(), json!(1.0));
+        let ev = run(&d, &input, &NoNesting).unwrap();
+        assert_eq!(ev.eval("edge").unwrap(), Value::Number(1.0));
+    }
+
+    struct BoxOnly;
+    impl Resolver for BoxOnly {
+        fn resolve(&self, id: &str) -> Option<TypeDefinition> {
+            (id == "opo-format.org/test/box").then(|| def(json!([body()])))
+        }
+    }
+
+    fn instance_with(values: &str, inputs: &str) -> Evaluation {
+        let d = def(json!([{"id": "inner", "op": "instance", "args": {
+            "object": "\"opo-format.org/test/box\"", "values": values, "inputs": inputs}}]));
+        run(&d, &Input::default(), &BoxOnly).unwrap()
+    }
+
+    #[test]
+    fn an_unknown_value_given_to_a_nested_object_is_a_warning() {
+        let ev = instance_with("{sizee: 2}", "{}");
+        assert_eq!(ev.warnings.len(), 1, "{:?}", ev.warnings);
+        let w = &ev.warnings[0];
+        assert!(w.contains("opo-format.org/test/box: step inner passes value `sizee`"));
+        assert!(w.contains("did you mean `size`?"), "{w}");
+    }
+
+    #[test]
+    fn an_unknown_value_with_no_close_name_lists_the_declared_ones() {
+        let ev = instance_with("{ow: 2}", "{}");
+        assert!(
+            ev.warnings[0].contains("declared: size, lid, flip"),
+            "{:?}",
+            ev.warnings
+        );
+    }
+
+    #[test]
+    fn an_unknown_input_is_a_warning_and_declared_names_are_not() {
+        assert!(
+            instance_with("{size: 2, lid: true}", "{}")
+                .warnings
+                .is_empty()
+        );
+        let ev = instance_with("{}", "{path: []}");
+        assert!(ev.warnings[0].contains("input `path`"), "{:?}", ev.warnings);
+        // The value still runs: a warning does not stop the evaluation.
+        assert!(!ev.items("inner").unwrap().is_empty());
     }
 
     #[test]

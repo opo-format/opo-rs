@@ -1,0 +1,187 @@
+//! An example house in one IFC file: `house_ifc BUILD_DIR HOUSE.json OUT.ifc`, with BUILD_DIR
+//! the library's `build` folder and HOUSE.json the house (`examples/house/house.json`).
+//!
+//! The house is a list of library objects, each at its own settings, and where each stands:
+//! layered walls (one solid each, their layers hatches: decisions 0028 and 0031), doors and
+//! windows in them, slabs (one with the stair opening), a pitched roof with the walls ending at
+//! its underside, a stair, a curtain wall, a kitchen, a bathroom and named rooms. This file
+//! reads the list and writes the IFC; it adds nothing of its own.
+
+use std::path::PathBuf;
+
+use opo_engine::{Context, Evaluated, Library, Object, Placement};
+use opo_ifc::{Free, Hosted, Info, Options, Room, Storey, Wall};
+use serde_json::{Map, Value};
+
+fn obj(v: &Value, key: &str) -> Map<String, Value> {
+    v.get(key)
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn named(v: &Value) -> Info {
+    Info {
+        name: v.get("name").and_then(Value::as_str).map(str::to_owned),
+        ..Info::default()
+    }
+}
+
+fn num(v: &Value, key: &str) -> Option<f64> {
+    v.get(key).and_then(Value::as_f64)
+}
+
+fn index(v: &Value, key: &str) -> usize {
+    v.get(key).and_then(Value::as_u64).unwrap_or(0) as usize
+}
+
+fn point(v: &Value) -> [f64; 2] {
+    let p = |i: usize| v.get(i).and_then(Value::as_f64).unwrap_or(0.0);
+    [p(0), p(1)]
+}
+
+fn ring(v: &Value) -> Vec<[f64; 2]> {
+    v.as_array()
+        .map(|a| a.iter().map(point).collect())
+        .unwrap_or_default()
+}
+
+fn main() {
+    let a: Vec<String> = std::env::args().skip(1).collect();
+    let build = PathBuf::from(&a[0]);
+    let house: Value = serde_json::from_str(&std::fs::read_to_string(&a[1]).unwrap()).unwrap();
+    let lib = Library::new(&build);
+    let load = |v: &Value| -> Object {
+        lib.load(&build.join(v["folder"].as_str().unwrap()))
+            .unwrap()
+    };
+    let list = |k: &str| house[k].as_array().cloned().unwrap_or_default();
+    let storeys: Vec<Storey> = list("storeys")
+        .iter()
+        .map(|s| Storey {
+            name: s["name"].as_str().unwrap().into(),
+            elevation: num(s, "elevation").unwrap(),
+        })
+        .collect();
+    let level = |z: f64| Context {
+        level_elevation: z,
+        ..Context::default()
+    };
+    let storey_level = |s: usize| level(storeys[s].elevation);
+    // The storey a wall is evaluated and joined on: `join_storey` when it has one (an upper wall
+    // that meets a wall running up through the floor), else its own.
+    let join_of = |s: &Value| {
+        s.get("join_storey")
+            .map_or_else(|| index(s, "storey"), |_| index(s, "join_storey"))
+    };
+
+    // Walls.
+    let wall_specs = list("walls");
+    let wall_types: Vec<Object> = wall_specs.iter().map(load).collect();
+    let walls: Vec<Evaluated<'_>> = wall_specs
+        .iter()
+        .zip(&wall_types)
+        .map(|(s, t)| {
+            t.evaluate_in(
+                &lib,
+                &obj(s, "values"),
+                &obj(s, "inputs"),
+                None,
+                &storey_level(join_of(s)),
+            )
+            .unwrap_or_else(|e| panic!("wall {}: {e}", s["name"]))
+        })
+        .collect();
+    let hosts: Vec<_> = walls.iter().map(|w| w.provides().unwrap()).collect();
+
+    // Doors and windows.
+    let hosted_specs = list("hosted");
+    let hosted_types: Vec<Object> = hosted_specs.iter().map(load).collect();
+    let hosted_evs: Vec<Evaluated<'_>> = hosted_specs
+        .iter()
+        .zip(&hosted_types)
+        .map(|(s, t)| {
+            let w = index(s, "wall");
+            t.evaluate_in(
+                &lib,
+                &obj(s, "values"),
+                &Map::new(),
+                Some(&hosts[w]),
+                &storey_level(join_of(&wall_specs[w])),
+            )
+            .unwrap_or_else(|e| panic!("{}: {e}", s["name"]))
+        })
+        .collect();
+    let hosted: Vec<Hosted> = hosted_specs
+        .iter()
+        .zip(&hosted_evs)
+        .map(|(s, e)| Hosted {
+            info: named(s),
+            ..Hosted::new(
+                Placement::new(e, index(s, "wall"), num(s, "at").unwrap())
+                    .with_height(num(s, "height").unwrap_or(0.0)),
+            )
+        })
+        .collect();
+
+    // Everything that stands on its own.
+    let free_specs = list("free");
+    let free_types: Vec<Object> = free_specs.iter().map(load).collect();
+    let free_evs: Vec<Evaluated<'_>> = free_specs
+        .iter()
+        .zip(&free_types)
+        .map(|(s, t)| {
+            let z = num(s, "level").unwrap_or(storeys[index(s, "storey")].elevation);
+            t.evaluate_in(&lib, &obj(s, "values"), &obj(s, "inputs"), None, &level(z))
+                .unwrap_or_else(|e| panic!("{}: {e}", s["name"]))
+        })
+        .collect();
+    let free: Vec<Free> = free_specs
+        .iter()
+        .zip(&free_evs)
+        .map(|(s, e)| Free {
+            rotation: num(s, "rotation").unwrap_or(0.0),
+            height: num(s, "height").unwrap_or(0.0),
+            storey: index(s, "storey"),
+            info: named(s),
+            ..Free::new(e, s.get("at").map(point).unwrap_or([0.0, 0.0]))
+        })
+        .collect();
+
+    // Rooms.
+    let rooms: Vec<Room> = list("rooms")
+        .iter()
+        .map(|r| Room {
+            outline: ring(&r["outline"]),
+            holes: r["holes"]
+                .as_array()
+                .map(|h| h.iter().map(ring).collect())
+                .unwrap_or_default(),
+            height: 2.7,
+            storey: index(r, "storey"),
+            predefined_type: Some("INTERNAL".into()),
+            long_name: r["long_name"].as_str().map(str::to_owned),
+            info: named(r),
+            ..Room::default()
+        })
+        .collect();
+
+    let wall_list: Vec<Wall> = walls
+        .iter()
+        .zip(&wall_specs)
+        .map(|(w, s)| Wall {
+            storey: index(s, "storey"),
+            join_storey: s.get("join_storey").map(|_| join_of(s)),
+            info: named(s),
+            ..Wall::new(w)
+        })
+        .collect();
+    let options = Options {
+        project: house["name"].as_str().unwrap_or("House").into(),
+        storeys,
+        ..Options::default()
+    };
+    let file = opo_ifc::write_scene(&wall_list, &hosted, &free, &rooms, &options).unwrap();
+    std::fs::write(&a[2], file).unwrap();
+    println!("OK {}", a[2]);
+}
