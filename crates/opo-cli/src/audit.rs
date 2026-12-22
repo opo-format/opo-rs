@@ -256,6 +256,16 @@ fn curve_points(c: &opo_engine::NurbsCurve) -> Vec<[f64; 3]> {
         .collect()
 }
 
+/// The points round an area, curves sampled (what a difference cuts out does not count).
+fn profile_points(p: &opo_engine::Profile, out: &mut Vec<[f64; 3]>) {
+    use opo_engine::Profile;
+    match p {
+        Profile::Area { outer, .. } => outer.0.iter().for_each(|c| out.extend(curve_points(c))),
+        Profile::Union { of } => of.iter().for_each(|x| profile_points(x, out)),
+        Profile::Difference { from, .. } => profile_points(from, out),
+    }
+}
+
 /// Where an object's plan reaches (x, y) at a level of detail: what is cut from the 3D and
 /// the symbols that are not swings or opening lines. `None` when there is no plan.
 fn plan_box(ev: &opo_engine::Evaluated, lod: Lod) -> Option<[f64; 4]> {
@@ -274,11 +284,7 @@ fn plan_box(ev: &opo_engine::Evaluated, lod: Lod) -> Option<[f64; 4]> {
             pts.extend(curve_points(c));
         }
         if let Some(area) = &item.area {
-            if let Some(mp) = area.to_polygons() {
-                for poly in &mp.0 {
-                    pts.extend(poly.exterior().coords().map(|c| [c.x, c.y, 0.0]));
-                }
-            }
+            profile_points(area, &mut pts);
         }
     }
     xy_box(pts.into_iter())
