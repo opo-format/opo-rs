@@ -1389,11 +1389,11 @@ pub struct DrawnRegion {
 /// the order of the elements and their layers; merge them by material to draw them
 /// ([`cuts::merge_by_material`]).
 ///
-/// The walls are drawn between their bottom and top as the cuts take them: a wall under a top
-/// line, over a bottom line or under a top face is drawn flat between its lowest and highest
-/// point, and the layers that wrap round an opening (proposal 0010) are not turned; for those
-/// use [`SceneWall::section`]. A wall along an arc is drawn from its plan as joined, and an
-/// element whose layers are not straight-edged solids (an arc) is left out.
+/// A wall under a top line or a top face, or over a bottom line (proposals 0019, 0024), is cut
+/// and drawn by its true shape. The layers that wrap round an opening (proposal 0010) are not
+/// turned; for those use [`SceneWall::section`]. A wall along an arc is drawn from its plan as
+/// joined, flat between its bottom and top, and an element whose layers are not straight-edged
+/// solids (an arc) is left out.
 #[allow(clippy::too_many_arguments)]
 pub fn scene_drawing(
     walls: &[&Evaluated<'_>],
@@ -2148,6 +2148,8 @@ fn build(
             others,
             lod,
             whole,
+            [&top_lines, &bottom_lines],
+            &faces,
             drawn,
         )?
     };
@@ -2194,6 +2196,8 @@ fn cut_elements(
     others: &[&Evaluated<'_>],
     lod: Lod,
     whole: &[(usize, usize)],
+    [top_lines, bottom_lines]: [&[Option<opo_recipe::top_line::TopLine>]; 2],
+    faces: &[Option<opo_recipe::top_line::Face>],
     mut drawn: Option<&mut Vec<DrawnLayer>>,
 ) -> Result<Vec<SceneElement>, Error> {
     let heights = |w: &Evaluated<'_>| -> Result<(f64, f64), Error> {
@@ -2209,8 +2213,28 @@ fn cut_elements(
     for (w, (plan, j)) in walls.iter().zip(plans.iter().zip(joined)) {
         let (bottom, top) = heights(w)?;
         spans.push((bottom, top));
+        let i = all.len();
         all.push(if plan.curve.is_some() {
             cuts::Element::new(cuts::Kind::Other, Vec::new())
+        } else if drawn.is_some()
+            && (top_lines[i].is_some() || bottom_lines[i].is_some() || faces[i].is_some())
+        {
+            // For a drawing, a wall under a top line or a top face, or over a bottom line, is
+            // cut by its true shape. The scene's own results keep the flat wall for now: a wall
+            // held as solids loses nothing from its body here (see the branch for solids below).
+            cuts::Element::from_shaped_wall(
+                j,
+                &cuts::WallShape {
+                    path: &plan.path,
+                    left: plan.left,
+                    thickness: plan.thickness,
+                    bottom: plan.bottom,
+                    top,
+                    top_line: top_lines[i].as_ref(),
+                    bottom_line: bottom_lines[i].as_ref(),
+                    face: faces[i].as_ref(),
+                },
+            )
         } else {
             cuts::Element::from_wall(j, bottom, top)
         });

@@ -104,3 +104,60 @@ fn cuts_follow_the_conformance_cases() {
         }
     }
 }
+
+#[test]
+fn a_wall_under_a_top_line_is_held_as_its_true_shape() {
+    use opo_recipe::cuts::WallShape;
+    use opo_recipe::top_line::{Face, TopLine};
+    let region = opo_recipe::MultiPolygon(vec![opo_recipe::Polygon::new(
+        opo_recipe::LineString::from(vec![(0.0, -0.1), (6.0, -0.1), (6.0, 0.1), (0.0, 0.1)]),
+        vec![],
+    )]);
+    let gable = TopLine {
+        points: vec![[0.0, 3.0], [3.0, 4.5], [6.0, 3.0]],
+    };
+    let ramp = TopLine {
+        points: vec![[0.0, 0.0], [6.0, 2.0]],
+    };
+    let face = Face {
+        height: 3.0,
+        slope_along: 0.0,
+        slope_across: 30.0,
+    };
+    let path = [[0.0, 0.0], [6.0, 0.0]];
+    let shape = |top_line, bottom_line, face| WallShape {
+        path: &path,
+        left: 0.1,
+        thickness: 0.2,
+        bottom: 0.5,
+        top: 3.5,
+        top_line,
+        bottom_line,
+        face,
+    };
+    let volume = |s: WallShape<'_>| -> f64 { s.solids(&region).iter().map(|c| c.volume()).sum() };
+    let near = |a: f64, b: f64| assert!((a - b).abs() < 1e-9, "{a} vs {b}");
+    // Flat: 6 x 0.2 x 3.
+    near(volume(shape(None, None, None)), 3.6);
+    // The gable: 0.2 x (6 x 3 + 6 x 1.5 / 2).
+    near(volume(shape(Some(&gable), None, None)), 0.2 * 22.5);
+    // On a ramp, under the gable: less 0.2 x 6 x 2 / 2.
+    near(
+        volume(shape(Some(&gable), Some(&ramp), None)),
+        0.2 * 22.5 - 1.2,
+    );
+    // Under a face 3 m high on the path, sloped across, and under the flat top 3 m above the
+    // base: the face cuts only the right half, by a triangle 0.1 m wide and 0.1 tan 30° high.
+    let t = 30f64.to_radians().tan();
+    near(
+        volume(shape(None, None, Some(&face))),
+        6.0 * (0.6 - 0.1 * 0.1 * t / 2.0),
+    );
+    // The heights start at the wall's base.
+    let solids = shape(Some(&gable), None, None).solids(&region);
+    let top = solids
+        .iter()
+        .map(|c| c.bounds()[1][2])
+        .fold(f64::MIN, f64::max);
+    near(top, 0.5 + 4.5);
+}

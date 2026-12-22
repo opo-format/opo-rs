@@ -182,6 +182,11 @@ impl Convex {
         (r.volume() > 1e-12).then_some(r)
     }
 
+    /// The part on the side `n·p <= c` of a plane, if it has volume.
+    pub fn clip_by(&self, n: V, c: f64) -> Option<Convex> {
+        self.clip(n, c)
+    }
+
     /// The face planes: outward unit normal and offset.
     fn planes(&self) -> Vec<(V, f64)> {
         self.faces

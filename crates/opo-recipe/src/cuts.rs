@@ -110,6 +110,170 @@ impl Element {
     }
 }
 
+/// How a wall's top and underside run, to cut it by its true shape: its path and plan zone,
+/// its base and flat top, and the top line, bottom line (proposals 0019, 0024) and top face
+/// (proposal 0024) it has, if any. Heights of the lines and the face are above the base.
+#[derive(Debug, Clone, Copy)]
+pub struct WallShape<'a> {
+    /// The wall's path, straight segments.
+    pub path: &'a [[f64; 2]],
+    /// Offset of the wall's front (left) face from its path.
+    pub left: f64,
+    /// The wall's thickness.
+    pub thickness: f64,
+    /// Height of the wall's base.
+    pub bottom: f64,
+    /// Height of the wall's flat top, where it has no top line.
+    pub top: f64,
+    /// The top line: points `[distance along the path, height above the base]`.
+    pub top_line: Option<&'a crate::top_line::TopLine>,
+    /// The bottom line, as the top line.
+    pub bottom_line: Option<&'a crate::top_line::TopLine>,
+    /// The top face: a plane in the frame of the path's first leg.
+    pub face: Option<&'a crate::top_line::Face>,
+}
+
+impl WallShape<'_> {
+    /// A plan region of the wall from its underside to its top, as convex solids: the region is
+    /// split at the mitre line of each bend (as [`crate::top_line::legs`] does) and at each
+    /// point of the lines, and each piece is cut by the planes of the top and the underside
+    /// over it, and by the top face.
+    pub fn solids(&self, region: &MultiPolygon<f64>) -> Vec<Convex> {
+        use crate::top_line::TopLine;
+        let flat_top = TopLine::flat(self.top - self.bottom);
+        let flat_bottom = TopLine::flat(0.0);
+        let top = self.top_line.unwrap_or(&flat_top);
+        let under = self.bottom_line.unwrap_or(&flat_bottom);
+        // Every height the wall can reach, with room to spare: the pieces start as prisms over
+        // all of it and are cut down.
+        let lo = self.bottom + under.min().min(0.0) - 1.0;
+        let mut hi = self.bottom + top.max().max(self.top - self.bottom) + 1.0;
+        if self.face.is_some() {
+            hi = hi.max(self.top) + 1.0;
+        }
+        let mut stops: Vec<f64> = self
+            .top_line
+            .into_iter()
+            .chain(self.bottom_line)
+            .flat_map(|l| l.points.iter().map(|p| p[0]))
+            .collect();
+        stops.sort_by(f64::total_cmp);
+        stops.dedup_by(|a, b| (*a - *b).abs() < 1e-12);
+        // The intervals of distance between the stops, open at both ends.
+        let mut spans: Vec<(Option<f64>, Option<f64>)> = Vec::new();
+        let mut prev = None;
+        for s in &stops {
+            spans.push((prev, Some(*s)));
+            prev = Some(*s);
+        }
+        spans.push((prev, None));
+        // A line over an interval: its height above the base at distance `s0` and its slope.
+        let over = |line: &TopLine, a: Option<f64>, b: Option<f64>| -> (f64, f64, f64) {
+            match (a, b) {
+                (Some(a), Some(b)) if b - a > 1e-12 => {
+                    let (h0, h1) = (line.at_right(a), line.at_left(b));
+                    (a, h0, (h1 - h0) / (b - a))
+                }
+                (Some(a), _) => (a, line.at_right(a), 0.0),
+                (None, Some(b)) => (b, line.at_left(b), 0.0),
+                (None, None) => (0.0, line.at_right(0.0), 0.0),
+            }
+        };
+        let mut out = Vec::new();
+        for leg in crate::top_line::legs(self.path, self.left, self.thickness) {
+            // The leg's region is large; the exact difference keeps the region's own corners.
+            let outside = crate::joins::difference_exact(region, &leg.region);
+            let part = crate::joins::difference_exact(region, &outside);
+            if part.0.is_empty() {
+                continue;
+            }
+            let (a0, a1) = (leg.path[0], leg.path[1]);
+            let len = (a1[0] - a0[0]).hypot(a1[1] - a0[1]).max(1e-12);
+            let u = [(a1[0] - a0[0]) / len, (a1[1] - a0[1]) / len];
+            // Distance along the path at a point p: u·p + d.
+            let d = leg.start - (u[0] * a0[0] + u[1] * a0[1]);
+            let prisms = region_solids(&part, lo, hi);
+            for (a, b) in &spans {
+                if let (Some(a), Some(b)) = (a, b) {
+                    if b - a <= 1e-12 {
+                        continue;
+                    }
+                }
+                let (s0, h0, k) = over(top, *a, *b);
+                let (g_s0, g0, kg) = over(under, *a, *b);
+                for prism in &prisms {
+                    let mut piece = Some(prism.clone());
+                    if let Some(a) = a {
+                        piece = piece.and_then(|p| p.clip_by([-u[0], -u[1], 0.0], d - a));
+                    }
+                    if let Some(b) = b {
+                        piece = piece.and_then(|p| p.clip_by([u[0], u[1], 0.0], b - d));
+                    }
+                    // Under the top: z <= base + h0 + k (s - s0).
+                    piece = piece.and_then(|p| {
+                        p.clip_by([-k * u[0], -k * u[1], 1.0], self.bottom + h0 + k * (d - s0))
+                    });
+                    // Over the underside: z >= base + g0 + kg (s - s0).
+                    piece = piece.and_then(|p| {
+                        p.clip_by(
+                            [kg * u[0], kg * u[1], -1.0],
+                            -(self.bottom + g0 + kg * (d - g_s0)),
+                        )
+                    });
+                    if let Some(f) = self.face {
+                        piece = piece.and_then(|p| self.under_face(&p, f));
+                    }
+                    out.extend(piece);
+                }
+            }
+        }
+        out
+    }
+
+    /// The part of a piece under the top face: the face is one plane, in the frame of the
+    /// path's first leg (distance along it, and across it positive to the left).
+    fn under_face(&self, piece: &Convex, f: &crate::top_line::Face) -> Option<Convex> {
+        let (p0, p1) = (self.path[0], self.path[1]);
+        let len = (p1[0] - p0[0]).hypot(p1[1] - p0[1]).max(1e-12);
+        let u = [(p1[0] - p0[0]) / len, (p1[1] - p0[1]) / len];
+        let nu = [-u[1], u[0]];
+        let (ta, tc) = (
+            f.slope_along.to_radians().tan(),
+            f.slope_across.to_radians().tan(),
+        );
+        // z <= base + height + ta (p - p0)·u + tc (p - p0)·nu.
+        let g = [ta * u[0] + tc * nu[0], ta * u[1] + tc * nu[1]];
+        piece.clip_by(
+            [-g[0], -g[1], 1.0],
+            self.bottom + f.height - (g[0] * p0[0] + g[1] * p0[1]),
+        )
+    }
+}
+
+impl Element {
+    /// A joined wall cut by its true shape: as [`Element::from_wall`], but each layer is held
+    /// as convex solids under the wall's top line or top face and over its bottom line, so the
+    /// cuts take what is really there.
+    pub fn from_shaped_wall(wall: &crate::joins::JoinedWall, shape: &WallShape<'_>) -> Element {
+        let mut e = Element::from_wall(wall, shape.bottom, shape.top);
+        for l in &mut e.layers {
+            let solids = shape.solids(&l.region);
+            let [mut lo, mut hi] = [f64::INFINITY, f64::NEG_INFINITY];
+            for s in &solids {
+                let [a, b] = s.bounds();
+                lo = lo.min(a[2]);
+                hi = hi.max(b[2]);
+            }
+            if lo <= hi {
+                l.bottom = lo;
+                l.top = hi;
+            }
+            l.solid = Some(solids);
+        }
+        e
+    }
+}
+
 /// A layer after the cuts.
 #[derive(Debug, Clone)]
 pub struct CutLayer {
