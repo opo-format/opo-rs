@@ -374,9 +374,32 @@ pub fn merge_by_layer<M: PartialEq + Clone>(
         }
         i
     }
+    // The box of each piece, a little wide: two pieces whose boxes do not meet share no edge
+    // and no area, so the costly test is made only for neighbours.
+    let boxes: Vec<[f64; 4]> = pieces
+        .iter()
+        .map(|p| {
+            let mut b = [
+                f64::INFINITY,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                f64::NEG_INFINITY,
+            ];
+            for poly in &p.shape.0 {
+                for c in poly.exterior().coords() {
+                    b = [b[0].min(c.x), b[1].min(c.y), b[2].max(c.x), b[3].max(c.y)];
+                }
+            }
+            [b[0] - 1e-5, b[1] - 1e-5, b[2] + 1e-5, b[3] + 1e-5]
+        })
+        .collect();
     for a in 0..n {
         for b in a + 1..n {
             if pieces[a].material != pieces[b].material {
+                continue;
+            }
+            let (ba, bb) = (&boxes[a], &boxes[b]);
+            if ba[0] > bb[2] || bb[0] > ba[2] || ba[1] > bb[3] || bb[1] > ba[3] {
                 continue;
             }
             let (ra, rb) = (find(&mut parent, a), find(&mut parent, b));

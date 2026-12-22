@@ -56,13 +56,15 @@ impl Evaluation {
     /// `g`). A parameter, slot or derived value of the same name comes first, so a step never
     /// hides one of them.
     pub fn eval(&self, expr: &str) -> Result<Value, Error> {
-        let mut scope = self.env.clone();
-        for (id, value) in &self.geometry {
-            if scope.get(id).is_none() {
-                scope.set(id.clone(), value.clone());
+        // The names of the evaluation first, then the steps' results, looked up in place: a
+        // copy of every value and solid for each expression made a long list of them slow.
+        struct Layered<'a>(&'a Scope, &'a BTreeMap<String, Value>);
+        impl Env for Layered<'_> {
+            fn get(&self, name: &str) -> Option<&Value> {
+                self.0.get(name).or_else(|| self.1.get(name))
             }
         }
-        eval_str(expr, &scope).map_err(|e| Error::Feel {
+        eval_str(expr, &Layered(&self.env, &self.geometry)).map_err(|e| Error::Feel {
             at: expr.into(),
             source: e,
         })
