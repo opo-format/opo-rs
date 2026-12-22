@@ -660,6 +660,66 @@ fn roof_scene(lib: &Library, built: &Path, report: &mut impl FnMut((bool, Value)
             p
         })
         .collect();
+    // The floor slab the walls stand on: no wall may share space with it, and each wall's
+    // foot must meet it (a wall pushed down 2 mm reaches the slab).
+    let slab_folder = built.join("../templates/IfcSlab");
+    match lib.load(&slab_folder) {
+        Err(e) => report((
+            true,
+            json!({"kind": "unmeasured", "scene": "house-roof", "id": "IfcSlab", "message": e.to_string()}),
+        )),
+        Ok(slab_t) => {
+            let foot = json!([[0, 0], [10, 0], [10, 7], [0, 7]]);
+            let inputs = json!({ "boundary": foot });
+            match slab_t.evaluate_in(
+                lib,
+                &none,
+                inputs.as_object().unwrap_or(&none),
+                None,
+                &ctx(3.0),
+            ) {
+                Ok(slab) => {
+                    let slab_parts = slab.model(Lod::High).unwrap_or_default();
+                    if !slab_parts.iter().any(|p| p.kind() == "solid") {
+                        report((
+                            true,
+                            json!({"kind": "unmeasured", "scene": "house-roof", "id": "IfcSlab", "message": "no solid"}),
+                        ));
+                    }
+                    for ((name, _), sw) in walls.iter().zip(&scene.walls) {
+                        let down = sw.body.mapped(&|q| [q[0], q[1], q[2] - 0.002]);
+                        let mut touching = false;
+                        for p in slab_parts.iter().filter(|p| p.kind() == "solid") {
+                            match shared(&sw.body, &p.body) {
+                                Some(v) if v > OVERLAP => report((
+                                    true,
+                                    json!({"kind": "wall-in-slab", "scene": "house-roof", "wall": name, "part": self::name(p), "m3": v}),
+                                )),
+                                Some(_) => {}
+                                None => report((
+                                    true,
+                                    json!({"kind": "unmeasured", "scene": "house-roof", "wall": name, "part": self::name(p)}),
+                                )),
+                            }
+                            if shared(&down, &p.body).is_some_and(|v| v > OVERLAP) {
+                                touching = true;
+                            }
+                        }
+                        if !touching {
+                            report((
+                                false,
+                                json!({"kind": "wall-floats-above-slab", "scene": "house-roof", "wall": name}),
+                            ));
+                        }
+                    }
+                }
+                Err(e) => report((
+                    false,
+                    json!({"kind": "scene-evaluate-error", "scene": "house-roof", "id": "IfcSlab", "message": e.to_string()}),
+                )),
+            }
+        }
+    }
     let solids: Vec<&Part> = parts.iter().filter(|p| p.kind() == "solid").collect();
     for ((name, _), sw) in walls.iter().zip(&scene.walls) {
         let mut touching = false;
