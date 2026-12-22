@@ -38,7 +38,10 @@ fn check_templates() {
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "{text}");
     assert!(
-        text.contains("IfcWall") && text.contains("27 cases: OK"),
+        // 27 cases in the older copy of the IfcWall fixture, 29 in the one that follows the library template.
+        text.contains("IfcWall")
+            && (text.contains("27 cases: OK")
+                || text.contains("29 cases; volume check 29 cases: OK")),
         "{text}"
     );
     // 19 cases before the `centre` option of the slab fixture, 20 after.
