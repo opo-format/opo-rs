@@ -452,7 +452,8 @@ impl Evaluated<'_> {
         }
     }
 
-    /// Evaluate a FEEL expression in the object's environment (a derived value, a parameter).
+    /// Evaluate a FEEL expression in the object's environment (a derived value, a parameter, or
+    /// the result of a recipe step by its id, such as `g.cells` for a `grid` step `g`).
     pub fn value(&self, expr: &str) -> Result<Json, Error> {
         Ok(self.ev.eval(expr).map_err(err)?.to_json())
     }
