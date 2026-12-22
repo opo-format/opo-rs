@@ -8,6 +8,7 @@ For a longer walk through a move, see [upgrading-the-engine.md](https://github.c
 
 ## Unreleased
 
+- `opo-ifc` (not the engine) writes IFC 4 as well as IFC 4.3: `opo_ifc::Options` has a new field `schema` (`Schema::Ifc4x3`, the default, or `Schema::Ifc4`), so end a struct literal with `..Default::default()`; `opo exact --schema ifc4`. The two files differ only in the schema name.
 - `opo section` (no API change) draws a wall alone in the scene, a wall along a full circle or any arc, and a slab or other element with a curved outline: layers whose engine solid is not straight-edged are drawn with chords (96 to a curve), volumes stay exact. A wall the engine did not cut against other elements is drawn as each layer's plan area from the wall's bottom to its top. What cannot be drawn is named on stderr with the reason ("a plaster layer is left out of the section: ...").
 - Fix (no API change): `opo scene` drew nothing for a wall along an arc that meets no other wall (a regression of the join change just before); it is drawn from its own path again.
 - Wall joins with arcs (no API change): a wall along an arc and a straight wall now join as a T when the stem ends on the other wall's face or anywhere inside its thickness, not only on its core line (it was refused with "lies along ... not supported"). `Profile::polygons` drops points closer than a micrometre, so a joined arc wall's outline no longer has edges of a few nanometres that IfcOpenShell could not mesh.
