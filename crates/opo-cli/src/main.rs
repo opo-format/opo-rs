@@ -29,7 +29,7 @@ Usage:
   opo scene SPEC.json [-o FILE.svg]
   opo section SPEC.json [--axis x|y] [--at N] [-o FILE.svg]
   opo exact SPEC.json [-o FILE.json|FILE.ifc]
-  opo audit [--plans] [--sizes] [--scenes] BUILT_ROOT [OBJECT...]
+  opo audit [--plans] [--sizes] [--scenes] [--known FILE] BUILT_ROOT [OBJECT...]
 
 Commands:
   check   Validate unpacked object folders (object.ifcx + layers/): schema, names,
@@ -1282,7 +1282,7 @@ fn coverage(args: &[String]) -> Result<bool, String> {
     Ok(cov.unknown.is_empty())
 }
 
-/// `opo audit [--plans] [--sizes] [--scenes] BUILT_ROOT [OBJECT...]`: see [`audit::run`].
+/// `opo audit [--plans] [--sizes] [--scenes] [--known FILE] BUILT_ROOT [OBJECT...]`: see [`audit::run`].
 fn audit(args: &[String]) -> Result<bool, String> {
     let plans = args.iter().any(|a| a == "--plans");
     let sizes = args.iter().any(|a| a == "--sizes");
@@ -1292,8 +1292,29 @@ fn audit(args: &[String]) -> Result<bool, String> {
         .filter(|a| *a != "--plans" && *a != "--sizes" && *a != "--scenes")
         .cloned()
         .collect();
+    let known = args.iter().position(|a| a == "--known");
+    let known_path = known.and_then(|i| args.get(i + 1)).cloned();
+    if known.is_some() && known_path.is_none() {
+        return Err("--known needs the file with the known overlaps".into());
+    }
+    let args: Vec<String> = match known {
+        Some(i) => args
+            .iter()
+            .enumerate()
+            .filter(|(j, _)| *j != i && *j != i + 1)
+            .map(|(_, a)| a.clone())
+            .collect(),
+        None => args,
+    };
     let root = args.first().ok_or("audit needs the built library folder")?;
-    audit::run(Path::new(root), &args[1..], plans, sizes, scenes)
+    audit::run(
+        Path::new(root),
+        &args[1..],
+        plans,
+        sizes,
+        scenes,
+        known_path.as_deref().map(Path::new),
+    )
 }
 
 fn main() -> ExitCode {
