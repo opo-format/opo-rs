@@ -142,7 +142,7 @@ pub(crate) fn revolution_pieces(b: &Body) -> Option<Vec<Convex>> {
         return None;
     }
     let pts: Vec<[f64; 3]> = outer
-        .faceted(12)
+        .faceted(24)
         .0
         .iter()
         .flat_map(|c| c.points.iter().copied())
@@ -1510,6 +1510,26 @@ mod tests {
         let half = Body::cuboid([0.5, 0.0, 0.0], [1.5, 1.0, 1.0]);
         let s = shared(&loft, &half).unwrap();
         assert!((s - 0.5).abs() < 1e-9, "{s}");
+    }
+
+    #[test]
+    fn a_round_bar_turned_a_short_way_is_measured() {
+        // A 25 mm bar swept 20 degrees about an axis 1 m away: a round bar of a spiral handrail.
+        let bar = Body::Revolution {
+            outer: opo_engine::Loop::circle([0.5, 1.0], 0.0125, 0.0),
+            holes: vec![],
+            center: [0.0; 3],
+            axis: [1.0, 0.0, 0.0],
+            angle: 20.0,
+            rise: 0.0,
+        };
+        let v: f64 = pieces(&bar)
+            .expect("a thin round bar has pieces")
+            .iter()
+            .map(Convex::volume)
+            .sum();
+        let exact = std::f64::consts::PI * 0.0125f64.powi(2) * 1.0 * 20f64.to_radians();
+        assert!((v - exact).abs() / exact < 0.03, "{v} {exact}");
     }
 
     #[test]
