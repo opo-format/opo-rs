@@ -362,6 +362,33 @@ pub struct DrawingItem {
     pub category: Option<PartCategory>,
 }
 
+/// A text an object draws in its plan (an arrow label such as `UP`), from
+/// [`Evaluated::plan_texts`].
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct PlanText {
+    /// The string to draw.
+    pub value: String,
+    /// Where the text is centred, in plan coordinates of the object (z = 0).
+    pub at: [f64; 3],
+    /// The angle of the text's baseline in plan, in degrees, counter-clockwise from the
+    /// object's +x. The `text` operation has no angle yet, so this is 0: the text is read
+    /// along the object's x. An application that turns the object turns this angle with it, and
+    /// does not mirror the text when the object is flipped (the point moves, the letters
+    /// don't).
+    pub angle: f64,
+    /// The height of the letters on paper, in millimetres of the printed sheet, so the text
+    /// stays readable whatever the scale of the plan (the `height` of the `text` operation is
+    /// in printed metres).
+    pub height_mm: f64,
+    /// Line class (`annotation`, `symbol`…) of the item, as for [`DrawingItem::class`].
+    pub class: Option<String>,
+    /// Role of the item, as for [`DrawingItem::role`].
+    pub role: Option<String>,
+    /// Part category of the item, as for [`DrawingItem::category`].
+    pub category: Option<PartCategory>,
+}
+
 /// An evaluated object.
 #[derive(Debug, Clone)]
 pub struct Evaluated<'a> {
@@ -695,6 +722,42 @@ impl Evaluated<'_> {
                     material,
                     category: item.category,
                 });
+            }
+        }
+        Ok(out)
+    }
+
+    /// The texts the plan at a level of detail draws (a stair's `UP` or `DN` at the start of
+    /// its walkline), each with its position, angle and height on paper, in the order of the
+    /// plan's items. [`Evaluated::plan_symbols`] has the curves and areas of the same plan; the
+    /// two together are everything the plan draws that is not cut from the 3D.
+    pub fn plan_texts(&self, lod: Lod) -> Result<Vec<PlanText>, Error> {
+        let id = format!("plan.{}", lod_suffix(lod));
+        let Some(rep) = self.object.def.representation(&id) else {
+            return Ok(Vec::new());
+        };
+        let table = opo_model::LodTable::default();
+        let m = self.flips();
+        let mut out = Vec::new();
+        for item in opo_recipe::derive::drawn_items(rep, &table) {
+            for g in self.ev.items(&item.geometry).map_err(err)? {
+                if let opo_recipe::Shape::Text {
+                    plane: opo_recipe::Plane::Xy,
+                    at,
+                    value,
+                    height,
+                } = &g.shape
+                {
+                    out.push(PlanText {
+                        value: value.clone(),
+                        at: opo_recipe::host::mirror_point([at[0], at[1], 0.0], m),
+                        angle: 0.0,
+                        height_mm: height * 1000.0,
+                        class: item.class.as_ref().map(kind_name),
+                        role: item.role.clone(),
+                        category: item.category,
+                    });
+                }
             }
         }
         Ok(out)
