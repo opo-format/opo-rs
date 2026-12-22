@@ -221,7 +221,7 @@ fn side_areas_follow_top_and_bottom_lines() {
 }
 
 #[test]
-fn what_cannot_be_measured_exactly_is_left_out() {
+fn openings_above_each_other_and_what_is_left_out() {
     // Under a top face sloped across the wall the middle surface is not yet measured: no side
     // areas, rather than an approximation (proposal 0021, §4).
     let q = only_wall(&top_line_wall(
@@ -237,8 +237,8 @@ fn what_cannot_be_measured_exactly_is_left_out() {
     );
     assert!(q.contains_key("GrossFootPrintArea"), "{q:?}");
 
-    // Two openings one above the other could leave nothing of the wall between them: the net
-    // footprint is left out; the side area is exact (15 - 2 x 1.5 m2).
+    // Two openings one above the other, 1.5 m high each, take the whole height together: the
+    // plan loses 1 x 0.2 m2, the middle surface 2 x 1.5 m2.
     let doc: Value = serde_json::from_str(
         &std::fs::read_to_string(spec().join("conformance/joins/wall-quantities.json")).unwrap(),
     )
@@ -296,7 +296,10 @@ fn what_cannot_be_measured_exactly_is_left_out() {
     )
     .unwrap();
     let q = only_wall(&f);
-    assert!(!q.contains_key("NetFootprintArea"), "{q:?}");
+    assert!(
+        (q["NetFootprintArea"].as_f64().unwrap() - 0.8).abs() < 1e-9,
+        "{q:?}"
+    );
     assert!(
         (q["NetSideArea"].as_f64().unwrap() - 12.0).abs() < 1e-9,
         "{q:?}"

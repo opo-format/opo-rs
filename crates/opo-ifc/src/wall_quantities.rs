@@ -11,11 +11,14 @@
 //! - The layers' volumes are each layer's plan, as the joins leave it, times the height, less
 //!   what each opening and niche takes from that layer.
 //!
+//! Openings and niches are boxes along the path, up and across the wall; where they overlap,
+//! the space they take together counts once.
+//!
 //! A quantity that cannot be measured exactly is `None`, never an approximation (proposal
-//! 0021, §4): a wall along an arc that joins another wall or has openings, a wall under a top
-//! face, openings that cross a bend of the path or that could add up to the full height, and,
-//! for the layers, joins that differ with the height, top and bottom lines, arched openings and
-//! layers that wrap.
+//! 0021, §4): a wall along an arc that joins another wall or has openings, side areas under a
+//! top face, net values with a void across a bend of the path or an arched void that overlaps
+//! another, and, for the layers, joins that differ with the height, top and bottom lines,
+//! arched voids and layers that wrap.
 
 use opo_engine::{Body, Profile, SceneWall};
 use opo_recipe::top_line::TopLine;
@@ -421,12 +424,108 @@ fn overlap(a: [f64; 2], b: [f64; 2]) -> bool {
     a[0] < b[1] - EPS && b[0] < a[1] - EPS
 }
 
-/// Whether any two of the ranges overlap.
-fn any_overlap(ranges: &[[f64; 2]]) -> bool {
-    ranges
-        .iter()
-        .enumerate()
-        .any(|(i, a)| ranges[i + 1..].iter().any(|b| overlap(*a, *b)))
+/// Intervals merged where they overlap or touch, in order.
+fn merged(mut xs: Vec<[f64; 2]>) -> Vec<[f64; 2]> {
+    xs.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    let mut out: Vec<[f64; 2]> = Vec::new();
+    for x in xs {
+        match out.last_mut() {
+            Some(l) if x[0] <= l[1] + EPS => l[1] = l[1].max(x[1]),
+            _ => out.push(x),
+        }
+    }
+    out
+}
+
+/// The parts of `[lo, hi]` that the intervals cover.
+fn covered(xs: &[[f64; 2]], lo: f64, hi: f64) -> bool {
+    let mut at = lo;
+    for x in merged(xs.to_vec()) {
+        if x[0] > at + EPS {
+            return false;
+        }
+        at = at.max(x[1]);
+    }
+    at >= hi - EPS
+}
+
+/// Where two interval sets overlap.
+fn intersect(a: &[[f64; 2]], b: &[[f64; 2]]) -> Vec<[f64; 2]> {
+    let mut out = Vec::new();
+    for x in a {
+        for y in b {
+            let (lo, hi) = (x[0].max(y[0]), x[1].min(y[1]));
+            if hi > lo + EPS {
+                out.push([lo, hi]);
+            }
+        }
+    }
+    out
+}
+
+/// A void as a box: along the path, up, and across (offsets from the path).
+#[derive(Clone, Copy)]
+struct Box3 {
+    along: [f64; 2],
+    z: [f64; 2],
+    across: [f64; 2],
+}
+
+/// The space the boxes take, as cells that do not overlap: a range along the path, a range up
+/// and the offsets the boxes cover there (merged).
+struct Cell {
+    along: [f64; 2],
+    z: [f64; 2],
+    across: Vec<[f64; 2]>,
+}
+
+fn cells(boxes: &[Box3]) -> Vec<Cell> {
+    let mut xs: Vec<f64> = boxes.iter().flat_map(|b| b.along).collect();
+    xs.sort_by(f64::total_cmp);
+    xs.dedup_by(|a, b| (*a - *b).abs() <= EPS);
+    let mut out = Vec::new();
+    for w in xs.windows(2) {
+        let along = [w[0], w[1]];
+        let here: Vec<_> = boxes
+            .iter()
+            .filter(|b| b.along[0] <= along[0] + EPS && b.along[1] >= along[1] - EPS)
+            .collect();
+        let mut zs: Vec<f64> = here.iter().flat_map(|b| b.z).collect();
+        zs.sort_by(f64::total_cmp);
+        zs.dedup_by(|a, b| (*a - *b).abs() <= EPS);
+        for v in zs.windows(2) {
+            let z = [v[0], v[1]];
+            let across: Vec<_> = here
+                .iter()
+                .filter(|b| b.z[0] <= z[0] + EPS && b.z[1] >= z[1] - EPS)
+                .map(|b| b.across)
+                .collect();
+            if !across.is_empty() {
+                out.push(Cell {
+                    along,
+                    z,
+                    across: merged(across),
+                });
+            }
+        }
+    }
+    out
+}
+
+/// The offsets (across the wall) where the cells of one range along the path take the wall's
+/// whole height `[lo, hi]`: the offsets every cell from `lo` to `hi` covers.
+fn through_offsets(slab: &[&Cell], lo: f64, hi: f64) -> Vec<[f64; 2]> {
+    let zs: Vec<_> = slab.iter().map(|c| c.z).collect();
+    if !covered(&zs, lo, hi) {
+        return Vec::new();
+    }
+    let mut out = vec![[f64::NEG_INFINITY, f64::INFINITY]];
+    for c in slab {
+        if c.z[1] > lo + EPS && c.z[0] < hi - EPS {
+            out = intersect(&out, &c.across);
+        }
+    }
+    out
 }
 
 /// A wall along straight legs, with its section and its plan before openings.
@@ -453,13 +552,44 @@ fn straight(sw: &SceneWall, gross_body: &Body) -> Option<WallQuantities> {
         bottom_line: Heights::line(&s.bottom_line),
     };
     let lined = heights.top_line.is_some() || heights.bottom_line.is_some();
+    let m = s.left - t / 2.0;
     // The net solid is the gross one less one cutter for each of the section's voids.
     let cutters = match &sw.body {
         Body::Difference { minus, .. } => minus.len(),
         _ => 0,
     };
     let voids_known = cutters == s.voids.len();
-    let through = |across: Option<[f64; 2]>| across.is_none();
+    // The voids on each leg: boxes, and outlines that are not boxes (arches). A void across a
+    // bend is not measured.
+    let mut boxes: Vec<Vec<Box3>> = vec![Vec::new(); legs.len()];
+    let mut shaped: Vec<Vec<usize>> = vec![Vec::new(); legs.len()];
+    let mut placed = true;
+    for (k, (range, v)) in s.voids.iter().enumerate() {
+        let Some(i) = leg_of(&legs, *range) else {
+            placed = false;
+            continue;
+        };
+        if is_box(*range, v) {
+            let across = v.across.unwrap_or([s.left - t - 1.0, s.left + 1.0]);
+            boxes[i].push(Box3 {
+                along: *range,
+                z: v.z,
+                across: [across[0].min(across[1]), across[0].max(across[1])],
+            });
+        } else {
+            shaped[i].push(k);
+        }
+    }
+    let cells: Vec<Vec<Cell>> = boxes.iter().map(|b| cells(b)).collect();
+    // A shaped void that overlaps another void is not measured.
+    let shaped_apart = s.voids.iter().enumerate().all(|(k, (r, v))| {
+        is_box(*r, v)
+            || s.voids
+                .iter()
+                .enumerate()
+                .all(|(j, (r2, v2))| j == k || !overlap(*r, *r2) || !overlap(v.z, v2.z))
+    });
+    let net_ok = voids_known && placed && shaped_apart;
     let mut q = WallQuantities::default();
 
     // Footprint: the plan; with height ranges whose plans differ, their union (not measured).
@@ -467,43 +597,51 @@ fn straight(sw: &SceneWall, gross_body: &Body) -> Option<WallQuantities> {
     if one_plan {
         q.gross_footprint = Some(area(&pieces[0].1));
     }
-    // Less the openings through the whole thickness and height.
+    // Less the plan where voids take the whole height.
     q.net_footprint = (|| {
         let gross = q.gross_footprint?;
-        if !voids_known {
-            return None;
-        }
-        let voids: Vec<_> = s.voids.iter().filter(|(_, v)| through(v.across)).collect();
-        if voids.is_empty() {
+        if s.voids.is_empty() {
             return Some(gross);
         }
-        if s.face.is_some() {
+        if !net_ok || s.face.is_some() {
             return None;
         }
-        let mut full = Vec::new();
-        let mut partial = Vec::new();
-        for (range, v) in &voids {
-            let [bottom, top] = heights.range(range[0], range[1]);
-            if v.z[0] > bottom[1] + EPS || v.z[1] < top[0] - EPS {
-                partial.push(*range);
-            } else if v.z[0] <= bottom[0] + EPS && v.z[1] >= top[1] - EPS && is_box(*range, v) {
-                full.push(*range);
-            } else {
+        // A shaped void could reach the whole height only where its box does.
+        for k in shaped.iter().flatten() {
+            let (r, v) = &s.voids[*k];
+            let [bottom, top] = heights.range(r[0], r[1]);
+            if v.across.is_none() && v.z[0] <= bottom[1] + EPS && v.z[1] >= top[0] - EPS {
                 return None;
             }
         }
-        // Openings above each other could leave nothing between them; overlapping ones would
-        // be taken away twice.
-        if any_overlap(&partial) || any_overlap(&full) {
-            return None;
-        }
         let mut net = gross;
-        for range in full {
-            let leg = &legs[leg_of(&legs, range)?];
-            net -= area_in(
-                &pieces[0].1,
-                &void_plan(leg, range, [s.left + 1.0, s.left - t - 1.0]),
-            );
+        for (i, leg_cells) in cells.iter().enumerate() {
+            let mut slabs: Vec<[f64; 2]> = leg_cells.iter().map(|c| c.along).collect();
+            slabs.dedup_by(|a, b| (a[0] - b[0]).abs() <= EPS && (a[1] - b[1]).abs() <= EPS);
+            for along in slabs {
+                let slab: Vec<&Cell> = leg_cells
+                    .iter()
+                    .filter(|c| (c.along[0] - along[0]).abs() <= EPS)
+                    .collect();
+                let [bottom, top] = heights.range(along[0], along[1]);
+                // Sure: the whole height wherever the wall is highest and lowest; possible:
+                // where it is lowest and highest. They must agree.
+                let sure = through_offsets(&slab, bottom[0], top[1]);
+                let possible = through_offsets(&slab, bottom[1], top[0]);
+                let width = |x: &[[f64; 2]]| x.iter().map(|y| y[1] - y[0]).sum::<f64>();
+                if (width(&sure) - width(&possible)).abs() > EPS {
+                    return None;
+                }
+                if sure.is_empty() {
+                    continue;
+                }
+                if !one_plan {
+                    return None;
+                }
+                for o in sure {
+                    net -= area_in(&pieces[0].1, &void_plan(&legs[i], along, o));
+                }
+            }
         }
         Some(net)
     })();
@@ -511,28 +649,12 @@ fn straight(sw: &SceneWall, gross_body: &Body) -> Option<WallQuantities> {
     // Side areas: the middle surface inside the plan, under the top and over the bottom, less
     // the voids that reach it.
     if s.face.is_none() {
-        let m = s.left - t / 2.0;
         let far = 1e2 + legs.iter().map(|l| l.length).sum::<f64>();
-        let reaches = |across: Option<[f64; 2]>| match across {
-            None => true,
-            Some(c) => c[0].min(c[1]) < m - EPS && c[0].max(c[1]) > m + EPS,
-        };
-        let cutting: Vec<_> = s.voids.iter().filter(|(_, v)| reaches(v.across)).collect();
-        // Voids that overlap on the middle surface would be taken away twice.
-        let apart = cutting.iter().enumerate().all(|(i, (r, v))| {
-            cutting[i + 1..]
-                .iter()
-                .all(|(r2, v2)| !overlap(*r, *r2) || !overlap(v.z, v2.z))
-        });
+        let reaches = |across: &[[f64; 2]]| across.iter().any(|c| c[0] < m - EPS && c[1] > m + EPS);
         let mut gross = 0.0;
-        let mut net = (voids_known && apart).then_some(0.0);
+        let mut net = net_ok.then_some(0.0);
         for (i, (a, b)) in middle(&legs, m, far).into_iter().enumerate() {
             let leg = &legs[i];
-            let on_leg: Option<Vec<_>> = cutting
-                .iter()
-                .map(|(r, v)| Some((leg_of(&legs, *r)? == i).then_some((*r, v))))
-                .collect();
-            let on_leg: Option<Vec<_>> = on_leg.map(|v| v.into_iter().flatten().collect());
             for (z, plan) in &pieces {
                 for [t0, t1] in clip(a, b, plan) {
                     let p = |t: f64| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
@@ -543,20 +665,28 @@ fn straight(sw: &SceneWall, gross_body: &Body) -> Option<WallQuantities> {
                     gross += whole;
                     net = net.and_then(|n| {
                         let mut left = whole;
-                        for (r, v) in on_leg.as_ref()? {
-                            if is_box(*r, v) {
-                                left -= signed_area(&clip_convex(&region, &rect(*r, v.z)));
-                            } else if lined {
+                        for c in cells[i].iter().filter(|c| reaches(&c.across)) {
+                            left -= signed_area(&clip_convex(&region, &rect(c.along, c.z)));
+                        }
+                        for k in &shaped[i] {
+                            let (_, v) = &s.voids[*k];
+                            let reaches_m = match v.across {
+                                None => true,
+                                Some(c) => reaches(&[[c[0].min(c[1]), c[0].max(c[1])]]),
+                            };
+                            if !reaches_m {
+                                continue;
+                            }
+                            if lined {
                                 return None;
-                            } else {
-                                // The region is a rectangle here: clip the outline by it.
-                                for o in &v.outline {
-                                    let mut o = o.clone();
-                                    if signed_area(&o) < 0.0 {
-                                        o.reverse();
-                                    }
-                                    left -= signed_area(&clip_convex(&o, &region));
+                            }
+                            // The region is a rectangle here: clip the outline by it.
+                            for o in &v.outline {
+                                let mut o = o.clone();
+                                if signed_area(&o) < 0.0 {
+                                    o.reverse();
                                 }
+                                left -= signed_area(&clip_convex(&o, &region));
                             }
                         }
                         Some(n + left)
@@ -571,11 +701,12 @@ fn straight(sw: &SceneWall, gross_body: &Body) -> Option<WallQuantities> {
     // Each layer's volumes: only for a wall of one plan with a flat top and bottom whose
     // layers do not wrap.
     q.layers = (|| {
-        if lined || s.face.is_some() || !one_plan || !voids_known {
+        if lined || s.face.is_some() || !one_plan || !net_ok {
             return None;
         }
         if s.layers.iter().any(|(l, _)| l.wrap.at_ends())
             || (!s.voids.is_empty() && s.layers.iter().any(|(l, _)| l.wrap.at_openings()))
+            || shaped.iter().any(|k| !k.is_empty())
         {
             return None;
         }
@@ -592,10 +723,6 @@ fn straight(sw: &SceneWall, gross_body: &Body) -> Option<WallQuantities> {
         if plans.len() != s.layers.len() {
             return None;
         }
-        let ranges: Vec<_> = s.voids.iter().map(|(r, _)| *r).collect();
-        if any_overlap(&ranges) {
-            return None;
-        }
         let mut out: Vec<[f64; 2]> = plans
             .iter()
             .map(|p| {
@@ -603,19 +730,18 @@ fn straight(sw: &SceneWall, gross_body: &Body) -> Option<WallQuantities> {
                 [v, v]
             })
             .collect();
-        for (range, v) in &s.voids {
-            if !is_box(*range, v) {
-                return None;
-            }
-            let dz = v.z[1].min(hi) - v.z[0].max(lo);
-            if dz <= 0.0 {
-                continue;
-            }
-            let leg = &legs[leg_of(&legs, *range)?];
-            let across = v.across.unwrap_or([s.left + 1.0, s.left - t - 1.0]);
-            let cut = void_plan(leg, *range, across);
-            for (k, p) in plans.iter().enumerate() {
-                out[k][1] -= area_in(p, &cut) * dz;
+        for (i, leg_cells) in cells.iter().enumerate() {
+            for c in leg_cells {
+                let dz = c.z[1].min(hi) - c.z[0].max(lo);
+                if dz <= 0.0 {
+                    continue;
+                }
+                for o in &c.across {
+                    let cut = void_plan(&legs[i], c.along, *o);
+                    for (k, p) in plans.iter().enumerate() {
+                        out[k][1] -= area_in(p, &cut) * dz;
+                    }
+                }
             }
         }
         // The layers make up the solids, or the plans are not what the solids are made of.
