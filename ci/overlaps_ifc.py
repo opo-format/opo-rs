@@ -63,11 +63,6 @@ def main(path):
             if vol > LIMIT:
                 found.setdefault((a.id(), b.id()), [a, b, 0.0])[2] += vol
     for a, b, vol in found.values():
-        # Walls that end under a pitched roof share a sliver where they join (opo-rs#284).
-        # Listed, not counted, until that is fixed; anything larger than 4 litres still fails.
-        if a.is_a("IfcWall") and b.is_a("IfcWall") and vol < 4e-3:
-            print(f"known (opo-rs#284): {a.Name} and {b.Name} share {vol * 1e6:.0f} cm3")
-            continue
         problems.append(f"{a.is_a()} {a.Name} and {b.is_a()} {b.Name} share {vol * 1e6:.0f} cm3")
     for s in sorted(set(skipped)):
         print(f"not a closed solid, not compared: {s}")

@@ -32,7 +32,7 @@ def main(path):
     counts = {}
     for e in f.by_type("IfcProduct"):
         counts[e.is_a()] = counts.get(e.is_a(), 0) + 1
-    for cls, n in [("IfcWall", 11), ("IfcDoor", 6), ("IfcWindow", 10), ("IfcSlab", 2), ("IfcRoof", 1),
+    for cls, n in [("IfcWall", 8), ("IfcDoor", 6), ("IfcWindow", 10), ("IfcSlab", 2), ("IfcRoof", 1),
                    ("IfcStair", 1), ("IfcCurtainWall", 1), ("IfcSanitaryTerminal", 3), ("IfcFurniture", 4),
                    ("IfcSpace", 6), ("IfcOpeningElement", 16)]:
         if counts.get(cls) != n:
@@ -73,11 +73,12 @@ def main(path):
         got = element.get_psets(sp, qtos_only=True)["Qto_SpaceBaseQuantities"]["NetFloorArea"]
         if element.get_aggregate(sp).Name != storey or abs(got - area) > 0.01:
             problems.append(f"room {sp.Name}: storey {element.get_aggregate(sp).Name}, area {got}")
-    # The first-floor slab has the stair opening: its net area is less than its gross.
+    # The first-floor slab is cut back for the stair: it covers the house less the stair's
+    # about 5 m2, and stops at the inner faces of the outside walls (not at their outer faces).
     slab = [s for s in f.by_type("IfcSlab") if s.Name == "First floor slab"][0]
     q = element.get_psets(slab, qtos_only=True).get("Qto_SlabBaseQuantities", {})
-    if not q or not q["NetArea"] < q["GrossArea"] - 4.0:
-        problems.append(f"first-floor slab has no stair opening: {q}")
+    if not q or not 58.0 < q["GrossArea"] < 59.0:
+        problems.append(f"first-floor slab is not cut back for the stair: {q}")
     # The stair stands on the ground floor and the curtain wall is a glazed facade.
     for cls in ("IfcStair", "IfcCurtainWall", "IfcRoof"):
         for e in f.by_type(cls):
