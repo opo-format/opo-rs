@@ -127,6 +127,35 @@ fn with(rule: serde_json::Value, k: &str, v: serde_json::Value) -> serde_json::V
 }
 
 #[test]
+fn with_only_the_start_or_the_end() {
+    let start = grid(
+        straight(),
+        json!([with(upright(), "ends", json!("start"))]),
+        json!([]),
+    );
+    near(&ats(&start), &[0.0, 1.2, 2.4, 3.6, 4.8]);
+    let end = grid(
+        straight(),
+        json!([with(upright(), "ends", json!("end"))]),
+        json!([]),
+    );
+    near(&ats(&end), &[1.2, 2.4, 3.6, 4.8, 6.0]);
+    let both = grid(
+        straight(),
+        json!([with(upright(), "ends", json!("both"))]),
+        json!([]),
+    );
+    near(&ats(&both), &[0.0, 1.2, 2.4, 3.6, 4.8, 6.0]);
+    // Anything else is an invalid rule.
+    let bad = grid(
+        straight(),
+        json!([with(upright(), "ends", json!("middle"))]),
+        json!([]),
+    );
+    assert!(ids(&bad).is_empty());
+}
+
+#[test]
 fn with_the_ends() {
     let g = grid(
         straight(),
@@ -226,6 +255,25 @@ fn level_members() {
         &nums(field(&list(&g, "supports")[0], "depth_axis")),
         &[0.0, 0.0, -1.0],
     );
+}
+
+#[test]
+fn a_level_member_stops_short_of_the_ends_of_its_run() {
+    let g = grid(
+        straight(),
+        json!([with(level(), "inset", json!(0.4))]),
+        json!([]),
+    );
+    let s = list(&g, "supports");
+    near(&pt(field(&s[0], "path"), 0), &[0.4, 0.0, 1.1]);
+    near(&pt(field(&s[0], "path"), 1), &[5.6, 0.0, 1.1]);
+    near(&[num(field(&s[0], "length"))], &[5.2]);
+    let g = grid(
+        straight(),
+        json!([with(level(), "inset", json!(3.5))]),
+        json!([]),
+    );
+    assert!(list(&g, "supports").is_empty());
 }
 
 #[test]

@@ -545,6 +545,57 @@ fn the_application_chooses_how_walls_meet() {
     assert_ne!(automatic, scene(Some(JoinKind::None)));
 }
 
+#[test]
+fn a_join_saved_on_the_wall_is_read_as_an_override() {
+    // Proposal 0046: `join_start` on a wall is the same as an override on that wall end, and
+    // an override in the call replaces it.
+    use opo_engine::build_scene_with_joins;
+    use opo_recipe::joins::{JoinKind, JoinOverride, WallEnd};
+    let lib = Library::new(&fixtures());
+    let wall = lib
+        .load(&fixtures().join("library/templates/IfcWall"))
+        .unwrap();
+    let none = Map::new();
+    let a = wall
+        .evaluate(&lib, &none, &path(json!([[0, 0], [5, 0]])), None)
+        .unwrap();
+    let with = |saved: Option<&str>| {
+        let mut values = Map::new();
+        if let Some(s) = saved {
+            values.insert("join_start".into(), json!(s));
+        }
+        wall.evaluate(&lib, &values, &path(json!([[0, 0], [0, 4]])), None)
+            .unwrap()
+    };
+    let (plain, butt, none_kind) = (with(None), with(Some("butt")), with(Some("none")));
+    let o = |kind| {
+        [JoinOverride {
+            wall: 1,
+            end: WallEnd::Start,
+            kind,
+        }]
+    };
+    let scene = |b, joins: &[JoinOverride]| {
+        build_scene_with_joins(&[&a, b], &[], Lod::Medium, joins).unwrap()
+    };
+    assert_eq!(
+        scene(&butt, &[]),
+        scene(&plain, &o(JoinKind::Butt)),
+        "a butt saved on the wall is a butt override"
+    );
+    assert_eq!(
+        scene(&none_kind, &[]),
+        scene(&plain, &o(JoinKind::None)),
+        "so is none"
+    );
+    assert_ne!(scene(&butt, &[]), scene(&plain, &[]));
+    assert_eq!(
+        scene(&butt, &o(JoinKind::Mitre)),
+        scene(&plain, &[]),
+        "an override in the call replaces the saved value (a mitre is automatic at an L)"
+    );
+}
+
 /// Plan area of a profile made of straight edges.
 fn opo_recipe_bounds(b: &Body) -> ([f64; 3], [f64; 3]) {
     let mut pts = Vec::new();

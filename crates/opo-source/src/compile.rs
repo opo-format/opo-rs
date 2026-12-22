@@ -622,6 +622,14 @@ pub fn compile(
     if let Some(v) = src.get("interface") {
         a.insert("opo::interface".into(), v.clone());
     }
+    if let Some(v) = src.get("values") {
+        if !v.is_object() {
+            return Err(err(
+                "object.yaml: values must be a map from a name to a value",
+            ));
+        }
+        a.insert("opo::values".into(), v.clone());
+    }
 
     let def = TypeDefinition::from_attributes(&a).map_err(|e| {
         err(format!(
@@ -846,13 +854,13 @@ mod tests {
         let mut v = json!({"h": {"value": 1.0, "status": "illustrative", "note": "n"}});
         strip(&mut v, "parameters", &mut prov).unwrap();
         let map = json!({
-            "rules.derived.tube_count.expr@0.046": {"status": "illustrative", "note": "Tube pitch."},
+            "rules.derived.tube_count.expr": {"status": "illustrative", "note": "Tube pitch."},
             "parameters.plate_preset.options.eu_86": {"status": "norm", "source": "en-x"}
         });
         merge_provenance_map(Some(map), &mut prov).unwrap();
         assert_eq!(prov.len(), 3);
         assert_eq!(
-            prov["rules.derived.tube_count.expr@0.046"],
+            prov["rules.derived.tube_count.expr"],
             json!({"status": "illustrative", "note": "Tube pitch."})
         );
         merge_provenance_map(None, &mut prov).unwrap();
@@ -862,6 +870,7 @@ mod tests {
             json!({"values.a": {"status": "to_verify"}}),
             json!({"values.a": {"status": "norm", "source": "s", "value": 1}}),
             json!({"values.a@": {"status": "illustrative", "note": "n"}}),
+            json!({"rules.derived.a.expr@0.046": {"status": "illustrative", "note": "n"}}),
             json!(["values.a"]),
         ] {
             assert!(merge_provenance_map(Some(bad), &mut prov.clone()).is_err());
