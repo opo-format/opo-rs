@@ -766,6 +766,18 @@ impl Body {
             minus: first,
         } = &**from
         {
+            // Only a curved cutter is measured apart from the others, and then each takes its
+            // volume out whole: cutters that share space would be counted twice. Straight-edged
+            // cutters are taken one after the other and need no such care.
+            let curved = |b: &Body| crate::convex::from_body(b).is_none();
+            if (first.iter().any(curved) || minus.iter().any(curved))
+                && cutters_overlap(first, minus)
+            {
+                return Err(
+                    "a body cut twice by cutters that share space, one of them curved, is not measured exactly"
+                        .to_string(),
+                );
+            }
             let mut all = first.clone();
             all.extend(minus.iter().cloned());
             return Body::Difference {
@@ -1266,6 +1278,42 @@ fn curved_prism_minus_boxes(from: &Body, minus: &[Body]) -> Option<f64> {
         taken += plan.intersection(&hull).unsigned_area() * z;
     }
     Some(from.volume() - taken)
+}
+
+/// Whether any cutter of `a` shares space with any cutter of `b`: found on the straight-edged
+/// approximation of curved cutters where it can be made, else by the boxes around them (a box
+/// is a yes where the cutters might meet, so a refusal is never wrong, only early).
+fn cutters_overlap(a: &[Body], b: &[Body]) -> bool {
+    let pieces = |x: &Body| crate::convex::from_body(&x.faceted(24));
+    for x in a {
+        for y in b {
+            match (pieces(x), pieces(y)) {
+                (Some(px), Some(py)) => {
+                    for p in &px {
+                        for c in &py {
+                            let left: f64 =
+                                p.minus(c).iter().map(crate::convex::Convex::volume).sum();
+                            if p.volume() - left > 1e-9 {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    if let (Some((lo1, hi1)), Some((lo2, hi2))) =
+                        (crate::chord::bounds(x), crate::chord::bounds(y))
+                    {
+                        if (0..3).all(|k| lo1[k] < hi2[k] - 1e-9 && lo2[k] < hi1[k] - 1e-9) {
+                            return true;
+                        }
+                    } else {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 #[cfg(test)]
