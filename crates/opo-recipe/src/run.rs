@@ -521,6 +521,9 @@ impl Runner<'_> {
                 }
             }
         }
+        if let Some(sp) = arg("supports") {
+            g.apply_supports(&senv.eval(sp, &at("supports"))?);
+        }
         if let Some(o) = arg("overrides") {
             g.apply_overrides(&senv.eval(o, &at("overrides"))?);
         }
