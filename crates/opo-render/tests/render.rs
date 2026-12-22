@@ -191,6 +191,7 @@ fn derived_plan_is_cut_from_the_model() {
         exclude_parts: None,
         lod_exceptions: None,
         overhead_items: None,
+        cut_height: None,
     });
     let svg = plan_svg(&def, &ev, "plan.medium", 50.0).unwrap();
     if let Some(dir) = std::env::var_os("OPO_RENDER_OUT") {
@@ -240,6 +241,7 @@ fn low_detail_plans_fill_masonry_and_concrete() {
         exclude_parts: None,
         lod_exceptions: None,
         overhead_items: None,
+        cut_height: None,
     });
     let svg = plan_svg(&def, &ev, "plan.medium", 100.0).unwrap();
     assert!(svg.contains("fill=\"#3c3c3c\""), "the wall is filled solid");
@@ -280,6 +282,7 @@ fn part_categories_follow_the_lod_table() {
             exclude_parts: None,
             lod_exceptions: exc,
             overhead_items: None,
+            cut_height: None,
         });
         plan_svg(def, &ev, "plan.medium", 50.0).unwrap()
     };
@@ -666,6 +669,7 @@ fn overhead_items_are_drawn_whole_from_above_and_not_cut() {
         exclude_parts: None,
         lod_exceptions: None,
         overhead_items: None,
+        cut_height: None,
     });
     let plain = plan_svg(&def, &ev, "plan.medium", 50.0).unwrap();
     let rep = def
@@ -698,5 +702,62 @@ fn overhead_items_are_drawn_whole_from_above_and_not_cut() {
             .iter()
             .any(|p| p.to_string().contains("no_such_item")),
         "an unknown name is reported: {problems:?}"
+    );
+}
+
+#[test]
+fn a_derived_plan_may_set_its_own_cut_height() {
+    // Proposal 0056: `derive.cut_height` replaces the view's cut height for that plan.
+    let spec = spec_dir().join("conformance/fixtures");
+    let resolver = DirResolver {
+        prefix: "opo-format/".into(),
+        root: spec.clone(),
+    };
+    let _ = resolver;
+    let resolver = DirResolver {
+        prefix: "opo-format.org/".into(),
+        root: spec.clone(),
+    };
+    let mut def = load_type(&spec.join("examples/door/single-swing-door")).unwrap();
+    let ev = run(&def, &Input::default(), &resolver).unwrap();
+    let rep = def
+        .representations
+        .iter_mut()
+        .find(|r| r.id == "plan.medium")
+        .unwrap();
+    rep.items = None;
+    rep.overlay = None;
+    rep.source = opo_model::RepresentationSource::Derived;
+    rep.derive = Some(opo_model::Derive {
+        from: "model.medium".into(),
+        method: opo_model::DeriveMethod::CutOrProject,
+        exclude_parts: None,
+        lod_exceptions: None,
+        overhead_items: None,
+        cut_height: None,
+    });
+    let plain = plan_svg(&def, &ev, "plan.medium", 50.0).unwrap();
+    let set = |def: &mut opo_model::TypeDefinition, e: Option<&str>| {
+        let rep = def
+            .representations
+            .iter_mut()
+            .find(|r| r.id == "plan.medium")
+            .unwrap();
+        rep.derive.as_mut().unwrap().cut_height = e.map(String::from);
+    };
+    set(&mut def, Some("view.cut_height"));
+    assert_eq!(
+        plain,
+        plan_svg(&def, &ev, "plan.medium", 50.0).unwrap(),
+        "the view's own height gives the same drawing"
+    );
+    set(&mut def, Some("0.05"));
+    let low = plan_svg(&def, &ev, "plan.medium", 50.0).unwrap();
+    assert_ne!(plain, low, "a lower cut draws a different plan");
+    set(&mut def, Some("no_such_name"));
+    assert_eq!(
+        plain,
+        plan_svg(&def, &ev, "plan.medium", 50.0).unwrap(),
+        "an expression that gives no number falls back to the view's height"
     );
 }

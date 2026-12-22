@@ -356,6 +356,19 @@ pub fn cut_height(ev: &Evaluation) -> f64 {
     }
 }
 
+/// The height a derived plan is cut at: its own `derive.cut_height` where it has one and it
+/// gives a number (proposal 0056), else the view's ([`cut_height`]).
+pub fn plan_cut_height(ev: &Evaluation, d: &Derive) -> f64 {
+    if let Some(expr) = &d.cut_height {
+        if let Ok(Value::Number(x)) = ev.eval(expr) {
+            if x.is_finite() && x >= 0.0 {
+                return x;
+            }
+        }
+    }
+    cut_height(ev)
+}
+
 /// The items of the source representation a derived representation is made from: every item
 /// except voids, excluded parts, items named in `overhead_items` (see [`overhead_items`]), and
 /// parts whose category the level-of-detail table hides or draws as a symbol in `view`

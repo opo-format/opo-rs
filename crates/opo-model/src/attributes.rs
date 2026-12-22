@@ -1110,6 +1110,10 @@ pub struct Derive {
     /// height (proposal 0055).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overhead_items: Option<Vec<String>>,
+    /// A FEEL expression for the height, in metres, at which this plan is cut, instead of the
+    /// view's `view.cut_height` (proposal 0056).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cut_height: Option<String>,
 }
 
 /// Derivation methods.

@@ -257,8 +257,8 @@ fn bake_derived(
     report: &mut BakeReport,
 ) -> Result<(), Error> {
     use opo_model::{DeriveMethod, LineClass};
-    use opo_recipe::derive::{cut_height, section, source_solids, visible_edges_below};
-    let h = cut_height(ev);
+    use opo_recipe::derive::{plan_cut_height, section, source_solids, visible_edges_below};
+    let h = plan_cut_height(ev, d);
     let view = opo_model::DrawingView::of(
         def.representation(rid)
             .map_or(opo_model::Context::Plan, |r| r.context),
