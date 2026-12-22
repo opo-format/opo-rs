@@ -9,7 +9,7 @@
 //! sloped slab, a roof) is held as convex solids ([`crate::convex`]), and so is any layer it
 //! cuts; such layers are cut, measured and drawn from their solids.
 
-use geo::{Area, BooleanOps, MultiPolygon};
+use geo::{Area, BooleanOps, MultiPolygon, Polygon};
 
 use crate::convex::Convex;
 
@@ -401,26 +401,118 @@ pub fn merge_by_layer<M: PartialEq + Clone>(
         }
     }
     let mut order: Vec<usize> = Vec::new();
-    let mut shapes: Vec<(usize, MultiPolygon<f64>)> = Vec::new();
+    let mut shapes: Vec<(usize, Vec<Polygon<f64>>)> = Vec::new();
     for (i, piece) in pieces.iter().enumerate().take(n) {
         let r = find(&mut parent, i);
         match order.iter().position(|&o| o == r) {
-            Some(k) => shapes[k].1 = shapes[k].1.union(&piece.shape),
+            Some(k) => shapes[k].1.extend(piece.shape.0.iter().cloned()),
             None => {
                 order.push(r);
-                shapes.push((i, piece.shape.clone()));
+                shapes.push((i, piece.shape.0.clone()));
             }
         }
     }
+    // Each area is the union of its pieces in one pass, after welding corners that lie within
+    // a few micrometres of each other: the polygon kernel moves the corners of what it returns
+    // (by a few nanometres, and by up to a micrometre for coordinates of ten metres), so pieces
+    // that came out of different runs no longer share an edge exactly, and a union of unions
+    // would leave a line where they meet.
     shapes
         .into_iter()
-        .map(|(i, shape)| (pieces[i].material.clone(), pieces[i].element, shape))
+        .map(|(i, polys)| {
+            (
+                pieces[i].material.clone(),
+                pieces[i].element,
+                geo::unary_union(weld(&polys, WELD).iter()),
+            )
+        })
         .collect()
+}
+
+/// The union of regions in one pass, welding corners within a few micrometres of each other
+/// first (see [`merge_by_layer`]): for drawing the outline of walls that were cut and joined one
+/// by one, where uniting them two at a time would leave a line along their joints.
+pub fn union_welded<'a>(
+    shapes: impl IntoIterator<Item = &'a MultiPolygon<f64>>,
+) -> MultiPolygon<f64> {
+    let polys: Vec<Polygon<f64>> = shapes
+        .into_iter()
+        .flat_map(|m| m.0.iter().cloned())
+        .collect();
+    geo::unary_union(weld(&polys, WELD).iter())
+}
+
+/// Corners closer than this (m) are one corner when the pieces of an area are united.
+const WELD: f64 = 3e-6;
+
+/// The polygons with every group of corners within `eps` of each other moved to one of them
+/// (the first met), the repeated corners that this leaves dropped, and the rings that collapse
+/// removed.
+fn weld(polys: &[Polygon<f64>], eps: f64) -> Vec<Polygon<f64>> {
+    use std::collections::HashMap;
+    let mut pts: Vec<(f64, f64)> = Vec::new();
+    for p in polys {
+        for r in std::iter::once(p.exterior()).chain(p.interiors()) {
+            pts.extend(r.coords().map(|c| (c.x, c.y)));
+        }
+    }
+    let cell = |v: f64| (v / eps).floor() as i64;
+    let mut grid: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
+    let mut rep: Vec<usize> = (0..pts.len()).collect();
+    fn root(rep: &mut [usize], mut i: usize) -> usize {
+        while rep[i] != i {
+            rep[i] = rep[rep[i]];
+            i = rep[i];
+        }
+        i
+    }
+    for i in 0..pts.len() {
+        let (cx, cy) = (cell(pts[i].0), cell(pts[i].1));
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for &j in grid.get(&(cx + dx, cy + dy)).into_iter().flatten() {
+                    if (pts[i].0 - pts[j].0).hypot(pts[i].1 - pts[j].1) <= eps {
+                        let (ri, rj) = (root(&mut rep, i), root(&mut rep, j));
+                        if ri != rj {
+                            // The earlier corner stays.
+                            let (keep, go) = (ri.min(rj), ri.max(rj));
+                            rep[go] = keep;
+                        }
+                    }
+                }
+            }
+        }
+        grid.entry((cx, cy)).or_default().push(i);
+    }
+    let mut at = 0usize;
+    let mut ring = |r: &geo::LineString<f64>| -> Option<geo::LineString<f64>> {
+        let mut out: Vec<(f64, f64)> = Vec::new();
+        for _ in r.coords() {
+            let q = pts[root(&mut rep, at)];
+            at += 1;
+            if out.last() != Some(&q) {
+                out.push(q);
+            }
+        }
+        if out.first() != out.last() {
+            out.push(out[0]);
+        }
+        (out.len() >= 4).then(|| geo::LineString::from(out))
+    };
+    let mut out = Vec::new();
+    for p in polys {
+        let exterior = ring(p.exterior());
+        let holes: Vec<_> = p.interiors().iter().filter_map(&mut ring).collect();
+        if let Some(e) = exterior {
+            out.push(Polygon::new(e, holes));
+        }
+    }
+    out
 }
 
 /// Whether two regions share part of an edge, or overlap (touching at a point does not count).
 fn share_edge(a: &MultiPolygon<f64>, b: &MultiPolygon<f64>) -> bool {
-    const TOL: f64 = 2e-7;
+    const TOL: f64 = WELD;
     const MIN: f64 = 1e-6;
     let segs = |m: &MultiPolygon<f64>| -> Vec<([f64; 2], [f64; 2])> {
         m.0.iter()
@@ -1032,5 +1124,52 @@ mod tests {
             &[r[1][0].drawn(DrawingCut::Plan(-0.2)).unsigned_area()],
             &[0.04],
         );
+    }
+
+    #[test]
+    fn pieces_of_one_layer_whose_edges_differ_by_nanometres_are_one_area() {
+        // The polygon kernel moves corners by a few nanometres, so pieces that were united in
+        // different runs touch along edges that no longer coincide exactly. They are still one
+        // area, with no line where they meet.
+        let rect = |x0: f64, x1: f64| {
+            MultiPolygon(vec![Polygon::new(
+                geo::LineString::from(vec![
+                    (x0, 3.54),
+                    (x1, 3.54),
+                    (x1, 3.6),
+                    (x0, 3.6),
+                    (x0, 3.54),
+                ]),
+                vec![],
+            )])
+        };
+        let merged = merge_by_layer([
+            ("slab", 0, 0, rect(-0.4315995, 0.15767479562)),
+            ("slab", 0, 0, rect(0.15767480307, 0.8673140022)),
+        ]);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].2.0.len(), 1, "{:?}", merged[0].2);
+    }
+
+    #[test]
+    fn regions_whose_joint_differs_by_a_micrometre_are_united_without_a_line() {
+        // Coordinates of ten metres move by about a micrometre in the polygon kernel: two walls
+        // cut one at a time no longer meet exactly along their mitre.
+        let rect = |x0: f64, x1: f64| {
+            MultiPolygon(vec![Polygon::new(
+                geo::LineString::from(vec![
+                    (x0, 11.0),
+                    (x1, 11.0),
+                    (x1, 11.3),
+                    (x0, 11.3),
+                    (x0, 11.0),
+                ]),
+                vec![],
+            )])
+        };
+        let (a, b) = (rect(2.0, 5.1234567), rect(5.1234577, 9.0));
+        let all = union_welded([&a, &b]);
+        assert_eq!(all.0.len(), 1);
+        assert_eq!(all.0[0].exterior().0.len(), 5, "{:?}", all.0[0].exterior());
     }
 }
