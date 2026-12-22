@@ -2,6 +2,8 @@
 
 What changed in the public API of the crates applications use (`opo-engine`, and what it re-exports from `opo-recipe`). Newest first. Each release says what breaks for an application and what to do. Non-breaking additions are listed only where an application is likely to want them.
 
+The rules for what is listed and when it may break are in [BREAKING-CHANGES.md](BREAKING-CHANGES.md).
+
 For a longer walk through a move, see [upgrading-the-engine.md](https://github.com/opo-format/opo/blob/main/docs/applications/upgrading-the-engine.md) in the standard.
 
 ## Unreleased (the next version raises `y`: breaking)
