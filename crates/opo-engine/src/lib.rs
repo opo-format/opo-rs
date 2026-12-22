@@ -2515,7 +2515,17 @@ pub fn build_scene_with_areas(
                         part.trimmed = Some(now);
                     }
                 } else if let Some((body, now)) = worked.apply_to_solid(&part.body, gains) {
-                    part.volume = body.volume();
+                    // The volume is exact, or the layer is left as it was and the wall says so.
+                    match opo_recipe::solids::strict_volume(&body) {
+                        Ok(v) => part.volume = v,
+                        Err(why) => {
+                            problems.push(format!(
+                                "solids: a layer of the wall cut by other elements could not be \
+                                 measured exactly with the list ({why}); it is as before the list"
+                            ));
+                            continue;
+                        }
+                    }
                     part.body = body;
                     part.footprint = footprint_of_pieces(&now);
                     // A section is drawn from the straight-edged pieces: a solid that is a
@@ -2580,12 +2590,24 @@ pub fn build_scene_with_areas(
             };
             let mut net = left.volume();
             // The list (proposal 0047): the layer loses every entry that overlaps it, and the
-            // core layer (or the only one) gains what is added, as the wall's solid does.
+            // core layer (or the only one) gains what is added, as the wall's solid does. The
+            // volume is exact, or the layers are not measured (the list says why in the notes).
             if let Some((worked, _)) = &lists[i] {
                 let gains = core.is_none() || core == Some(k + 1);
                 if let Some((body, _)) = worked.apply_to_solid(&left, gains) {
                     left = body;
-                    net = left.volume();
+                    match opo_recipe::solids::strict_volume(&left) {
+                        Ok(v) => net = v,
+                        Err(why) => {
+                            sw.notes.push(format!(
+                                "solids: the volume of each layer is not given: layer {} cannot be \
+                                 measured exactly with the list ({why})",
+                                k + 1
+                            ));
+                            volumes.clear();
+                            break;
+                        }
+                    }
                 } else if gains && worked.adds() {
                     net = left.volume() + worked.added_volume();
                 }
