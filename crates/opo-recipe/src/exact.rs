@@ -155,6 +155,26 @@ const GAUSS: [(f64, f64); 5] = [
 pub struct Loop(pub Vec<NurbsCurve>);
 
 impl Loop {
+    /// The summed length of the curves (for a closed loop, its perimeter).
+    pub fn open_length(&self) -> f64 {
+        self.0
+            .iter()
+            .map(|c| {
+                opo_feel::curve::Piece::Spline(opo_feel::curve::Spline {
+                    degree: c.degree,
+                    knots: c.knots.clone(),
+                    hom: c
+                        .points
+                        .iter()
+                        .zip(&c.weights)
+                        .map(|(p, w)| [p[0] * w, p[1] * w, p[2] * w, *w])
+                        .collect(),
+                })
+                .length()
+            })
+            .sum()
+    }
+
     /// The loop through polygon corners (a closing corner equal to the first is ignored).
     pub fn polygon(points: &[[f64; 3]]) -> Loop {
         let mut pts = points.to_vec();
@@ -596,6 +616,49 @@ impl Body {
         }
     }
 
+    /// The area of the whole surface of a single extrusion, exactly: both caps and the sides
+    /// (the side of a straight edge is the parallelogram of the edge and the direction; a
+    /// curved edge is measured only when the direction is square to the loop's plane). `None`
+    /// for every other body, whose faces may touch or overlap.
+    pub fn surface_area(&self) -> Option<f64> {
+        let Body::Extrusion {
+            outer,
+            holes,
+            direction: d,
+        } = self
+        else {
+            return None;
+        };
+        let n = outer.vector_area();
+        let cross = |a: [f64; 3], b: [f64; 3]| {
+            [
+                a[1] * b[2] - a[2] * b[1],
+                a[2] * b[0] - a[0] * b[2],
+                a[0] * b[1] - a[1] * b[0],
+            ]
+        };
+        let norm = |a: [f64; 3]| (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
+        let square = norm(cross(n, *d)) <= 1e-9 * norm(n).max(1e-300) * norm(*d);
+        let mut sides = 0.0;
+        for l in std::iter::once(outer).chain(holes) {
+            for c in &l.0 {
+                if c.degree == 1 {
+                    for w in c.points.windows(2) {
+                        let e = [w[1][0] - w[0][0], w[1][1] - w[0][1], w[1][2] - w[0][2]];
+                        sides += norm(cross(e, *d));
+                    }
+                } else if square {
+                    sides += Loop(vec![c.clone()]).open_length() * norm(*d);
+                } else {
+                    return None;
+                }
+            }
+        }
+        let flat = |l: &Loop| norm(l.vector_area());
+        let cap = flat(outer) - holes.iter().map(flat).sum::<f64>();
+        Some(2.0 * cap + sides)
+    }
+
     /// The body with every curved edge replaced by chords (`per_curve` to a curve): a body of
     /// straight faces that approximates it, for display and for tests of its measure.
     pub fn faceted(&self, per_curve: usize) -> Body {
@@ -903,6 +966,29 @@ fn plane_name<S: serde::Serializer>(p: &Plane, s: S) -> Result<S::Ok, S::Error> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_surface_of_an_extrusion_is_its_caps_and_sides() {
+        let b = Body::cuboid([0.0, 0.0, 0.0], [1.0, 2.0, 3.0]);
+        assert!((b.surface_area().unwrap() - 2.0 * (2.0 + 3.0 + 6.0)).abs() < 1e-9);
+        // A round pipe: radius 0.5, hole radius 0.25, 2 m long.
+        let pipe = Body::Extrusion {
+            outer: Loop::circle([0.0, 0.0], 0.5, 0.0),
+            holes: vec![Loop::circle([0.0, 0.0], 0.25, 0.0)],
+            direction: [0.0, 0.0, 2.0],
+        };
+        let pi = std::f64::consts::PI;
+        let want = 2.0 * pi * (0.25 - 0.0625) + 2.0 * pi * (0.5 + 0.25) * 2.0;
+        assert!((pipe.surface_area().unwrap() - want).abs() < 1e-6);
+        // A slanted extrusion with curved edges, and a union, are not measured.
+        let slanted = Body::Extrusion {
+            outer: Loop::circle([0.0, 0.0], 0.5, 0.0),
+            holes: vec![],
+            direction: [1.0, 0.0, 2.0],
+        };
+        assert!(slanted.surface_area().is_none());
+        assert!(Body::Union { of: vec![b] }.surface_area().is_none());
+    }
 
     #[test]
     fn a_transformed_body_keeps_its_direction_exact() {
