@@ -711,7 +711,9 @@ impl Body {
             return crate::arc_cut::revolution_minus_volume(from, minus);
         }
         let Some(pieces) = crate::convex::from_body(from) else {
-            return Err("the body cut from has curved edges or is itself a difference".into());
+            return curved_prism_minus_boxes(from, minus).ok_or_else(|| {
+                "the body cut from has curved edges or is itself a difference".to_string()
+            });
         };
         let mut left = pieces.clone();
         let mut curved = Vec::new();
@@ -1117,6 +1119,72 @@ fn plane_name<S: serde::Serializer>(p: &Plane, s: S) -> Result<S::Ok, S::Error> 
         Plane::Yz => "yz",
         Plane::Profile => "profile",
     })
+}
+
+/// The volume of an upright extrusion with curved edges (a wall along lines and arcs) less
+/// cutters that are upright boxes (its openings), or `None` where the body or a cutter is
+/// something else (proposal 0026). A cutter is an upright box when its volume is the area of
+/// its plan outline times its height. The volume taken out is the area its plan outline shares
+/// with the body's plan, times the height they share; the straight sides of an opening meet
+/// the body's outline at points, so the arcs are cut into 8192 chords for that, which keeps
+/// the error below 1e-8 m³ for walls of a few metres. Cutters are taken not to overlap.
+fn curved_prism_minus_boxes(from: &Body, minus: &[Body]) -> Option<f64> {
+    use geo::{Area, BooleanOps, ConvexHull, LineString, MultiPoint, Polygon};
+    let Body::Extrusion {
+        outer,
+        holes,
+        direction,
+    } = from
+    else {
+        return None;
+    };
+    if !holes.is_empty() || direction[0].abs() > 1e-12 || direction[1].abs() > 1e-12 {
+        return None;
+    }
+    let base = outer.0.first()?.points.first()?[2];
+    if outer
+        .0
+        .iter()
+        .flat_map(|c| &c.points)
+        .any(|p| (p[2] - base).abs() > 1e-9)
+    {
+        return None;
+    }
+    let (z0, z1) = (base.min(base + direction[2]), base.max(base + direction[2]));
+    let facets = outer.faceted(8192);
+    let plan = Polygon::new(
+        LineString::from(
+            facets
+                .0
+                .iter()
+                .map(|c| (c.points[0][0], c.points[0][1]))
+                .collect::<Vec<_>>(),
+        ),
+        Vec::new(),
+    );
+    let mut taken = 0.0;
+    for m in minus {
+        // The pieces of one cutter together: an upright box has the volume of its plan outline
+        // times its height.
+        let pieces = crate::convex::from_body(m)?;
+        let pts: Vec<(f64, f64)> = pieces
+            .iter()
+            .flat_map(|c| c.points().map(|p| (p[0], p[1])))
+            .collect();
+        let hull = MultiPoint::from(pts).convex_hull();
+        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        for p in pieces.iter().flat_map(|c| c.points()) {
+            lo = lo.min(p[2]);
+            hi = hi.max(p[2]);
+        }
+        let volume: f64 = pieces.iter().map(crate::convex::Convex::volume).sum();
+        if (volume - hull.unsigned_area() * (hi - lo)).abs() > 1e-9 {
+            return None;
+        }
+        let z = (hi.min(z1) - lo.max(z0)).max(0.0);
+        taken += plan.intersection(&hull).unsigned_area() * z;
+    }
+    Some(from.volume() - taken)
 }
 
 #[cfg(test)]

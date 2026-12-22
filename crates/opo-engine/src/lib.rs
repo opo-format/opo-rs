@@ -813,6 +813,21 @@ pub struct Scene {
     pub elements: Vec<SceneElement>,
 }
 
+/// Where the distance `at` of a [`Placement`] is measured from (proposal 0026).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Anchor {
+    /// The start of the path, along the path (the distance of proposal 0013).
+    #[default]
+    Start,
+    /// The end of the path, back along the path: the object lies `at` before the end.
+    End,
+    /// A drawn vertex of the path (the start of the path is vertex 0), along the path: `at` is
+    /// signed, positive in the direction of travel. The distance is measured on the drawn
+    /// lines, from the point where they meet, so the object keeps its place when the corner
+    /// radius changes.
+    Vertex(usize),
+}
+
 /// An object placed in a wall of a scene.
 #[derive(Debug, Clone, Copy)]
 pub struct Placement<'a, 'b> {
@@ -820,8 +835,11 @@ pub struct Placement<'a, 'b> {
     pub object: &'b Evaluated<'a>,
     /// Index of its wall.
     pub wall: usize,
-    /// Distance of its insertion point along the wall's path.
+    /// Distance of its insertion point along the wall's path, measured from `from`.
     pub at: f64,
+    /// Where `at` is measured from (proposal 0026): the start of the path (the default), its
+    /// end, or a drawn vertex.
+    pub from: Anchor,
     /// Height of the object's z = 0 above the wall's bottom (0: a door on the floor the wall
     /// stands on; a window's sill height for a window drawn from its sill).
     pub height: f64,
@@ -840,9 +858,64 @@ impl<'a, 'b> Placement<'a, 'b> {
             object,
             wall,
             at,
+            from: Anchor::Start,
             height: 0.0,
             offset: 0.0,
             width: None,
+        }
+    }
+}
+
+impl Placement<'_, '_> {
+    /// The distance of the object's insertion point from the start of its wall's path
+    /// (proposal 0026): `at` as given from the start; from the end, back along the path; or
+    /// from a drawn vertex, on the lines as drawn, so that rounding a corner moves nothing
+    /// that is placed from the far side of it.
+    pub fn distance(&self, wall: &Evaluated<'_>) -> Result<f64, Error> {
+        if self.from == Anchor::Start {
+            return Ok(self.at);
+        }
+        let value = wall.ev.eval("path").map_err(err)?;
+        let (length, vertices, rounding) = match &value {
+            opo_feel::Value::List(points) => {
+                let pts: Vec<[f64; 2]> = points
+                    .iter()
+                    .filter_map(|p| match p.as_list() {
+                        Some([x, y, ..]) => Some([x.as_number()?, y.as_number()?]),
+                        _ => None,
+                    })
+                    .collect();
+                let mut at = vec![0.0];
+                for w in pts.windows(2) {
+                    let d = ((w[1][0] - w[0][0]).powi(2) + (w[1][1] - w[0][1]).powi(2)).sqrt();
+                    at.push(at[at.len() - 1] + d);
+                }
+                (at[at.len() - 1], at, None)
+            }
+            v => {
+                let (curve, r) = opo_feel::curve::Curve::from_value_rounded(v, false)
+                    .map_err(|e| Error(format!("path: {e}")))?;
+                let vertices = match &r {
+                    Some(r) => r.vertices.clone(),
+                    None => Vec::new(),
+                };
+                (curve.length(), vertices, r)
+            }
+        };
+        match self.from {
+            Anchor::Start => Ok(self.at),
+            Anchor::End => Ok(length - self.at),
+            Anchor::Vertex(k) => {
+                let drawn = *vertices.get(k).ok_or_else(|| {
+                    Error(format!(
+                        "an object is placed from vertex {k}, which the path of lines does not have"
+                    ))
+                })?;
+                Ok(match rounding {
+                    Some(r) => r.place(drawn + self.at),
+                    None => drawn + self.at,
+                })
+            }
         }
     }
 }
@@ -1303,6 +1376,12 @@ pub fn build_scene_with_elements(
     let mut faces: Vec<Option<opo_recipe::top_line::Face>> = vec![None; walls.len()];
     let mut notes: Vec<Vec<String>> = vec![Vec::new(); walls.len()];
     for (i, w) in walls.iter().enumerate() {
+        // A corner radius that did not fit (proposal 0026).
+        if let Ok(v @ opo_feel::Value::Context(_)) = w.ev.eval("path") {
+            if let Ok((_, Some(r))) = opo_feel::curve::Curve::from_value_rounded(&v, false) {
+                notes[i].extend(r.notes());
+            }
+        }
         let flat = plans[i].top - plans[i].bottom;
         match opo_recipe::top_line::TopLine::from_evaluation(&w.ev, &plans[i]) {
             Ok(Some(t)) if plans[i].bottom.is_finite() => {
@@ -1541,6 +1620,7 @@ pub fn build_scene_with_elements(
             ))
         })?;
         let host = wall.provides()?;
+        let at = p.distance(wall)?;
         let (wall_front, wall_back) = (
             plans[p.wall].left,
             plans[p.wall].left - plans[p.wall].thickness,
@@ -1563,7 +1643,7 @@ pub fn build_scene_with_elements(
                             "an object without a void needs a width in a wall along an arc".into(),
                         )
                     })?;
-                Some(opo_recipe::chord::chord(curve, p.at, width).map_err(err)?)
+                Some(opo_recipe::chord::chord(curve, at, width).map_err(err)?)
             }
             None => None,
         };
@@ -1574,7 +1654,7 @@ pub fn build_scene_with_elements(
         let seat = p.object.seat(&host) + p.offset;
         let (o, d) = match &chord {
             Some(c) => (c.middle, c.direction),
-            None => opo_recipe::joins::point_at(&plans[p.wall].path, p.at),
+            None => opo_recipe::joins::point_at(&plans[p.wall].path, at),
         };
         let place = move |q: [f64; 3]| {
             let y = q[1] + seat;
@@ -1596,7 +1676,7 @@ pub fn build_scene_with_elements(
         {
             let along = [lo[0], hi[0]]
                 .iter()
-                .flat_map(|x| [lo[1], hi[1]].map(|y| p.at + (x - o[0]) * d[0] + (y - o[1]) * d[1]))
+                .flat_map(|x| [lo[1], hi[1]].map(|y| at + (x - o[0]) * d[0] + (y - o[1]) * d[1]))
                 .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), v| {
                     (a.min(v), b.max(v))
                 });
@@ -1618,7 +1698,7 @@ pub fn build_scene_with_elements(
         {
             let along = [lo[0], hi[0]]
                 .iter()
-                .flat_map(|x| [lo[1], hi[1]].map(|y| p.at + (x - o[0]) * d[0] + (y - o[1]) * d[1]))
+                .flat_map(|x| [lo[1], hi[1]].map(|y| at + (x - o[0]) * d[0] + (y - o[1]) * d[1]))
                 .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), v| {
                     (a.min(v), b.max(v))
                 });
@@ -1736,7 +1816,7 @@ pub fn build_scene_with_elements(
                 [hi[0], hi[1]],
             ]
             .iter()
-            .map(|q| p.at + (q[0] - o[0]) * d[0] + (q[1] - o[1]) * d[1])
+            .map(|q| at + (q[0] - o[0]) * d[0] + (q[1] - o[1]) * d[1])
             .collect();
             // How far across the wall the void reaches (offsets from the path, to the left) and
             // its outline in the plane of the wall (an arched head is not a box).
@@ -1766,7 +1846,7 @@ pub fn build_scene_with_elements(
                     across: (!through).then_some(across),
                     outline: placed_void
                         .as_ref()
-                        .map(|v| opo_recipe::wrap::void_outline(v, o, d, p.at))
+                        .map(|v| opo_recipe::wrap::void_outline(v, o, d, at))
                         .unwrap_or_default(),
                 },
             ));
@@ -1919,6 +1999,14 @@ pub fn build_scene_with_elements(
                     let (l, r) = (plan.left - start, plan.left - start - thickness);
                     let profile = if curved_openings[i].is_empty() {
                         exact_layer(walls[i], k)?
+                    } else if curve.pieces.len() > 1 {
+                        // A chain of lines and arcs (proposal 0026): the exact layer less the
+                        // opening strips.
+                        opo_recipe::chord::strip_layer(
+                            exact_layer(walls[i], k)?,
+                            &curved_openings[i],
+                            plan.thickness + 0.05,
+                        )
                     } else {
                         opo_recipe::chord::arc_layer(curve, l, r, &curved_openings[i])
                             .map_err(err)?
