@@ -68,7 +68,7 @@ jobs:
       - name: "Check the files with IfcOpenShell"
         run: |
           python3 -m venv .venv
-          .venv/bin/pip install ifcopenshell
+          .venv/bin/pip install ifcopenshell pytest
           .venv/bin/python -I ci/validate_library_ifc.py ifc-run.log ifc-out
           target/release/examples/building_ifc library/build building.ifc
           .venv/bin/python -I ci/validate_building_ifc.py building.ifc

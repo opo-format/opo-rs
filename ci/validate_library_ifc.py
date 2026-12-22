@@ -3,7 +3,7 @@
 
     python3 -I ci/validate_library_ifc.py RUN_LOG OUT_DIR
 
-IfcOpenShell is an outside checker only: nothing in OPO depends on it. For every file
+IfcOpenShell (with pytest, which its express rules use) is an outside checker only: nothing in OPO depends on it. For every file
 it runs the EXPRESS rules and then checks that each element has a name, a shape, a material
 (or parts) and a property set; for the objects' own files the IFC volume must match the
 engine's `.vol` within 2 %. Exits 1 on any problem not listed in KNOWN.
