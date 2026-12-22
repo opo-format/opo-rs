@@ -497,6 +497,10 @@ impl Wall {
         }
         Ok(out)
     }
+    /// The thickness of the wall: the distance between its two faces.
+    fn thick(&self) -> f64 {
+        self.offs[0] - self.offs[3]
+    }
     /// The line across the path at an end, square to it.
     fn square(&self, end: WallEnd) -> Cut {
         let d = self.end_dir(end);
@@ -740,7 +744,23 @@ fn corner_lines(wa: &Wall, ea: WallEnd, wb: &Wall, eb: WallEnd) -> ([Cut; 3], [C
     let points: Vec<Option<P2>> = (0..4)
         .map(|k| {
             let p = cross_points(&tangent(da, wa.offs[oa[k]]), &tangent(db, wb.offs[ob[k]]));
-            p.first().copied()
+            let p = p.first().copied()?;
+            // Where a face is an arc the tangent is only an approximation: the split line must
+            // pass through the exact crossing of the two faces, so that the joint ends where the
+            // outside faces cross and nothing sticks out beyond both of them.
+            let exact = match (
+                wa.end_boundary(ea, wa.offs[oa[k]]),
+                wb.end_boundary(eb, wb.offs[ob[k]]),
+            ) {
+                (Ok(fa), Ok(fb))
+                    if matches!(fa, Seg::Arc { .. }) || matches!(fb, Seg::Arc { .. }) =>
+                {
+                    nearest_to(cross_points(&fa.under(), &fb.under()), p)
+                        .filter(|q| dist(*q, p) < 0.25 * (wa.thick() + wb.thick()).max(1e-3))
+                }
+                _ => None,
+            };
+            Some(exact.unwrap_or(p))
         })
         .collect();
     let square = Cut {

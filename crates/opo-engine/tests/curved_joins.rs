@@ -425,3 +425,90 @@ fn a_wall_that_ends_near_an_arc_wall_without_touching_it_is_not_refused() {
         );
     }
 }
+
+/// The points where the pieces of a profile's boundaries start and end.
+fn curve_ends(p: &opo_engine::Profile, out: &mut Vec<[f64; 2]>) {
+    use opo_engine::Profile;
+    match p {
+        Profile::Area { outer, holes } => {
+            for l in std::iter::once(outer).chain(holes) {
+                for c in &l.0 {
+                    for q in [c.points.first(), c.points.last()].into_iter().flatten() {
+                        out.push([q[0], q[1]]);
+                    }
+                }
+            }
+        }
+        Profile::Union { of } => of.iter().for_each(|q| curve_ends(q, out)),
+        Profile::Difference { from, minus } => {
+            curve_ends(from, out);
+            minus.iter().for_each(|q| curve_ends(q, out));
+        }
+    }
+}
+
+#[test]
+fn the_outline_of_an_arc_and_a_straight_wall_joined_at_a_corner_has_no_point_beyond_both_faces() {
+    // Walls of 0.3 m: a point of the corner's outline must lie within the band of the straight
+    // wall or within the ring of the arc wall. A joint that ended on the crossing of the two
+    // faces' tangents left a spike below the straight wall's face, beyond both.
+    let lib = Library::new(&fixtures());
+    let wall = load(&lib);
+    // A brick finish, insulation and the core at the back: the back finish has no thickness.
+    let layers = json!({"layers": [
+        {"material": "brick_masonry", "thickness": 0.1, "function": "finish"},
+        {"material": "mineral_wool", "thickness": 0.1, "function": "insulation"},
+        {"material": "concrete_block", "thickness": 0.1, "function": "structure", "core": true}]})
+    .as_object()
+    .unwrap()
+    .clone();
+    let arc = |start: [f64; 2], end: [f64; 2], ccw: bool| {
+        json!({"type": "path", "segments": [
+            {"arc": {"start": start, "end": end, "center": [0, 0], "ccw": ccw}}]})
+    };
+    // (arc, straight wall's start, end, a point on the straight wall's line, its direction)
+    let cases = [
+        (arc([4.0, 0.0], [0.0, 4.0], true), [4.0, 0.0], [8.0, 0.0]),
+        (arc([4.0, 0.0], [0.0, 4.0], true), [8.0, 0.0], [4.0, 0.0]),
+        (arc([0.0, 4.0], [4.0, 0.0], false), [4.0, 0.0], [8.0, 0.0]),
+        (arc([4.0, 0.0], [0.0, 4.0], true), [0.0, 4.0], [0.0, 8.0]),
+        (arc([4.0, 0.0], [0.0, 4.0], true), [4.0, 0.0], [4.0, -4.0]),
+        (arc([4.0, 0.0], [0.0, 4.0], true), [0.0, 8.0], [0.0, 4.0]),
+    ];
+    for (i, (a, s, e)) in cases.iter().enumerate() {
+        let curved = wall
+            .evaluate(&lib, &layers, &path(a.clone()), None)
+            .unwrap();
+        let straight = wall
+            .evaluate(&lib, &layers, &path(json!([s, e])), None)
+            .unwrap();
+        let scene = build_scene(&[&curved, &straight], &[], Lod::Medium)
+            .unwrap_or_else(|e| panic!("case {i}: {e}"));
+        let d: [f64; 2] = [e[0] - s[0], e[1] - s[1]];
+        let l = (d[0] * d[0] + d[1] * d[1]).sqrt();
+        let mut points = 0;
+        for w in &scene.walls {
+            for (profile, _) in &w.layers {
+                let mut corners = Vec::new();
+                curve_ends(profile, &mut corners);
+                for c in corners {
+                    points += 1;
+                    let off = ((c[0] - s[0]) * d[1] - (c[1] - s[1]) * d[0]).abs() / l;
+                    // The arc wall's face goes on past the end of the arc in the plane, so a point
+                    // is within it only over the quarter circle's angles.
+                    let angle = c[1].atan2(c[0]);
+                    let along = (-1e-6..=std::f64::consts::FRAC_PI_2 + 1e-6).contains(&angle);
+                    let ring = (c[0].hypot(c[1]) - 4.0).abs();
+                    assert!(
+                        off <= 0.15 + 1e-6 || (ring <= 0.15 + 1e-6 && along),
+                        "case {i}: ({:.4}, {:.4}) is {off:.4} from the straight wall's \
+                         path and {ring:.4} from the arc's",
+                        c[0],
+                        c[1]
+                    );
+                }
+            }
+        }
+        assert!(points > 8, "case {i}: only {points} points");
+    }
+}
