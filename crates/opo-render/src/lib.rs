@@ -552,11 +552,37 @@ pub fn scene_plan_svg(
             ))
         })?;
         let host = opo_recipe::host::provides(wdef, wev).map_err(rec)?;
-        let seat = opo_recipe::host::flipped_seat_y(o.def, o.ev, &host);
-        let (origin, dir) = opo_recipe::joins::point_at(&plans[o.wall].path, o.at);
+        let mut seat = opo_recipe::host::flipped_seat_y(o.def, o.ev, &host);
+        let (mut origin, mut dir) = opo_recipe::joins::point_at(&plans[o.wall].path, o.at);
         let h = opo_recipe::derive::cut_height(wev);
-        let void =
+        let mut void =
             opo_recipe::host::void_footprint(o.def, o.ev, origin, dir, seat, h).map_err(rec)?;
+        // In a wall along an arc the opening is a chord with parallel sides, run on across the
+        // wall until it passes right through (proposal 0013 §4), as the engine builds it: cut
+        // along the tangent it would leave slivers of the wall's faces beside the jambs.
+        if let Some(curve) = &plans[o.wall].curve {
+            let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+            for poly in &void.0 {
+                for c in poly.exterior().coords() {
+                    let x = (c.x - origin[0]) * dir[0] + (c.y - origin[1]) * dir[1];
+                    lo = lo.min(x);
+                    hi = hi.max(x);
+                }
+            }
+            if hi - lo > 1e-9
+                && let Ok(chord) = opo_recipe::chord::chord(curve, o.at, hi - lo)
+            {
+                let on_chord = opo_recipe::chord::on_chord_plane(&host, &chord);
+                seat = opo_recipe::host::flipped_seat_y(o.def, o.ev, &on_chord);
+                (origin, dir) = (chord.middle, chord.direction);
+                void = opo_recipe::host::void_footprint(o.def, o.ev, origin, dir, seat, h)
+                    .map_err(rec)?;
+                let reach = plans[o.wall].thickness + 0.05;
+                let half = (hi - lo) / 2.0;
+                let strip = opo_recipe::chord::opening_strip(&chord, -half, half, reach);
+                void = opo_recipe::joins::union_exact(&void, &strip);
+            }
+        }
         for j in &mut joined {
             // Exact, so a corner shared by two walls keeps the same coordinates in both and
             // the union of the layers later draws no seam along the mitre.
@@ -818,6 +844,29 @@ fn derived_plan(
         let p = pen(Some(LineClass::Projected), None);
         let mut path = String::new();
         for [a, b] in opo_recipe::derive::visible_edges_below(&refs, h) {
+            bounds.add(a);
+            bounds.add(b);
+            write!(path, "M{} {}L{} {}", n(a[0]), n(-a[1]), n(b[0]), n(-b[1])).unwrap();
+        }
+        if !path.is_empty() {
+            writeln!(body, "<path d=\"{path}\" {}/>", stroke(&p, scale)).unwrap();
+        }
+    }
+    // Items named in `derive.overhead_items` (proposal 0055): drawn whole as seen from above,
+    // overhead class, neither cut nor clipped at the cut height.
+    let overhead = opo_recipe::derive::overhead_solids(
+        def,
+        ev,
+        d,
+        Some(opo_model::DrawingView::Plan),
+        &opo_model::LodTable::default(),
+    )
+    .map_err(|e| Error::Recipe(e.to_string()))?;
+    if !overhead.is_empty() {
+        let refs: Vec<&opo_recipe::Solid> = overhead.iter().collect();
+        let p = pen(Some(LineClass::Overhead), None);
+        let mut path = String::new();
+        for [a, b] in opo_recipe::derive::visible_edges_above(&refs) {
             bounds.add(a);
             bounds.add(b);
             write!(path, "M{} {}L{} {}", n(a[0]), n(-a[1]), n(b[0]), n(-b[1])).unwrap();

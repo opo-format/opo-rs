@@ -153,22 +153,40 @@ fn dist_to(seg: &Seg, p: P2) -> f64 {
             dist(p, [a[0] + d[0] * t, a[1] + d[1] * t])
         }
         Seg::Arc { c, r, a0, sweep } => {
+            // How far round the arc, in its direction, the point's angle lies: from 0 to a full
+            // turn (a circle is one arc of a full turn, so wrapping to half a turn would lose
+            // the other half of it).
             let ang = (p[1] - c[1]).atan2(p[0] - c[0]);
-            let delta = wrap_pi(ang - a0);
-            let t = if sweep > 0.0 {
-                if delta >= -1e-12 && delta <= sweep + 1e-12 {
-                    Some(delta)
-                } else {
-                    None
-                }
-            } else if delta <= 1e-12 && delta >= sweep - 1e-12 {
-                Some(delta)
+            let tau = std::f64::consts::TAU;
+            let d = if sweep > 0.0 {
+                (ang - a0).rem_euclid(tau)
             } else {
-                None
+                (a0 - ang).rem_euclid(tau)
             };
+            let t = (d <= sweep.abs() + 1e-12 || d >= tau - 1e-12).then_some(d);
             match t {
                 Some(_) => (dist(p, c) - r).abs(),
                 None => dist(p, seg.start()).min(dist(p, seg.end())),
+            }
+        }
+    }
+}
+
+/// The point of a piece's line (or circle) nearest to `p`.
+fn foot(seg: &Seg, p: P2) -> P2 {
+    match *seg {
+        Seg::Line { a, b } => {
+            let d = unit(sub(b, a));
+            let t = dot(sub(p, a), d);
+            [a[0] + d[0] * t, a[1] + d[1] * t]
+        }
+        Seg::Arc { c, r, .. } => {
+            let v = sub(p, c);
+            let l = len(v);
+            if l < 1e-12 {
+                p
+            } else {
+                [c[0] + v[0] / l * r, c[1] + v[1] / l * r]
             }
         }
     }
@@ -567,7 +585,10 @@ fn tee(
     let offs = through_geo.offs;
     let n_left = [-d[1], d[0]];
     let sgn = sine.signum();
-    let at = |o: f64| [p[0] + n_left[0] * o, p[1] + n_left[1] * o];
+    // The offsets are measured from the through wall's path, and a stem may end anywhere in
+    // that wall's thickness: from the point of the path nearest to the end.
+    let on_path = foot(seg, p);
+    let at = |o: f64| [on_path[0] + n_left[0] * o, on_path[1] + n_left[1] * o];
     let q_face = at(offs[face] + sgn * 0.01);
     let q_core = at(offs[core] + sgn * 0.01);
     let both = plans[stem].thickness + plans[through].thickness;

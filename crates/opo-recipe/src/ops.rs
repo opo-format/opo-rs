@@ -1518,13 +1518,79 @@ fn loft(sections: &[Vec<V3>]) -> Result<Value, Error> {
         }
     }
     let ns = rings.len();
-    let cap = |r: &[V3]| -> Result<Vec<[usize; 3]>, Error> {
+    // The side faces are bilinear patches (proposal 0027). A twisted patch is not flat: cut in
+    // two triangles it is only roughly right, and the two triangles of a face and of the face
+    // opposite may fall on different diagonals, so that a section through the mesh shows a body
+    // much thinner than it is. Each patch is cut into a grid of cells, fine enough for the
+    // mesh to stay within `LOFT_SAG` of the surface. Patches that share an edge cut it into the
+    // same number of pieces, and so do the caps, so the mesh stays closed.
+    const LOFT_SAG: f64 = 0.0005;
+    let corners = |k: usize, i: usize| {
+        let j = (i + 1) % m;
+        [rings[k][i], rings[k][j], rings[k + 1][j], rings[k + 1][i]]
+    };
+    let mut nu = vec![1usize; m];
+    let mut nt = vec![1usize; ns - 1];
+    for (k, nt_k) in nt.iter_mut().enumerate() {
+        for (i, nu_i) in nu.iter_mut().enumerate() {
+            let c = corners(k, i);
+            if crate::exact::is_flat(&c, 1e-9) {
+                continue;
+            }
+            // The twist of the patch is `c`: the mesh of one cell is `|c| / 4` off the surface.
+            let twist = norm(add(sub(c[2], c[1]), sub(c[0], c[3])));
+            let n = ((twist / (4.0 * LOFT_SAG)).sqrt().ceil() as usize).clamp(1, 40);
+            *nu_i = (*nu_i).max(n);
+            *nt_k = (*nt_k).max(n);
+        }
+    }
+    let mut points: Vec<V3> = rings.concat();
+    let lerp = |a: V3, b: V3, t: f64| add(scale(a, 1.0 - t), scale(b, t));
+    let vert = |k: usize, i: usize| k * m + i;
+    // The points between two ring vertices on the straight line that joins them.
+    let between = |from: usize, to: usize, n: usize, points: &mut Vec<V3>| -> Vec<usize> {
+        (1..n)
+            .map(|q| {
+                points.push(lerp(points[from], points[to], q as f64 / n as f64));
+                points.len() - 1
+            })
+            .collect()
+    };
+    // `ring_edge[k][i]`: the points inside the edge i of section k; `st_edge[k][j]`: those inside
+    // the edge from vertex j of section k to that of section k + 1.
+    let mut ring_edge: Vec<Vec<Vec<usize>>> = Vec::new();
+    for k in 0..ns {
+        ring_edge.push(
+            (0..m)
+                .map(|i| between(vert(k, i), vert(k, (i + 1) % m), nu[i], &mut points))
+                .collect(),
+        );
+    }
+    let mut st_edge: Vec<Vec<Vec<usize>>> = Vec::new();
+    for (k, &n) in nt.iter().enumerate() {
+        st_edge.push(
+            (0..m)
+                .map(|j| between(vert(k, j), vert(k + 1, j), n, &mut points))
+                .collect(),
+        );
+    }
+    // The ring of a section as point numbers, with the points inside its edges.
+    let ring_ids = |k: usize| -> Vec<usize> {
+        let mut ids = Vec::new();
+        for (i, inner) in ring_edge[k].iter().enumerate() {
+            ids.push(vert(k, i));
+            ids.extend(inner);
+        }
+        ids
+    };
+    let cap = |ids: &[usize], points: &[V3]| -> Result<Vec<[usize; 3]>, Error> {
+        let r: Vec<V3> = ids.iter().map(|&i| points[i]).collect();
         // A section with no area (a line, as at the end of a step that meets its soffit) has
         // no cap to triangulate.
-        if norm(newell(r)) < 1e-12 {
+        if norm(newell(&r)) < 1e-12 {
             return Ok(Vec::new());
         }
-        let n = unit(newell(r));
+        let n = unit(newell(&r));
         let u = unit(if n[2].abs() < 0.9 {
             cross([0.0, 0.0, 1.0], n)
         } else {
@@ -1540,16 +1606,16 @@ fn loft(sections: &[Vec<V3>]) -> Result<Value, Error> {
                 let (a, b, c) = (t[0], t[1], t[2]);
                 let cr = cross(sub(r[b], r[a]), sub(r[c], r[a]));
                 if dot(cr, n) < 0.0 {
-                    [a, c, b]
+                    [ids[a], ids[c], ids[b]]
                 } else {
-                    [a, b, c]
+                    [ids[a], ids[b], ids[c]]
                 }
             })
             .collect())
     };
     let mut faces = Vec::new();
     // First cap faces backwards, last cap forwards (rings counter-clockwise along the loft).
-    let first = cap(&rings[0])?;
+    let first = cap(&ring_ids(0), &points)?;
     let n_first = unit(newell(&rings[0]));
     let fwd = dot(n_first, travel) >= 0.0;
     faces.extend(
@@ -1557,22 +1623,57 @@ fn loft(sections: &[Vec<V3>]) -> Result<Value, Error> {
             .iter()
             .map(|&[a, b, c]| if fwd { [a, c, b] } else { [a, b, c] }),
     );
-    let off = (ns - 1) * m;
-    let last = cap(&rings[ns - 1])?;
+    let last = cap(&ring_ids(ns - 1), &points)?;
     let n_last = unit(newell(&rings[ns - 1]));
     let lfwd = dot(n_last, travel) >= 0.0;
-    faces.extend(last.iter().map(|&[a, b, c]| {
-        if lfwd {
-            [a + off, b + off, c + off]
-        } else {
-            [a + off, c + off, b + off]
-        }
-    }));
-    for s in 0..ns - 1 {
+    faces.extend(
+        last.iter()
+            .map(|&[a, b, c]| if lfwd { [a, b, c] } else { [a, c, b] }),
+    );
+    for k in 0..ns - 1 {
         for i in 0..m {
-            let (a, b) = (s * m + i, s * m + (i + 1) % m);
-            faces.push([a, b, b + m]);
-            faces.push([a, b + m, a + m]);
+            let j = (i + 1) % m;
+            let (nu, nt) = (nu[i], nt[k]);
+            let c = corners(k, i);
+            // The point of the grid at step `ti` along the sections and `ui` along the ring.
+            let mut grid: Vec<Vec<usize>> = vec![vec![0; nu + 1]; nt + 1];
+            for ti in 0..=nt {
+                for ui in 0..=nu {
+                    grid[ti][ui] = if ti == 0 && ui == 0 {
+                        vert(k, i)
+                    } else if ti == 0 && ui == nu {
+                        vert(k, j)
+                    } else if ti == nt && ui == 0 {
+                        vert(k + 1, i)
+                    } else if ti == nt && ui == nu {
+                        vert(k + 1, j)
+                    } else if ti == 0 {
+                        ring_edge[k][i][ui - 1]
+                    } else if ti == nt {
+                        ring_edge[k + 1][i][ui - 1]
+                    } else if ui == 0 {
+                        st_edge[k][i][ti - 1]
+                    } else if ui == nu {
+                        st_edge[k][j][ti - 1]
+                    } else {
+                        let (t, u) = (ti as f64 / nt as f64, ui as f64 / nu as f64);
+                        points.push(lerp(lerp(c[0], c[1], u), lerp(c[3], c[2], u), t));
+                        points.len() - 1
+                    };
+                }
+            }
+            for ti in 0..nt {
+                for ui in 0..nu {
+                    let (p, q, r, w) = (
+                        grid[ti][ui],
+                        grid[ti][ui + 1],
+                        grid[ti + 1][ui + 1],
+                        grid[ti + 1][ui],
+                    );
+                    faces.push([p, q, r]);
+                    faces.push([p, r, w]);
+                }
+            }
         }
     }
     let body = match prism(&rings) {
@@ -1580,7 +1681,6 @@ fn loft(sections: &[Vec<V3>]) -> Result<Value, Error> {
         None => loft_body(&rings)?,
     };
     let exact = Some(Exact::Body { body });
-    let points = rings.concat();
     Ok(list_value(vec![
         Geometry::new(Shape::Solid(Solid::new(points, faces))).with_exact(exact),
     ]))
@@ -2001,6 +2101,91 @@ mod tests {
                     .collect(),
             };
             assert!((back.volume().abs() - want).abs() < 1e-12);
+        }
+    }
+
+    /// The volume of a mesh found by cutting it into slices square to `axis` (the areas the
+    /// sections of drawings are made of), to compare with the exact volume of the body.
+    fn sliced_volume(solid: &Solid, axis: usize) -> f64 {
+        use geo::Area;
+        let swap = |p: &[f64; 3]| match axis {
+            0 => [p[1], p[2], p[0]],
+            1 => [p[2], p[0], p[1]],
+            _ => *p,
+        };
+        let turned = Solid {
+            points: solid.points.iter().map(swap).collect(),
+            faces: solid.faces.clone(),
+        };
+        let lo = turned.points.iter().map(|p| p[2]).fold(f64::MAX, f64::min);
+        let hi = turned.points.iter().map(|p| p[2]).fold(f64::MIN, f64::max);
+        let n = 400;
+        let dz = (hi - lo) / n as f64;
+        (0..n)
+            .map(|i| {
+                crate::derive::section(&turned, lo + dz * (i as f64 + 0.5)).unsigned_area() * dz
+            })
+            .sum()
+    }
+
+    #[test]
+    fn a_section_through_a_curved_or_twisted_body_is_as_solid_as_the_body() {
+        // The cut area, added up over slices in each direction, is the volume of the exact
+        // body: a section never shows solid material as empty. A winder soffit once came out as
+        // two thin slivers, because the two triangles of each twisted face lay on different
+        // diagonals above and below.
+        let raw = |sections: &[[[f64; 3]; 4]]| {
+            V::List(
+                sections
+                    .iter()
+                    .map(|r| V::List(r.iter().map(|p| pt(p)).collect()))
+                    .collect(),
+            )
+        };
+        // The soffit of a winder (from the library's winder stair), thick 0.167 m.
+        let t = 0.1670526;
+        let soffit: Vec<[[f64; 3]; 4]> = [
+            ([1.95, 0.45], [1.95, -0.45], 0.8823529411764707),
+            ([1.95, 0.45], [2.55, -0.45], 1.0588235294117647),
+            ([1.95, 0.45], [2.85, -0.15], 1.2352941176470589),
+            ([1.95, 0.45], [2.85, 0.45], 1.411764705882353),
+        ]
+        .iter()
+        .map(|&(a, b, z)| {
+            [
+                [a[0], a[1], z],
+                [b[0], b[1], z],
+                [b[0], b[1], z - t],
+                [a[0], a[1], z - t],
+            ]
+        })
+        .collect();
+        let mut bodies = vec![
+            apply(Op::Loft, Plane::Xy, &[raw(&soffit)]).unwrap(),
+            apply(
+                Op::Loft,
+                Plane::Xy,
+                &[winder_sections(3, 1.5, 40.0, 0.5, 0.3)],
+            )
+            .unwrap(),
+        ];
+        let r = apply(
+            Op::Rectangle,
+            Plane::Xz,
+            &[pt(&[2.5, 0.0]), pt(&[3.5, 0.15])],
+        )
+        .unwrap();
+        bodies.push(apply(Op::Revolve, Plane::Xy, &revolve_args(r, 90.0, Some(3.0))).unwrap());
+        for (b, body) in bodies.iter().enumerate() {
+            let want = exact_volume(body);
+            let solid = flatten(body).unwrap()[0].solid().unwrap().clone();
+            for axis in 0..3 {
+                let got = sliced_volume(&solid, axis);
+                assert!(
+                    (got - want).abs() < 0.01 * want,
+                    "body {b}, slices square to axis {axis}: {got} against {want}"
+                );
+            }
         }
     }
 

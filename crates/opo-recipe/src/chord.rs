@@ -325,6 +325,28 @@ pub fn arc_layer(
     })
 }
 
+/// The strip an opening takes out of a wall along an arc in plan: between the chord's two
+/// parallel sides (`x0` to `x1` from its middle), `reach` metres (and the sagitta) each side of
+/// the chord line across the wall, so it goes right through.
+pub fn opening_strip(chord: &Chord, x0: f64, x1: f64, reach: f64) -> geo::MultiPolygon<f64> {
+    let (d, n) = (chord.direction, [-chord.direction[1], chord.direction[0]]);
+    let at = |x: f64, y: f64| geo::Coord {
+        x: chord.middle[0] + d[0] * x + n[0] * y,
+        y: chord.middle[1] + d[1] * x + n[1] * y,
+    };
+    let r = reach + chord.sagitta.abs();
+    geo::MultiPolygon(vec![geo::Polygon::new(
+        geo::LineString::new(vec![
+            at(x0, -r),
+            at(x1, -r),
+            at(x1, r),
+            at(x0, r),
+            at(x0, -r),
+        ]),
+        Vec::new(),
+    )])
+}
+
 /// A layer of a wall whose path is a chain of lines and arcs (proposal 0026), with openings
 /// cut out: the layer's exact profile less one strip for each opening, the strip between the
 /// chord's two parallel sides, `reach` metres each side of the chord's middle across the wall,
@@ -499,6 +521,19 @@ pub fn bounds(body: &Body) -> Option<([f64; 3], [f64; 3])> {
 mod tests {
     use super::*;
     use opo_feel::{Scope, eval_str};
+
+    #[test]
+    fn the_opening_strip_has_the_chords_parallel_sides() {
+        use geo::Area;
+        let c = chord(&quarter(5.0, true), 3.0, 1.0).unwrap();
+        let strip = opening_strip(&c, -0.5, 0.5, 0.3);
+        // 1 m wide, and 2 × (0.3 m + sagitta) long across the wall.
+        let area = strip.unsigned_area();
+        assert!(
+            (area - 2.0 * (0.3 + c.sagitta.abs())).abs() < 1e-9,
+            "{area}"
+        );
+    }
 
     fn quarter(r: f64, ccw: bool) -> Curve {
         let (start, end) = if ccw {

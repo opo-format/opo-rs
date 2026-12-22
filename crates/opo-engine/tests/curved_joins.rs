@@ -425,3 +425,124 @@ fn a_wall_that_ends_near_an_arc_wall_without_touching_it_is_not_refused() {
         );
     }
 }
+
+/// The points where the pieces of a profile's boundaries start and end.
+fn curve_ends(p: &opo_engine::Profile, out: &mut Vec<[f64; 2]>) {
+    use opo_engine::Profile;
+    match p {
+        Profile::Area { outer, holes } => {
+            for l in std::iter::once(outer).chain(holes) {
+                for c in &l.0 {
+                    for q in [c.points.first(), c.points.last()].into_iter().flatten() {
+                        out.push([q[0], q[1]]);
+                    }
+                }
+            }
+        }
+        Profile::Union { of } => of.iter().for_each(|q| curve_ends(q, out)),
+        Profile::Difference { from, minus } => {
+            curve_ends(from, out);
+            minus.iter().for_each(|q| curve_ends(q, out));
+        }
+    }
+}
+
+#[test]
+fn the_outline_of_an_arc_and_a_straight_wall_joined_at_a_corner_has_no_point_beyond_both_faces() {
+    // Walls of 0.3 m: a point of the corner's outline must lie within the band of the straight
+    // wall or within the ring of the arc wall. A joint that ended on the crossing of the two
+    // faces' tangents left a spike below the straight wall's face, beyond both.
+    let lib = Library::new(&fixtures());
+    let wall = load(&lib);
+    // A brick finish, insulation and the core at the back: the back finish has no thickness.
+    let layers = json!({"layers": [
+        {"material": "brick_masonry", "thickness": 0.1, "function": "finish"},
+        {"material": "mineral_wool", "thickness": 0.1, "function": "insulation"},
+        {"material": "concrete_block", "thickness": 0.1, "function": "structure", "core": true}]})
+    .as_object()
+    .unwrap()
+    .clone();
+    let arc = |start: [f64; 2], end: [f64; 2], ccw: bool| {
+        json!({"type": "path", "segments": [
+            {"arc": {"start": start, "end": end, "center": [0, 0], "ccw": ccw}}]})
+    };
+    // (arc, straight wall's start, end, a point on the straight wall's line, its direction)
+    let cases = [
+        (arc([4.0, 0.0], [0.0, 4.0], true), [4.0, 0.0], [8.0, 0.0]),
+        (arc([4.0, 0.0], [0.0, 4.0], true), [8.0, 0.0], [4.0, 0.0]),
+        (arc([0.0, 4.0], [4.0, 0.0], false), [4.0, 0.0], [8.0, 0.0]),
+        (arc([4.0, 0.0], [0.0, 4.0], true), [0.0, 4.0], [0.0, 8.0]),
+        (arc([4.0, 0.0], [0.0, 4.0], true), [4.0, 0.0], [4.0, -4.0]),
+        (arc([4.0, 0.0], [0.0, 4.0], true), [0.0, 8.0], [0.0, 4.0]),
+    ];
+    for (i, (a, s, e)) in cases.iter().enumerate() {
+        let curved = wall
+            .evaluate(&lib, &layers, &path(a.clone()), None)
+            .unwrap();
+        let straight = wall
+            .evaluate(&lib, &layers, &path(json!([s, e])), None)
+            .unwrap();
+        let scene = build_scene(&[&curved, &straight], &[], Lod::Medium)
+            .unwrap_or_else(|e| panic!("case {i}: {e}"));
+        let d: [f64; 2] = [e[0] - s[0], e[1] - s[1]];
+        let l = (d[0] * d[0] + d[1] * d[1]).sqrt();
+        let mut points = 0;
+        for w in &scene.walls {
+            for (profile, _) in &w.layers {
+                let mut corners = Vec::new();
+                curve_ends(profile, &mut corners);
+                for c in corners {
+                    points += 1;
+                    let off = ((c[0] - s[0]) * d[1] - (c[1] - s[1]) * d[0]).abs() / l;
+                    // The arc wall's face goes on past the end of the arc in the plane, so a point
+                    // is within it only over the quarter circle's angles.
+                    let angle = c[1].atan2(c[0]);
+                    let along = (-1e-6..=std::f64::consts::FRAC_PI_2 + 1e-6).contains(&angle);
+                    let ring = (c[0].hypot(c[1]) - 4.0).abs();
+                    assert!(
+                        off <= 0.15 + 1e-6 || (ring <= 0.15 + 1e-6 && along),
+                        "case {i}: ({:.4}, {:.4}) is {off:.4} from the straight wall's \
+                         path and {ring:.4} from the arc's",
+                        c[0],
+                        c[1]
+                    );
+                }
+            }
+        }
+        assert!(points > 8, "case {i}: only {points} points");
+    }
+}
+
+#[test]
+fn a_stem_meets_a_full_round_wall_the_same_on_every_side_of_it() {
+    // A circle is one arc of a full turn. A stem that ends on it 1.6 m off the radius, at about
+    // 18 degrees, was joined on one half of the circle only: on the other half the end was taken
+    // to be far from the ring and the wall was refused (or the stem lost). Ends from inside
+    // the core to outside the face, on the four sides and each way round, must all join and give
+    // the same areas.
+    let lib = Library::new(&fixtures());
+    let wall = load(&lib);
+    let ring = json!({"type": "path", "closed": true, "segments": [
+        {"arc": {"start": [5, 0], "end": [5, 0], "center": [0, 0], "ccw": true}}]});
+    for radius in [4.97_f64, 5.1] {
+        let along = (radius * radius - 1.6 * 1.6).sqrt();
+        let mut areas: Vec<(f64, f64)> = Vec::new();
+        // Four stems: left and right of the ring, above and below the diameter.
+        for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+            let stem = json!([[sx * along, sy * 1.6], [sx * 12.0, sy * 1.6]]);
+            let circle = wall_along(&lib, &wall, ring.clone());
+            let stem = wall_along(&lib, &wall, stem);
+            let scene = build_scene(&[&circle, &stem], &[], Lod::Medium)
+                .unwrap_or_else(|e| panic!("radius {radius}, side ({sx}, {sy}): {e}"));
+            areas.push((layer_area(&scene, 0), layer_area(&scene, 1)));
+        }
+        for (i, a) in areas.iter().enumerate() {
+            assert!(
+                (a.0 - areas[0].0).abs() < 1e-4 && (a.1 - areas[0].1).abs() < 1e-4,
+                "radius {radius}: side {i} gives {a:?}, side 0 gives {:?}",
+                areas[0]
+            );
+            assert!(a.1 > 1.0, "radius {radius}: the stem is lost ({a:?})");
+        }
+    }
+}

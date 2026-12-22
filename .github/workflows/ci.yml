@@ -78,3 +78,5 @@ jobs:
           # The same house in IFC 4: valid, and the same elements and quantities.
           target/release/examples/house_ifc library/build crates/opo-ifc/examples/house/house.json house-ifc4.ifc ifc4
           .venv/bin/python -I ci/compare_ifc_schemas.py house.ifc house-ifc4.ifc
+          # A big generated building must stay within its time budgets (a large slowdown fails).
+          python3 -I ci/scale_check.py target/release library/build
