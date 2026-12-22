@@ -55,7 +55,8 @@ jobs:
           tool: just
       - name: "Build the library with this opo"
         run: |
-          cargo build --release -p opo-cli -p opo-ifc --example library_ifc
+          cargo build --release -p opo-cli
+          cargo build --release -p opo-ifc --example library_ifc
           cd library
           OPO=$GITHUB_WORKSPACE/target/release/opo just build
       - name: "Write every object as IFC"
