@@ -553,6 +553,143 @@ fn flip_variants(obj: &opo_engine::Object) -> Vec<(String, Map<String, Value>)> 
     out
 }
 
+/// A house's first storey under a pitched roof, as in the example house: the walls end on the
+/// roof's underside (a plane under the eaves, a line up to the ridge at the gables). No wall
+/// may share space with a roof part, and each wall's top must meet the roof, not stop short.
+fn roof_scene(lib: &Library, built: &Path, report: &mut impl FnMut((bool, Value))) {
+    const ANGLE: f64 = 30.0;
+    const OVERHANG: f64 = 0.3;
+    let (Ok(wall_t), Ok(roof_t)) = (
+        lib.load(&built.join("wall-brick-cavity")),
+        lib.load(&built.join("roof-pitched")),
+    ) else {
+        return;
+    };
+    let none = Map::new();
+    let ctx = |z: f64| opo_engine::Context {
+        level_elevation: z,
+        ..Default::default()
+    };
+    let outline = json!([
+        [-OVERHANG, -OVERHANG],
+        [10.0 + OVERHANG, -OVERHANG],
+        [10.0 + OVERHANG, 7.0 + OVERHANG],
+        [-OVERHANG, 7.0 + OVERHANG]
+    ]);
+    let roof = match roof_t.evaluate_in(
+        lib,
+        &none,
+        json!({ "boundary": outline }).as_object().unwrap_or(&none),
+        None,
+        &ctx(6.0),
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            report((
+                false,
+                json!({"kind": "scene-evaluate-error", "scene": "house-roof", "id": "roof-pitched", "message": e.to_string()}),
+            ));
+            return;
+        }
+    };
+    // The underside of the roof above the eaves line: the lowest point of the roof, seen from
+    // the walls' storey (the roof's own storey is 3 m higher).
+    let Ok(roof_parts) = roof.model(Lod::High) else {
+        return;
+    };
+    let eaves_underside = roof_parts
+        .iter()
+        .filter(|p| p.kind() == "solid")
+        .filter_map(|p| bounds(&p.body))
+        .map(|b| b.0[2] + 3.0)
+        .fold(f64::MAX, f64::min);
+    let tan = f64::to_radians(ANGLE).tan();
+    let at_axis = eaves_underside + OVERHANG * tan;
+    let ridge = at_axis + 3.5 * tan;
+    let eaves = json!({
+        "is_external": true, "top_face_on": true, "top_face_height": at_axis,
+        "top_face_slope_along": 0.0, "top_face_slope_across": ANGLE,
+    });
+    let gable =
+        json!({"is_external": true, "top_line": [[0.0, at_axis], [3.5, ridge], [7.0, at_axis]]});
+    let specs = [
+        ("south", json!([[0, 0], [10, 0]]), &eaves),
+        ("east", json!([[10, 0], [10, 7]]), &gable),
+        ("north", json!([[10, 7], [0, 7]]), &eaves),
+        ("west", json!([[0, 7], [0, 0]]), &gable),
+    ];
+    let mut walls = Vec::new();
+    for (name, path, values) in &specs {
+        let inputs = json!({ "path": path });
+        match wall_t.evaluate_in(
+            lib,
+            values.as_object().unwrap_or(&none),
+            inputs.as_object().unwrap_or(&none),
+            None,
+            &ctx(3.0),
+        ) {
+            Ok(w) => walls.push((*name, w)),
+            Err(e) => {
+                report((
+                    false,
+                    json!({"kind": "scene-wall-error", "scene": "house-roof", "wall": name, "message": e.to_string()}),
+                ));
+                return;
+            }
+        }
+    }
+    let refs: Vec<&opo_engine::Evaluated> = walls.iter().map(|(_, w)| w).collect();
+    let scene = match build_scene(&refs, &[], Lod::High) {
+        Ok(s) => s,
+        Err(e) => {
+            report((
+                true,
+                json!({"kind": "scene-error", "scene": "house-roof", "message": e.to_string()}),
+            ));
+            return;
+        }
+    };
+    let Ok(parts) = roof.model(Lod::High) else {
+        return;
+    };
+    // The roof is a storey above the walls' own: its coordinates start 3 m higher.
+    let parts: Vec<Part> = parts
+        .into_iter()
+        .map(|mut p| {
+            p.body = p.body.mapped(&|q| [q[0], q[1], q[2] + 3.0]);
+            p
+        })
+        .collect();
+    let solids: Vec<&Part> = parts.iter().filter(|p| p.kind() == "solid").collect();
+    for ((name, _), sw) in walls.iter().zip(&scene.walls) {
+        let mut touching = false;
+        // The wall pushed up 2 mm must reach the roof if its top meets the roof's underside.
+        let up = sw.body.mapped(&|q| [q[0], q[1], q[2] + 0.002]);
+        for p in &solids {
+            match shared(&sw.body, &p.body) {
+                Some(v) if v > OVERLAP => report((
+                    true,
+                    json!({"kind": "wall-in-roof", "scene": "house-roof", "wall": name, "part": self::name(p), "m3": v}),
+                )),
+                Some(_) => {}
+                None => report((
+                    true,
+                    json!({"kind": "unmeasured", "scene": "house-roof", "wall": name, "part": self::name(p)}),
+                )),
+            }
+            if shared(&up, &p.body).is_some_and(|v| v > OVERLAP) {
+                touching = true;
+            }
+        }
+        if !touching {
+            report((
+                false,
+                json!({"kind": "wall-stops-short-of-roof", "scene": "house-roof", "wall": name}),
+            ));
+        }
+    }
+}
+
 /// Hosted objects in walls of several kinds: the opening is cut, no part stands in the wall
 /// that is left, and (in straight walls) the object's parts touch the wall at both sides and
 /// the head, so nothing floats in its opening.
@@ -972,6 +1109,7 @@ pub fn run(
             })
             .collect();
         scenes(&lib, &built, &hosted, &mut report);
+        roof_scene(&lib, &built, &mut report);
         println!(
             "audited {} hosted objects in scenes: {errors} errors, {warnings} warnings",
             hosted.len()
