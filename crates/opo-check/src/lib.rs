@@ -717,6 +717,7 @@ fn model_meshes(def: &TypeDefinition, ev: &Evaluation) -> Vec<opo_recipe::Solid>
     def.representation("model.medium")
         .into_iter()
         .flat_map(|r| r.items.iter().flatten())
+        .filter(|it| it.role.as_deref() != Some("layer"))
         .flat_map(|it| {
             ev.items(&it.geometry)
                 .unwrap_or_default()
@@ -733,6 +734,7 @@ fn model_solids(def: &TypeDefinition, ev: &Evaluation) -> Vec<opo_recipe::Solid>
     def.representation("model.medium")
         .into_iter()
         .flat_map(|r| r.items.iter().flatten())
+        .filter(|it| it.role.as_deref() != Some("layer"))
         .flat_map(|it| solids_of(ev, &it.geometry))
         .collect()
 }
