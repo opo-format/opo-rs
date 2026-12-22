@@ -788,6 +788,181 @@ fn derived_plan(
     Ok(())
 }
 
+/// A vertical section through an object that stands on its own (a wall, a slab, a roof, a
+/// covering), at `at` metres along `axis` (`'x'`: the plane x = `at`, seen looking towards +x;
+/// `'y'`: the plane y = `at`, seen looking towards +y). Each cut layer is hatched with its
+/// material's cut hatch, so the hatch follows the layer set-up (decisions 0028 and 0031): the
+/// layers come from the items of the model `model_id` with `role: layer_solid`, else from the
+/// recipe step `layer_solids`, else from the model's solids. At low detail the cut is one
+/// region filled solid where the material is mass construction. The edges beyond the cut are
+/// drawn as projected lines.
+pub fn section_svg(
+    def: &TypeDefinition,
+    ev: &Evaluation,
+    model_id: &str,
+    axis: char,
+    at: f64,
+    scale: f64,
+) -> Result<String, Error> {
+    let rep = representation(def, model_id)?;
+    let poche = rep.lod == opo_model::Lod::Low;
+    let rec = |e: opo_recipe::Error| Error::Recipe(e.to_string());
+    let layer_items: Vec<RepresentationItem> = rep
+        .items
+        .iter()
+        .flatten()
+        .filter(|i| i.role.as_deref() == Some("layer_solid"))
+        .cloned()
+        .collect();
+    let layer_step = || {
+        ev.items("layer_solids")
+            .map(|g| !g.is_empty())
+            .unwrap_or(false)
+    };
+    let items: Vec<RepresentationItem> = if !layer_items.is_empty() && !poche {
+        layer_items
+    } else if layer_step() && !poche {
+        vec![RepresentationItem {
+            geometry: "layer_solids".into(),
+            material: Some("each.material".into()),
+            hatch: None,
+            class: None,
+            role: None,
+            part: None,
+            category: None,
+        }]
+    } else {
+        rep.items
+            .iter()
+            .flatten()
+            .filter(|i| {
+                i.role.as_deref() != Some("void") && i.role.as_deref() != Some("layer_solid")
+            })
+            .cloned()
+            .collect()
+    };
+    let mut solids: Vec<(opo_recipe::Solid, Option<String>)> = Vec::new();
+    for item in &items {
+        for g in ev.items(&item.geometry).map_err(rec)? {
+            let Some(s) = g.solid() else { continue };
+            let key = match resolve_material(item, &ev.env, &g).map_err(rec)? {
+                Some(Value::String(k)) if !k.is_empty() => Some(k),
+                _ => None,
+            };
+            solids.push((s.clone(), key));
+        }
+    }
+    // Turn each solid so that the cut is horizontal and the view is x to the right, z up.
+    let (turn, h): (fn(&opo_recipe::Solid) -> opo_recipe::Solid, f64) = match axis {
+        'x' => (opo_recipe::host::for_x_section, -at),
+        'y' => (
+            |s| {
+                opo_recipe::Solid::new(
+                    s.points.iter().map(|p| [p[0], p[2], p[1]]).collect(),
+                    s.faces.clone(),
+                )
+            },
+            at,
+        ),
+        other => {
+            return Err(Error::Recipe(format!(
+                "a section axis is x or y, not {other}"
+            )));
+        }
+    };
+    let turned: Vec<_> = solids.iter().map(|(s, k)| (turn(s), k)).collect();
+    let (mut defs, mut body, mut bounds) = (String::new(), String::new(), Bounds::new());
+    let refs: Vec<&opo_recipe::Solid> = turned.iter().map(|(s, _)| s).collect();
+    let pp = pen(Some(LineClass::Projected), None);
+    let mut path = String::new();
+    for [a, b] in opo_recipe::derive::visible_edges_below(&refs, h) {
+        bounds.add(a);
+        bounds.add(b);
+        write!(path, "M{} {}L{} {}", n(a[0]), n(-a[1]), n(b[0]), n(-b[1])).unwrap();
+    }
+    if !path.is_empty() {
+        writeln!(body, "<path d=\"{path}\" {}/>", stroke(&pp, scale)).unwrap();
+    }
+    let p = pen(Some(LineClass::Cut), None);
+    let mut clip = 9000usize;
+    for (s, key) in &turned {
+        let shape = opo_recipe::derive::section(s, h);
+        if shape.0.is_empty() {
+            continue;
+        }
+        let (hatch, mass) = material_look(def, key.as_deref());
+        region_fill(
+            &shape,
+            &mut body,
+            if poche && mass { POCHE } else { "#ffffff" },
+        );
+        region_svg(
+            &shape,
+            if poche { None } else { hatch.as_ref() },
+            &p,
+            scale,
+            &mut defs,
+            &mut body,
+            &mut clip,
+            &mut bounds,
+        );
+    }
+    let mut all = String::new();
+    if !defs.is_empty() {
+        writeln!(all, "<defs>\n{defs}</defs>").unwrap();
+    }
+    all.push_str(&body);
+    Ok(svg_document(bounds, &all, true))
+}
+
+/// One cut region of a section of a scene: its shape in the view (x to the right, z up), and the
+/// material, with the definition of the object that owns the material key.
+#[derive(Debug, Clone)]
+pub struct SectionRegion<'a> {
+    /// The cut area, in view coordinates (metres).
+    pub shape: opo_recipe::MultiPolygon<f64>,
+    /// The object whose `materials` and `hatches` give the look of `material`.
+    pub def: &'a TypeDefinition,
+    /// The material key.
+    pub material: Option<String>,
+}
+
+/// Draw the cut regions of a section through a scene (walls, slabs, roofs…), each hatched with
+/// the cut hatch of its material, so the hatch follows the layer set-up. With `poche`, regions of
+/// mass construction (concrete, masonry, earth) are filled solid and nothing is hatched.
+pub fn regions_section_svg(regions: &[SectionRegion<'_>], poche: bool, scale: f64) -> String {
+    let (mut defs, mut body, mut bounds) = (String::new(), String::new(), Bounds::new());
+    let p = pen(Some(LineClass::Cut), None);
+    let mut clip = 9000usize;
+    for r in regions {
+        if r.shape.0.is_empty() {
+            continue;
+        }
+        let (hatch, mass) = material_look(r.def, r.material.as_deref());
+        region_fill(
+            &r.shape,
+            &mut body,
+            if poche && mass { POCHE } else { "#ffffff" },
+        );
+        region_svg(
+            &r.shape,
+            if poche { None } else { hatch.as_ref() },
+            &p,
+            scale,
+            &mut defs,
+            &mut body,
+            &mut clip,
+            &mut bounds,
+        );
+    }
+    let mut all = String::new();
+    if !defs.is_empty() {
+        writeln!(all, "<defs>\n{defs}</defs>").unwrap();
+    }
+    all.push_str(&body);
+    svg_document(bounds, &all, true)
+}
+
 /// Fill of cut solids in a low-detail derived plan (poché).
 const POCHE: &str = "#3c3c3c";
 

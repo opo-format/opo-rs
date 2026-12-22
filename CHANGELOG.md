@@ -18,6 +18,10 @@ These types are now `#[non_exhaustive]`, so that adding a field or a variant lat
 
 Upgrade once, from your pin straight to this version, not through 0.3.0.
 
+### Added
+
+- Layer solids (decision 0031): a representation item with `role: layer_solid` is left out of `Evaluated::model` (and so of the 3D shape and the IFC body); read it with `Evaluated::layer_parts`. `opo_render::section_svg` and `regions_section_svg` draw vertical sections with each layer hatched, and `opo section` does it for a scene of walls and slabs or roofs.
+
 ### Added (not breaking)
 
 - `opo_ifc::Room` and `write_scene`: rooms as `IfcSpace` (floor outline with holes, height, type, long name, `Qto_SpaceBaseQuantities`), below their storey (opo-rs#242). `write_all` is unchanged.
