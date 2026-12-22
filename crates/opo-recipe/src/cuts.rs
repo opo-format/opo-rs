@@ -498,6 +498,48 @@ pub fn merge_by_material<M: PartialEq + Clone>(
     merged
 }
 
+/// One cut layer to draw, for [`in_drawing_order`]: its material, whether it is core
+/// (proposal 0011), the position of its element in the list the application passed, and its
+/// region where the plane cuts it ([`CutLayer::drawn`]).
+#[derive(Debug, Clone)]
+pub struct ToDraw<M> {
+    /// The layer's material.
+    pub material: M,
+    /// Whether the layer is core.
+    pub core: bool,
+    /// The position of the layer's element in the list.
+    pub element: usize,
+    /// The layer where the plane cuts it.
+    pub region: MultiPolygon<f64>,
+}
+
+/// Where parts of different materials overlap and both stay whole, the overlap is drawn as
+/// part of one of them only (proposal 0023): a core layer comes before a finish layer, then
+/// the layer of the element listed first. Each layer comes back, in the order given, with its
+/// region less the regions of the layers of other materials that come before it. Layers of one
+/// element never overlap, so their order among themselves does not matter. Merge the result
+/// with [`merge_by_material`]; solids and volumes do not change.
+pub fn in_drawing_order<M: PartialEq + Clone>(layers: &[ToDraw<M>]) -> Vec<(M, MultiPolygon<f64>)> {
+    let rank = |l: &ToDraw<M>| (!l.core, l.element);
+    layers
+        .iter()
+        .map(|l| {
+            let before = layers
+                .iter()
+                .filter(|o| o.material != l.material && rank(o) < rank(l))
+                .fold(MultiPolygon::<f64>(Vec::new()), |acc, o| {
+                    acc.union(&o.region)
+                });
+            let region = if before.0.is_empty() {
+                l.region.clone()
+            } else {
+                snap(&l.region.difference(&before))
+            };
+            (l.material.clone(), region)
+        })
+        .collect()
+}
+
 /// A vertical prism layer as convex solids: its region split into triangles, each pulled up.
 fn prism_solids(l: &Layer) -> Vec<Convex> {
     region_solids(&l.region, l.bottom, l.top)
@@ -1045,5 +1087,42 @@ mod tests {
             &[r[1][0].drawn(DrawingCut::Plan(-0.2)).unsigned_area()],
             &[0.04],
         );
+    }
+
+    #[test]
+    fn overlaps_go_to_core_then_to_the_element_listed_first() {
+        let sq = |x0: f64, x1: f64| MultiPolygon(vec![rect_poly([x0, x1], [0.0, 1.0])]);
+        let d = |material: &'static str, core: bool, element: usize, x0: f64, x1: f64| ToDraw {
+            material,
+            core,
+            element,
+            region: sq(x0, x1),
+        };
+        let areas = |v: Vec<(&str, MultiPolygon<f64>)>| -> Vec<f64> {
+            v.iter().map(|(_, r)| r.unsigned_area()).collect()
+        };
+        // Two finishes: the element listed first keeps the overlap.
+        let got = in_drawing_order(&[
+            d("plaster", false, 0, 0.0, 2.0),
+            d("screed", false, 1, 1.0, 3.0),
+        ]);
+        assert_eq!(areas(got), vec![2.0, 1.0]);
+        let got = in_drawing_order(&[
+            d("plaster", false, 1, 0.0, 2.0),
+            d("screed", false, 0, 1.0, 3.0),
+        ]);
+        assert_eq!(areas(got), vec![1.0, 2.0]);
+        // A core layer keeps it whatever the order.
+        let got = in_drawing_order(&[
+            d("screed", false, 0, 0.0, 2.0),
+            d("steel", true, 1, 1.0, 3.0),
+        ]);
+        assert_eq!(areas(got), vec![1.0, 2.0]);
+        // The same material is left to merge_by_material.
+        let got = in_drawing_order(&[
+            d("concrete", true, 0, 0.0, 2.0),
+            d("concrete", true, 1, 1.0, 3.0),
+        ]);
+        assert_eq!(areas(got), vec![2.0, 2.0]);
     }
 }
