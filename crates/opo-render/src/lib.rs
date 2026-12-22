@@ -209,7 +209,8 @@ fn representation<'a>(def: &'a TypeDefinition, id: &str) -> Result<&'a Represent
 fn items_of(rep: &Representation) -> impl Iterator<Item = &RepresentationItem> {
     static TABLE: std::sync::LazyLock<opo_model::LodTable> =
         std::sync::LazyLock::new(opo_model::LodTable::default);
-    opo_recipe::derive::drawn_items(rep, &TABLE)
+    // Layer solids (`role: layer`, decision 0031) are for hatching and quantities, not drawn.
+    opo_recipe::derive::drawn_items(rep, &TABLE).filter(|i| i.role.as_deref() != Some("layer"))
 }
 
 /// The material key an expression (an item's `material` or `hatch`) gives for a geometry.

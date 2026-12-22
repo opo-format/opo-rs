@@ -99,9 +99,14 @@ pub(crate) struct Read {
 pub(crate) fn read(ev: &Evaluated<'_>, lod: opo_model::Lod) -> Result<Read, Error> {
     let class = ev.object.def.ifc.class.clone();
     let kind = Kind::from_ifc_class(&class);
-    let parts = ev
-        .model(opo_model::Lod::Medium)
-        .or_else(|_| ev.model(lod))?;
+    // The layers are the items with `role: layer` (decision 0031); an object that has none
+    // (an older one) is read from its model, whose solids are then its layers.
+    let mut parts = ev.layer_parts(opo_model::Lod::Medium)?;
+    if parts.is_empty() {
+        parts = ev
+            .model(opo_model::Lod::Medium)
+            .or_else(|_| ev.model(lod))?;
+    }
     let cores: Vec<bool> = match ev.ev.eval("layers") {
         Ok(opo_feel::Value::List(ls)) if ls.len() == parts.len() => ls
             .iter()
