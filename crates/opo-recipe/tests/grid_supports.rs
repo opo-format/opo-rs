@@ -127,6 +127,35 @@ fn with(rule: serde_json::Value, k: &str, v: serde_json::Value) -> serde_json::V
 }
 
 #[test]
+fn with_only_the_start_or_the_end() {
+    let start = grid(
+        straight(),
+        json!([with(upright(), "ends", json!("start"))]),
+        json!([]),
+    );
+    near(&ats(&start), &[0.0, 1.2, 2.4, 3.6, 4.8]);
+    let end = grid(
+        straight(),
+        json!([with(upright(), "ends", json!("end"))]),
+        json!([]),
+    );
+    near(&ats(&end), &[1.2, 2.4, 3.6, 4.8, 6.0]);
+    let both = grid(
+        straight(),
+        json!([with(upright(), "ends", json!("both"))]),
+        json!([]),
+    );
+    near(&ats(&both), &[0.0, 1.2, 2.4, 3.6, 4.8, 6.0]);
+    // Anything else is an invalid rule.
+    let bad = grid(
+        straight(),
+        json!([with(upright(), "ends", json!("middle"))]),
+        json!([]),
+    );
+    assert!(ids(&bad).is_empty());
+}
+
+#[test]
 fn with_the_ends() {
     let g = grid(
         straight(),

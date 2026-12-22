@@ -918,9 +918,13 @@ impl Grid {
         let turn = number("turn", 0.0)?;
         let along = number("offset_along", 0.0)?;
         let across = number("offset_across", 0.0)?;
-        let ends = match field(rule, "ends") {
-            None => false,
-            Some(Value::Bool(b)) => *b,
+        // `ends`: false, true (both), or "start" / "end" (only the line at that end).
+        let (ends_start, ends_end) = match field(rule, "ends") {
+            None => (false, false),
+            Some(Value::Bool(b)) => (*b, *b),
+            Some(Value::String(t)) if t == "start" => (true, false),
+            Some(Value::String(t)) if t == "end" => (false, true),
+            Some(Value::String(t)) if t == "both" => (true, true),
             Some(_) => return None,
         };
         let cls = match field(rule, "cls") {
@@ -934,7 +938,11 @@ impl Grid {
             Some(
                 lines
                     .into_iter()
-                    .filter(|(_, c)| ends || c != "border")
+                    .filter(|(at, c)| {
+                        c != "border"
+                            || (ends_start && *at <= EPSILON)
+                            || (ends_end && *at >= length - EPSILON)
+                    })
                     .map(|(at, _)| at + along)
                     .collect(),
             )
