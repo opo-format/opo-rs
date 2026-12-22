@@ -828,8 +828,9 @@ pub struct SceneWall {
     /// out; an empty union where nothing of a layer is left).
     pub layers: Vec<(Profile, Option<String>)>,
     /// Its layers after the cuts between elements (proposal 0011), as solids with their
-    /// volumes, in the order of `layers`. Empty when the scene has no other element and for a
-    /// wall along an arc. The openings are taken as prisms at the plan's cut height.
+    /// volumes, in the order of `layers`. Empty when the scene has no other element (unless the
+    /// wall has a list of added and subtracted solids, proposal 0047: the layers are then the
+    /// wall's own, less the openings and with the list) and for a wall along an arc. The openings are taken as prisms at the plan's cut height.
     pub cut: Vec<CutPart>,
     /// What a vertical section across the wall needs (see [`SceneWall::section`]); `None` for
     /// a wall along an arc.
@@ -2448,6 +2449,36 @@ pub fn build_scene_with_areas(
                 } else {
                     Profile::polygons(&area)
                 };
+            }
+            // A wall with no other element to be cut by has no cut layers; with a list it gets
+            // its layers whole (less the openings), so that the list can work on them and a
+            // section of the wall is drawn from the wall as built. A wall under a top line, a
+            // bottom line or a top face keeps what it had.
+            if sw.cut.is_empty()
+                && plans[i].curve.is_none()
+                && top_lines[i].is_none()
+                && bottom_lines[i].is_none()
+                && faces[i].is_none()
+            {
+                if let (Some(bottom), Some(top)) = (
+                    walls[i].value("bottom").ok().and_then(|v| v.as_f64()),
+                    walls[i].value("top").ok().and_then(|v| v.as_f64()),
+                ) {
+                    let whole = opo_recipe::cuts::Element::from_wall(&joined[i], bottom, top);
+                    for (k, (layer, (_, material, _))) in
+                        whole.layers.iter().zip(&joined[i].layers).enumerate()
+                    {
+                        let now = elements::with_voids(&elements::whole(layer), &void_boxes[i]);
+                        sw.cut.push(CutPart {
+                            material: material.clone(),
+                            body: elements::solid(&now),
+                            volume: elements::volume(&now),
+                            footprint: elements::footprint(&now),
+                            trimmed: None,
+                            layer: k,
+                        });
+                    }
+                }
             }
             // The layers after the cuts between elements, as the drawings of the others see
             // them: each loses the entries that overlap it, the core layer gains what is added.

@@ -90,6 +90,26 @@ fn section_volumes_and_plan_follow_the_list() {
                 near(&format!("{id}: {key} layer {k}"), *g, *w, tol);
             }
         }
+        if case["solids"].as_array().is_some_and(|l| !l.is_empty()) {
+            // A wall alone in the scene: its layers as cut parts (what `opo section` draws) add up
+            // to the wall, and a section drawn from them is the section of the wall.
+            assert_eq!(sw.cut.len(), 3, "{id}: cut parts of a lone wall");
+            near(
+                &format!("{id}: cut parts add up"),
+                sw.cut.iter().map(|p| p.volume).sum(),
+                want["volume"].as_f64().unwrap(),
+                tol,
+            );
+            for (k, w) in floats(&want["section"]).iter().enumerate() {
+                let got = cut_section(&sw.cut[k], doc["section_at"].as_f64().unwrap());
+                near(&format!("{id}: drawn section layer {k}"), got, *w, 1e-7);
+            }
+        } else {
+            assert!(
+                sw.cut.is_empty(),
+                "{id}: a wall without a list is as before"
+            );
+        }
         let plan = areas(&sw.layers);
         for (k, (g, w)) in plan.iter().zip(floats(&want["plan"])).enumerate() {
             near(
