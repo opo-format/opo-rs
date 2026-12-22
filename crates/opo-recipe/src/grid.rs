@@ -2679,6 +2679,21 @@ mod tests {
     }
 
     #[test]
+    fn a_hole_inside_one_cell_gives_a_piece_with_a_void() {
+        // Proposal 0029 conformance case 5.
+        let (_, v) = holed(BIG, "[{outline: [[0.3, 1.2], [1.2, 1.2], [0.3, 3.0]]}]");
+        let c = &list(&v, "cells")[4];
+        assert_eq!(text(c, "id").as_deref(), Some("c0.1"));
+        assert!((num_of(c, "open_area") - 0.81).abs() < 1e-9);
+        assert_eq!(field(c, "empty"), Some(&Value::Bool(false)));
+        let p = list(c, "pieces");
+        assert_eq!(p.len(), 1);
+        assert_eq!(list(&p[0], "outline").len(), 4);
+        assert_eq!(list(&p[0], "voids").len(), 1);
+        assert!((num_of(&p[0], "area") - 2.79).abs() < 1e-9);
+    }
+
+    #[test]
     fn a_polygon_surface_returns_its_holes() {
         let (_, v) = holed(
             "{face: [[0, 0, 0], [6, 0, 0], [6, 0, 2], [3, 0, 3.3], [0, 0, 2]]}",
