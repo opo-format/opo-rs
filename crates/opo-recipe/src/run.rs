@@ -46,9 +46,18 @@ pub struct Evaluation {
 }
 
 impl Evaluation {
-    /// Evaluate a FEEL expression against the parameters, context and derived values.
+    /// Evaluate a FEEL expression against the parameters, context and derived values, and
+    /// the result of each recipe step by its id (`g.cells` reads the cells of a `grid` step
+    /// `g`). A parameter, slot or derived value of the same name comes first, so a step never
+    /// hides one of them.
     pub fn eval(&self, expr: &str) -> Result<Value, Error> {
-        eval_str(expr, &self.env).map_err(|e| Error::Feel {
+        let mut scope = self.env.clone();
+        for (id, value) in &self.geometry {
+            if scope.get(id).is_none() {
+                scope.set(id.clone(), value.clone());
+            }
+        }
+        eval_str(expr, &scope).map_err(|e| Error::Feel {
             at: expr.into(),
             source: e,
         })
