@@ -260,9 +260,14 @@ fn ring_points(r: &LineString<f64>, ccw: bool) -> Vec<P2> {
 /// pieces that remain.
 pub(crate) fn cut_cell(cell: (f64, f64, f64, f64), open: &MultiPolygon<f64>) -> (f64, Vec<Piece>) {
     let (u0, u1, v0, v1) = cell;
-    let whole = rect(u0, u1, v0, v1);
-    let total = (u1 - u0) * (v1 - v0);
-    let whole = MultiPolygon(vec![whole]);
+    cut_shape(&rect(u0, u1, v0, v1), open)
+}
+
+/// A cell of any shape (a convex polygon: a cell of a polygon surface, proposal 0032) without
+/// the opening: its area inside the opening, and the pieces that remain.
+pub(crate) fn cut_shape(cell: &Polygon<f64>, open: &MultiPolygon<f64>) -> (f64, Vec<Piece>) {
+    let total = cell.unsigned_area();
+    let whole = MultiPolygon(vec![cell.clone()]);
     let left = snapped(whole.difference(open), &[&whole, open]);
     let mut pieces = Vec::new();
     let mut kept = 0.0;
@@ -289,6 +294,15 @@ pub(crate) fn cut_cell(cell: (f64, f64, f64, f64), open: &MultiPolygon<f64>) -> 
     ((total - kept).max(0.0), pieces)
 }
 
+/// A hole cut to a convex polygon (the outline of a polygon surface).
+pub(crate) fn clip_to_polygon(hole: &Polygon<f64>, surface: &[P2]) -> MultiPolygon<f64> {
+    let (h, r) = (
+        MultiPolygon(vec![hole.clone()]),
+        MultiPolygon(vec![polygon(surface)]),
+    );
+    snapped(h.intersection(&r), &[&h, &r])
+}
+
 /// Area of a polygon area (the part of a hole inside the surface).
 pub(crate) fn area_of(mp: &MultiPolygon<f64>) -> f64 {
     mp.unsigned_area()
@@ -297,7 +311,12 @@ pub(crate) fn area_of(mp: &MultiPolygon<f64>) -> f64 {
 /// The area of the overlap of a rectangle and an area.
 pub(crate) fn overlap(cell: (f64, f64, f64, f64), open: &MultiPolygon<f64>) -> f64 {
     let (u0, u1, v0, v1) = cell;
-    let whole = MultiPolygon(vec![rect(u0, u1, v0, v1)]);
+    overlap_shape(&rect(u0, u1, v0, v1), open)
+}
+
+/// The area of the overlap of a polygon and an area.
+pub(crate) fn overlap_shape(cell: &Polygon<f64>, open: &MultiPolygon<f64>) -> f64 {
+    let whole = MultiPolygon(vec![cell.clone()]);
     snapped(whole.intersection(open), &[&whole, open]).unsigned_area()
 }
 

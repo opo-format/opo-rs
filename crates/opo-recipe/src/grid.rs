@@ -190,6 +190,9 @@ pub struct Grid {
     unused_supports: Vec<Value>,
     /// A height becomes this many metres of slope on the surface.
     level_scale: f64,
+    /// A hole's v becomes this many metres on the surface: the same as `level_scale` on a
+    /// baseline surface, 1 on a face, where v is the distance up the slope (proposal 0032).
+    hole_scale: f64,
     /// Edits of cells, in the order they were applied (proposal 0029 §3).
     cell_edits: Vec<(String, Value)>,
     /// The holes that were read, and the opening of each run (proposal 0029).
@@ -257,6 +260,8 @@ struct Surface {
     poly: Option<Vec<P2>>,
     /// A level (a height) becomes this many metres on the surface.
     level_scale: f64,
+    /// A hole's v becomes this many metres on the surface.
+    hole_scale: f64,
 }
 
 fn op(msg: impl Into<String>) -> Error {
@@ -361,6 +366,7 @@ fn surface_of(surface: &Value) -> Result<Surface, Error> {
         height: (top - base) / cos,
         poly: None,
         level_scale: 1.0 / cos,
+        hole_scale: 1.0 / cos,
     })
 }
 
@@ -447,6 +453,7 @@ fn face_surface(face: &Value) -> Result<Surface, Error> {
         height: h,
         poly: (!rectangle).then_some(flat),
         level_scale: if v[2] > 1e-9 { 1.0 / v[2] } else { 1.0 },
+        hole_scale: 1.0,
     })
 }
 
@@ -523,6 +530,7 @@ impl Grid {
             height,
             poly,
             level_scale,
+            hole_scale,
         } = surface_of(surface)?;
         let mut ulines: Vec<ULine> = Vec::new();
         let mut columns = Vec::new();
@@ -582,6 +590,7 @@ impl Grid {
             supports: Vec::new(),
             unused_supports: Vec::new(),
             level_scale,
+            hole_scale,
             cell_edits: Vec::new(),
             holes: Vec::new(),
             unused_holes: Vec::new(),
@@ -1270,10 +1279,19 @@ impl Grid {
             if self.open[r].clipped.0.is_empty() {
                 continue;
             }
-            let (open_area, pieces) = holes::cut_cell((s0, s1, t0, t1), &self.open[r].clipped);
+            // A cell of a polygon surface is the grid rectangle cut to the polygon.
+            let shape = cell.shape.as_ref().map(|sh| holes::polygon(sh));
+            let (open_area, pieces) = match &shape {
+                Some(sh) => holes::cut_shape(sh, &self.open[r].clipped),
+                None => holes::cut_cell((s0, s1, t0, t1), &self.open[r].clipped),
+            };
             let id = cell.id.clone();
             for (h, run, clipped) in &mut found {
-                if *run == r && holes::overlap((s0, s1, t0, t1), clipped) > 1e-9 {
+                let over = match &shape {
+                    Some(sh) => holes::overlap_shape(sh, clipped),
+                    None => holes::overlap((s0, s1, t0, t1), clipped),
+                };
+                if *run == r && over > 1e-9 {
                     h.cells.push(id.clone());
                 }
             }
@@ -1307,9 +1325,6 @@ impl Grid {
         &self,
         e: &Value,
     ) -> Option<(geo::Polygon<f64>, geo::MultiPolygon<f64>, usize, Value)> {
-        if self.poly.is_some() {
-            return None; // no holes on a polygon surface in this version
-        }
         let Some(Value::List(points)) = field(e, "outline") else {
             return None;
         };
@@ -1319,7 +1334,7 @@ impl Grid {
             if q.len() != 2 {
                 return None;
             }
-            pts.push([q[0], q[1] * self.level_scale]);
+            pts.push([q[0], q[1] * self.hole_scale]);
         }
         if !holes::is_simple(&pts) {
             return None;
@@ -1346,7 +1361,10 @@ impl Grid {
         let local: Vec<P2> = pts.iter().map(|q| [q[0] - offset[*run], q[1]]).collect();
         let height = self.vlines.last()?.t;
         let raw = holes::polygon(&local);
-        let clipped = holes::clip_to_surface(&raw, self.runs[*run].length, height);
+        let clipped = match &self.poly {
+            Some(p) => holes::clip_to_polygon(&raw, &p.pts),
+            None => holes::clip_to_surface(&raw, self.runs[*run].length, height),
+        };
         if holes::area_of(&clipped) < 1e-9 {
             return None;
         }
@@ -1357,7 +1375,8 @@ impl Grid {
     /// The line of a segment in the plane of its run: the run and the two ends.
     fn segment_line(&self, sg: &Segment) -> Option<(usize, P2, P2)> {
         if self.poly.is_some() {
-            return None;
+            // A polygon surface is one run; every segment has its ends in the plane.
+            return sg.uv.map(|[a, b]| (0, a, b));
         }
         if let Some(pid) = &sg.parent {
             // An inner line of a sub-grid: its ends in the plane of the run of its cell.
@@ -1408,8 +1427,11 @@ impl Grid {
                     let x = [p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t];
                     if sg.direction == "u" {
                         self.runs[..r].iter().map(|r| r.length).sum::<f64>() + x[0]
+                    } else if sg.direction == "e" {
+                        // A member on a sloping edge: the distance from its start.
+                        poly::len(poly::sub(x, p))
                     } else {
-                        x[1] / self.level_scale
+                        x[1] / self.hole_scale
                     }
                 }
                 None => t * whole,
@@ -1500,6 +1522,19 @@ impl Grid {
                     let per_edge: Vec<f64> = (0..n)
                         .map(|i| {
                             let (a, b) = (p.outline[i], p.outline[(i + 1) % n]);
+                            if let Some(sh) = &c.shape {
+                                // A cell of a polygon surface: the edge of the cell it runs
+                                // along (proposal 0032).
+                                let m = sh.len();
+                                return (0..m)
+                                    .find(|&k| {
+                                        let (x, y) = (sh[k], sh[(k + 1) % m]);
+                                        poly::distance_to_segment(a, x, y) < holes::TOL
+                                            && poly::distance_to_segment(b, x, y) < holes::TOL
+                                    })
+                                    .and_then(|k| panel.1.get(k).copied())
+                                    .unwrap_or(0.0);
+                            }
                             if near(a[1], t0) && near(b[1], t0) {
                                 ins[0]
                             } else if near(a[0], s1) && near(b[0], s1) {
@@ -2771,11 +2806,95 @@ mod tests {
     }
 
     #[test]
-    fn a_polygon_surface_returns_its_holes() {
+    fn a_polygon_surface_reads_holes_and_returns_those_outside() {
+        // Proposal 0032: a hole in the polygon is used; one above the roof edge is not.
         let (_, v) = holed(
             "{face: [[0, 0, 0], [6, 0, 0], [6, 0, 2], [3, 0, 3.3], [0, 0, 2]]}",
-            "[{outline: [[1, 0], [2, 0], [2, 1]]}]",
+            "[{outline: [[1, 0], [2, 0], [2, 1]]}, {outline: [[0, 3], [1, 3], [1, 3.2]]}]",
         );
         assert_eq!(list(&v, "unused_holes").len(), 1);
+        assert_eq!(list(&v, "holes").len(), 1);
+    }
+
+    /// A gable of 6 m with columns of 1.5 m and a transom at 3 m.
+    fn gable_holed(holes: &str) -> Value {
+        let mut g = Grid::build(
+            &val(GABLE),
+            &val(r#"{pattern: [{size: 1.5}], distribution: "fixed"}"#),
+            &val(r#"{pattern: [{size: 1}], distribution: "count", within: [3]}"#),
+        )
+        .unwrap();
+        g.apply_holes(&val(holes));
+        g.finish("u_continuous", &BTreeMap::new()).unwrap();
+        g.value()
+    }
+
+    fn runs_of(v: &Value, id: &str) -> Vec<(f64, f64)> {
+        let s = list(v, "segments")
+            .iter()
+            .find(|s| text(s, "id").as_deref() == Some(id))
+            .unwrap();
+        list(s, "runs")
+            .iter()
+            .map(|r| (num_of(r, "from"), num_of(r, "to")))
+            .collect()
+    }
+
+    #[test]
+    fn a_door_in_a_gable_cuts_the_cells_and_the_mullion() {
+        // Proposal 0032: 0.13 x 2.1 in c0.0 and 0.77 x 2.1 in c1.0.
+        let v = gable_holed("[{outline: [[1.37, 0], [2.27, 0], [2.27, 2.1], [1.37, 2.1]]}]");
+        let cells = list(&v, "cells");
+        assert!((num_of(&cells[0], "open_area") - 0.273).abs() < 1e-9);
+        assert!((num_of(&cells[1], "open_area") - 1.617).abs() < 1e-9);
+        let area = |c: &Value| num_of(&list(c, "pieces")[0], "area");
+        assert!((area(&cells[0]) - 4.227).abs() < 1e-9);
+        assert!((area(&cells[1]) - 2.883).abs() < 1e-9);
+        assert_eq!(list(&v, "unused_holes").len(), 0);
+        let r = runs_of(&v, "v1.0");
+        assert_eq!(r.len(), 1);
+        assert!((r[0].0 - 2.1).abs() < 1e-9 && (r[0].1 - 3.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_hole_over_a_sloping_edge_is_cut_to_the_polygon() {
+        let v = gable_holed("[{outline: [[0.3, 2.5], [1.2, 2.5], [1.2, 4], [0.3, 4]]}]");
+        let h = &list(&v, "holes")[0];
+        assert!((num_of(h, "area") - 0.7875).abs() < 1e-9);
+        let c = &list(&v, "cells")[4];
+        let areas: Vec<f64> = list(c, "pieces")
+            .iter()
+            .map(|p| num_of(p, "area"))
+            .collect();
+        assert_eq!(areas.len(), 2);
+        assert!((areas[0] - 0.0225).abs() < 1e-9 && (areas[1] - 0.2025).abs() < 1e-9);
+        // The member on the sloping edge is cut where the hole as drawn covers it.
+        let r = runs_of(&v, "e3.1");
+        let k = 1.25_f64.sqrt();
+        assert_eq!(r.len(), 2);
+        assert!((r[0].1 - 0.3 * k).abs() < 1e-9 && (r[1].0 - 1.2 * k).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_hole_outside_the_polygon_is_not_used() {
+        let v = gable_holed(
+            "[{outline: [[7, 2], [8, 2], [8, 3], [7, 3]]}, {outline: [[0.3, 3.9], [0.9, 3.9], [0.9, 4.4], [0.3, 4.4]]}]",
+        );
+        assert_eq!(list(&v, "unused_holes").len(), 2);
+        assert!(list(&v, "holes").is_empty());
+    }
+
+    #[test]
+    fn holes_on_a_leaning_face_are_in_slope_distance() {
+        let mut g = Grid::build(
+            &val("{face: [[0, 0, 0], [4, 0, 0], [4, 2, 2], [0, 2, 2]]}"),
+            &val(r#"{pattern: [{size: 2}], distribution: "fixed"}"#),
+            &val(r#"{pattern: [{size: 1}], distribution: "count"}"#),
+        )
+        .unwrap();
+        g.apply_holes(&val("[{outline: [[1, 0], [2, 0], [2, 1], [1, 1]]}]"));
+        g.finish("u_continuous", &BTreeMap::new()).unwrap();
+        let v = g.value();
+        assert!((num_of(&list(&v, "holes")[0], "area") - 1.0).abs() < 1e-9);
     }
 }
