@@ -30,6 +30,7 @@ fn extrusions(b: &Body, out: &mut Vec<([f64; 3], f64)>) {
             out.push((p, len));
         }
         Body::Revolution { outer, .. } => out.push((outer.0[0].points[0], 0.0)),
+        Body::Loft { sections } => out.push((sections[0][0], 0.0)),
         Body::Union { of } => of.iter().for_each(|x| extrusions(x, out)),
         Body::Difference { from, minus } => {
             extrusions(from, out);
@@ -549,6 +550,7 @@ fn opo_recipe_bounds(b: &Body) -> ([f64; 3], [f64; 3]) {
             Body::Extrusion { outer, .. } | Body::Revolution { outer, .. } => {
                 out.extend(outer.0.iter().flat_map(|c| c.points.clone()))
             }
+            Body::Loft { sections } => out.extend(sections.iter().flatten().copied()),
             Body::Union { of } => of.iter().for_each(|x| walk(x, out)),
             Body::Difference { from, .. } => walk(from, out),
         }

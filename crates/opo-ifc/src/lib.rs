@@ -650,9 +650,9 @@ impl Writer {
         let mut items = Vec::new();
         let mut swept = true;
         for b in bodies {
-            if let Some((item, is_swept)) = self.solid(b)? {
-                items.push((item, is_swept));
-                swept &= is_swept;
+            if let Some((item, kind)) = self.solid(b)? {
+                swept &= kind == SolidKind::Swept;
+                items.push((item, kind));
             }
         }
         if items.is_empty() {
@@ -669,15 +669,19 @@ impl Writer {
         let (kind, refs): (&str, Vec<String>) = if swept {
             ("SweptSolid", items.into_iter().map(|(r, _)| r).collect())
         } else if items.len() == 1 {
-            ("CSG", items.into_iter().map(|(r, _)| r).collect())
+            let kind = match items[0].1 {
+                SolidKind::Brep => "AdvancedBrep",
+                _ => "CSG",
+            };
+            (kind, items.into_iter().map(|(r, _)| r).collect())
         } else {
             let refs = items
                 .into_iter()
-                .map(|(r, s)| {
-                    if s {
-                        r
-                    } else {
+                .map(|(r, k)| {
+                    if k == SolidKind::Csg {
                         self.add(format!("IFCCSGSOLID({r})"))
+                    } else {
+                        r
                     }
                 })
                 .collect();
@@ -694,14 +698,14 @@ impl Writer {
         ))))
     }
 
-    /// A solid: its reference and whether it is a plain extrusion; `None` for an empty union.
-    fn solid(&mut self, b: &Body) -> Result<Option<(String, bool)>, Error> {
+    /// A solid: its reference and what kind it is; `None` for an empty union.
+    fn solid(&mut self, b: &Body) -> Result<Option<(String, SolidKind)>, Error> {
         Ok(match b {
             Body::Extrusion {
                 outer,
                 holes,
                 direction,
-            } => Some((self.extrusion(outer, holes, *direction)?, true)),
+            } => Some((self.extrusion(outer, holes, *direction)?, SolidKind::Swept)),
             Body::Revolution {
                 outer,
                 holes,
@@ -716,40 +720,198 @@ impl Writer {
                         "a revolution with a rise has no IFC solid yet".into(),
                     ));
                 }
-                Some((self.revolution(outer, holes, *center, *axis, *angle)?, true))
+                Some((
+                    self.revolution(outer, holes, *center, *axis, *angle)?,
+                    SolidKind::Swept,
+                ))
             }
+            Body::Loft { sections } => Some((self.loft_brep(sections)?, SolidKind::Brep)),
             Body::Union { of } => {
                 let mut acc: Option<String> = None;
-                let mut swept = true;
+                let mut kind = SolidKind::Swept;
                 for x in of {
-                    if let Some((r, s)) = self.solid(x)? {
+                    if let Some((r, k)) = self.solid(x)? {
                         acc = Some(match acc {
                             None => {
-                                swept = s;
+                                kind = k;
                                 r
                             }
                             Some(a) => {
-                                swept = false;
+                                kind = SolidKind::Csg;
                                 self.add(format!("IFCBOOLEANRESULT(.UNION.,{a},{r})"))
                             }
                         });
                     }
                 }
-                acc.map(|a| (a, swept))
+                acc.map(|a| (a, kind))
             }
             Body::Difference { from, minus } => {
-                let Some((mut acc, mut swept)) = self.solid(from)? else {
+                let Some((mut acc, mut kind)) = self.solid(from)? else {
                     return Ok(None);
                 };
                 for x in minus {
                     if let Some((r, _)) = self.solid(x)? {
                         acc = self.add(format!("IFCBOOLEANRESULT(.DIFFERENCE.,{acc},{r})"));
-                        swept = false;
+                        kind = SolidKind::Csg;
                     }
                 }
-                Some((acc, swept))
+                Some((acc, kind))
             }
         })
+    }
+
+    /// A loft body (proposal 0027) as an `IfcAdvancedBrep`: flat faces on `IfcPlane`, twisted
+    /// ruled faces as `IfcBSplineSurfaceWithKnots` of degree 1 x 1, edges as `IfcLine`s. A
+    /// corner that lies on another face's edge splits that edge, and a face with no area is
+    /// left out, so the shell is closed where the sections meet along a shared line.
+    fn loft_brep(&mut self, sections: &[Vec<[f64; 3]>]) -> Result<String, Error> {
+        use opo_engine::{LoftFace, loft_faces};
+        const EPS: f64 = 1e-9;
+        // The faces as loops of corners, and for a twisted one its four corners.
+        struct F {
+            loop_: Vec<[f64; 3]>,
+            twisted: Option<[[f64; 3]; 4]>,
+        }
+        let mut faces = Vec::new();
+        for f in loft_faces(sections) {
+            let (corners, twisted): (Vec<[f64; 3]>, Option<[[f64; 3]; 4]>) = match f {
+                LoftFace::Cap(r) => (r, None),
+                LoftFace::Patch { corners, planar } => {
+                    (corners.to_vec(), (!planar).then_some(corners))
+                }
+            };
+            // Corners that repeat the one before (or the first) are dropped.
+            let mut l: Vec<[f64; 3]> = Vec::new();
+            for p in corners {
+                if l.last().is_none_or(|q| norm(sub(p, *q)) > EPS) {
+                    l.push(p);
+                }
+            }
+            while l.len() > 1 && norm(sub(l[0], l[l.len() - 1])) <= EPS {
+                l.pop();
+            }
+            if l.len() < 3 || norm(opo_engine::area_vector(&l)) < 1e-12 {
+                continue;
+            }
+            faces.push(F { loop_: l, twisted });
+        }
+        // The distinct corners.
+        let mut verts: Vec<[f64; 3]> = Vec::new();
+        let at = |p: [f64; 3], verts: &mut Vec<[f64; 3]>| -> usize {
+            verts
+                .iter()
+                .position(|q| norm(sub(p, *q)) <= EPS)
+                .unwrap_or_else(|| {
+                    verts.push(p);
+                    verts.len() - 1
+                })
+        };
+        let mut loops: Vec<Vec<usize>> = Vec::new();
+        for f in &faces {
+            let l = f.loop_.iter().map(|p| at(*p, &mut verts)).collect();
+            loops.push(l);
+        }
+        // Split every edge at the corners that lie strictly inside it.
+        for l in &mut loops {
+            let mut out = Vec::new();
+            for k in 0..l.len() {
+                let (a, b) = (l[k], l[(k + 1) % l.len()]);
+                out.push(a);
+                let (pa, pb) = (verts[a], verts[b]);
+                let d = sub(pb, pa);
+                let len2 = dot(d, d);
+                let mut inside: Vec<(f64, usize)> = verts
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, q)| {
+                        if i == a || i == b {
+                            return None;
+                        }
+                        let t = dot(sub(*q, pa), d) / len2;
+                        let off = norm(sub(*q, add(pa, scale(d, t))));
+                        (t > 0.0 && t < 1.0 && off <= EPS).then_some((t, i))
+                    })
+                    .collect();
+                inside.sort_by(|x, y| x.0.total_cmp(&y.0));
+                out.extend(inside.into_iter().map(|(_, i)| i));
+            }
+            *l = out;
+        }
+        // Points, vertices and edges, each made once.
+        let vertex: Vec<String> = verts
+            .clone()
+            .into_iter()
+            .map(|p| {
+                let pt = self.point3(p);
+                self.add(format!("IFCVERTEXPOINT({pt})"))
+            })
+            .collect();
+        let mut edges: std::collections::BTreeMap<(usize, usize), String> =
+            std::collections::BTreeMap::new();
+        let mut shell = Vec::new();
+        for (f, l) in faces.iter().zip(&loops) {
+            let mut oriented = Vec::new();
+            for k in 0..l.len() {
+                let (a, b) = (l[k], l[(k + 1) % l.len()]);
+                let key = (a.min(b), a.max(b));
+                let edge = match edges.get(&key) {
+                    Some(e) => e.clone(),
+                    None => {
+                        let (pa, pb) = (verts[key.0], verts[key.1]);
+                        let d = sub(pb, pa);
+                        let len = norm(d);
+                        let origin = self.point3(pa);
+                        let dir = self.direction(scale(d, 1.0 / len));
+                        let vector = self.add(format!("IFCVECTOR({dir},{})", real(len)));
+                        let line = self.add(format!("IFCLINE({origin},{vector})"));
+                        let e = self.add(format!(
+                            "IFCEDGECURVE({},{},{line},.T.)",
+                            vertex[key.0], vertex[key.1]
+                        ));
+                        edges.insert(key, e.clone());
+                        e
+                    }
+                };
+                let forward = if a == key.0 { ".T." } else { ".F." };
+                oriented.push(self.add(format!("IFCORIENTEDEDGE(*,*,{edge},{forward})")));
+            }
+            let edge_loop = self.add(format!("IFCEDGELOOP(({}))", oriented.join(",")));
+            let bound = self.add(format!("IFCFACEOUTERBOUND({edge_loop},.T.)"));
+            let surface = match f.twisted {
+                Some([p00, p10, p11, p01]) => {
+                    // Control points by (u along the section, v along the loft).
+                    let q: Vec<String> = [p00, p01, p10, p11]
+                        .into_iter()
+                        .map(|p| self.point3(p))
+                        .collect();
+                    self.add(format!(
+                        "IFCBSPLINESURFACEWITHKNOTS(1,1,(({},{}),({},{})),.UNSPECIFIED.,.F.,.F.,.F.,(2,2),(2,2),(0.,1.),(0.,1.),.UNSPECIFIED.)",
+                        q[0], q[1], q[2], q[3]
+                    ))
+                }
+                None => {
+                    let n = unit(opo_engine::area_vector(&f.loop_))
+                        .ok_or_else(|| Error("a loft face has no plane".into()))?;
+                    let o = f.loop_[0];
+                    let x = f
+                        .loop_
+                        .iter()
+                        .find_map(|p| {
+                            let e = sub(*p, o);
+                            unit(sub(e, scale(n, dot(e, n))))
+                        })
+                        .ok_or_else(|| Error("a loft face is a point".into()))?;
+                    let at = self.point3(o);
+                    let zd = self.direction(n);
+                    let xd = self.direction(x);
+                    let axes = self.add(format!("IFCAXIS2PLACEMENT3D({at},{zd},{xd})"));
+                    self.add(format!("IFCPLANE({axes})"))
+                }
+            };
+            shell.push(self.add(format!("IFCADVANCEDFACE(({bound}),{surface},.T.)")));
+        }
+        let closed = self.add(format!("IFCCLOSEDSHELL(({}))", shell.join(",")));
+        Ok(self.add(format!("IFCADVANCEDBREP({closed})")))
     }
 
     /// An extruded area solid: the loops placed in their own plane, pulled along `direction`.
@@ -1723,6 +1885,7 @@ fn lowest(body: &Body) -> Option<f64> {
         Body::Union { of } => of.iter().filter_map(lowest).reduce(f64::min),
         Body::Difference { from, .. } => lowest(from),
         Body::Revolution { .. } => None,
+        Body::Loft { sections } => sections.iter().flatten().map(|p| p[2]).reduce(f64::min),
     }
 }
 
@@ -2095,6 +2258,17 @@ fn knot_runs(knots: &[f64]) -> (Vec<usize>, Vec<f64>) {
 }
 
 /// A STEP real: always with a decimal point, exponent in capitals.
+/// What kind of solid an IFC item is, which decides the representation type of the shape.
+#[derive(Clone, Copy, PartialEq)]
+enum SolidKind {
+    /// An extruded or revolved area solid.
+    Swept,
+    /// A boolean result.
+    Csg,
+    /// An advanced B-rep (a loft body).
+    Brep,
+}
+
 fn real(x: f64) -> String {
     let x = if x.abs() < 1e-12 { 0.0 } else { x };
     let s = format!("{x:?}");
@@ -2150,6 +2324,14 @@ pub fn global_id(seed: &str, path: &str) -> String {
 
 fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+fn norm(a: [f64; 3]) -> f64 {
+    dot(a, a).sqrt()
 }
 
 fn scale(a: [f64; 3], k: f64) -> [f64; 3] {
@@ -2224,6 +2406,61 @@ mod tests {
             let dir = std::path::PathBuf::from(dir);
             std::fs::write(dir.join("tube.ifc"), file_of(&[tube])).unwrap();
         }
+    }
+
+    /// The sections of a run of `n` winders (proposal 0027): a vertical rectangle of depth
+    /// `h` from the axis out to length `l`, turned by `turn` degrees and raised by `rise` at
+    /// each section.
+    fn winder_sections(n: usize, l: f64, turn: f64, rise: f64, h: f64) -> Vec<Vec<[f64; 3]>> {
+        (0..=n)
+            .map(|k| {
+                let (s, c) = (turn * k as f64).to_radians().sin_cos();
+                let z = rise * k as f64;
+                // Counter-clockwise seen along the loft.
+                vec![
+                    [0.0, 0.0, z + h],
+                    [l * c, l * s, z + h],
+                    [l * c, l * s, z],
+                    [0.0, 0.0, z],
+                ]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_loft_body_is_an_advanced_brep_with_a_closed_shell() {
+        // Three sections that fan out from a shared vertical edge: twisted faces, and faces
+        // that collapse onto the axis.
+        let loft = Body::Loft {
+            sections: winder_sections(2, 1.2, 30.0, 0.2, 0.25),
+        };
+        assert!((loft.volume() - 0.18).abs() < 1e-12);
+        let f = file_of(std::slice::from_ref(&loft));
+        assert!(f.contains("IFCADVANCEDBREP(#"), "{f}");
+        assert!(f.contains("'AdvancedBrep'"));
+        assert!(f.contains("IFCBSPLINESURFACEWITHKNOTS(1,1,"));
+        assert!(f.contains("IFCPLANE(#"));
+        assert!(!f.contains("IFCTRIANGULATEDFACESET") && !f.contains("IFCFACETEDBREP"));
+        // Every edge curve is walked twice, once each way: the shell is closed.
+        let mut uses: std::collections::BTreeMap<String, (u32, u32)> = Default::default();
+        for line in f.lines().filter(|l| l.contains("IFCORIENTEDEDGE(*,*,")) {
+            let rest = line.split("IFCORIENTEDEDGE(*,*,").nth(1).unwrap();
+            let (edge, flag) = rest.split_once(',').unwrap();
+            let e = uses.entry(edge.to_string()).or_default();
+            if flag.starts_with(".T.") {
+                e.0 += 1;
+            } else {
+                e.1 += 1;
+            }
+        }
+        assert!(!uses.is_empty());
+        for (edge, (fwd, back)) in &uses {
+            assert_eq!((*fwd, *back), (1, 1), "edge {edge}");
+        }
+        // Beside an extrusion it is an item of a solid model, not wrapped as a CSG solid.
+        let block = Body::cuboid([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]);
+        let f = file_of(&[block, loft]);
+        assert!(f.contains("'SolidModel'") && !f.contains("IFCCSGSOLID("));
     }
 
     #[test]

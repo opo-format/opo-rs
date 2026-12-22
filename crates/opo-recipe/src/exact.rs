@@ -563,6 +563,14 @@ pub enum Body {
         /// The distance moved along `axis` over the whole angle, in metres.
         rise: f64,
     },
+    /// A loft body (proposal 0027): closed sections of the same number of points, point *i* of
+    /// each joined to point *i* of the next by a ruled (bilinear) surface, the first and last
+    /// sections capped. The sections run counter-clockwise seen along the loft, so that the
+    /// faces built by [`loft_faces`] look outwards.
+    Loft {
+        /// The sections (at least two, each of at least three points, the same number in each).
+        sections: Vec<Vec<[f64; 3]>>,
+    },
     /// The union of bodies.
     Union {
         /// The bodies.
@@ -605,6 +613,7 @@ impl Body {
                 let m = |l: &Loop| l.revolved_moment(*center, *axis);
                 angle.to_radians().abs() * (m(outer) - holes.iter().map(m).sum::<f64>())
             }
+            Body::Loft { sections } => loft_volume(sections),
             Body::Union { of } => of.iter().map(Body::volume).sum(),
             // Not measurable exactly (curved edges): the straight-edged body with 512 chords
             // to a curve, within a few parts in a million, else the plain difference.
@@ -673,7 +682,7 @@ impl Body {
                 direction: *direction,
             },
             // A revolution has curved faces, not only curved edges: it stays as it is.
-            Body::Revolution { .. } => self.clone(),
+            Body::Revolution { .. } | Body::Loft { .. } => self.clone(),
             Body::Union { of } => Body::Union {
                 of: of.iter().map(|b| b.faceted(per_curve)).collect(),
             },
@@ -806,6 +815,25 @@ impl Body {
                     rise: *rise * len,
                 }
             }
+            Body::Loft { sections } => {
+                let (a, b, c) = (v([1.0, 0.0, 0.0]), v([0.0, 1.0, 0.0]), v([0.0, 0.0, 1.0]));
+                let det = a[0] * (b[1] * c[2] - b[2] * c[1]) - b[0] * (a[1] * c[2] - a[2] * c[1])
+                    + c[0] * (a[1] * b[2] - a[2] * b[1]);
+                // A mirror reverses every section, so they keep running counter-clockwise
+                // seen along the loft.
+                Body::Loft {
+                    sections: sections
+                        .iter()
+                        .map(|r| {
+                            let mut m: Vec<[f64; 3]> = r.iter().map(|p| f(*p)).collect();
+                            if det < 0.0 {
+                                m.reverse();
+                            }
+                            m
+                        })
+                        .collect(),
+                }
+            }
             Body::Union { of } => Body::Union {
                 of: of.iter().map(|b| b.mapped_with(f, v)).collect(),
             },
@@ -927,6 +955,134 @@ fn through_volume(
     Ok(through(cutter))
 }
 
+/// A face of a loft body (proposal 0027), looking outwards.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LoftFace {
+    /// A cap: a flat loop of points, counter-clockwise seen from outside.
+    Cap(Vec<[f64; 3]>),
+    /// A side face: the bilinear patch through four corners, in loop order
+    /// `[p00, p10, p11, p01]` (point *i* and *i* + 1 of one section, then point *i* + 1 and
+    /// *i* of the next), counter-clockwise seen from outside. `planar` is whether the corners
+    /// are coplanar to 1e-9 m (a patch that collapses to a line or a point is planar).
+    Patch {
+        /// The corners.
+        corners: [[f64; 3]; 4],
+        /// Whether the four corners lie in one plane.
+        planar: bool,
+    },
+}
+
+fn v_sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn v_dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn v_cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+/// The area vector of a closed loop of points (half the Newell vector): square to its plane,
+/// its length the area, pointing so the loop runs counter-clockwise seen from its tip.
+pub fn area_vector(r: &[[f64; 3]]) -> [f64; 3] {
+    let mut n = [0.0; 3];
+    for i in 0..r.len() {
+        let (a, b) = (r[i], r[(i + 1) % r.len()]);
+        n[0] += (a[1] - b[1]) * (a[2] + b[2]);
+        n[1] += (a[2] - b[2]) * (a[0] + b[0]);
+        n[2] += (a[0] - b[0]) * (a[1] + b[1]);
+    }
+    [n[0] / 2.0, n[1] / 2.0, n[2] / 2.0]
+}
+
+/// Whether a loop of points lies in one plane, to `tol` metres.
+pub fn is_flat(r: &[[f64; 3]], tol: f64) -> bool {
+    let n = area_vector(r);
+    let len = v_dot(n, n).sqrt();
+    if len < 1e-18 {
+        // No area: flat if all points lie on one line.
+        let Some(&p0) = r.first() else { return true };
+        let Some(&q) = r.iter().max_by(|a, b| {
+            let (da, db) = (v_sub(**a, p0), v_sub(**b, p0));
+            v_dot(da, da).total_cmp(&v_dot(db, db))
+        }) else {
+            return true;
+        };
+        let d = v_sub(q, p0);
+        let dl = v_dot(d, d).sqrt();
+        if dl < tol {
+            return true;
+        }
+        return r.iter().all(|p| {
+            let c = v_cross(d, v_sub(*p, p0));
+            v_dot(c, c).sqrt() / dl <= tol
+        });
+    }
+    let u = [n[0] / len, n[1] / len, n[2] / len];
+    r.iter().all(|p| v_dot(v_sub(*p, r[0]), u).abs() <= tol)
+}
+
+/// The faces of a loft body: the two caps, and one patch for each pair of neighbouring
+/// sections and each pair of points. The sections must run counter-clockwise seen along the
+/// loft (as in [`Body::Loft`]).
+pub fn loft_faces(sections: &[Vec<[f64; 3]>]) -> Vec<LoftFace> {
+    let mut faces = Vec::new();
+    let (Some(first), Some(last)) = (sections.first(), sections.last()) else {
+        return faces;
+    };
+    faces.push(LoftFace::Cap(first.iter().rev().copied().collect()));
+    faces.push(LoftFace::Cap(last.clone()));
+    for w in sections.windows(2) {
+        let (a, b) = (&w[0], &w[1]);
+        let m = a.len();
+        for i in 0..m {
+            let j = (i + 1) % m;
+            let corners = [a[i], a[j], b[j], b[i]];
+            faces.push(LoftFace::Patch {
+                corners,
+                planar: is_flat(&corners, 1e-9),
+            });
+        }
+    }
+    faces
+}
+
+/// The volume of a loft body, exactly (proposal 0027): by the divergence theorem, a third of
+/// the sum over the faces of the integral of `p · n dA`. A flat cap gives its area vector
+/// dotted with one of its points; a bilinear patch with corners `p00`, `p10`, `p01` and `p11`
+/// gives `p00·(a×b) + ½ p00·(a×c) + ½ p00·(c×b) − ¼ (a×b)·c` for `a = p10 − p00`,
+/// `b = p01 − p00` and `c = p11 − p10 − p01 + p00`.
+pub fn loft_volume(sections: &[Vec<[f64; 3]>]) -> f64 {
+    let mut three_v = 0.0;
+    for face in loft_faces(sections) {
+        match face {
+            LoftFace::Cap(r) => {
+                if let Some(&p) = r.first() {
+                    three_v += v_dot(p, area_vector(&r));
+                }
+            }
+            LoftFace::Patch { corners, .. } => {
+                let [p00, p10, p11, p01] = corners;
+                let a = v_sub(p10, p00);
+                let b = v_sub(p01, p00);
+                let c = v_sub(v_sub(p11, p10), v_sub(p01, p00));
+                let ab = v_cross(a, b);
+                three_v += v_dot(p00, ab)
+                    + 0.5 * v_dot(p00, v_cross(a, c))
+                    + 0.5 * v_dot(p00, v_cross(c, b))
+                    - 0.25 * v_dot(ab, c);
+            }
+        }
+    }
+    three_v / 3.0
+}
+
 /// The exact meaning of a geometry value.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -988,6 +1144,64 @@ mod tests {
         };
         assert!(slanted.surface_area().is_none());
         assert!(Body::Union { of: vec![b] }.surface_area().is_none());
+    }
+
+    /// A unit cube as a loft body: the square at z = 0 and at z = 1, counter-clockwise
+    /// seen along the loft.
+    fn cube_loft() -> Body {
+        let sq = |z: f64| vec![[0.0, 0.0, z], [1.0, 0.0, z], [1.0, 1.0, z], [0.0, 1.0, z]];
+        Body::Loft {
+            sections: vec![sq(0.0), sq(1.0)],
+        }
+    }
+
+    #[test]
+    fn a_loft_body_of_a_cube_has_volume_one_and_survives_a_mirror() {
+        let cube = cube_loft();
+        assert!((cube.volume() - 1.0).abs() < 1e-12);
+        let mirror = [
+            [-1.0, 0.0, 0.0, 3.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ];
+        // Moved and mirrored, the volume is still positive (the sections are reversed).
+        let m = cube.transformed(&mirror);
+        assert!((m.volume() - 1.0).abs() < 1e-12, "{}", m.volume());
+        let m = cube.mapped(&|p| [-p[0], p[1], p[2]]);
+        assert!((m.volume() - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn a_twisted_loft_volume_matches_numerical_integration() {
+        // A square at z = 0 and the same square turned by 25 degrees about its centre and
+        // lifted by 1: the four side faces are twisted. The slice at parameter t is the
+        // polygon of the blended corners (a quadratic area), so Simpson's rule is exact.
+        let square = |turn: f64, z: f64| -> Vec<[f64; 3]> {
+            let (s, c) = turn.to_radians().sin_cos();
+            [[-0.5, -0.5], [0.5, -0.5], [0.5, 0.5], [-0.5, 0.5]]
+                .iter()
+                .map(|p| [p[0] * c - p[1] * s, p[0] * s + p[1] * c, z])
+                .collect()
+        };
+        let (a, b) = (square(0.0, 0.0), square(25.0, 1.0));
+        let slice = |t: f64| {
+            let ring: Vec<[f64; 3]> = a
+                .iter()
+                .zip(&b)
+                .map(|(p, q)| [p[0] + t * (q[0] - p[0]), p[1] + t * (q[1] - p[1]), 0.0])
+                .collect();
+            area_vector(&ring)[2]
+        };
+        let want = (slice(0.0) + 4.0 * slice(0.5) + slice(1.0)) / 6.0;
+        let body = Body::Loft {
+            sections: vec![a, b],
+        };
+        assert!(
+            (body.volume() - want).abs() < 1e-12,
+            "{} vs {want}",
+            body.volume()
+        );
+        assert!(want < 1.0 && want > 0.9, "{want}");
     }
 
     #[test]
