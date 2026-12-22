@@ -26,6 +26,50 @@
 mod tee;
 pub use tee::join_tees;
 
+/// Join every wall of a scene: walls along arcs and the walls they meet end to end through
+/// [`join_arcs`], the other walls among themselves through [`crate::joins::join_with`], then the
+/// walls that meet a wall along an arc in another way (T joins, crossings) through
+/// [`join_tees`]. Returns each wall's join and, for a wall joined through an arc, its exact
+/// outline and layers. Any other meeting with a wall along an arc is refused.
+pub fn join_all(
+    plans: &[WallPlan],
+    joins: &[JoinOverride],
+) -> Result<(Vec<JoinedWall>, Vec<Option<ArcWall>>), Error> {
+    let mut arc_joins = join_arcs(plans, joins)?;
+    let straight: Vec<usize> = (0..plans.len())
+        .filter(|i| plans[*i].curve.is_none() && arc_joins[*i].is_none())
+        .collect();
+    let straight_plans: Vec<_> = straight.iter().map(|i| plans[*i].clone()).collect();
+    let straight_joins: Vec<_> = joins
+        .iter()
+        .filter_map(|o| {
+            straight
+                .iter()
+                .position(|i| *i == o.wall)
+                .map(|wall| JoinOverride { wall, ..*o })
+        })
+        .collect();
+    let mut joined_straight = crate::joins::join_with(&straight_plans, &straight_joins).into_iter();
+    let mut joined: Vec<JoinedWall> = (0..plans.len())
+        .map(|i| {
+            if let Some(a) = &arc_joins[i] {
+                a.joined.clone()
+            } else if plans[i].curve.is_none() {
+                joined_straight.next().expect("one join per straight wall")
+            } else {
+                JoinedWall {
+                    meetings: Vec::new(),
+                    shape: MultiPolygon(Vec::new()),
+                    layers: Vec::new(),
+                    pieces: Vec::new(),
+                }
+            }
+        })
+        .collect();
+    join_tees(plans, joins, &mut joined, &mut arc_joins)?;
+    Ok((joined, arc_joins))
+}
+
 use std::f64::consts::{PI, TAU};
 
 use geo::{Coord, LineString, MultiPolygon, Polygon};
@@ -714,6 +758,16 @@ fn corner_lines(wa: &Wall, ea: WallEnd, wb: &Wall, eb: WallEnd) -> ([Cut; 3], [C
         };
         la[oa[k].min(oa[k + 1])] = line;
         lb[ob[k].min(ob[k + 1])] = line;
+    }
+    // A zone with no thickness (a wall with no finish on one side) shares its face with the zone
+    // beside it, so its line must not be a line along that face: it takes the line of the
+    // zone next to it, on the side of the core.
+    for (w, l) in [(wa, &mut la), (wb, &mut lb)] {
+        for z in [0usize, 2] {
+            if w.offs[z] - w.offs[z + 1] < 1e-12 {
+                l[z] = l[1];
+            }
+        }
     }
     (la, lb)
 }

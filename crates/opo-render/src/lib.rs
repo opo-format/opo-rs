@@ -514,7 +514,10 @@ pub fn scene_plan_svg(
         .map(|(_, ev)| opo_recipe::joins::WallPlan::from_evaluation(ev))
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| Error::Recipe(e.to_string()))?;
-    let mut joined = opo_recipe::joins::join(&plans);
+    // Straight walls, and walls along arcs with the walls that meet them, as the engine joins
+    // them.
+    let (mut joined, _) =
+        opo_recipe::curve_join::join_all(&plans, &[]).map_err(|e| Error::Recipe(e.to_string()))?;
     // Where each object sits: a point on its wall, the wall's direction there, and its seat.
     let rec = |e: opo_recipe::Error| Error::Recipe(e.to_string());
     let mut seats = Vec::new();
