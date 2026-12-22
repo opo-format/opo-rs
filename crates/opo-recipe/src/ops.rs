@@ -182,7 +182,7 @@ fn exact_profiles(v: &Value) -> Result<Option<Vec<Profile>>, Error> {
 }
 
 /// Whether every curve of a profile is straight.
-fn polygonal(p: &Profile) -> bool {
+pub(crate) fn polygonal(p: &Profile) -> bool {
     match p {
         Profile::Area { outer, holes } => std::iter::once(outer)
             .chain(holes)
@@ -498,13 +498,17 @@ pub(crate) fn apply(op: Op, plane: Plane, a: &[Value]) -> Result<Value, Error> {
             .into_value()
         }
         Op::Extrude => extrude(arg(0), num(op, "from", arg(1))?, num(op, "to", arg(2))?)?,
-        Op::Sweep if crate::curve_ops::is_curve_context(arg(1)) => {
-            crate::curve_ops::sweep(arg(0), arg(1), opt_num(op, "roll", a.get(2), 0.0)?)?
-        }
+        Op::Sweep if crate::curve_ops::is_curve_context(arg(1)) => crate::curve_ops::sweep(
+            arg(0),
+            arg(1),
+            opt_num(op, "roll", a.get(2), 0.0)?,
+            &Ends::read(op, &a[2.min(a.len())..])?,
+        )?,
         Op::Sweep => sweep(
             arg(0),
             &points3(op, "path", arg(1))?,
             opt_num(op, "roll", a.get(2), 0.0)?,
+            &Ends::read(op, &a[2.min(a.len())..])?,
         )?,
         Op::Loft => {
             let list = arg(0).as_list().ok_or_else(|| {
@@ -548,7 +552,7 @@ pub(crate) fn apply(op: Op, plane: Plane, a: &[Value]) -> Result<Value, Error> {
                     Value::Number(segments),
                 ],
             )?;
-            let swept = flatten(&sweep(&disc, &[s, e], 0.0)?)?;
+            let swept = flatten(&sweep(&disc, &[s, e], 0.0, &Ends::default())?)?;
             let body = Body::cylinder(s, e, r);
             list_value(
                 swept
@@ -893,9 +897,19 @@ fn difference_solids(a: &Value, b: &Value) -> Result<Value, Error> {
         let Some(Exact::Body { body: from }) = &ga.exact else {
             return Err(refuse("the solid has no exact form"));
         };
+        if has_loft_body(from) {
+            return Err(refuse(
+                "a loft body (proposal 0027) is not cut: it may be used in a union, not as the body of a difference",
+            ));
+        }
         let mut cutters = Vec::new();
         for g in &touching {
             match &g.exact {
+                Some(Exact::Body { body }) if has_loft_body(body) => {
+                    return Err(refuse(
+                        "a loft body (proposal 0027) is not a cutter: it may be used in a union, not in a difference",
+                    ));
+                }
                 Some(Exact::Body { body }) => cutters.push(body.clone()),
                 _ => return Err(refuse("the cutter has no exact form")),
             }
@@ -928,6 +942,16 @@ fn difference_solids(a: &Value, b: &Value) -> Result<Value, Error> {
         });
     }
     Ok(list_value(out))
+}
+
+/// Whether a body is, or contains, a loft body.
+fn has_loft_body(b: &Body) -> bool {
+    match b {
+        Body::Loft { .. } => true,
+        Body::Union { of } => of.iter().any(has_loft_body),
+        Body::Difference { from, minus } => has_loft_body(from) || minus.iter().any(has_loft_body),
+        _ => false,
+    }
 }
 
 /// The convex pieces of what is left of a difference, as one mesh (the pieces are closed
@@ -996,7 +1020,7 @@ fn frame(d: V3) -> (V3, V3, V3) {
     (d, across, cross(d, across))
 }
 
-fn sweep(profile: &Value, path: &[V3], roll: f64) -> Result<Value, Error> {
+fn sweep(profile: &Value, path: &[V3], roll: f64, ends: &Ends) -> Result<Value, Error> {
     let mut out = Vec::new();
     let mut polys: Vec<(Polygon<f64>, Option<Profile>)> = Vec::new();
     for g in flatten(profile)? {
@@ -1013,30 +1037,259 @@ fn sweep(profile: &Value, path: &[V3], roll: f64) -> Result<Value, Error> {
         polys.extend(exact_parts(shape, whole));
     }
     let (cr, sr) = (roll.to_radians().cos(), roll.to_radians().sin());
-    for w in path.windows(2) {
-        let seg = sub(w[1], w[0]);
-        let l = norm(seg);
-        if l < 1e-9 {
-            continue;
-        }
+    // Pieces of the path with their directions; zero-length pieces are skipped.
+    let pieces: Vec<(V3, V3, f64)> = path
+        .windows(2)
+        .filter_map(|w| {
+            let l = norm(sub(w[1], w[0]));
+            (l >= 1e-9).then(|| (w[0], unit(sub(w[1], w[0])), l))
+        })
+        .collect();
+    let path_end: Vec<V3> = path
+        .windows(2)
+        .filter(|w| norm(sub(w[1], w[0])) >= 1e-9)
+        .map(|w| w[1])
+        .collect();
+    let last = pieces.len().saturating_sub(1);
+    for (i, &(p0, d, l)) in pieces.iter().enumerate() {
+        let p1 = path_end[i];
+        // The cut plane (point and outward normal) at each end of this piece.
+        let start = if i == 0 {
+            ends.start.plane(p0, scale(d, -1.0), "start")?
+        } else {
+            let prev = pieces[i - 1].1;
+            (p0, bisector(prev, d)?.map(|n| scale(n, -1.0)))
+        };
+        let end = if i == last {
+            ends.end.plane(p1, d, "end")?
+        } else {
+            (p1, bisector(d, pieces[i + 1].1)?)
+        };
+        let seg = sub(p1, p0);
         let (d, across, vert) = frame(seg);
         let (a2, v2) = (
             add(scale(across, cr), scale(vert, sr)),
             add(scale(across, -sr), scale(vert, cr)),
         );
-        let place = |p: V3| add(w[0], add(scale(a2, p[0]), scale(v2, p[1])));
+        let place = |p: V3| add(p0, add(scale(a2, p[0]), scale(v2, p[1])));
+        // A square end is one extrusion; a cut end is an extrusion less cutters.
+        let cut = start.1.is_some() || end.1.is_some();
         for (poly, exact) in &polys {
             let t = triangulate(poly)?;
             let base: Vec<V3> = t.verts.iter().map(|[u, v]| place([*u, *v, 0.0])).collect();
             let top: Vec<V3> = base.iter().map(|b| add(*b, scale(d, l))).collect();
+            let (base, top) = if cut {
+                let (ts, te) = (slides(&base, d, &start), slides(&top, d, &end));
+                // Each line of the member must keep some length after both cuts.
+                if ts.iter().zip(&te).any(|(s, e)| l + e - s < 1e-9) {
+                    return Err(Error::Op(format!(
+                        "sweep: the cuts leave no length on piece {} of the path",
+                        i + 1
+                    )));
+                }
+                let moved = |pts: &[V3], t: &[f64]| -> Vec<V3> {
+                    pts.iter()
+                        .zip(t)
+                        .map(|(p, t)| add(*p, scale(d, *t)))
+                        .collect()
+                };
+                (moved(&base, &ts), moved(&top, &te))
+            } else {
+                (base, top)
+            };
             let solid = Solid::new([base, top].concat(), prism_faces(&t));
             let exact = exact.as_ref().map(|p| Exact::Body {
-                body: p.pulled(&place, seg),
+                body: if cut {
+                    cut_body(p, &t.verts, &place, d, l, (&start, &end))
+                } else {
+                    p.pulled(&place, seg)
+                },
             });
             out.push(Geometry::new(Shape::Solid(solid)).with_exact(exact));
         }
     }
     Ok(list_value(out))
+}
+
+/// The exact body of a piece of a sweep with a cut end (proposal 0008): the profile pulled
+/// past both cut planes, less one cutter at each cut end. A cutter is the profile projected
+/// along the piece onto the cut plane (an ellipse for a round section) and pulled out of the
+/// piece, so a round rail keeps its true elliptical faces. `place` puts the profile at the
+/// start of the piece, `d` is its unit direction and `l` its length. A cutter may reach past
+/// the pulled body; it never touches what is kept.
+fn cut_body(
+    profile: &Profile,
+    verts: &[[f64; 2]],
+    place: &impl Fn(V3) -> V3,
+    d: V3,
+    l: f64,
+    (start, end): (&CutPlane, &CutPlane),
+) -> Body {
+    // A margin for the sampled profile, so the cut planes always clear the pulled body.
+    const M: f64 = 0.01;
+    let base: Vec<V3> = verts.iter().map(|[u, v]| place([*u, *v, 0.0])).collect();
+    let top: Vec<V3> = base.iter().map(|b| add(*b, scale(d, l))).collect();
+    let range = |t: Vec<f64>| {
+        t.iter()
+            .fold([f64::MAX, f64::MIN], |r, x| [r[0].min(*x), r[1].max(*x)])
+    };
+    let (rs, re) = (range(slides(&base, d, start)), range(slides(&top, d, end)));
+    let from_s = if start.1.is_some() { rs[0] - M } else { 0.0 };
+    let from_e = l + if end.1.is_some() { re[1] + M } else { 0.0 };
+    let shifted = |p: V3| add(place(p), scale(d, from_s));
+    let body = profile.pulled(&shifted, scale(d, from_e - from_s));
+    // Each cutter: the profile slid to the plane, pulled out of the piece by `sign`.
+    let mut minus = Vec::new();
+    let mut cutter = |plane: &CutPlane, lift: f64, range: [f64; 2], sign: f64| {
+        let Some(n) = plane.1 else { return };
+        let at = plane.0;
+        let onto = |p: V3| {
+            let q = add(place(p), scale(d, lift));
+            add(q, scale(d, dot(n, sub(at, q)) / dot(n, d)))
+        };
+        let len = range[1] - range[0] + M;
+        minus.push(profile.pulled(&onto, scale(d, sign * len)));
+    };
+    cutter(start, 0.0, rs, -1.0);
+    cutter(end, l, re, 1.0);
+    Body::Difference {
+        from: Box::new(body),
+        minus,
+    }
+}
+
+/// How the first or the last end of a swept member is cut (proposal 0008).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub(crate) enum EndCut {
+    /// Square to the path.
+    #[default]
+    Square,
+    /// A plumb end: the plane holds the up direction.
+    Vertical,
+    /// A level end.
+    Horizontal,
+    /// A plane with this normal, pointing out of the member.
+    Plane(V3),
+}
+
+/// The cuts at the two ends of a swept member.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Ends {
+    pub(crate) start: EndCut,
+    pub(crate) end: EndCut,
+}
+
+/// The plane of a cut: a point on it and its outward normal, `None` where the cut is square.
+pub(crate) type CutPlane = (V3, Option<V3>);
+
+impl EndCut {
+    /// Read `name` and its normal; `kind` and `normal` are the argument values (missing = square).
+    fn read(
+        op: Op,
+        name: &str,
+        kind: Option<&Value>,
+        normal: Option<&Value>,
+    ) -> Result<Self, Error> {
+        match kind {
+            None | Some(Value::Null) => Ok(EndCut::Square),
+            Some(Value::String(s)) => match s.as_str() {
+                "square" => Ok(EndCut::Square),
+                "vertical" => Ok(EndCut::Vertical),
+                "horizontal" => Ok(EndCut::Horizontal),
+                "plane" => {
+                    let n = match normal {
+                        None | Some(Value::Null) => {
+                            return Err(Error::Op(format!(
+                                "sweep: '{name}' is plane but '{name}_normal' is missing"
+                            )));
+                        }
+                        Some(v) => p3(op, &format!("{name}_normal"), v)?,
+                    };
+                    if norm(n) < 1e-12 {
+                        return Err(Error::Op(format!("sweep: '{name}_normal' is zero")));
+                    }
+                    Ok(EndCut::Plane(unit(n)))
+                }
+                other => Err(Error::Op(format!(
+                    "sweep: '{name}' must be square, vertical, horizontal or plane, got {other:?}"
+                ))),
+            },
+            Some(v) => Err(Error::Op(format!(
+                "sweep: '{name}' must be text, got {v:?}"
+            ))),
+        }
+    }
+
+    /// The plane of this cut at `p`, where the path leaves the member in direction `out`.
+    pub(crate) fn plane(&self, p: V3, out: V3, which: &str) -> Result<CutPlane, Error> {
+        let n = match self {
+            EndCut::Square => return Ok((p, None)),
+            EndCut::Vertical => {
+                let h = [out[0], out[1], 0.0];
+                if norm(h) < 1e-9 {
+                    return Err(Error::Op(format!(
+                        "sweep: a vertical {which} cut on a vertical path"
+                    )));
+                }
+                unit(h)
+            }
+            EndCut::Horizontal => {
+                if out[2].abs() < 1e-9 {
+                    return Err(Error::Op(format!(
+                        "sweep: a horizontal {which} cut on a path with no rise"
+                    )));
+                }
+                [0.0, 0.0, out[2].signum()]
+            }
+            EndCut::Plane(n) => *n,
+        };
+        // More than 80 degrees from the direction of the path: the cut runs nearly along it.
+        if dot(n, out) < 80f64.to_radians().cos() - 1e-12 {
+            return Err(Error::Op(format!(
+                "sweep: the {which} cut normal is more than 80 degrees from the path"
+            )));
+        }
+        Ok((p, Some(n)))
+    }
+}
+
+impl Ends {
+    /// Read the cut arguments from the optional arguments after `profile` and `path`:
+    /// `roll`, `start_cut`, `end_cut`, `start_cut_normal`, `end_cut_normal`.
+    pub(crate) fn read(op: Op, rest: &[Value]) -> Result<Self, Error> {
+        let g = |i: usize| rest.get(i);
+        Ok(Ends {
+            start: EndCut::read(op, "start_cut", g(1), g(3))?,
+            end: EndCut::read(op, "end_cut", g(2), g(4))?,
+        })
+    }
+}
+
+/// The normal of the plane through the bend between two pieces, pointing along `a` (out of
+/// the piece that arrives): `None` where the pieces run on straight. A bend sharper than 150
+/// degrees is refused.
+fn bisector(a: V3, b: V3) -> Result<Option<V3>, Error> {
+    if norm(cross(a, b)) < 1e-12 && dot(a, b) > 0.0 {
+        return Ok(None);
+    }
+    if dot(a, b) < 150f64.to_radians().cos() {
+        return Err(Error::Op(
+            "sweep: a bend sharper than 150 degrees between the directions".into(),
+        ));
+    }
+    Ok(Some(unit(add(a, b))))
+}
+
+/// How far each point of an end face moves along `d` to reach the cut plane (zero for a
+/// square end).
+fn slides(pts: &[V3], d: V3, plane: &CutPlane) -> Vec<f64> {
+    match plane.1 {
+        None => vec![0.0; pts.len()],
+        Some(n) => pts
+            .iter()
+            .map(|&p| dot(n, sub(plane.0, p)) / dot(n, d))
+            .collect(),
+    }
 }
 
 /// A solid through closed 3D sections (proposal 0003): point `i` of each section joins point
@@ -1078,6 +1331,11 @@ fn loft(sections: &[Vec<V3>]) -> Result<Value, Error> {
     }
     let ns = rings.len();
     let cap = |r: &[V3]| -> Result<Vec<[usize; 3]>, Error> {
+        // A section with no area (a line, as at the end of a step that meets its soffit) has
+        // no cap to triangulate.
+        if norm(newell(r)) < 1e-12 {
+            return Ok(Vec::new());
+        }
         let n = unit(newell(r));
         let u = unit(if n[2].abs() < 0.9 {
             cross([0.0, 0.0, 1.0], n)
@@ -1129,11 +1387,35 @@ fn loft(sections: &[Vec<V3>]) -> Result<Value, Error> {
             faces.push([a, b + m, a + m]);
         }
     }
-    let exact = prism(&rings).map(|body| Exact::Body { body });
+    let body = match prism(&rings) {
+        Some(body) => body,
+        None => loft_body(&rings)?,
+    };
+    let exact = Some(Exact::Body { body });
     let points = rings.concat();
     Ok(list_value(vec![
         Geometry::new(Shape::Solid(Solid::new(points, faces))).with_exact(exact),
     ]))
+}
+
+/// The loft body of closed sections (proposal 0027): its caps, the first and last sections,
+/// must be flat. The sections are turned so they run counter-clockwise seen along the loft,
+/// which is the way the volume is positive.
+fn loft_body(rings: &[Vec<V3>]) -> Result<Body, Error> {
+    for (name, r) in [("first", &rings[0]), ("last", &rings[rings.len() - 1])] {
+        if !crate::exact::is_flat(r, 1e-9) {
+            return Err(Error::Op(format!(
+                "loft: the {name} section is not flat (within 1e-9 m), so it cannot be a cap of the exact loft body"
+            )));
+        }
+    }
+    let mut sections = rings.to_vec();
+    if crate::exact::loft_volume(&sections) < 0.0 {
+        for r in &mut sections {
+            r.reverse();
+        }
+    }
+    Ok(Body::Loft { sections })
 }
 
 /// The Newell normal of a ring of points: square to it, its length twice the ring's area.
@@ -1148,27 +1430,73 @@ fn newell(r: &[V3]) -> V3 {
     n
 }
 
-/// The exact solid of a loft between two equal flat sections: the first one pulled to the last.
-/// `None` for any other loft, whose sides may be twisted.
+/// The exact solid of a loft between two flat sections whose matching points lie on lines
+/// parallel to one direction: the first section pulled along it. Equal sections give one
+/// extrusion. Sections in different planes (the two cut ends of a mitred stretch of a round
+/// rail, lofted by hand) give the prism pulled past both planes, less one cutter at each end,
+/// as a cut sweep does. `None` for any other loft, whose sides may be twisted.
 fn prism(rings: &[Vec<V3>]) -> Option<Body> {
     let [first, last] = rings else { return None };
     let direction = sub(last[0], first[0]);
+    let len = norm(direction);
+    if len < 1e-12 {
+        return None;
+    }
+    let d = scale(direction, 1.0 / len);
+    // The extrusion of a flat ring pulled by `by`, the ring turned counter-clockwise about it.
+    let pull = |ring: &[V3], by: V3| {
+        let mut outer = ring.to_vec();
+        if dot(by, newell(ring)) < 0.0 {
+            outer.reverse();
+        }
+        Body::Extrusion {
+            outer: Loop::polygon(&outer),
+            holes: Vec::new(),
+            direction: by,
+        }
+    };
+    let flat = |ring: &[V3]| {
+        let n = unit(newell(ring));
+        ring.iter().all(|p| dot(sub(*p, ring[0]), n).abs() < 1e-9)
+    };
+    if !flat(first) || !flat(last) || dot(unit(newell(first)), d).abs() < 1e-9 {
+        return None;
+    }
     let equal = first
         .iter()
         .zip(last)
         .all(|(a, b)| norm(sub(sub(*b, *a), direction)) < 1e-9);
-    let n = unit(newell(first));
-    let flat = first.iter().all(|p| dot(sub(*p, first[0]), n).abs() < 1e-9);
-    // A section that turns clockwise about the pull is reversed, so the loop is counter-clockwise.
-    let turn = dot(direction, n);
-    let mut outer = first.clone();
-    if turn < 0.0 {
-        outer.reverse();
+    if equal {
+        return Some(pull(first, direction));
     }
-    (equal && flat && turn.abs() > 1e-12).then(|| Body::Extrusion {
-        outer: Loop::polygon(&outer),
-        holes: Vec::new(),
-        direction,
+    // How far each point of the last section lies along the pull from its first-section mate.
+    // The lines must be parallel to the pull and keep some length.
+    let slides: Vec<f64> = first
+        .iter()
+        .zip(last)
+        .map(|(a, b)| dot(sub(*b, *a), d))
+        .collect();
+    let parallel = first
+        .iter()
+        .zip(last)
+        .zip(&slides)
+        .all(|((a, b), t)| norm(sub(sub(*b, *a), scale(d, *t))) < 1e-7 * len.max(1.0));
+    let [lo, hi] = slides
+        .iter()
+        .fold([f64::MAX, f64::MIN], |r, x| [r[0].min(*x), r[1].max(*x)]);
+    if !parallel || lo < 1e-9 || dot(unit(newell(last)), d).abs() < 1e-9 {
+        return None;
+    }
+    // A margin so both cut planes clear the pulled body.
+    const M: f64 = 0.01;
+    let behind: Vec<V3> = first.iter().map(|p| sub(*p, scale(d, M))).collect();
+    let body = pull(&behind, scale(d, hi + 2.0 * M));
+    Some(Body::Difference {
+        from: Box::new(body),
+        minus: vec![
+            pull(first, scale(d, -2.0 * M)),
+            pull(last, scale(d, hi - lo + 2.0 * M)),
+        ],
     })
 }
 
@@ -1428,6 +1756,169 @@ mod tests {
         assert_eq!(display(&V::String("UP".into())), "UP");
     }
 
+    /// The sections of `n` winders (proposal 0027), in the order the recipe writes them: a
+    /// vertical rectangle `h` deep from the axis out to `l`, turned `turn` degrees and raised
+    /// `rise` at each section.
+    fn winder_sections(n: usize, l: f64, turn: f64, rise: f64, h: f64) -> V {
+        V::List(
+            (0..=n)
+                .map(|k| {
+                    let (s, c) = (turn * k as f64).to_radians().sin_cos();
+                    let z = rise * k as f64;
+                    V::List(vec![
+                        pt(&[0.0, 0.0, z]),
+                        pt(&[l * c, l * s, z]),
+                        pt(&[l * c, l * s, z + h]),
+                        pt(&[0.0, 0.0, z + h]),
+                    ])
+                })
+                .collect(),
+        )
+    }
+
+    fn body_of(v: &V) -> Body {
+        match &flatten(v).unwrap()[0].exact {
+            Some(Exact::Body { body }) => body.clone(),
+            other => panic!("an exact solid, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_twisted_loft_is_an_exact_loft_body_with_its_closed_form_volume() {
+        // Each wedge is a plan triangle (0.5 l^2 sin turn) times the depth, whatever the rise.
+        for (n, rise) in [(1, 0.2), (2, 0.2), (3, 0.5), (2, 0.0)] {
+            let s = apply(
+                Op::Loft,
+                Plane::Xy,
+                &[winder_sections(n, 1.5, 40.0, rise, 0.3)],
+            )
+            .unwrap();
+            let want = n as f64 * 0.5 * 0.3 * 1.5 * 1.5 * 40.0_f64.to_radians().sin();
+            let body = body_of(&s);
+            assert!(matches!(body, Body::Loft { .. }), "{body:?}");
+            assert!(
+                (body.volume() - want).abs() < 1e-12,
+                "{n}: {}",
+                body.volume()
+            );
+            // Its exact volume does not depend on the way the sections are listed.
+            let Body::Loft { sections } = &body else {
+                unreachable!()
+            };
+            let back = Body::Loft {
+                sections: sections
+                    .iter()
+                    .rev()
+                    .map(|r| r.iter().rev().copied().collect())
+                    .collect(),
+            };
+            assert!((back.volume().abs() - want).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn a_loft_body_has_planar_and_twisted_faces() {
+        use crate::exact::{LoftFace, loft_faces};
+        let s = apply(
+            Op::Loft,
+            Plane::Xy,
+            &[winder_sections(2, 1.2, 30.0, 0.2, 0.25)],
+        )
+        .unwrap();
+        let Body::Loft { sections } = body_of(&s) else {
+            panic!("a loft body")
+        };
+        let faces = loft_faces(&sections);
+        let twisted = faces
+            .iter()
+            .filter(|f| matches!(f, LoftFace::Patch { planar: false, .. }))
+            .count();
+        assert_eq!((faces.len(), twisted), (10, 4));
+    }
+
+    #[test]
+    fn a_step_over_a_twisted_soffit_is_a_loft_body_that_ends_on_a_line() {
+        // A winder step of 0.2 m rise on a wedge of 1 m at 30 degrees: from a vertical
+        // rectangle on the first winder line, rising 0.2 m, to the line of the next one,
+        // where the top and the soffit meet (the last section is a line, flat and with no area).
+        let (s, c) = 30.0_f64.to_radians().sin_cos();
+        // (A section must not end on its first point, which would be taken as a closing point.)
+        let first = V::List(vec![
+            pt(&[1.0, 0.0, 0.0]),
+            pt(&[1.0, 0.0, 0.2]),
+            pt(&[0.0, 0.0, 0.2]),
+            pt(&[0.0, 0.0, 0.0]),
+        ]);
+        let last = V::List(vec![
+            pt(&[c, s, 0.2]),
+            pt(&[c, s, 0.2]),
+            pt(&[0.0, 0.0, 0.2]),
+            pt(&[0.0, 0.0, 0.2]),
+        ]);
+        let g = apply(Op::Loft, Plane::Xy, &[V::List(vec![first, last])]).unwrap();
+        let body = body_of(&g);
+        // The wedge in plan (0.5 x 1 x 1 x sin 30 = 0.25 m2) between the soffit, which rises
+        // linearly with the turn, and the tread at 0.2 m: the mean depth is 0.1 m.
+        assert!(matches!(body, Body::Loft { .. }));
+        assert!(
+            (body.volume() - 0.25 * 0.1).abs() < 1e-12,
+            "{}",
+            body.volume()
+        );
+        assert!(volume(&g).is_finite());
+    }
+
+    #[test]
+    fn a_loft_whose_caps_are_not_flat_is_refused() {
+        let mut sections = winder_sections(2, 1.0, 30.0, 0.2, 0.25);
+        // Move one corner of the last section out of its plane.
+        let V::List(list) = &mut sections else {
+            unreachable!()
+        };
+        let V::List(last) = &mut list[2] else {
+            unreachable!()
+        };
+        last[2] = pt(&[0.5 + 0.8660254 * 1.0, 0.5 * 1.0, 0.65]);
+        let e = apply(Op::Loft, Plane::Xy, &[sections.clone()])
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("last section is not flat"), "{e}");
+        // The same corner in a middle section is fine: only the caps must be flat.
+        let V::List(list) = &mut sections else {
+            unreachable!()
+        };
+        list.swap(1, 2);
+        assert!(apply(Op::Loft, Plane::Xy, &[sections]).is_ok());
+    }
+
+    #[test]
+    fn a_loft_body_is_not_cut_and_does_not_cut() {
+        let s = apply(
+            Op::Loft,
+            Plane::Xy,
+            &[winder_sections(2, 1.2, 30.0, 0.2, 0.25)],
+        )
+        .unwrap();
+        let b = apply(
+            Op::Box,
+            Plane::Xy,
+            &[pt(&[0.1, 0.01, 0.01]), pt(&[0.4, 0.2, 0.1])],
+        )
+        .unwrap();
+        for e in [cut(&s, &b), cut(&b, &s)] {
+            let e = e.unwrap_err().to_string();
+            assert!(e.contains("difference") && e.contains("loft body"), "{e}");
+        }
+        // A cutter that does not touch it leaves it as it is.
+        let far = apply(
+            Op::Box,
+            Plane::Xy,
+            &[pt(&[5.0, 5.0, 5.0]), pt(&[6.0, 6.0, 6.0])],
+        )
+        .unwrap();
+        assert!(cut(&s, &far).is_ok());
+    }
+
     #[test]
     fn loft_through_sections() {
         let sq = |dx: f64, z: f64| {
@@ -1494,7 +1985,10 @@ mod tests {
         )
         .unwrap();
         assert!((volume(&s) - 2.0).abs() < 1e-9, "{}", volume(&s));
-        assert!(flatten(&s).unwrap()[0].exact.is_none());
+        // Three flat sections: an exact loft body of the same volume (proposal 0027).
+        let body = body_of(&s);
+        assert!(matches!(body, Body::Loft { .. }), "{body:?}");
+        assert!((body.volume() - 2.0).abs() < 1e-9, "{}", body.volume());
         assert!(apply(Op::Loft, Plane::Xy, &[V::List(vec![sq(0.0, 0.0)])]).is_err());
     }
 
@@ -1663,6 +2157,207 @@ mod tests {
         .unwrap();
         let e = cut(&odd, &b).unwrap_err().to_string();
         assert!(e.contains("difference") && e.contains("exact"), "{e}");
+    }
+
+    /// A 0.2 m square profile, a path and the cut arguments `[start_cut, end_cut, start_n, end_n]`.
+    fn cut_sweep(path: &[[f64; 3]], cuts: [Value; 4]) -> Result<Value, Error> {
+        let sq = apply(
+            Op::Rectangle,
+            Plane::Profile,
+            &[pt(&[-0.1, -0.1]), pt(&[0.1, 0.1])],
+        )
+        .unwrap();
+        let path = V::List(path.iter().map(|p| pt(p)).collect());
+        let [sc, ec, sn, en] = cuts;
+        apply(
+            Op::Sweep,
+            Plane::Xy,
+            &[sq, path, Value::Number(0.0), sc, ec, sn, en],
+        )
+    }
+
+    fn text(s: &str) -> Value {
+        Value::String(s.into())
+    }
+
+    fn none() -> [Value; 4] {
+        [Value::Null, Value::Null, Value::Null, Value::Null]
+    }
+
+    #[test]
+    fn a_plane_cut_end_slides_the_faces_onto_the_plane() {
+        let mut cuts = none();
+        cuts[1] = text("plane");
+        cuts[3] = pt(&[1.0, 0.0, 1.0]);
+        let s = cut_sweep(&[[0.0; 3], [4.0, 0.0, 0.0]], cuts).unwrap();
+        assert!((volume(&s) - 0.16).abs() < 1e-12);
+        let g = &flatten(&s).unwrap()[0];
+        let Some(Exact::Body { body }) = &g.exact else {
+            panic!("a cut end has an exact solid");
+        };
+        assert!((body.volume() - 0.16).abs() < 1e-9, "{}", body.volume());
+        let pts = &g.solid().unwrap().points;
+        let at_end = |z: f64| {
+            pts.iter()
+                .filter(move |p| (p[2] - z).abs() < 1e-12 && p[0] > 2.0)
+        };
+        assert!(at_end(0.1).all(|p| (p[0] - 3.9).abs() < 1e-12));
+        assert!(at_end(-0.1).all(|p| (p[0] - 4.1).abs() < 1e-12));
+    }
+
+    #[test]
+    fn a_hand_lofted_mitred_round_stretch_is_exact() {
+        // A stretch of a round rail along x, 2 m long on its axis, mitred at its end by a
+        // plane at 45 degrees to it (normal (1, 1, 0)): the way a railing lofts each stretch.
+        let r = 0.02;
+        let ring = |mitre: bool| -> V {
+            let pts = (0..32).map(|k| {
+                let t = f64::from(k) * std::f64::consts::TAU / 32.0;
+                let (y, z) = (r * t.cos(), r * t.sin());
+                let x = if mitre { 2.0 - y } else { 0.0 };
+                pt(&[x, y, z])
+            });
+            V::List(pts.collect())
+        };
+        let s = apply(
+            Op::Loft,
+            Plane::Xy,
+            &[V::List(vec![ring(false), ring(true)])],
+        )
+        .unwrap();
+        let g = &flatten(&s).unwrap()[0];
+        let Some(Exact::Body { body }) = &g.exact else {
+            panic!("a mitred loft of flat sections has an exact body");
+        };
+        assert!(matches!(body, Body::Difference { .. }));
+        let (e, m) = (body.volume(), g.solid().unwrap().volume());
+        // The axis is 2 m long: the mitre only trades a wedge from one side to the other.
+        assert!((e - m).abs() < 1e-6 * m, "{e} {m}");
+        let want = 0.5 * 32.0 * r * r * (std::f64::consts::TAU / 32.0).sin() * 2.0;
+        assert!((e - want).abs() < 1e-6 * want, "{e} {want}");
+    }
+
+    #[test]
+    fn a_round_section_mitred_at_a_bend_is_exact() {
+        let disc = apply(
+            Op::Circle,
+            Plane::Profile,
+            &[pt(&[0.0, 0.0]), Value::Number(0.05), Value::Null],
+        )
+        .unwrap();
+        let path = V::List(
+            [[0.0; 3], [2.0, 0.0, 0.0], [2.0, 2.0, 0.0]]
+                .iter()
+                .map(|p| pt(p))
+                .collect(),
+        );
+        let s = apply(Op::Sweep, Plane::Xy, &[disc, path]).unwrap();
+        let g = flatten(&s).unwrap();
+        assert_eq!(g.len(), 2);
+        let mut total = 0.0;
+        for p in &g {
+            let Some(Exact::Body { body }) = &p.exact else {
+                panic!("a mitred round piece has an exact body");
+            };
+            assert!(matches!(body, Body::Difference { .. }));
+            // The exact volume agrees with the mesh (a polygon of the circle) within the
+            // chord error.
+            let (e, m) = (body.volume(), p.solid().unwrap().volume());
+            assert!((e - m).abs() < 5e-3 * e, "{e} {m}");
+            total += e;
+        }
+        // The mitre loses and gains the same wedge: pi r^2 times the centre-line length.
+        let want = std::f64::consts::PI * 0.05 * 0.05 * 4.0;
+        assert!((total - want).abs() < 1e-4 * want, "{total} {want}");
+    }
+
+    #[test]
+    fn vertical_and_horizontal_ends_lie_on_their_planes() {
+        let path = [[0.0; 3], [3.4641016151377544, 0.0, 2.0]];
+        let mut cuts = none();
+        cuts[1] = text("vertical");
+        let g = &flatten(&cut_sweep(&path, cuts).unwrap()).unwrap()[0];
+        let pts = &g.solid().unwrap().points;
+        assert!(
+            pts[4..]
+                .iter()
+                .all(|p| (p[0] - 3.4641016151377544).abs() < 1e-9)
+        );
+        let mut cuts = none();
+        cuts[1] = text("horizontal");
+        let g = &flatten(&cut_sweep(&path, cuts).unwrap()).unwrap()[0];
+        let pts = &g.solid().unwrap().points;
+        assert!(pts[4..].iter().all(|p| (p[2] - 2.0).abs() < 1e-9));
+        // A start cut by `horizontal` is the plane z = 0.
+        let mut cuts = none();
+        cuts[0] = text("horizontal");
+        let g = &flatten(&cut_sweep(&path, cuts).unwrap()).unwrap()[0];
+        assert!(
+            g.solid().unwrap().points[..4]
+                .iter()
+                .all(|p| p[2].abs() < 1e-9)
+        );
+    }
+
+    #[test]
+    fn a_bend_is_mitred_without_overlap_or_gap() {
+        let s = cut_sweep(&[[0.0; 3], [2.0, 0.0, 0.0], [2.0, 2.0, 0.0]], none()).unwrap();
+        assert!((volume(&s) - 0.16).abs() < 1e-12, "{}", volume(&s));
+        let g = flatten(&s).unwrap();
+        let (a, b) = (g[0].solid().unwrap(), g[1].solid().unwrap());
+        // The end of the first piece is the start of the second, point for point, on the
+        // plane through the bend whose normal bisects the two directions.
+        let n = unit([1.0, 1.0, 0.0]);
+        let mut first: Vec<V3> = a.points[4..].to_vec();
+        let mut second: Vec<V3> = b.points[..4].to_vec();
+        for p in first.iter().chain(&second) {
+            assert!(dot(n, sub(*p, [2.0, 0.0, 0.0])).abs() < 1e-12);
+        }
+        let key = |p: &V3| {
+            (p[0] * 1e6).round() as i64 * 1_000_000_000
+                + (p[1] * 1e6).round() as i64 * 1000
+                + (p[2] * 1e6).round() as i64
+        };
+        first.sort_by_key(key);
+        second.sort_by_key(key);
+        for (p, q) in first.iter().zip(&second) {
+            assert!(norm(sub(*p, *q)) < 1e-12, "{p:?} {q:?}");
+        }
+    }
+
+    #[test]
+    fn steep_cuts_and_sharp_bends_are_refused() {
+        let mut cuts = none();
+        cuts[1] = text("plane");
+        // 85 degrees from the path.
+        cuts[3] = pt(&[0.0871557427476582, 0.0, 0.9961946980917455]);
+        let e = cut_sweep(&[[0.0; 3], [4.0, 0.0, 0.0]], cuts).unwrap_err();
+        assert!(e.to_string().contains("80 degrees"), "{e}");
+        // Exactly 79 degrees is allowed.
+        let mut cuts = none();
+        cuts[1] = text("plane");
+        cuts[3] = pt(&[0.19080899537654492, 0.0, 0.981627183447664]);
+        assert!(cut_sweep(&[[0.0; 3], [4.0, 0.0, 0.0]], cuts).is_ok());
+        let e = cut_sweep(&[[0.0; 3], [2.0, 0.0, 0.0], [0.134, 0.5, 0.0]], none()).unwrap_err();
+        assert!(e.to_string().contains("150 degrees"), "{e}");
+        let mut cuts = none();
+        cuts[1] = text("horizontal");
+        assert!(cut_sweep(&[[0.0; 3], [4.0, 0.0, 0.0]], cuts).is_err());
+        let mut cuts = none();
+        cuts[1] = text("plane");
+        assert!(
+            cut_sweep(&[[0.0; 3], [4.0, 0.0, 0.0]], cuts).is_err(),
+            "normal missing"
+        );
+        // Two cuts that cross inside a short piece leave no length.
+        let cuts = [
+            text("plane"),
+            text("plane"),
+            pt(&[-1.0, 0.0, -1.0]),
+            pt(&[1.0, 0.0, -1.0]),
+        ];
+        let e = cut_sweep(&[[0.0; 3], [0.05, 0.0, 0.0]], cuts).unwrap_err();
+        assert!(e.to_string().contains("no length"), "{e}");
     }
 
     #[test]

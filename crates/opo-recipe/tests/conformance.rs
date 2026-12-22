@@ -3,7 +3,7 @@
 //! `model.medium`, `model.high` and `void`, and expressions over data steps (`steps`). A case may
 //! expect a refusal (`expected.error`), a geometry item may ask for the volume of the exact solid
 //! (`exact: true`), count the exact curves of a curve item (`exact_curves`) or give the exact areas
-//! of a region item (`areas`).
+//! of a region item (`areas`), or count the planar and twisted faces of a loft body (`exact_faces`).
 
 use std::path::{Path, PathBuf};
 
@@ -210,6 +210,32 @@ fn check_case(def: &TypeDefinition, ev: &Evaluation, expected: &Json, out: &mut 
                 .iter()
                 .filter(|g| matches!(g.exact, Some(opo_recipe::exact::Exact::Body { .. })))
                 .count();
+            // `exact_faces`: the faces of the loft bodies, planar or twisted (proposal 0027).
+            if let Some(want) = item.get("exact_faces") {
+                let (mut planar, mut twisted) = (0u64, 0u64);
+                for g in &found {
+                    if let Some(opo_recipe::exact::Exact::Body {
+                        body: opo_recipe::exact::Body::Loft { sections },
+                    }) = &g.exact
+                    {
+                        for f in opo_recipe::exact::loft_faces(sections) {
+                            match f {
+                                opo_recipe::exact::LoftFace::Patch { planar: false, .. } => {
+                                    twisted += 1
+                                }
+                                _ => planar += 1,
+                            }
+                        }
+                    }
+                }
+                if want["planar"].as_u64() != Some(planar)
+                    || want["twisted"].as_u64() != Some(twisted)
+                {
+                    out.push(format!(
+                        "{rep} {step}: faces planar {planar}, twisted {twisted}, want {want}"
+                    ));
+                }
+            }
             let solids: Vec<_> = found
                 .into_iter()
                 .filter_map(|g| g.solid().cloned())

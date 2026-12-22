@@ -605,16 +605,32 @@ fn exact(args: &[String]) -> Result<bool, String> {
             .map_err(|e| e.to_string())?,
         );
         let f = |k: &str| o.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0);
-        at.push((wall, f("at"), f("height"), f("offset")));
+        let from = match o.get("from").and_then(|v| v.as_str()) {
+            None | Some("start") => opo_engine::Anchor::Start,
+            Some("end") => opo_engine::Anchor::End,
+            Some("vertex") => opo_engine::Anchor::Vertex(
+                o.get("vertex")
+                    .and_then(|v| v.as_u64())
+                    .ok_or("an object placed `from: vertex` needs `vertex` (its number)")?
+                    as usize,
+            ),
+            Some(other) => {
+                return Err(format!("`from` is start, end or vertex, not `{other}`"));
+            }
+        };
+        at.push((wall, f("at"), f("height"), f("offset"), from));
     }
     let placements: Vec<_> = evaluated
         .iter()
         .zip(&at)
-        .map(|(e, (wall, at, height, offset))| opo_engine::Placement {
-            height: *height,
-            offset: *offset,
-            ..opo_engine::Placement::new(e, *wall, *at)
-        })
+        .map(
+            |(e, (wall, at, height, offset, from))| opo_engine::Placement {
+                from: *from,
+                height: *height,
+                offset: *offset,
+                ..opo_engine::Placement::new(e, *wall, *at)
+            },
+        )
         .collect();
     let wall_refs: Vec<_> = walls.iter().collect();
     let text = if out
