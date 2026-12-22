@@ -301,3 +301,68 @@ fn a_butt_join_with_a_wall_along_an_arc_lets_the_first_wall_run_through() {
     let mitre = build_scene(&[&a, &b], &[], Lod::Medium).unwrap();
     assert!((layer_area(&mitre, 0) - got_a).abs() > 1e-3);
 }
+
+#[test]
+fn an_arc_and_a_straight_wall_with_no_back_finish_join_at_right_angles_either_way_round() {
+    // Two layers (a finish and a core): the back finish has no thickness, so its face is the
+    // core's. Its split line used to run along that face and the join was refused ("a join
+    // line does not meet a face of the wall") in four of the seven ways of drawing the corner.
+    let lib = Library::new(&fixtures());
+    let wall = load(&lib);
+    let two = json!({"layers": [
+        {"material": "plaster", "thickness": 0.1, "function": "finish"},
+        {"material": "concrete_block", "thickness": 0.2, "function": "structure", "core": true}]})
+    .as_object()
+    .unwrap()
+    .clone();
+    let arc = |start: [f64; 2], end: [f64; 2], ccw: bool| {
+        json!({"type": "path", "segments": [
+            {"arc": {"start": start, "end": end, "center": [0, 0], "ccw": ccw}}]})
+    };
+    let line = |a: [f64; 2], b: [f64; 2]| json!([a, b]);
+    let cases = [
+        (
+            arc([1.6, 0.0], [0.0, 1.6], true),
+            line([1.6, 0.0], [3.2, 0.0]),
+        ),
+        (
+            arc([1.6, 0.0], [0.0, 1.6], true),
+            line([3.2, 0.0], [1.6, 0.0]),
+        ),
+        (
+            arc([0.0, 1.6], [1.6, 0.0], false),
+            line([1.6, 0.0], [3.2, 0.0]),
+        ),
+        (
+            arc([0.0, 1.6], [1.6, 0.0], false),
+            line([3.2, 0.0], [1.6, 0.0]),
+        ),
+        (
+            arc([1.6, 0.0], [0.0, 1.6], true),
+            line([0.0, 1.6], [0.0, 3.2]),
+        ),
+        (
+            arc([1.6, 0.0], [0.0, 1.6], true),
+            line([0.0, 3.2], [0.0, 1.6]),
+        ),
+        (
+            arc([1.6, 0.0], [0.0, 1.6], true),
+            line([1.6, 0.0], [1.6, -1.6]),
+        ),
+    ];
+    for (i, (a, l)) in cases.iter().enumerate() {
+        let curved = wall.evaluate(&lib, &two, &path(a.clone()), None).unwrap();
+        let straight = wall.evaluate(&lib, &two, &path(l.clone()), None).unwrap();
+        let scene = build_scene(&[&curved, &straight], &[], Lod::Medium)
+            .unwrap_or_else(|e| panic!("case {i}: {e}"));
+        // The solid of each wall is its layers' plan area over its height.
+        for (k, w) in scene.walls.iter().enumerate() {
+            let area: f64 = w.layers.iter().map(|l| l.0.area()).sum();
+            let (v, want) = (w.body.volume(), area * 3.0);
+            assert!(
+                (v - want).abs() < 1e-6 * want,
+                "case {i} wall {k}: {v} vs {want}"
+            );
+        }
+    }
+}

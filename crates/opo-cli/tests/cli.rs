@@ -671,3 +671,36 @@ fn two_equal_layers_of_a_wall_keep_their_line_in_the_plan_too() {
     let two = paths(serde_json::json!([layer(0.1), layer(0.1)]), "two");
     assert!(two > one, "{two} paths for two layers, {one} for one");
 }
+
+#[test]
+fn two_arcs_end_to_end_are_drawn_in_plan_as_the_engine_joins_them() {
+    // Two half-quarter arcs of different thickness, end to end. The plan joins them the way
+    // the engine does; it once drew an extra strip and a stray piece outside the walls.
+    let fixtures = spec_dir().join("conformance/fixtures");
+    let arc = |t: f64, start: [f64; 2], end: [f64; 2]| {
+        serde_json::json!({
+            "folder": "library/templates/IfcWall",
+            "values": {"layers": [{"material": "concrete", "thickness": t, "function": "structure", "core": true}]},
+            "inputs": {"path": {"type": "path", "segments": [{"arc": {
+                "start": start, "end": end, "center": [0, 0], "ccw": true}}]}}
+        })
+    };
+    let scene = serde_json::json!({
+        "root": fixtures,
+        "context": {"level_height": 3.0},
+        "walls": [arc(0.2, [2.0, 0.0], [0.0, 2.0]), arc(0.3, [0.0, 2.0], [-2.0, 0.0])],
+        "elements": []
+    });
+    let file = std::env::temp_dir().join(format!("opo-arcs-{}.json", std::process::id()));
+    std::fs::write(&file, scene.to_string()).unwrap();
+    let out = opo().arg("scene").arg(&file).output().unwrap();
+    std::fs::remove_file(&file).ok();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let svg = String::from_utf8_lossy(&out.stdout);
+    // The free end of the second arc is square to its wall (the plan once tilted it).
+    assert!(svg.contains("L-2.15 0 L-1.85 0"), "{svg}");
+}
