@@ -8,6 +8,9 @@
 //! - each wall as an element of its type's IFC class (`IfcWall`), its solid uncut;
 //! - each hosted object as an element of its type's IFC class (`IfcDoor`, `IfcWindow`…),
 //!   with an `IfcOpeningElement` that voids its wall and that it fills;
+//! - an object placed in a slab, covering or roof ([`AreaHosted`], proposal 0048) the same way:
+//!   the host whole, an `IfcOpeningElement` for the void the object declares, the object that
+//!   fills it; the host's net quantities lose what the void takes;
 //! - every solid exactly: extrusions become `IfcExtrudedAreaSolid` over arbitrary profiles
 //!   (lines as polylines, arcs as rational B-splines), unions and differences become
 //!   `IfcBooleanResult`;
@@ -323,6 +326,41 @@ impl<'a, 'b> Free<'a, 'b> {
     }
 }
 
+/// An object placed in a slab, covering or roof that is itself a [`Free`] object (proposal
+/// 0048): a ceiling light, a diffuser or a sprinkler in a ceiling. It stands in the host's own
+/// coordinates and was evaluated with the values the host provides
+/// ([`Evaluated::provides`]). The file holds the host whole, an `IfcOpeningElement` for the
+/// void the object declares (`IfcRelVoidsElement` to the host, `IfcRelFillsElement` to the
+/// object), and the object on the storey of its host. An object that declares no void is just
+/// written. The quantities of the host are net of the void.
+#[derive(Debug, Clone)]
+pub struct AreaHosted<'a, 'b> {
+    /// The evaluated object.
+    pub object: &'b Evaluated<'a>,
+    /// The host: its place in the `free` list. It must have no [`Free::transform`].
+    pub host: usize,
+    /// Where the object's origin lies, in the host's own plan coordinates, in metres.
+    pub at: [f64; 2],
+    /// Turn about the vertical axis, in degrees, counter-clockwise.
+    pub angle: f64,
+    /// Its name, description and tag.
+    pub info: Info,
+}
+
+impl<'a, 'b> AreaHosted<'a, 'b> {
+    /// An object in the host `host` of the free objects, at a point, not turned, with the
+    /// default name.
+    pub fn new(object: &'b Evaluated<'a>, host: usize, at: [f64; 2]) -> AreaHosted<'a, 'b> {
+        AreaHosted {
+            object,
+            host,
+            at,
+            angle: 0.0,
+            info: Info::default(),
+        }
+    }
+}
+
 /// A room: a space of the storey, written as an `IfcSpace` with the outline of its floor
 /// (and the holes in it: columns, shafts), its height, its type and its quantities.
 ///
@@ -410,6 +448,19 @@ pub fn write_scene(
     rooms: &[Room],
     options: &Options,
 ) -> Result<String, Error> {
+    write_scene_with_areas(walls, objects, free, rooms, &[], options)
+}
+
+/// [`write_scene`] with objects placed in slabs, coverings or roofs of the free objects
+/// (proposal 0048): see [`AreaHosted`]. They are written after the free objects.
+pub fn write_scene_with_areas(
+    walls: &[Wall<'_, '_>],
+    objects: &[Hosted<'_, '_>],
+    free: &[Free<'_, '_>],
+    rooms: &[Room],
+    areas: &[AreaHosted<'_, '_>],
+    options: &Options,
+) -> Result<String, Error> {
     let storeys: Vec<Storey> = if options.storeys.is_empty() {
         vec![Storey {
             name: options.storey.clone(),
@@ -430,6 +481,23 @@ pub fn write_scene(
         }
         if wall.join_storey.is_some_and(|g| g >= storeys.len()) {
             return Err(too_high("wall", i, wall.join_storey.unwrap_or(0)));
+        }
+    }
+    for (i, a) in areas.iter().enumerate() {
+        match free.get(a.host) {
+            None => {
+                return Err(Error(format!(
+                    "area object {i} names free object {}, which is not in the scene",
+                    a.host
+                )));
+            }
+            Some(f) if f.transform.is_some() => {
+                return Err(Error(format!(
+                    "area object {i} is in free object {}, which has a transform",
+                    a.host
+                )));
+            }
+            Some(_) => {}
         }
     }
     // The storey whose scene a wall is built and joined in.
@@ -456,6 +524,7 @@ pub fn write_scene(
         .map(|x| &x.info)
         .chain(objects.iter().map(|x| &x.info))
         .chain(free.iter().map(|x| &x.info))
+        .chain(areas.iter().map(|x| &x.info))
         .chain(rooms.iter().map(|x| &x.info));
     for key in given.filter_map(|i| i.key.as_ref()) {
         if !keys.insert(key) {
@@ -659,45 +728,40 @@ pub fn write_scene(
         }
         occurrences.push((p.object, id.clone()));
         if let Some(void) = &so.void {
-            // An opening that is a union with a curved member (a round window and the notches
-            // for its sill boards) touches its notches along a line only. Readers that fuse
-            // the openings of a wall before cutting it drop such notches, so each member
-            // voids the wall by itself; the first, the opening proper, holds the object.
-            let members: Vec<&Body> = match void {
-                Body::Union { of }
-                    if of.len() > 1
-                        && of
-                            .iter()
-                            .any(|m| opo_recipe::convex::from_body(m).is_none()) =>
-                {
-                    of.iter().collect()
-                }
-                _ => vec![void],
-            };
             let opening_pl = w.add(format!("IFCLOCALPLACEMENT({storey_pl},{wcs})"));
-            for (n, member) in members.into_iter().enumerate() {
-                let shape = w.shape(&body_ctx, std::slice::from_ref(member))?;
-                let (key, rel) = if n == 0 {
-                    ("opening".to_string(), "voids".to_string())
-                } else {
-                    (format!("opening-{n}"), format!("voids-{n}"))
-                };
-                let gid = w.gid(&format!("{path}/{key}"));
-                let opening = w.add(format!(
-                    "IFCOPENINGELEMENT({gid},$,'Opening',$,$,{opening_pl},{},$,.OPENING.)",
-                    shape.as_deref().unwrap_or("$")
-                ));
-                let gid = w.gid(&format!("{path}/{rel}"));
-                w.add(format!(
-                    "IFCRELVOIDSELEMENT({gid},$,$,$,{wall_id},{opening})"
-                ));
-                if n == 0 {
-                    let gid = w.gid(&format!("{path}/fills"));
-                    w.add(format!("IFCRELFILLSELEMENT({gid},$,$,$,{opening},{id})"));
-                }
-            }
+            write_openings(&mut w, &body_ctx, &path, &wall_id, &id, void, &opening_pl)?;
         }
     }
+
+    // The hosts that hold objects: each one's scene, in its own coordinates, with the objects
+    // placed (the engine cuts the host's solids; the file keeps them whole and writes the
+    // cuts as openings).
+    let mut area_scenes: Vec<Option<opo_engine::Scene>> = Vec::new();
+    let mut area_at = vec![(0usize, 0usize); areas.len()];
+    for (h, f) in free.iter().enumerate() {
+        let mut placements = Vec::new();
+        for (i, a) in areas.iter().enumerate().filter(|(_, a)| a.host == h) {
+            area_at[i] = (h, placements.len());
+            placements.push(opo_engine::AreaPlacement::new(a.object, 0, a.at).with_angle(a.angle));
+        }
+        area_scenes.push(if placements.is_empty() {
+            None
+        } else {
+            Some(
+                opo_engine::build_scene_with_areas(
+                    &[],
+                    &[],
+                    &[f.object],
+                    &placements,
+                    options.lod,
+                    &[],
+                    &[],
+                )
+                .map_err(|e| Error(e.to_string()))?,
+            )
+        });
+    }
+    let mut free_ids: Vec<String> = Vec::new();
 
     // Objects that stand on their own: their model's solids, turned and moved in place.
     for (i, f) in free.iter().enumerate() {
@@ -743,7 +807,7 @@ pub fn write_scene(
         let id = w.element(&path, f.object, &f.info, i, &pl, shape.as_deref())?;
         // What is measured is measured on the solids as they stand: a tilted extrusion is no
         // longer a vertical one.
-        let measured = match &f.transform {
+        let mut measured = match &f.transform {
             Some(m) => {
                 let mut stood = parts.clone();
                 for p in &mut stood {
@@ -753,6 +817,29 @@ pub fn write_scene(
             }
             None => Measured::of_parts(f.object, &parts),
         };
+        // A host with objects in it: its net volume is what the voids leave. The net plan
+        // area and net weight are then not known exactly, so they are not written.
+        if let Some(scene) = &area_scenes[i] {
+            if let Some(element) = scene.elements.first() {
+                let net = element.body.volume();
+                if (measured.gross_volume.unwrap_or(net) - net).abs() > 1e-12 {
+                    measured.net_volume = Some(net);
+                    measured.net_weight = None;
+                    measured.net_footprint_area = None;
+                    measured.overrides.push(("NetVolume", net));
+                    // A hole through every layer takes plan area; a pocket does not. The
+                    // plan area left is that of the layer that keeps most of it.
+                    let plan = element
+                        .layers
+                        .iter()
+                        .map(|l| l.footprint.area())
+                        .fold(None, |m: Option<f64>, a| Some(m.map_or(a, |m| m.max(a))));
+                    if let Some(plan) = plan {
+                        measured.overrides.push(("NetArea", plan));
+                    }
+                }
+            }
+        }
         w.psets(&path, f.object, &f.info, &id, &measured)?;
         w.material(&path, f.object, &id, &parts)?;
         let mut below = Vec::new();
@@ -782,7 +869,74 @@ pub fn write_scene(
         } else {
             contained[f.storey].push(id.clone());
         }
-        occurrences.push((f.object, id));
+        occurrences.push((f.object, id.clone()));
+        free_ids.push(id);
+    }
+
+    // Objects in slabs, coverings and roofs: the object, and the opening it cuts in its host.
+    for (i, a) in areas.iter().enumerate() {
+        let f = &free[a.host];
+        let (sin, cos) = f.rotation.to_radians().sin_cos();
+        let place = |q: [f64; 3]| {
+            [
+                f.at[0] + q[0] * cos - q[1] * sin,
+                f.at[1] + q[0] * sin + q[1] * cos,
+                q[2] + f.height,
+            ]
+        };
+        let (h, k) = area_at[i];
+        let so = &area_scenes[h]
+            .as_ref()
+            .ok_or_else(|| Error("an area object has no scene".into()))?
+            .objects[k];
+        let bodies: Vec<Body> = so
+            .parts
+            .iter()
+            .map(|part| part.body.mapped(&place))
+            .collect();
+        let symbols: Vec<DrawingItem> = so
+            .symbols
+            .iter()
+            .cloned()
+            .map(|mut d| {
+                d.curves = d.curves.iter().map(|c| c.mapped(&place)).collect();
+                d.area = d.area.map(|x| x.mapped(&place));
+                d
+            })
+            .collect();
+        let mut plan = symbol_items(&symbols);
+        if plan.is_empty() {
+            plan = bodies.iter().flat_map(body_outlines).collect();
+        }
+        let shape = w.shape_with_plan(&body_ctx, &bodies, &plan)?;
+        let storey_pl = &storey_ids[f.storey].1;
+        let pl = w.add(format!("IFCLOCALPLACEMENT({storey_pl},{wcs})"));
+        let path = element_path("area", i, &a.info);
+        let id = w.element(&path, a.object, &a.info, i, &pl, shape.as_deref())?;
+        w.psets(
+            &path,
+            a.object,
+            &a.info,
+            &id,
+            &Measured::of_parts(a.object, &so.parts),
+        )?;
+        w.material(&path, a.object, &id, &so.parts)?;
+        contained[f.storey].push(id.clone());
+        occurrences.push((a.object, id.clone()));
+        // A void that takes nothing from the host (the object is not in it, or beside it) is
+        // no opening.
+        let cuts_host = so.void.as_ref().is_some_and(|void| {
+            let Some((vlo, vhi)) = opo_recipe::chord::bounds(void) else {
+                return false;
+            };
+            host_bounds(f, options.lod).is_some_and(|(lo, hi)| {
+                (0..3).all(|k| vhi[k].min(hi[k]) - vlo[k].max(lo[k]) > 1e-9)
+            })
+        });
+        if let (true, Some(void)) = (cuts_host, &so.void) {
+            let void = void.mapped(&place);
+            write_openings(&mut w, &body_ctx, &path, &free_ids[a.host], &id, &void, &pl)?;
+        }
     }
 
     // Rooms: spaces below their storey.
@@ -2523,7 +2677,12 @@ impl Writer {
         for (set, q) in sets {
             let mut items = Vec::new();
             for (name, expr) in &q.values {
-                let Some(x) = feel(ev, expr).and_then(|v| v.as_f64()) else {
+                let given = measured
+                    .overrides
+                    .iter()
+                    .find(|(n, _)| n == name)
+                    .map(|(_, x)| *x);
+                let Some(x) = given.or_else(|| feel(ev, expr).and_then(|v| v.as_f64())) else {
                     continue;
                 };
                 let (class, unit_value) = quantity_kind(name, x);
@@ -2606,6 +2765,9 @@ struct Measured {
     gross_side_area: Option<f64>,
     net_side_area: Option<f64>,
     surface_area: Option<f64>,
+    /// Quantities that replace the value the object's own formula gives, by IFC name: the net
+    /// quantities of a host with objects in it.
+    overrides: Vec<(&'static str, f64)>,
 }
 
 impl Measured {
@@ -3189,6 +3351,73 @@ fn circular(p0: [f64; 3], p1: [f64; 3], p2: [f64; 3], w: f64) -> bool {
         return false;
     }
     (la - lb).abs() < 1e-9 * la.max(1.0) && (dot(a, chord) / (la * lc) - w).abs() < 1e-9
+}
+
+/// The box round the model of a free object, in its own coordinates.
+fn host_bounds(f: &Free<'_, '_>, lod: Lod) -> Option<([f64; 3], [f64; 3])> {
+    let parts = f.object.model(lod).ok()?;
+    let mut out: Option<([f64; 3], [f64; 3])> = None;
+    for part in &parts {
+        let (lo, hi) = opo_recipe::chord::bounds(&part.body)?;
+        out = Some(match out {
+            None => (lo, hi),
+            Some((a, b)) => (
+                [a[0].min(lo[0]), a[1].min(lo[1]), a[2].min(lo[2])],
+                [b[0].max(hi[0]), b[1].max(hi[1]), b[2].max(hi[2])],
+            ),
+        });
+    }
+    out
+}
+
+/// The opening an object cuts in its host, as `IfcOpeningElement`s: each voids the host, the
+/// first, the opening proper, is filled by the object `id`.
+///
+/// An opening that is a union with a curved member (a round window and the notches for its
+/// sill boards) touches its notches along a line only. Readers that fuse the openings of a
+/// host before cutting it drop such notches, so each member voids the host by itself.
+fn write_openings(
+    w: &mut Writer,
+    body_ctx: &str,
+    path: &str,
+    host_id: &str,
+    id: &str,
+    void: &Body,
+    opening_pl: &str,
+) -> Result<(), Error> {
+    let members: Vec<&Body> = match void {
+        Body::Union { of }
+            if of.len() > 1
+                && of
+                    .iter()
+                    .any(|m| opo_recipe::convex::from_body(m).is_none()) =>
+        {
+            of.iter().collect()
+        }
+        _ => vec![void],
+    };
+    for (n, member) in members.into_iter().enumerate() {
+        let shape = w.shape(body_ctx, std::slice::from_ref(member))?;
+        let (key, rel) = if n == 0 {
+            ("opening".to_string(), "voids".to_string())
+        } else {
+            (format!("opening-{n}"), format!("voids-{n}"))
+        };
+        let gid = w.gid(&format!("{path}/{key}"));
+        let opening = w.add(format!(
+            "IFCOPENINGELEMENT({gid},$,'Opening',$,$,{opening_pl},{},$,.OPENING.)",
+            shape.as_deref().unwrap_or("$")
+        ));
+        let gid = w.gid(&format!("{path}/{rel}"));
+        w.add(format!(
+            "IFCRELVOIDSELEMENT({gid},$,$,$,{host_id},{opening})"
+        ));
+        if n == 0 {
+            let gid = w.gid(&format!("{path}/fills"));
+            w.add(format!("IFCRELFILLSELEMENT({gid},$,$,$,{opening},{id})"));
+        }
+    }
+    Ok(())
 }
 
 /// The path of an element in the GlobalIds: its key where the application gave one, else its

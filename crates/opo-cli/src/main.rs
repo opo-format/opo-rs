@@ -1120,19 +1120,33 @@ fn exact(args: &[String]) -> Result<bool, String> {
         .as_ref()
         .is_some_and(|f| f.extension().is_some_and(|x| x.eq_ignore_ascii_case("ifc")))
     {
-        if !elements.is_empty() || !area_placements.is_empty() {
-            return Err(
-                "elements and objects placed in them are not written to IFC yet (proposal 0048)"
-                    .into(),
-            );
-        }
         let options = opo_ifc::Options {
             schema,
             context,
             lod,
             ..Default::default()
         };
-        opo_ifc::write(&wall_refs, &placements, &options).map_err(|e| e.to_string())?
+        // The elements stand where they are drawn; an object in one is written with the
+        // opening it cuts (proposal 0048).
+        let walls: Vec<_> = wall_refs.iter().map(|w| opo_ifc::Wall::new(w)).collect();
+        let hosted: Vec<_> = placements
+            .iter()
+            .map(|p| opo_ifc::Hosted::new(*p))
+            .collect();
+        let free: Vec<_> = elements
+            .iter()
+            .map(|e| opo_ifc::Free::new(e, [0.0, 0.0]))
+            .collect();
+        let areas: Vec<_> = area_placements
+            .iter()
+            .map(|a| {
+                let mut h = opo_ifc::AreaHosted::new(a.object, a.host, a.at);
+                h.angle = a.angle;
+                h
+            })
+            .collect();
+        opo_ifc::write_scene_with_areas(&walls, &hosted, &free, &[], &areas, &options)
+            .map_err(|e| e.to_string())?
     } else {
         let scene = opo_engine::build_scene_with_areas(
             &wall_refs,
