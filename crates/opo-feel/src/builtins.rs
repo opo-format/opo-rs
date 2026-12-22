@@ -482,6 +482,13 @@ mod tests {
     }
 
     #[test]
+    fn roof_planes_refuses_a_boundary_with_arcs_for_now() {
+        let q = "roof_planes_problem({segments: []}, 30)";
+        assert!(matches!(ev(q), Value::String(s) if s.contains("arcs")));
+        assert_eq!(ev("roof_planes({segments: []}, 30)"), Value::Null);
+    }
+
+    #[test]
     fn roof_planes_reads_a_boundary_slopes_and_options() {
         let b = "[[0, 0], [10, 0], [10, 6], [0, 6]]";
         assert_eq!(ev(&format!("count(roof_planes({b}, 30).slopes)")), ev("4"));
