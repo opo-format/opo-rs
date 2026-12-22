@@ -39,11 +39,13 @@ impl Wrap {
         }
     }
 
-    fn at_openings(self) -> bool {
+    /// Whether the layer wraps at the sides of openings.
+    pub fn at_openings(self) -> bool {
         matches!(self, Wrap::Openings | Wrap::Both)
     }
 
-    fn at_ends(self) -> bool {
+    /// Whether the layer wraps at the free ends of the wall.
+    pub fn at_ends(self) -> bool {
         matches!(self, Wrap::Ends | Wrap::Both)
     }
 }

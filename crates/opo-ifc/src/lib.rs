@@ -36,8 +36,10 @@
 //!   related by `IfcRelAggregates`; the element keeps the plan, its parts the solids. Only for
 //!   objects that stand on their own ([`Free`]).
 //!
-//! - a wall's lengths and areas (`Length`, `GrossFootprintArea`, `NetFootprintArea`,
-//!   `GrossSideArea`, `NetSideArea`) and weights, from its solids and layers.
+//! - a wall's length and areas (`Length`, `GrossFootprintArea`, `NetFootprintArea`,
+//!   `GrossSideArea`, `NetSideArea`) and weights, measured on its solids and layers as
+//!   proposal 0021 defines them: footprints seen from above, side areas cut by the middle
+//!   surface, weights by layer. What cannot be measured exactly is not written.
 //!
 //! - the lining and panel properties of doors and windows (`bsi::ifc::prop::Lining…`,
 //!   `Panel…`) as `IfcDoorLiningProperties`, `IfcDoorPanelProperties` and their window
@@ -65,6 +67,8 @@ use opo_engine::{
 };
 use opo_model::Lod;
 use serde_json::Value as Json;
+
+mod wall_quantities;
 
 /// A storey of the building.
 #[derive(Debug, Clone, PartialEq)]
@@ -1845,13 +1849,11 @@ impl Measured {
         }
     }
 
-    /// A wall's quantities (`Qto_WallBaseQuantities`). The wall has the thickness of its
-    /// layers all along, so its side areas are its volumes over the thickness, and its length
-    /// is its footprint over the thickness (the length of its centre line). The footprint is
-    /// measured from the uncut solid when that is made of vertical extrusions; the net
-    /// footprint is the same unless an opening reaches the foot of the wall (then it is not
-    /// written). Weights are the layers' shares of the volumes times their densities, where
-    /// every layer's material has one. Anything that cannot be measured stays `None`.
+    /// A wall's quantities (`Qto_WallBaseQuantities`), measured on its solid as proposal 0021
+    /// defines them (see [`wall_quantities`]): footprints seen from above, side areas cut by
+    /// the middle surface, weights by layer. Its length is its footprint over the thickness
+    /// (the length of its centre line) where the solid is made of vertical extrusions.
+    /// Anything that cannot be measured exactly stays `None`.
     fn of_wall(
         ev: &Evaluated<'_>,
         sw: &opo_engine::SceneWall,
@@ -1859,53 +1861,42 @@ impl Measured {
         gross: f64,
         net: f64,
     ) -> Measured {
+        let w = wall_quantities::measure(sw, solid);
+        let t = sw.gross.thickness;
         let mut m = Measured {
             gross_volume: Some(gross),
             net_volume: Some(net),
+            gross_footprint_area: w.gross_footprint,
+            net_footprint_area: w.net_footprint,
+            gross_side_area: w.gross_side,
+            net_side_area: w.net_side,
             ..Measured::default()
         };
-        let Some(section) = &sw.section else {
+        if t > 0.0 && sw.section.is_some() {
+            m.length = footprint_area(solid).map(|f| f / t);
+        }
+        // Weights: each layer's volume times its material's density, none if a layer has no
+        // density. Where every layer has the same density, the wall's volumes give them.
+        let materials = &ev.object().definition().materials;
+        let densities: Option<Vec<f64>> = sw
+            .gross
+            .layers
+            .iter()
+            .map(|(_, key)| {
+                key.as_ref()
+                    .and_then(|k| materials.iter().flatten().find(|(m, _)| m == k))
+                    .and_then(|(_, m)| m.density)
+            })
+            .collect();
+        let Some(d) = densities.filter(|d| !d.is_empty()) else {
             return m;
         };
-        let t = section.thickness;
-        if t <= 0.0 {
-            return m;
-        }
-        m.gross_side_area = Some(gross / t);
-        m.net_side_area = Some(net / t);
-        if let Some(foot) = footprint_area(solid) {
-            m.gross_footprint_area = Some(foot);
-            m.length = Some(foot / t);
-            let cutters: &[Body] = match &sw.body {
-                Body::Difference { minus, .. } => minus,
-                _ => &[],
-            };
-            let base = lowest(solid);
-            let clear = cutters
-                .iter()
-                .all(|c| matches!((lowest(c), base), (Some(lo), Some(b)) if lo > b + 1e-9));
-            if clear {
-                m.net_footprint_area = Some(foot);
-            }
-        }
-        let materials = &ev.object().definition().materials;
-        let mut share = Some((0.0, 0.0));
-        for (layer, key) in &section.layers {
-            let density = key
-                .as_ref()
-                .and_then(|k| materials.iter().flatten().find(|(m, _)| m == k))
-                .and_then(|(_, m)| m.density);
-            share = match (share, density) {
-                (Some((g, n)), Some(d)) => {
-                    let f = layer.thickness / t * d;
-                    Some((g + gross * f, n + net * f))
-                }
-                _ => None,
-            };
-        }
-        if let Some((g, n)) = share {
-            m.gross_weight = Some(g);
-            m.net_weight = Some(n);
+        if d.iter().all(|x| (x - d[0]).abs() <= 1e-12 * d[0].abs()) {
+            m.gross_weight = Some(d[0] * gross);
+            m.net_weight = Some(d[0] * net);
+        } else if let Some(v) = w.layers.filter(|v| v.len() == d.len()) {
+            m.gross_weight = Some(v.iter().zip(&d).map(|(v, d)| v[0] * d).sum());
+            m.net_weight = Some(v.iter().zip(&d).map(|(v, d)| v[1] * d).sum());
         }
         m
     }
@@ -1964,30 +1955,6 @@ fn footprint_area(body: &Body) -> Option<f64> {
         }
         Body::Union { of } => of.iter().map(footprint_area).sum(),
         _ => None,
-    }
-}
-
-/// The lowest height of a solid made of extrusions (control points), or `None`.
-fn lowest(body: &Body) -> Option<f64> {
-    match body {
-        Body::Extrusion {
-            outer, direction, ..
-        } => outer
-            .0
-            .iter()
-            .flat_map(|c| &c.points)
-            .flat_map(|p| [p[2], p[2] + direction[2]])
-            .reduce(f64::min),
-        Body::Union { of } => of.iter().filter_map(lowest).reduce(f64::min),
-        Body::Difference { from, .. } => lowest(from),
-        Body::Revolution { .. } => None,
-        Body::Face { outer, .. } => outer
-            .0
-            .iter()
-            .flat_map(|c| &c.points)
-            .map(|p| p[2])
-            .reduce(f64::min),
-        Body::Loft { sections } => sections.iter().flatten().map(|p| p[2]).reduce(f64::min),
     }
 }
 

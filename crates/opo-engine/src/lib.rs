@@ -688,6 +688,26 @@ pub struct SceneWall {
     /// What the engine did that the user should know: a top line it could not use, an opening
     /// cut off by the top line (proposal 0019). Empty when there is nothing to say.
     pub notes: Vec<String>,
+    /// The wall after its joins and before its openings, as its quantities need it (proposal
+    /// 0021).
+    pub gross: WallGross,
+}
+
+/// A wall after its joins and before its openings are cut, for its quantities (proposal 0021).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct WallGross {
+    /// The wall's thickness.
+    pub thickness: f64,
+    /// Its plan over each height range, bottom to top (`[bottom, top]` and the plan): one piece
+    /// when the plan is the same all the way up. Under a top or bottom line the range is that
+    /// of the wall's flat top and bottom; the lines cut it. Empty for a wall along an arc.
+    pub pieces: Vec<([f64; 2], Profile)>,
+    /// Each layer's plan, front to back, with its material key, as the joins leave it. For a
+    /// wall along an arc the plans are empty (the keys are given).
+    pub layers: Vec<(Profile, Option<String>)>,
+    /// For a wall along an arc: its ends are its own (it joins no other wall), so they are
+    /// square to the arc.
+    pub own_ends: bool,
 }
 
 /// The layers of a wall and its voids, as a vertical section across the wall needs them
@@ -1504,6 +1524,16 @@ pub fn build_scene_with_elements(
                 cut: Vec::new(),
                 section: None,
                 notes: std::mem::take(&mut notes[wi]),
+                gross: WallGross {
+                    thickness: plans[wi].thickness,
+                    pieces: Vec::new(),
+                    layers: plans[wi]
+                        .layers
+                        .iter()
+                        .map(|l| (Profile::Union { of: Vec::new() }, l.2.clone()))
+                        .collect(),
+                    own_ends: arc_joins[wi].is_none(),
+                },
             });
             layer_areas.push(Vec::new());
             continue;
@@ -1561,12 +1591,37 @@ pub fn build_scene_with_elements(
             },
             None => body,
         };
+        let plan_of = |shape: &opo_recipe::MultiPolygon<f64>| {
+            if shape.0.is_empty() {
+                Profile::Union { of: Vec::new() }
+            } else {
+                Profile::polygons(shape)
+            }
+        };
+        let gross = WallGross {
+            thickness: plans[wi].thickness,
+            pieces: if j.pieces.is_empty() {
+                vec![([bottom, plans[wi].top], plan_of(&j.shape))]
+            } else {
+                j.pieces
+                    .iter()
+                    .map(|(lo, hi, shape)| ([*lo, *hi], plan_of(shape)))
+                    .collect()
+            },
+            layers: j
+                .layers
+                .iter()
+                .map(|(shape, m, _)| (plan_of(shape), m.clone()))
+                .collect(),
+            own_ends: false,
+        };
         scene_walls.push(SceneWall {
             body,
             layers: Vec::new(),
             cut: Vec::new(),
             section: None,
             notes: std::mem::take(&mut notes[wi]),
+            gross,
         });
         let mut areas: Vec<_> = j
             .layers
