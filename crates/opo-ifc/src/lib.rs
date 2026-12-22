@@ -308,10 +308,9 @@ pub fn write_all(
             })?;
             if wall.storey == s {
                 object_at[i] = (s, placed.len());
-                placed.push(Placement {
-                    wall: wall_at[p.wall].1,
-                    ..h.placement
-                });
+                let mut moved = h.placement;
+                moved.wall = wall_at[p.wall].1;
+                placed.push(moved);
             }
         }
         scenes.push(build_scene(&here, &placed, options.lod)?);
@@ -471,10 +470,10 @@ pub fn write_all(
             .object
             .plan_symbols(options.lod)?
             .into_iter()
-            .map(|d| DrawingItem {
-                curves: d.curves.iter().map(|c| c.mapped(&place)).collect(),
-                area: d.area.map(|a| a.mapped(&place)),
-                ..d
+            .map(|mut d| {
+                d.curves = d.curves.iter().map(|c| c.mapped(&place)).collect();
+                d.area = d.area.map(|a| a.mapped(&place));
+                d
             })
             .collect();
         // An object that names a decomposition has its parts below it: the element keeps the
@@ -772,6 +771,12 @@ impl Writer {
                     }
                 }
                 Some((acc, kind))
+            }
+            // A body added to OPO after this writer was made: say so, never leave it out.
+            other => {
+                return Err(Error(format!(
+                    "the IFC writer does not know this kind of body yet: {other:?}"
+                )));
             }
         })
     }

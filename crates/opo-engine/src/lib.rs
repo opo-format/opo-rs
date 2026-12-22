@@ -120,6 +120,7 @@ pub struct Object {
 
 /// A parameter, for the application's settings panel.
 #[derive(Debug, Clone, PartialEq, Serialize)]
+#[non_exhaustive]
 pub struct Parameter {
     /// Name used in values.
     pub name: String,
@@ -138,6 +139,7 @@ pub struct Parameter {
 
 /// A slot: geometry the user draws (a wall's path).
 #[derive(Debug, Clone, PartialEq, Serialize)]
+#[non_exhaustive]
 pub struct SlotInfo {
     /// Name used in inputs.
     pub name: String,
@@ -287,6 +289,7 @@ impl Part {
 /// the planes it is mirrored across, all in one coordinate system (the object's own, or the
 /// world's after [`Frame::placed`]).
 #[derive(Debug, Clone, PartialEq, Serialize)]
+#[non_exhaustive]
 pub struct Frame {
     /// The insertion point: the type's `insertion.point`, `[0, 0, 0]` if it has none.
     pub origin: [f64; 3],
@@ -339,6 +342,7 @@ impl Frame {
 
 /// One drawing item of a plan: curves to draw or an area to hatch, in plan coordinates.
 #[derive(Debug, Clone, PartialEq, Serialize)]
+#[non_exhaustive]
 pub struct DrawingItem {
     /// Curves (z = 0).
     pub curves: Vec<NurbsCurve>,
@@ -671,6 +675,7 @@ impl Evaluated<'_> {
 
 /// A wall of a scene after joining, with the openings of its hosted objects cut out.
 #[derive(Debug, Clone, PartialEq, Serialize)]
+#[non_exhaustive]
 pub struct SceneWall {
     /// The wall as one closed solid (decision 0028).
     pub body: Body,
@@ -693,6 +698,7 @@ pub struct SceneWall {
 /// The layers of a wall and its voids, as a vertical section across the wall needs them
 /// (proposal 0010).
 #[derive(Debug, Clone, PartialEq, Serialize)]
+#[non_exhaustive]
 pub struct WallSection {
     /// The layers front to back with the material key of each.
     pub layers: Vec<(opo_recipe::wrap::WrapLayer, Option<String>)>,
@@ -814,6 +820,7 @@ impl SceneWall {
 
 /// A hosted object of a scene, placed in the world.
 #[derive(Debug, Clone, PartialEq, Serialize)]
+#[non_exhaustive]
 pub struct SceneObject {
     /// Its solids.
     pub parts: Vec<Part>,
@@ -827,6 +834,7 @@ pub struct SceneObject {
 
 /// A scene built: walls and the objects in them, in world coordinates.
 #[derive(Debug, Clone, PartialEq, Serialize)]
+#[non_exhaustive]
 pub struct Scene {
     /// The walls, in the order given.
     pub walls: Vec<SceneWall>,
@@ -839,6 +847,7 @@ pub struct Scene {
 
 /// Where the distance `at` of a [`Placement`] is measured from (proposal 0026).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum Anchor {
     /// The start of the path, along the path (the distance of proposal 0013).
     #[default]
@@ -854,6 +863,7 @@ pub enum Anchor {
 
 /// An object placed in a wall of a scene.
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct Placement<'a, 'b> {
     /// The evaluated object (evaluated with its wall's [`Evaluated::provides`]).
     pub object: &'b Evaluated<'a>,
@@ -887,6 +897,34 @@ impl<'a, 'b> Placement<'a, 'b> {
             offset: 0.0,
             width: None,
         }
+    }
+
+    /// Height of the object's z = 0 above the wall's bottom.
+    #[must_use]
+    pub fn with_height(mut self, height: f64) -> Self {
+        self.height = height;
+        self
+    }
+
+    /// Offset of the object across the wall, added to its seat.
+    #[must_use]
+    pub fn with_offset(mut self, offset: f64) -> Self {
+        self.offset = offset;
+        self
+    }
+
+    /// Where `at` is measured from.
+    #[must_use]
+    pub fn with_from(mut self, from: Anchor) -> Self {
+        self.from = from;
+        self
+    }
+
+    /// The straight width of the opening in a wall along an arc.
+    #[must_use]
+    pub fn with_width(mut self, width: f64) -> Self {
+        self.width = Some(width);
+        self
     }
 }
 

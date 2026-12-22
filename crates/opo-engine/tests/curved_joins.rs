@@ -81,20 +81,14 @@ fn a_door_in_a_curved_wall_that_is_joined_cuts_the_layers_on_the_chord() {
     let joined = build_scene(&[&arc, &line], &[], Lod::Medium).unwrap();
     let before = layer_area(&joined, 0);
     let half = std::f64::consts::FRAC_PI_2 * 4.0 / 2.0;
-    let place = Placement {
-        width: Some(1.0),
-        ..Placement::new(&d, 0, half)
-    };
+    let place = Placement::new(&d, 0, half).with_width(1.0);
     let scene = build_scene(&[&arc, &line], &[place], Lod::Medium).unwrap();
     // The same strip goes from the layers as from the wall alone (0.9 m of door void on the
     // chord of a 1.0 m opening: parallel sides, right through).
     let alone = build_scene(&[&arc], &[], Lod::Medium).unwrap();
     let alone_cut = build_scene(
         &[&arc],
-        &[Placement {
-            width: Some(1.0),
-            ..Placement::new(&d, 0, half)
-        }],
+        &[Placement::new(&d, 0, half).with_width(1.0)],
         Lod::Medium,
     )
     .unwrap();

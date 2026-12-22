@@ -634,14 +634,12 @@ fn exact(args: &[String]) -> Result<bool, String> {
     let placements: Vec<_> = evaluated
         .iter()
         .zip(&at)
-        .map(
-            |(e, (wall, at, height, offset, from))| opo_engine::Placement {
-                from: *from,
-                height: *height,
-                offset: *offset,
-                ..opo_engine::Placement::new(e, *wall, *at)
-            },
-        )
+        .map(|(e, (wall, at, height, offset, from))| {
+            opo_engine::Placement::new(e, *wall, *at)
+                .with_from(*from)
+                .with_height(*height)
+                .with_offset(*offset)
+        })
         .collect();
     let wall_refs: Vec<_> = walls.iter().collect();
     let text = if out
