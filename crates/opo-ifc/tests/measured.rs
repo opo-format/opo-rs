@@ -211,8 +211,21 @@ fn lining_and_panel_properties_of_a_door_are_property_sets() {
         "{panel}"
     );
     assert_eq!(f.matches("IFCDOORLININGPROPERTIES(").count(), 1);
-    // Each set defines the door.
-    assert!(f.contains("IFCRELDEFINESBYPROPERTIES("));
+    // IFC lets these sets define a type only: both are in the door type's HasPropertySets,
+    // and none is related to the door itself.
+    let ty = line("IFCDOORTYPE");
+    let id = |l: &str| l.split('=').next().unwrap().to_string();
+    assert!(
+        ty.contains(&format!(",({},{}),$,$,", id(&lining), id(&panel))),
+        "{ty}"
+    );
+    assert!(
+        !f.lines()
+            .filter(|l| l.contains("=IFCRELDEFINESBYPROPERTIES("))
+            .any(|l| l.contains(&format!(",{});", id(&lining)))
+                || l.contains(&format!(",{});", id(&panel)))),
+        "a lining or panel set defines an occurrence"
+    );
     // A wall has none.
     assert!(!f.contains("IFCWINDOW"));
 }

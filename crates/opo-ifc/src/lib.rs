@@ -467,12 +467,31 @@ pub fn write_all(
         let (s, k) = object_at[i];
         let so = &scenes[s].objects[k];
         let storey_pl = &storey_ids[s].1;
+        let (wall_id, wall_pl) = wall_ids[p.wall].clone();
+        let path = element_path("object", i, info);
+        // An object that is itself an opening (a niche, a recess) is the opening element: it
+        // voids the wall, is not in the storey and fills nothing.
+        if p.object.object().definition().ifc.class == "IfcOpeningElement" {
+            if let Some(void) = &so.void {
+                let shape = w.shape(&body_ctx, std::slice::from_ref(void))?;
+                let pl = w.add(format!("IFCLOCALPLACEMENT({wall_pl},{wcs})"));
+                let id = w.element(&path, p.object, info, i, &pl, shape.as_deref())?;
+                w.psets(
+                    &path,
+                    p.object,
+                    &id,
+                    &Measured::of_parts(p.object, &so.parts),
+                )?;
+                occurrences.push((p.object, id.clone()));
+                let gid = w.gid(&format!("{path}/voids"));
+                w.add(format!("IFCRELVOIDSELEMENT({gid},$,$,$,{wall_id},{id})"));
+                continue;
+            }
+        }
         let bodies: Vec<Body> = so.parts.iter().map(|part| part.body.clone()).collect();
         let plan = symbol_items(&so.symbols);
         let shape = w.shape_with_plan(&body_ctx, &bodies, &plan)?;
-        let (wall_id, wall_pl) = wall_ids[p.wall].clone();
         let pl = w.add(format!("IFCLOCALPLACEMENT({storey_pl},{wcs})"));
-        let path = element_path("object", i, info);
         let id = w.element(&path, p.object, info, i, &pl, shape.as_deref())?;
         w.psets(
             &path,
@@ -1361,10 +1380,7 @@ impl Writer {
             .ifc
             .object_type
             .as_ref()
-            .and_then(|e| match feel(ev, e) {
-                Some(Json::String(s)) if !s.is_empty() => Some(text(&s)),
-                _ => None,
-            })
+            .and_then(|e| object_type_text(ev, e))
             .unwrap_or_else(|| "$".into());
         let predefined = predefined.unwrap_or_else(|| "$".into());
         let gid = self.gid(path);
@@ -1409,6 +1425,10 @@ impl Writer {
         for (key, ev, ids, evs) in variants {
             let def = ev.object().definition();
             let class = format!("{}TYPE", def.ifc.class.to_uppercase());
+            // IFC 4.3 has no type for an opening.
+            if class == "IFCOPENINGELEMENTTYPE" {
+                continue;
+            }
             let predefined = def
                 .ifc
                 .predefined_type
@@ -1419,7 +1439,23 @@ impl Writer {
             let name = text(&def.object.name);
             // Owner, name, description, applicable occurrence, property sets, representation
             // maps, tag, element type.
-            let head = format!("{gid},$,{name},$,$,$,$,$,$");
+            let sets = self.lining_and_panel(&format!("type/{key}"), ev);
+            let sets = if sets.is_empty() {
+                "$".to_string()
+            } else {
+                format!("({})", sets.join(","))
+            };
+            // A user-defined type names itself (`ElementType`), as the occurrences do.
+            let element_type = if predefined == ".USERDEFINED." {
+                def.ifc
+                    .object_type
+                    .as_ref()
+                    .and_then(|e| object_type_text(ev, e))
+                    .unwrap_or_else(|| "$".into())
+            } else {
+                "$".into()
+            };
+            let head = format!("{gid},$,{name},$,$,{sets},$,$,{element_type}");
             let ty = self.add(match class.as_str() {
                 // Predefined type, operation or partitioning type, parameter takes
                 // precedence, user-defined one.
@@ -1435,6 +1471,8 @@ impl Writer {
                     };
                     format!("{class}({head},{predefined},{operation},$,$)")
                 }
+                // The place where the furniture is assembled comes before the type.
+                "IFCFURNITURETYPE" => format!("{class}({head},.NOTDEFINED.,{predefined})"),
                 _ => format!("{class}({head},{predefined})"),
             });
             let gid = self.gid(&format!("type/{key}/rel"));
@@ -1685,21 +1723,23 @@ impl Writer {
                 "IFCRELDEFINESBYPROPERTIES({gid},$,$,$,({element}),{pset})"
             ));
         }
-        self.lining_and_panel(path, ev, element);
         self.quantities(path, ev, element, measured)
     }
 
     /// The lining and panel properties of a door or window (`bsi::ifc::prop::Lining…`,
     /// `Panel…` in `opo::ifc.properties`), each as one predefined property set
     /// (`IfcDoorLiningProperties`, `IfcDoorPanelProperties`, `IfcWindowLiningProperties`,
-    /// `IfcWindowPanelProperties`) that defines the element. A set is written only when the
-    /// object gives at least one of its properties; the others stay unset (`$`).
-    fn lining_and_panel(&mut self, path: &str, ev: &Evaluated<'_>, element: &str) {
+    /// `IfcWindowPanelProperties`). IFC lets these sets define a type only, so they are the
+    /// `HasPropertySets` of the door or window type, not of its occurrences. A set is written
+    /// only when the object gives at least one of its properties; the others stay unset (`$`).
+    /// Returns the sets written.
+    fn lining_and_panel(&mut self, path: &str, ev: &Evaluated<'_>) -> Vec<String> {
+        let mut written = Vec::new();
         use AttrKind::{Enum, Length};
         let door = match ev.object().definition().ifc.class.as_str() {
             "IfcDoor" => true,
             "IfcWindow" => false,
-            _ => return,
+            _ => return written,
         };
         // Name, entity and attributes in IFC order; `None` is an attribute that is not a
         // property (the shape aspect style).
@@ -1775,11 +1815,9 @@ impl Writer {
                 text(name),
                 values.join(",")
             ));
-            let gid = self.gid(&format!("{path}/{name}/rel"));
-            self.add(format!(
-                "IFCRELDEFINESBYPROPERTIES({gid},$,$,$,({element}),{set})"
-            ));
+            written.push(set);
         }
+        written
     }
 
     /// The object's quantity sets (`opo::ifc.quantities`): each quantity of `values` that
@@ -2484,6 +2522,19 @@ fn feel(ev: &Evaluated<'_>, e: &Json) -> Option<Json> {
 
 /// An IFC enumeration value (`.DOOR.`) from `opo::ifc.predefinedType`. A bare name in
 /// capitals that is not a formula's name (`DOOR`) is taken as the value itself.
+/// An element's `ObjectType` (a type's `ElementType`): the text its expression gives. A bare
+/// name that is no expression of the object (`FIN`) is taken as the text itself.
+fn object_type_text(ev: &Evaluated<'_>, e: &Json) -> Option<String> {
+    match feel(ev, e) {
+        Some(Json::String(s)) if !s.is_empty() => Some(text(&s)),
+        Some(_) => None,
+        None => match e {
+            Json::String(s) if !s.is_empty() => Some(text(s)),
+            _ => None,
+        },
+    }
+}
+
 fn enum_value(ev: &Evaluated<'_>, e: &Json) -> Option<String> {
     let is_enum = |s: &str| {
         !s.is_empty()
