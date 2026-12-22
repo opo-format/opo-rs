@@ -2383,7 +2383,12 @@ fn cut_elements(
     let mut all = Vec::new();
     let mut spans = Vec::new();
     for (w, (plan, j)) in walls.iter().zip(plans.iter().zip(joined)) {
-        let (bottom, top) = heights(w)?;
+        let (bottom, mut top) = heights(w)?;
+        // Under a top line the wall reaches its highest point, which may be above the flat
+        // height it was given; its layers are cut as high as the wall is.
+        if shapes.0[spans.len()].is_some() && plan.top.is_finite() {
+            top = top.max(plan.top);
+        }
         spans.push((bottom, top));
         all.push(if plan.curve.is_some() {
             cuts::Element::new(cuts::Kind::Other, Vec::new())
@@ -2483,12 +2488,20 @@ fn cut_elements(
             let was = elements::with_voids(&elements::whole(layer), &void_boxes[i]);
             let now = elements::with_voids(&c.pieces, &void_boxes[i]);
             minus.extend(elements::minus(&was, &now));
+            // A wall under a top line or a face keeps its own shape in a section, also where
+            // nothing cut it: the layer's solids are trimmed to the wall's shape.
+            let trimmed = shape.as_ref().map(|sh| {
+                now.iter()
+                    .flat_map(|(lo, hi, r)| cuts::region_solids(r, *lo, *hi))
+                    .flat_map(|c| sh.trim(&c))
+                    .collect::<Vec<_>>()
+            });
             sw.cut.push(CutPart {
                 material: material.clone(),
                 body: elements::solid(&now),
                 volume: elements::volume(&now),
                 footprint: elements::footprint(&now),
-                trimmed: None,
+                trimmed,
                 layer: k,
             });
         }
