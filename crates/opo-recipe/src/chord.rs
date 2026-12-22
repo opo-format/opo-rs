@@ -431,6 +431,16 @@ pub fn bounds(body: &Body) -> Option<([f64; 3], [f64; 3])> {
                     }
                 }
             }
+            // The corners of a loft body bound it (its faces are ruled between them).
+            Body::Loft { sections } => {
+                for q in sections.iter().flatten() {
+                    *any = true;
+                    for k in 0..3 {
+                        lo[k] = lo[k].min(q[k]);
+                        hi[k] = hi[k].max(q[k]);
+                    }
+                }
+            }
             Body::Union { of } => of.iter().for_each(|x| walk(x, lo, hi, any)),
             Body::Difference { from, .. } => walk(from, lo, hi, any),
         }
