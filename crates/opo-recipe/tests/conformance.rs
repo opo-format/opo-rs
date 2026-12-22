@@ -190,6 +190,58 @@ fn check_case(def: &TypeDefinition, ev: &Evaluation, expected: &Json, out: &mut 
                 }
                 continue;
             }
+            // `kind: "face"` (proposal 0033): the faces of a step, counted (`faces`), with the
+            // sum of their exact areas (`area`, relative `tolerance`) and, if given, the unit
+            // `normal` of the first (absolute 1e-9). A face is no solid and has no volume.
+            if item.get("kind").and_then(Json::as_str) == Some("face") {
+                let found = match ev.items(step) {
+                    Ok(g) => g,
+                    Err(e) => {
+                        out.push(format!("{rep} {step}: {e}"));
+                        continue;
+                    }
+                };
+                let bodies: Vec<_> = found
+                    .iter()
+                    .filter_map(|g| match &g.exact {
+                        Some(opo_recipe::exact::Exact::Body { body }) if body.is_face() => {
+                            Some(body)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                if found.iter().any(|g| g.solid().is_some()) {
+                    out.push(format!("{rep} {step}: a face item holds a solid"));
+                }
+                if bodies.len() != found.len() {
+                    out.push(format!("{rep} {step}: a part has no exact face"));
+                }
+                if let Some(want) = item.get("faces").and_then(Json::as_u64)
+                    && bodies.len() as u64 != want
+                {
+                    out.push(format!("{rep} {step}: {} faces, want {want}", bodies.len()));
+                }
+                let area: f64 = bodies.iter().filter_map(|b| b.face_area()).sum();
+                let want = item["area"].as_f64().unwrap();
+                let tol = item["tolerance"].as_f64().unwrap();
+                if (area - want).abs() > tol * want.abs() {
+                    out.push(format!(
+                        "{rep} {step}: area {area}, want {want} (±{tol} relative)"
+                    ));
+                }
+                if let Some(Json::Array(n)) = item.get("normal") {
+                    let got = bodies.first().and_then(|b| b.face_normal());
+                    let ok = got.is_some_and(|g| {
+                        g.iter()
+                            .zip(n)
+                            .all(|(a, b)| (a - b.as_f64().unwrap()).abs() < 1e-9)
+                    });
+                    if !ok {
+                        out.push(format!("{rep} {step}: normal {got:?}, want {n:?}"));
+                    }
+                }
+                continue;
+            }
             let exact = item.get("exact").and_then(Json::as_bool) == Some(true);
             let found = match ev.items(step) {
                 Ok(g) => g,

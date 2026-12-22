@@ -571,6 +571,15 @@ pub enum Body {
         /// The sections (at least two, each of at least three points, the same number in each).
         sections: Vec<Vec<[f64; 3]>>,
     },
+    /// A flat surface with no thickness (proposal 0033): the area inside `outer` and outside the
+    /// holes. The loops lie in one plane; `outer` turns counter-clockwise about the face's
+    /// normal (right-hand rule), the holes clockwise. It has no volume.
+    Face {
+        /// Outer boundary (flat).
+        outer: Loop,
+        /// Holes, in the same plane.
+        holes: Vec<Loop>,
+    },
     /// The union of bodies.
     Union {
         /// The bodies.
@@ -614,6 +623,8 @@ impl Body {
                 angle.to_radians().abs() * (m(outer) - holes.iter().map(m).sum::<f64>())
             }
             Body::Loft { sections } => loft_volume(sections),
+            // A face has no volume (proposal 0033).
+            Body::Face { .. } => 0.0,
             Body::Union { of } => of.iter().map(Body::volume).sum(),
             // Not measurable exactly (curved edges): the straight-edged body with 512 chords
             // to a curve, within a few parts in a million, else the plain difference.
@@ -623,6 +634,43 @@ impl Body {
                     .unwrap_or_else(|_| from.volume() - minus.iter().map(Body::volume).sum::<f64>())
             }),
         }
+    }
+
+    /// Whether this is a face (a surface with no volume, proposal 0033) or a union of faces
+    /// only.
+    pub fn is_face(&self) -> bool {
+        match self {
+            Body::Face { .. } => true,
+            Body::Union { of } => !of.is_empty() && of.iter().all(Body::is_face),
+            _ => false,
+        }
+    }
+
+    /// The area of a face: the outer loop less the holes, exactly (arcs stay arcs); a union
+    /// of faces adds them. `None` for a body that is not a face.
+    pub fn face_area(&self) -> Option<f64> {
+        match self {
+            Body::Face { outer, holes } => {
+                let a = |l: &Loop| {
+                    let v = l.vector_area();
+                    (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
+                };
+                Some(a(outer) - holes.iter().map(a).sum::<f64>())
+            }
+            Body::Union { of } if self.is_face() => of.iter().map(Body::face_area).sum(),
+            _ => None,
+        }
+    }
+
+    /// The unit normal of a face by the right-hand rule on its outline; `None` for a body
+    /// that is not one face.
+    pub fn face_normal(&self) -> Option<[f64; 3]> {
+        let Body::Face { outer, .. } = self else {
+            return None;
+        };
+        let v = outer.vector_area();
+        let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        (l > 0.0).then(|| [v[0] / l, v[1] / l, v[2] / l])
     }
 
     /// The area of the whole surface of a single extrusion, exactly: both caps and the sides
@@ -680,6 +728,10 @@ impl Body {
                 outer: outer.faceted(per_curve),
                 holes: holes.iter().map(|h| h.faceted(per_curve)).collect(),
                 direction: *direction,
+            },
+            Body::Face { outer, holes } => Body::Face {
+                outer: outer.faceted(per_curve),
+                holes: holes.iter().map(|h| h.faceted(per_curve)).collect(),
             },
             // A revolution has curved faces, not only curved edges: it stays as it is.
             Body::Revolution { .. } | Body::Loft { .. } => self.clone(),
@@ -815,6 +867,20 @@ impl Body {
                     axis: unit,
                     angle: if det < 0.0 { -*angle } else { *angle },
                     rise: *rise * len,
+                }
+            }
+            Body::Face { outer, holes } => {
+                let (a, b, c) = (v([1.0, 0.0, 0.0]), v([0.0, 1.0, 0.0]), v([0.0, 0.0, 1.0]));
+                let det = a[0] * (b[1] * c[2] - b[2] * c[1]) - b[0] * (a[1] * c[2] - a[2] * c[1])
+                    + c[0] * (a[1] * b[2] - a[2] * b[1]);
+                // A mirror reverses the loops, so the normal is the mirrored normal.
+                let lp = |l: &Loop| {
+                    let m = l.mapped(f);
+                    if det < 0.0 { m.reversed() } else { m }
+                };
+                Body::Face {
+                    outer: lp(outer),
+                    holes: holes.iter().map(lp).collect(),
                 }
             }
             Body::Loft { sections } => {

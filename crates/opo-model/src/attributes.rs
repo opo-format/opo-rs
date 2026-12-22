@@ -617,6 +617,8 @@ pub enum Op {
     Sweep,
     /// Solid through closed 3D sections with the same number of points (proposal 0003).
     Loft,
+    /// A flat surface with no thickness from a region (proposal 0033).
+    Face,
     Revolve,
     Box,
     Cylinder,
@@ -632,7 +634,7 @@ pub enum Op {
 
 impl Op {
     /// Every operation.
-    pub const ALL: [Op; 28] = [
+    pub const ALL: [Op; 29] = [
         Op::Rectangle,
         Op::Polygon,
         Op::Region,
@@ -650,6 +652,7 @@ impl Op {
         Op::Extrude,
         Op::Sweep,
         Op::Loft,
+        Op::Face,
         Op::Revolve,
         Op::Box,
         Op::Cylinder,
@@ -683,6 +686,7 @@ impl Op {
             Op::Extrude => "extrude",
             Op::Sweep => "sweep",
             Op::Loft => "loft",
+            Op::Face => "face",
             Op::Revolve => "revolve",
             Op::Box => "box",
             Op::Cylinder => "cylinder",
@@ -733,6 +737,7 @@ impl Op {
                 ],
             ),
             Op::Loft => (&["sections"], &[]),
+            Op::Face => (&["region"], &["holes"]),
             Op::Revolve => (
                 &["profile", "center", "axis", "angle"],
                 &["segments", "rise"],
@@ -816,6 +821,15 @@ pub enum LineClass {
     Hidden,
     Overhead,
     Annotation,
+}
+
+/// The kind of a baked 3D item (proposal 0033): a flat surface with no volume. A baked mesh
+/// without `opo::kind` is a solid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[allow(missing_docs)]
+pub enum Kind {
+    Face,
 }
 
 /// One entry of `opo::representations`.

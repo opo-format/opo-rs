@@ -80,6 +80,7 @@ fn check_attribute(name: &str, v: &Json) -> Result<(), String> {
         "opo::values" | "opo::inputs" => round_trip::<serde_json::Map<String, Json>>(v),
         "opo::representation" | "opo::note" => round_trip::<String>(v),
         "opo::line_class" => round_trip::<LineClass>(v),
+        "opo::kind" => round_trip::<Kind>(v),
         "opo::ruleset" => round_trip::<RuleSetNode>(v),
         other => Err(format!("{other} is not a schema 0.1 attribute")),
     }

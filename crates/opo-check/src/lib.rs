@@ -361,6 +361,7 @@ fn parse_attribute(name: &str, v: &Json) -> Result<(), String> {
         "opo::values" | "opo::inputs" => p::<Map<String, Json>>(v),
         "opo::representation" | "opo::note" => p::<String>(v),
         "opo::line_class" => p::<m::LineClass>(v),
+        "opo::kind" => p::<m::Kind>(v),
         "opo::ruleset" => p::<m::RuleSetNode>(v),
         "opo::provenance" => p::<m::Provenance>(v),
         _ => Ok(()),
@@ -637,6 +638,23 @@ fn solids_of(ev: &Evaluation, step: &str) -> Vec<opo_recipe::Solid> {
         .collect()
 }
 
+/// The meshes of the model's items: solids, and faces (proposal 0033), which have no volume.
+fn model_meshes(def: &TypeDefinition, ev: &Evaluation) -> Vec<opo_recipe::Solid> {
+    def.representation("model.medium")
+        .into_iter()
+        .flat_map(|r| r.items.iter().flatten())
+        .flat_map(|it| {
+            ev.items(&it.geometry)
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|g| match g.shape {
+                    opo_recipe::Shape::Solid(s) | opo_recipe::Shape::Face(s) => Some(s),
+                    _ => None,
+                })
+        })
+        .collect()
+}
+
 fn model_solids(def: &TypeDefinition, ev: &Evaluation) -> Vec<opo_recipe::Solid> {
     def.representation("model.medium")
         .into_iter()
@@ -719,7 +737,12 @@ fn evaluation(
         } else {
             model_solids(def, &ev)
         };
-        if solids.is_empty() {
+        let empty = if opening {
+            solids.is_empty()
+        } else {
+            model_meshes(def, &ev).is_empty()
+        };
+        if empty {
             r.errors.push(format!(
                 "{label}: {}",
                 if opening {
@@ -792,7 +815,7 @@ fn baked(base: &Document, def: &TypeDefinition, opts: &Options, errs: &mut Vec<S
             return;
         }
     };
-    let mut expect: Vec<[f64; 3]> = model_solids(def, &ev)
+    let mut expect: Vec<[f64; 3]> = model_meshes(def, &ev)
         .into_iter()
         .flat_map(|s| s.points)
         .collect();
