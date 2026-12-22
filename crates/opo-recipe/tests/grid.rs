@@ -141,3 +141,141 @@ fn surface_points_and_overrides_slots() {
     let err = run(&def, &input, &NoNesting).unwrap_err().to_string();
     assert!(err.contains("needs 4 points"), "{err}");
 }
+
+// An empty cell in a grid (proposal 0028): `{cell, component: null}`.
+
+/// The test recipe with the panels placed only in the cells that are not empty.
+fn skipping_recipe() -> serde_json::Value {
+    let mut r = recipe();
+    r[2]["args"]["items"] = json!("cells_with_component(g)");
+    r
+}
+
+/// Run the grid with these edits: the grid, and the number of frames and panels placed.
+fn with_edits(edits: serde_json::Value) -> (Value, usize, usize) {
+    let mut input = Input::default();
+    input.inputs.insert("edits".into(), edits);
+    let ev = run(&object(skipping_recipe()), &input, &NoNesting).unwrap();
+    (
+        ev.geometry["g"].clone(),
+        ev.items("frames").unwrap().len(),
+        ev.items("panels").unwrap().len(),
+    )
+}
+
+fn empty_flags(g: &Value) -> Vec<bool> {
+    list(g, "cells")
+        .iter()
+        .map(|c| get(c, "empty") == &Value::Bool(true))
+        .collect()
+}
+
+fn cell_ids(g: &Value) -> Vec<String> {
+    list(g, "cells")
+        .iter()
+        .map(|c| match get(c, "id") {
+            Value::String(s) => s.clone(),
+            _ => panic!(),
+        })
+        .collect()
+}
+
+#[test]
+fn an_empty_cell_stays_in_the_grid_and_gets_no_panel() {
+    let (plain, frames0, panels0) = with_edits(json!([]));
+    let (g, frames, panels) = with_edits(json!([{"cell": "c1.1", "component": null}]));
+    assert_eq!(list(&g, "cells").len(), 6);
+    assert_eq!(empty_flags(&g), [false, false, false, false, true, false]);
+    assert_eq!(panels, panels0 - 1);
+    // Its frame stays: the segments are not changed.
+    assert_eq!(frames, frames0);
+    assert_eq!(list(&g, "segments").len(), list(&plain, "segments").len());
+    assert!(list(&g, "unused_overrides").is_empty());
+    // The cell keeps its id, size and outline; the list of cells keeps its order.
+    assert_eq!(cell_ids(&g), cell_ids(&plain));
+    let c = &list(&g, "cells")[4];
+    assert_eq!(get(c, "width"), &Value::Number(1.0));
+    assert!((get(c, "height").as_number().unwrap() - 2.2).abs() < 1e-9);
+}
+
+#[test]
+fn an_empty_cell_on_the_border_leaves_the_frame_in_place() {
+    let (_, frames0, panels0) = with_edits(json!([]));
+    let (g, frames, panels) = with_edits(json!([{"cell": "c0.1", "component": null}]));
+    assert!(empty_flags(&g)[3]);
+    assert_eq!((frames, panels), (frames0, panels0 - 1));
+}
+
+#[test]
+fn a_later_edit_on_the_same_cell_wins() {
+    let (_, _, panels0) = with_edits(json!([]));
+    let (g, _, panels) = with_edits(json!([
+        {"cell": "c2.0", "component": null},
+        {"cell": "c2.0", "component": "opo-format.org/test/door"}
+    ]));
+    assert_eq!(panels, panels0, "the second edit gives a component back");
+    assert!(empty_flags(&g).iter().all(|e| !e));
+    let (g, _, panels) = with_edits(json!([
+        {"cell": "c2.0", "component": "opo-format.org/test/door"},
+        {"cell": "c2.0", "component": null}
+    ]));
+    assert_eq!(panels, panels0 - 1);
+    assert!(empty_flags(&g)[2]);
+}
+
+#[test]
+fn an_edit_is_read_against_the_merged_cells() {
+    let (_, _, panels0) = with_edits(json!([]));
+    // h1.1 merges c1.0 and c1.1 into c1.0.
+    let (g, _, panels) = with_edits(json!([
+        {"remove": "h1.1"},
+        {"cell": "c1.0", "component": null}
+    ]));
+    assert_eq!(list(&g, "cells").len(), 5);
+    assert!(empty_flags(&g)[1]);
+    assert_eq!(panels, panels0 - 2);
+    // The id of the cell that disappeared is unused.
+    let (g, _, panels) = with_edits(json!([
+        {"remove": "h1.1"},
+        {"cell": "c1.1", "component": null}
+    ]));
+    assert!(empty_flags(&g).iter().all(|e| !e));
+    assert_eq!(list(&g, "unused_overrides").len(), 1);
+    assert_eq!(panels, panels0 - 1);
+    // The merge is applied first, wherever its edit stands in the list.
+    let (g, _, _) = with_edits(json!([
+        {"cell": "c1.1", "component": null},
+        {"remove": "h1.1"}
+    ]));
+    assert!(empty_flags(&g).iter().all(|e| !e));
+    assert_eq!(list(&g, "unused_overrides").len(), 1);
+}
+
+#[test]
+fn an_id_that_does_not_exist_is_returned() {
+    let (_, _, panels0) = with_edits(json!([]));
+    let (g, _, panels) = with_edits(json!([{"cell": "c9.9", "component": null}]));
+    assert!(empty_flags(&g).iter().all(|e| !e));
+    assert_eq!(panels, panels0);
+    assert_eq!(list(&g, "unused_overrides").len(), 1);
+}
+
+#[test]
+fn an_empty_cell_with_values_or_a_segment_without_a_component_is_invalid() {
+    let (_, frames0, panels0) = with_edits(json!([]));
+    let (g, frames, panels) = with_edits(json!([
+        {"cell": "c1.1", "component": null, "values": {"face": 0.1}},
+        {"segment": "v1.0", "component": null}
+    ]));
+    assert!(empty_flags(&g).iter().all(|e| !e));
+    assert_eq!((frames, panels), (frames0, panels0));
+    assert_eq!(list(&g, "unused_overrides").len(), 2);
+}
+
+#[test]
+fn a_recipe_that_does_not_skip_places_nothing_for_a_null_component() {
+    // `instance` with a null component places nothing.
+    let r = json!([{"id": "none", "op": "instance", "args": {"object": "null"}}]);
+    let ev = run(&object(r), &Input::default(), &NoNesting).unwrap();
+    assert!(ev.items("none").unwrap().is_empty());
+}

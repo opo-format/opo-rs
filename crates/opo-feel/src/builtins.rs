@@ -4,9 +4,10 @@
 use crate::Error;
 use crate::value::{EPSILON, Value};
 
-const NAMES: [&str; 39] = [
+const NAMES: [&str; 40] = [
     "layout",
     "component_for",
+    "cells_with_component",
     "mm",
     "cm",
     "m",
@@ -132,6 +133,25 @@ pub(crate) fn call(name: &str, args: &[Value]) -> Result<Value, Error> {
                     .cloned()
                     .unwrap_or(Value::Null),
                 (Value::String(id), _) => Value::String(id.clone()),
+                _ => Value::Null,
+            }
+        }
+        // The cells of a grid that are not empty (proposal 0028): `cells_with_component(g)`.
+        "cells_with_component" => {
+            arity(name, args, |n| n == 1)?;
+            match &args[0] {
+                Value::Context(g) => match g.get("cells") {
+                    Some(Value::List(cells)) => Value::List(
+                        cells
+                            .iter()
+                            .filter(|c| {
+                                !matches!(c, Value::Context(m) if matches!(m.get("empty"), Some(Value::Bool(true))))
+                            })
+                            .cloned()
+                            .collect(),
+                    ),
+                    _ => Value::Null,
+                },
                 _ => Value::Null,
             }
         }
