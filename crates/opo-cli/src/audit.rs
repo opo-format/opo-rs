@@ -107,10 +107,20 @@ fn pieces(b: &Body) -> Option<Vec<Convex>> {
         }
         // A surface has no volume.
         Body::Face { .. } => Some(Vec::new()),
-        Body::Revolution { .. } => revolution_pieces(b),
-        Body::Loft { sections } => loft_pieces(sections),
+        Body::Revolution { .. } => revolution_pieces(b).and_then(|p| checked(b, p)),
+        Body::Loft { sections } => [1, 4, 16, 64]
+            .iter()
+            .find_map(|k| loft_pieces(sections, *k).and_then(|p| checked(b, p))),
         _ => convex::from_body(b).or_else(|| convex::from_body(&b.faceted(32))),
     }
+}
+
+/// The pieces of a curved body if their volume is within 3 % of the body's own: a measure
+/// that does not add up is not used (the pair is then reported as unmeasured).
+fn checked(b: &Body, p: Vec<Convex>) -> Option<Vec<Convex>> {
+    let v: f64 = p.iter().map(Convex::volume).sum();
+    let exact = b.volume();
+    ((v - exact).abs() <= 0.03 * exact.abs().max(1e-9)).then_some(p)
 }
 
 /// A revolved or screwed profile as small convex pieces: each triangle of the profile
@@ -178,7 +188,7 @@ fn revolution_pieces(b: &Body) -> Option<Vec<Convex>> {
 
 /// A loft as the hulls of each triangle of its first section with the same triangle in the
 /// next section.
-fn loft_pieces(sections: &[Vec<[f64; 3]>]) -> Option<Vec<Convex>> {
+fn loft_pieces(sections: &[Vec<[f64; 3]>], slices: usize) -> Option<Vec<Convex>> {
     let first = sections.first()?;
     let tris = convex::flat_triangles(first)?;
     let index = |p: &[f64; 3]| {
@@ -192,18 +202,53 @@ fn loft_pieces(sections: &[Vec<[f64; 3]>]) -> Option<Vec<Convex>> {
         .collect::<Option<_>>()?;
     let mut out = Vec::new();
     for w in sections.windows(2) {
-        for t in &tri_ix {
-            let six: Vec<[f64; 3]> = t
-                .iter()
-                .map(|&i| w[0][i])
-                .chain(t.iter().map(|&i| w[1][i]))
-                .collect();
-            if let Some(h) = Convex::hull(&six) {
-                out.push(h);
+        // The ruled surfaces are straight between the sections: cut the loft into slices
+        // (sections in between), each the hull of its two ends.
+        let at = |i: usize, f: f64| -> [f64; 3] {
+            let (a, b) = (w[0][i], w[1][i]);
+            [
+                a[0] + (b[0] - a[0]) * f,
+                a[1] + (b[1] - a[1]) * f,
+                a[2] + (b[2] - a[2]) * f,
+            ]
+        };
+        for k in 0..slices {
+            let (f0, f1) = (k as f64 / slices as f64, (k + 1) as f64 / slices as f64);
+            for t in &tri_ix {
+                let six: Vec<[f64; 3]> = t
+                    .iter()
+                    .map(|&i| at(i, f0))
+                    .chain(t.iter().map(|&i| at(i, f1)))
+                    .collect();
+                if let Some(h) = Convex::hull(&six) {
+                    out.push(h);
+                }
             }
         }
     }
     Some(out)
+}
+
+/// Whether a body is made of revolutions or lofts, which are measured by pieces that follow
+/// the surface to within 3 % of the body's volume.
+fn is_curved(b: &Body) -> bool {
+    match b {
+        Body::Revolution { .. } | Body::Loft { .. } => true,
+        Body::Union { of } => of.iter().any(is_curved),
+        Body::Difference { from, minus } => is_curved(from) || minus.iter().any(is_curved),
+        _ => false,
+    }
+}
+
+/// How far a measure of the volume two solids share can be out: 0 for straight-edged solids,
+/// else 3 % of the smaller solid (the pieces of a curved solid follow it to within 3 % of its
+/// volume). A share inside it is reported as a warning, not an error.
+fn error_margin(a: &Body, b: &Body) -> f64 {
+    if is_curved(a) || is_curved(b) {
+        0.03 * a.volume().abs().min(b.volume().abs())
+    } else {
+        0.0
+    }
 }
 
 /// How many pairs of solids were measured, and how many could not be.
@@ -375,11 +420,19 @@ fn check_parts(parts: &[Part], base: &Value) -> Vec<(bool, Value)> {
                     })
                 };
                 let (pa, pb) = (solids[a].0, solids[b].0);
+                let margin = error_margin(&pa.body, &pb.body);
                 let set_in = fitting(pa)
                     || fitting(pb)
+                    || v <= margin
                     || ((set_into(pa) || set_into(pb)) && v <= SET_IN)
                     || v <= JOINT;
-                let kind = if set_in { "set-in-overlap" } else { "overlap" };
+                let kind = if v <= margin {
+                    "overlap-within-measure-error"
+                } else if set_in {
+                    "set-in-overlap"
+                } else {
+                    "overlap"
+                };
                 out.push((!set_in, add(kind, f)));
             }
         }
