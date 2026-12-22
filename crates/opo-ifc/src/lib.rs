@@ -206,9 +206,37 @@ impl From<opo_engine::Error> for Error {
     }
 }
 
+/// The IFC schema a file is written in.
+///
+/// Every entity, attribute and enumeration value the writer uses exists in both, so the two
+/// files hold the same elements, geometry, names and quantities; only the schema name in the
+/// header differs. Property sets that IFC 4.3 defines but IFC 4 only has as entities
+/// (`Pset_DoorLiningProperties`, `Pset_DoorPanelProperties`, `Pset_WindowLiningProperties`)
+/// are written as ordinary property sets with those names in both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Schema {
+    /// IFC 4.3 (`IFC4X3_ADD2`), the default.
+    #[default]
+    Ifc4x3,
+    /// IFC 4 (`IFC4`, 4.0.2.1), for programs that read it better than 4.3.
+    Ifc4,
+}
+
+impl Schema {
+    /// The name in the file header's `FILE_SCHEMA`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Schema::Ifc4x3 => "IFC4X3_ADD2",
+            Schema::Ifc4 => "IFC4",
+        }
+    }
+}
+
 /// How a scene is written.
 #[derive(Debug, Clone)]
 pub struct Options {
+    /// The IFC schema of the file.
+    pub schema: Schema,
     /// Name of the project.
     pub project: String,
     /// Name of the site.
@@ -236,6 +264,7 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Options {
         Options {
+            schema: Schema::default(),
             project: "Project".into(),
             site: "Site".into(),
             building: "Building".into(),
@@ -2505,7 +2534,11 @@ impl Writer {
             text(&options.timestamp),
             v = env!("CARGO_PKG_VERSION"),
         );
-        s.push_str("FILE_SCHEMA(('IFC4X3_ADD2'));\nENDSEC;\nDATA;\n");
+        let _ = write!(
+            s,
+            "FILE_SCHEMA(('{}'));\nENDSEC;\nDATA;\n",
+            options.schema.name()
+        );
         for (i, line) in self.lines.iter().enumerate() {
             let _ = writeln!(s, "#{}={line};", i + 1);
         }

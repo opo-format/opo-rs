@@ -508,7 +508,6 @@ pub fn scene_plan_svg(
     lod: opo_model::Lod,
     scale: f64,
 ) -> Result<String, Error> {
-    use opo_recipe::BooleanOps;
     let plans = walls
         .iter()
         .map(|(_, ev)| opo_recipe::joins::WallPlan::from_evaluation(ev))
@@ -521,7 +520,10 @@ pub fn scene_plan_svg(
     // A wall along an arc that meets no other is drawn from its own path (as a polyline).
     for (i, j) in joined.iter_mut().enumerate() {
         if plans[i].curve.is_some() && arcs[i].is_none() && j.shape.0.is_empty() {
-            if let Some(own) = opo_recipe::joins::join(std::slice::from_ref(&plans[i])).pop() {
+            // From its polyline, which joins a closed path at its closing corner.
+            let mut own = plans[i].clone();
+            own.curve = None;
+            if let Some(own) = opo_recipe::joins::join(&[own]).pop() {
                 *j = own;
             }
         }
@@ -558,17 +560,12 @@ pub fn scene_plan_svg(
     let mut clip = 7000usize;
     // The outline of all walls, from the layers (which overlap a hair across mitres), so no
     // seam shows where walls meet.
-    let all = joined
-        .iter()
-        .flat_map(|j| {
-            j.layers
-                .iter()
-                .map(|l| &l.0)
-                .chain(std::iter::once(&j.shape))
-        })
-        .fold(opo_recipe::MultiPolygon::<f64>(Vec::new()), |acc, s| {
-            acc.union(s)
-        });
+    let all = opo_recipe::cuts::union_welded(joined.iter().flat_map(|j| {
+        j.layers
+            .iter()
+            .map(|l| &l.0)
+            .chain(std::iter::once(&j.shape))
+    }));
     if lod == opo_model::Lod::Low {
         let mass = joined.iter().zip(walls).any(|(j, (def, _))| {
             j.layers.iter().any(|(_, m, f)| {

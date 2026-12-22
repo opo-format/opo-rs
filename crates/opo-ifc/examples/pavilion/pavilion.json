@@ -235,7 +235,10 @@
    "name": "Link door",
    "values": {
     "top_shape": "arch",
-    "arch_rise": 0.4
+    "arch_rise": 0.4,
+    "flip": {
+     "y": "back"
+    }
    }
   },
   {
@@ -245,7 +248,10 @@
    "name": "Rotunda link door",
    "values": {
     "top_shape": "arch",
-    "arch_rise": 0.4
+    "arch_rise": 0.4,
+    "flip": {
+     "y": "back"
+    }
    }
   },
   {
@@ -1888,6 +1894,25 @@
      [
       4.01964,
       2.15283,
+      0.0
+     ]
+    ]
+   }
+  },
+  {
+   "folder": "library/objects/railing-guard",
+   "storey": 1,
+   "name": "Guard, gallery edge",
+   "inputs": {
+    "path": [
+     [
+      9.07788,
+      0.28426,
+      0.0
+     ],
+     [
+      5.79449,
+      9.30531,
       0.0
      ]
     ]

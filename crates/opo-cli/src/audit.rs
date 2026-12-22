@@ -570,6 +570,63 @@ fn flip_variants(obj: &opo_engine::Object) -> Vec<(String, Map<String, Value>)> 
     out
 }
 
+/// The volume the drawing path removes from a straight wall (6 m, the object at 2.5 m): the
+/// plain wall's volume less that of the host solids of `hosted_model`, as `opo render --in`
+/// builds them for the elevation and model views.
+fn render_path_removed(
+    built: &Path,
+    wall: &str,
+    id: &str,
+    values: &Map<String, Value>,
+    plain_volume: f64,
+) -> Result<f64, String> {
+    let root = built
+        .parent()
+        .and_then(Path::parent)
+        .ok_or("no build root")?
+        .to_path_buf();
+    let resolver = opo_check::DirResolver {
+        prefix: "opo-format.org/".into(),
+        root,
+    };
+    let hdef = opo_check::load_type(&built.join(wall))?;
+    let hin = opo_recipe::Input {
+        inputs: json!({"path": [[0.0, 0.0], [6.0, 0.0]]})
+            .as_object()
+            .cloned()
+            .unwrap_or_default(),
+        ..Default::default()
+    };
+    let hev = opo_recipe::run(&hdef, &hin, &resolver).map_err(|e| e.to_string())?;
+    let provided = opo_recipe::host::provides(&hdef, &hev).map_err(|e| e.to_string())?;
+    let def = opo_check::load_type(&built.join(id))?;
+    let input = opo_recipe::Input {
+        values: values.clone(),
+        context: opo_recipe::host::hosted_context_for(&def, values, &provided),
+        ..Default::default()
+    };
+    let ev = opo_recipe::run(&def, &input, &resolver).map_err(|e| e.to_string())?;
+    let table = opo_model::LodTable::default();
+    let parts = opo_recipe::host::hosted_model(
+        &hdef,
+        &hev,
+        "layer_solids",
+        &def,
+        &ev,
+        "model.medium",
+        2.5,
+        false,
+        Some((opo_model::DrawingView::SectionElevation, &table)),
+    )
+    .map_err(|e| e.to_string())?;
+    let host: f64 = parts
+        .iter()
+        .filter(|p| p.from_host)
+        .map(|p| p.solid.volume())
+        .sum();
+    Ok(plain_volume - host)
+}
+
 /// A house's first storey under a pitched roof, as in the example house: the walls end on the
 /// roof's underside (a plane under the eaves, a line up to the ridge at the gables). No wall
 /// may share space with a roof part, and each wall's top must meet the roof, not stop short.
@@ -838,6 +895,9 @@ fn scenes(lib: &Library, built: &Path, ids: &[&String], report: &mut impl FnMut(
                         Some(t) => vec![&wev, t],
                         None => vec![&wev],
                     };
+                    let plain_volume = build_scene(&walls, &[], Lod::High)
+                        .map(|s| s.walls[0].body.volume())
+                        .unwrap_or(0.0);
                     let scene = match build_scene(&walls, &placements, Lod::High) {
                         Ok(s) => s,
                         Err(e) => {
@@ -881,6 +941,37 @@ fn scenes(lib: &Library, built: &Path, ids: &[&String], report: &mut impl FnMut(
                                 f["model_m2"] = json!(in_3d);
                                 f["section_m2"] = json!(in_section);
                                 report((true, f));
+                            }
+                        }
+                        // What the drawing path (elevation and model views of `opo render --in`)
+                        // cuts out of the wall must be what the engine cuts: the same opening
+                        // outline, not its box (opo-rs#282).
+                        let removed_engine = plain_volume - scene.walls[0].body.volume();
+                        {
+                            match render_path_removed(built, wall, id, &values, plain_volume) {
+                                Ok(removed_render) => {
+                                    let curved = ["round", "arch", "pointed"]
+                                        .iter()
+                                        .any(|k| variant.contains(k));
+                                    let tol = if curved {
+                                        0.01 * removed_engine.abs().max(0.05)
+                                    } else {
+                                        1e-4
+                                    };
+                                    if (removed_engine - removed_render).abs() > tol {
+                                        let mut f = base.clone();
+                                        f["kind"] = json!("render-cut-differs-from-model");
+                                        f["engine_m3"] = json!(removed_engine);
+                                        f["render_m3"] = json!(removed_render);
+                                        report((true, f));
+                                    }
+                                }
+                                Err(e) => {
+                                    let mut f = base.clone();
+                                    f["kind"] = json!("render-path-error");
+                                    f["message"] = json!(e);
+                                    report((false, f));
+                                }
                             }
                         }
                     }

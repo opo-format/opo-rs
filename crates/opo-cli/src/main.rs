@@ -29,7 +29,7 @@ Usage:
              [--in HOST_FOLDER [--at X] [--host-values JSON] [--host-inputs JSON]]
   opo scene SPEC.json [-o FILE.svg]
   opo section SPEC.json [--axis x|y] [--at N] [-o FILE.svg]
-  opo exact SPEC.json [-o FILE.json|FILE.ifc]
+  opo exact SPEC.json [-o FILE.json|FILE.ifc] [--schema ifc4x3|ifc4]
   opo fingerprint BUILT_ROOT [-o FILE.json] [OBJECT...]
   opo changes BEFORE.json AFTER.json [-o FILE.md]
   opo audit [--plans] [--sizes] [--scenes] [--known FILE] BUILT_ROOT [OBJECT...]
@@ -90,7 +90,8 @@ Commands:
           bottom and \"offset\" across it, in metres), plus an optional storey and plan cut:
           {\"context\": {\"level_elevation\": M, \"level_height\": M, \"cut_height\": M}}
           (default: a 3 m storey at 0, cut at 1.2 m). With -o FILE.ifc, write the scene as
-          an IFC 4.3 file instead (walls, openings and objects, exact solids, property sets).
+          an IFC 4.3 file instead (walls, openings and objects, exact solids, property sets);
+          --schema ifc4 writes IFC 4 (the same content, another schema name).
           \"elements\" (slabs, coverings, roofs: folder, values, inputs) may be added, and objects
           with \"element\" (a position in elements), \"at\": [x, y] and \"angle\" in degrees are
           placed in them and cut them by their void (proposal 0048; JSON output only).
@@ -806,8 +807,7 @@ fn scene_section(args: &[String]) -> Result<bool, String> {
                 continue;
             }
         };
-        use opo_recipe::BooleanOps;
-        let mut shape = opo_recipe::MultiPolygon::<f64>(Vec::new());
+        let mut polys: Vec<opo_recipe::Polygon<f64>> = Vec::new();
         for piece in &pieces {
             let Some(corners) = piece.section(n, c) else {
                 continue;
@@ -837,8 +837,10 @@ fn scene_section(args: &[String]) -> Result<bool, String> {
             let snap = |v: f64| (v * 1e7).round() / 1e7;
             let ring: Vec<(f64, f64)> = pts.iter().map(|p| (snap(p[0]), snap(p[1]))).collect();
             let poly = opo_recipe::Polygon::new(opo_recipe::LineString::from(ring), vec![]);
-            shape = shape.union(&opo_recipe::MultiPolygon(vec![poly]));
+            polys.push(poly);
         }
+        // The pieces are joined when the areas are made, in one pass (`merge_by_layer`).
+        let shape = opo_recipe::MultiPolygon(polys);
         cut.push((part.material.clone(), listed, part.layer, shape));
         defs.insert(listed, def);
     }
@@ -862,10 +864,18 @@ fn scene_section(args: &[String]) -> Result<bool, String> {
 /// `opo exact SPEC.json [-o FILE]`: a scene's exact geometry as JSON.
 fn exact(args: &[String]) -> Result<bool, String> {
     let (mut spec, mut out) = (None::<PathBuf>, None::<PathBuf>);
+    let mut schema = opo_ifc::Schema::default();
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "-o" => out = Some(it.next().ok_or("-o needs a file")?.into()),
+            "--schema" => {
+                schema = match it.next().map(String::as_str) {
+                    Some("ifc4x3") => opo_ifc::Schema::Ifc4x3,
+                    Some("ifc4") => opo_ifc::Schema::Ifc4,
+                    _ => return Err("--schema must be ifc4x3 or ifc4".into()),
+                }
+            }
             s if s.starts_with('-') => return Err(format!("unknown option {s}")),
             s if spec.is_none() => spec = Some(s.into()),
             s => return Err(format!("unexpected argument {s}")),
@@ -1050,6 +1060,7 @@ fn exact(args: &[String]) -> Result<bool, String> {
             );
         }
         let options = opo_ifc::Options {
+            schema,
             context,
             lod,
             ..Default::default()
