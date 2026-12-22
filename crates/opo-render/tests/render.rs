@@ -190,6 +190,7 @@ fn derived_plan_is_cut_from_the_model() {
         method: opo_model::DeriveMethod::CutOrProject,
         exclude_parts: None,
         lod_exceptions: None,
+        overhead_items: None,
     });
     let svg = plan_svg(&def, &ev, "plan.medium", 50.0).unwrap();
     if let Some(dir) = std::env::var_os("OPO_RENDER_OUT") {
@@ -238,6 +239,7 @@ fn low_detail_plans_fill_masonry_and_concrete() {
         method: opo_model::DeriveMethod::Cut,
         exclude_parts: None,
         lod_exceptions: None,
+        overhead_items: None,
     });
     let svg = plan_svg(&def, &ev, "plan.medium", 100.0).unwrap();
     assert!(svg.contains("fill=\"#3c3c3c\""), "the wall is filled solid");
@@ -277,6 +279,7 @@ fn part_categories_follow_the_lod_table() {
             method: opo_model::DeriveMethod::Cut,
             exclude_parts: None,
             lod_exceptions: exc,
+            overhead_items: None,
         });
         plan_svg(def, &ev, "plan.medium", 50.0).unwrap()
     };
@@ -628,4 +631,72 @@ fn the_back_side_is_a_different_view_and_front_is_the_default() {
     let e_front = elevation_svg(&def, &ev, "model.medium", None, 50.0).unwrap();
     let e_back = elevation_svg_side(&def, &ev, "model.medium", None, 50.0, Side::Back).unwrap();
     assert_ne!(e_front, e_back);
+}
+
+#[test]
+fn overhead_items_are_drawn_whole_from_above_and_not_cut() {
+    // Proposal 0055: an item named in `derive.overhead_items` is not cut or clipped at the cut
+    // height; all its visible edges are drawn from above in the overhead class.
+    let spec = spec_dir().join("conformance/fixtures");
+    let resolver = DirResolver {
+        prefix: "opo-format.org/".into(),
+        root: spec.clone(),
+    };
+    let mut def = load_type(&spec.join("examples/door/single-swing-door")).unwrap();
+    let ev = run(&def, &Input::default(), &resolver).unwrap();
+    let first = def
+        .representations
+        .iter()
+        .find(|r| r.id == "model.medium")
+        .and_then(|r| r.items.as_ref())
+        .and_then(|i| i.first())
+        .map(|i| i.geometry.clone())
+        .unwrap();
+    let rep = def
+        .representations
+        .iter_mut()
+        .find(|r| r.id == "plan.medium")
+        .unwrap();
+    rep.items = None;
+    rep.overlay = None;
+    rep.source = opo_model::RepresentationSource::Derived;
+    rep.derive = Some(opo_model::Derive {
+        from: "model.medium".into(),
+        method: opo_model::DeriveMethod::CutOrProject,
+        exclude_parts: None,
+        lod_exceptions: None,
+        overhead_items: None,
+    });
+    let plain = plan_svg(&def, &ev, "plan.medium", 50.0).unwrap();
+    let rep = def
+        .representations
+        .iter_mut()
+        .find(|r| r.id == "plan.medium")
+        .unwrap();
+    rep.derive.as_mut().unwrap().overhead_items = Some(vec![first.clone()]);
+    let svg = plan_svg(&def, &ev, "plan.medium", 50.0).unwrap();
+    assert!(balanced(&svg));
+    assert_ne!(plain, svg, "the named item is drawn differently");
+    assert!(
+        svg.contains("stroke-dasharray"),
+        "its edges are overhead lines"
+    );
+    assert!(
+        svg.matches("<clipPath").count() < plain.matches("<clipPath").count(),
+        "it is no longer cut"
+    );
+    // A name that matches no item is reported by validation.
+    let rep = def
+        .representations
+        .iter_mut()
+        .find(|r| r.id == "plan.medium")
+        .unwrap();
+    rep.derive.as_mut().unwrap().overhead_items = Some(vec!["no_such_item".into()]);
+    let problems = def.validate();
+    assert!(
+        problems
+            .iter()
+            .any(|p| p.to_string().contains("no_such_item")),
+        "an unknown name is reported: {problems:?}"
+    );
 }

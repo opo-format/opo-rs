@@ -813,6 +813,29 @@ fn derived_plan(
             writeln!(body, "<path d=\"{path}\" {}/>", stroke(&p, scale)).unwrap();
         }
     }
+    // Items named in `derive.overhead_items` (proposal 0055): drawn whole as seen from above,
+    // overhead class, neither cut nor clipped at the cut height.
+    let overhead = opo_recipe::derive::overhead_solids(
+        def,
+        ev,
+        d,
+        Some(opo_model::DrawingView::Plan),
+        &opo_model::LodTable::default(),
+    )
+    .map_err(|e| Error::Recipe(e.to_string()))?;
+    if !overhead.is_empty() {
+        let refs: Vec<&opo_recipe::Solid> = overhead.iter().collect();
+        let p = pen(Some(LineClass::Overhead), None);
+        let mut path = String::new();
+        for [a, b] in opo_recipe::derive::visible_edges_above(&refs) {
+            bounds.add(a);
+            bounds.add(b);
+            write!(path, "M{} {}L{} {}", n(a[0]), n(-a[1]), n(b[0]), n(-b[1])).unwrap();
+        }
+        if !path.is_empty() {
+            writeln!(body, "<path d=\"{path}\" {}/>", stroke(&p, scale)).unwrap();
+        }
+    }
     if matches!(d.method, DeriveMethod::Cut | DeriveMethod::CutOrProject) {
         let p = pen(Some(LineClass::Cut), None);
         let mut clip = 1000usize;
