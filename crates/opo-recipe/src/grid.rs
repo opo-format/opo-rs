@@ -1145,6 +1145,7 @@ impl Grid {
                                     c.values = v.clone();
                                 }
                                 self.subs[si].edits.push(k);
+                                self.cell_edits.push((id.clone(), e.clone()));
                                 true
                             }
                             None => false,
@@ -1201,23 +1202,36 @@ impl Grid {
                 clipped: holes::union_all(&clips[r]),
             })
             .collect();
-        // Each cell, cut by the opening of its run.
-        for k in 0..self.cells.len() {
-            if self.cells[k].merged_into.is_some() {
+        // Each cell, cut by the opening of its run: the main cells, then the sub-cells of the
+        // grids inside cells (proposal 0031), which are cells like any other.
+        let mut locs: Vec<(Option<usize>, usize)> =
+            (0..self.cells.len()).map(|k| (None, k)).collect();
+        for (si, sub) in self.subs.iter().enumerate() {
+            locs.extend((0..sub.cells.len()).map(|k| (Some(si), k)));
+        }
+        for (si, k) in locs {
+            let cell = match si {
+                None => &self.cells[k],
+                Some(si) => &self.subs[si].cells[k],
+            };
+            if cell.merged_into.is_some() {
                 continue;
             }
-            let (r, s0, s1, t0, t1) = self.cell_box(&self.cells[k]);
+            let (r, s0, s1, t0, t1) = self.cell_box(cell);
             if self.open[r].clipped.0.is_empty() {
                 continue;
             }
             let (open_area, pieces) = holes::cut_cell((s0, s1, t0, t1), &self.open[r].clipped);
-            let id = self.cells[k].id.clone();
+            let id = cell.id.clone();
             for (h, run, clipped) in &mut found {
                 if *run == r && holes::overlap((s0, s1, t0, t1), clipped) > 1e-9 {
                     h.cells.push(id.clone());
                 }
             }
-            let c = &mut self.cells[k];
+            let c = match si {
+                None => &mut self.cells[k],
+                Some(si) => &mut self.subs[si].cells[k],
+            };
             c.open_area = open_area;
             if pieces.is_empty() {
                 // Wholly open: the opening wins over any edit of the cell (proposal 0029 §3).
@@ -1293,8 +1307,22 @@ impl Grid {
 
     /// The line of a segment in the plane of its run: the run and the two ends.
     fn segment_line(&self, sg: &Segment) -> Option<(usize, P2, P2)> {
-        if self.poly.is_some() || sg.parent.is_some() {
+        if self.poly.is_some() {
             return None;
+        }
+        if let Some(pid) = &sg.parent {
+            // An inner line of a sub-grid: its ends in the plane of the run of its cell.
+            let cell = self.cells.iter().find(|c| &c.id == pid)?;
+            let r = self.cell_box(cell).0;
+            let run = &self.runs[r];
+            let at = |q: V3| -> P2 {
+                let d = sub(q, run.origin);
+                [
+                    dot(d, run.dir) / dot(run.dir, run.dir),
+                    dot(d, run.up) / dot(run.up, run.up),
+                ]
+            };
+            return Some((r, at(sg.start), at(sg.end)));
         }
         if sg.direction == "u" {
             let (c, t) = (&self.columns[sg.bay], self.vlines[sg.line].t);
