@@ -266,6 +266,12 @@ impl Convex {
     /// What of `self` is not in `other`: convex pieces that fill it. The solids share space
     /// only where they overlap in volume; touching faces leave `self` whole.
     pub fn minus(&self, other: &Convex) -> Vec<Convex> {
+        // Boxes that do not reach each other cannot share space (a wall cut by the many slices
+        // of an arch leaves most of its pieces far from most slices).
+        let (a, b) = (self.bounds(), other.bounds());
+        if (0..3).any(|i| a[0][i] >= b[1][i] - EPS || b[0][i] >= a[1][i] - EPS) {
+            return vec![self.clone()];
+        }
         let planes = other.planes();
         // Does anything of self lie inside other?
         let mut inside = Some(self.clone());
