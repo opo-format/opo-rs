@@ -720,6 +720,8 @@ fn scene_section(args: &[String]) -> Result<bool, String> {
             .trimmed
             .clone()
             .or_else(|| opo_recipe::convex::from_body(&part.body))
+            // A cone of a curved roof, drawn as small straight pieces (a drawing, not a measure).
+            .or_else(|| audit::revolution_pieces(&part.body))
         else {
             eprintln!(
                 "a {} layer is not made of straight-edged solids: left out",

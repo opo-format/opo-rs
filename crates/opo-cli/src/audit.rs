@@ -126,7 +126,7 @@ fn checked(b: &Body, p: Vec<Convex>) -> Option<Vec<Convex>> {
 /// A revolved or screwed profile as small convex pieces: each triangle of the profile
 /// carried through a step of at most 5°, as the hull of its two positions (the surface is
 /// within a few mm³ of the true one for bodies the size of a stair).
-fn revolution_pieces(b: &Body) -> Option<Vec<Convex>> {
+pub(crate) fn revolution_pieces(b: &Body) -> Option<Vec<Convex>> {
     let Body::Revolution {
         outer,
         holes,
@@ -1361,6 +1361,34 @@ mod tests {
         let half = Body::cuboid([0.5, 0.0, 0.0], [1.5, 1.0, 1.0]);
         let s = shared(&loft, &half).unwrap();
         assert!((s - 0.5).abs() < 1e-9, "{s}");
+    }
+
+    #[test]
+    fn a_cone_of_a_curved_roof_has_pieces_a_section_can_cut() {
+        // The corner of a roof: a parallelogram profile turned 90 degrees about the corner's
+        // centre, as `layer_cones` of roof-pitched makes it.
+        let cone = Body::Revolution {
+            outer: opo_engine::Loop::polygon(&[
+                [0.0, 0.0, 1.2],
+                [1.0, 0.0, 0.6],
+                [1.0, 0.0, 0.2],
+                [0.0, 0.0, 0.8],
+            ]),
+            holes: vec![],
+            center: [0.0; 3],
+            axis: [0.0, 0.0, 1.0],
+            angle: 90.0,
+            rise: 0.0,
+        };
+        let p = revolution_pieces(&cone).unwrap();
+        let v: f64 = p.iter().map(Convex::volume).sum();
+        assert!((v - cone.volume()).abs() / cone.volume() < 0.02, "{v}");
+        // A vertical plane through the cone's centre cuts it in a flat parallelogram.
+        let cut: Vec<_> = p
+            .iter()
+            .filter_map(|c| c.section([0.0, 1.0, 0.0], 0.5))
+            .collect();
+        assert!(!cut.is_empty());
     }
 
     #[test]
