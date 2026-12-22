@@ -266,16 +266,97 @@ pub(crate) fn footprint_of(c: &CutLayer) -> Profile {
 
 /// The plan footprint of pieces.
 pub(crate) fn footprint(pieces: &[Piece]) -> Profile {
-    use opo_recipe::BooleanOps;
-    let mut foot = MultiPolygon::<f64>(Vec::new());
-    for (_, _, r) in pieces {
-        foot = foot.union(r);
-    }
+    let foot = union_all(pieces.iter().map(|(_, _, r)| r));
     if foot.0.is_empty() {
         Profile::Union { of: Vec::new() }
     } else {
         Profile::polygons(&foot)
     }
+}
+
+/// The grid the corners of united areas are rounded to, in metres: about a thousand times the
+/// grid the polygon library works on, so slivers and almost-coinciding corners fall together.
+const UNION_GRID: f64 = 1e-6;
+
+/// An area with its corners on [`UNION_GRID`]: corners that fall together become one, a spike
+/// of no width (out to a corner and straight back) is cut off, and rings left without area are
+/// dropped.
+fn tidy(region: &MultiPolygon<f64>) -> MultiPolygon<f64> {
+    use opo_recipe::{Area, LineString, Polygon};
+    let ring = |r: &LineString<f64>| -> Option<LineString<f64>> {
+        let mut pts: Vec<(f64, f64)> = Vec::new();
+        let push = |c: (f64, f64), pts: &mut Vec<(f64, f64)>| {
+            if pts.last() == Some(&c) {
+                return;
+            }
+            // Out to a corner and back to the one before it: the spike goes.
+            if pts.len() >= 2 && pts[pts.len() - 2] == c {
+                pts.pop();
+                return;
+            }
+            pts.push(c);
+        };
+        for c in &r.0 {
+            let c = (
+                (c.x / UNION_GRID).round() * UNION_GRID,
+                (c.y / UNION_GRID).round() * UNION_GRID,
+            );
+            push(c, &mut pts);
+        }
+        // The ring is closed: the last corner is the first.
+        while pts.len() > 1 && pts.first() == pts.last() {
+            pts.pop();
+        }
+        if pts.len() < 3 {
+            return None;
+        }
+        pts.push(pts[0]);
+        let line = LineString::from(pts);
+        (Polygon::new(line.clone(), vec![]).unsigned_area() > 1e-10).then_some(line)
+    };
+    MultiPolygon(
+        region
+            .0
+            .iter()
+            .filter_map(|p| {
+                let outer = ring(p.exterior())?;
+                Some(Polygon::new(
+                    outer,
+                    p.interiors().iter().filter_map(ring).collect(),
+                ))
+            })
+            .collect(),
+    )
+}
+
+/// The union of areas. The corners are put on a grid before and after each step, so that the
+/// result of one union is not the sliver-ridden input of the next, and the areas are united
+/// in pairs, not one after another. If the polygon library gives up on a pair, the pair is
+/// kept side by side (their footprint is then not merged, but it is not lost).
+pub(crate) fn union_all<'a>(
+    areas: impl IntoIterator<Item = &'a MultiPolygon<f64>>,
+) -> MultiPolygon<f64> {
+    use opo_recipe::BooleanOps;
+    let mut level: Vec<MultiPolygon<f64>> = areas
+        .into_iter()
+        .map(tidy)
+        .filter(|a| !a.0.is_empty())
+        .collect();
+    while level.len() > 1 {
+        let mut next = Vec::with_capacity(level.len().div_ceil(2));
+        for pair in level.chunks(2) {
+            let [a, b] = pair else {
+                next.push(pair[0].clone());
+                continue;
+            };
+            let united = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| a.union(b)))
+                .map(|u| tidy(&u))
+                .unwrap_or_else(|_| MultiPolygon(a.0.iter().chain(&b.0).cloned().collect()));
+            next.push(united);
+        }
+        level = next;
+    }
+    level.pop().unwrap_or_else(|| MultiPolygon(Vec::new()))
 }
 
 /// What `a` has that `b` has not, as solids: `b` lies inside `a`.
@@ -289,9 +370,11 @@ pub(crate) fn minus(a: &[Piece], b: &[Piece]) -> Vec<Body> {
     zs.sort_by(f64::total_cmp);
     zs.dedup_by(|x, y| (*x - *y).abs() < 1e-12);
     let at = |ps: &[Piece], mid: f64| -> MultiPolygon<f64> {
-        ps.iter()
-            .filter(|(lo, hi, _)| *lo < mid && mid < *hi)
-            .fold(MultiPolygon(Vec::new()), |acc, (_, _, r)| acc.union(r))
+        union_all(
+            ps.iter()
+                .filter(|(lo, hi, _)| *lo < mid && mid < *hi)
+                .map(|(_, _, r)| r),
+        )
     };
     let mut out = Vec::new();
     for z in zs.windows(2) {
@@ -401,4 +484,67 @@ pub fn merge_by_material(regions: &[(Profile, Option<String>)]) -> Vec<(Profile,
         .map(|(m, mp)| (Profile::polygons(&mp), m))
         .chain(curved)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use opo_recipe::{Area, LineString, Polygon};
+
+    fn square(x: f64, y: f64, w: f64) -> MultiPolygon<f64> {
+        MultiPolygon(vec![Polygon::new(
+            LineString::from(vec![(x, y), (x + w, y), (x + w, y + w), (x, y + w), (x, y)]),
+            vec![],
+        )])
+    }
+
+    #[test]
+    fn touching_areas_are_united_and_the_area_adds_up() {
+        let all = [
+            square(0.0, 0.0, 1.0),
+            square(1.0, 0.0, 1.0),
+            square(5.0, 5.0, 2.0),
+        ];
+        let foot = union_all(all.iter());
+        assert!((foot.unsigned_area() - 6.0).abs() < 1e-9);
+        assert_eq!(foot.0.len(), 2);
+    }
+
+    #[test]
+    fn corners_a_few_nanometres_apart_do_not_leave_slivers() {
+        // The second square is 4e-9 m off the first: they are one area, not a square with a
+        // sliver beside it.
+        let all = [square(0.0, 0.0, 1.0), square(1.0 + 4e-9, 4e-9, 1.0)];
+        let foot = union_all(all.iter());
+        assert_eq!(foot.0.len(), 1);
+        assert!((foot.unsigned_area() - 2.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_spike_of_no_width_is_cut_off() {
+        let spiked = MultiPolygon(vec![Polygon::new(
+            LineString::from(vec![
+                (0.0, 0.0),
+                (2.0, 0.0),
+                (2.0, 2.0),
+                (3.0, 3.0),
+                (2.0, 2.0),
+                (0.0, 2.0),
+                (0.0, 0.0),
+            ]),
+            vec![],
+        )]);
+        let foot = union_all([&spiked, &square(2.0, 0.0, 1.0)]);
+        assert!((foot.unsigned_area() - 5.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn nothing_united_is_empty() {
+        assert!(union_all(std::iter::empty()).0.is_empty());
+        let flat = MultiPolygon(vec![Polygon::new(
+            LineString::from(vec![(0.0, 0.0), (1.0, 0.0), (0.0, 0.0)]),
+            vec![],
+        )]);
+        assert!(union_all([&flat]).0.is_empty());
+    }
 }
