@@ -368,22 +368,31 @@ pub fn source_items<'a>(
     let from = def
         .representation(&d.from)
         .ok_or_else(|| Error::Op(format!("derived from a missing representation {}", d.from)))?;
+    // Where the source has layer items (`role: layer_solid`, decision 0031) its cuts are made of them
+    // alone: the body of the 3D is one solid whose layers are hatched, not cut twice.
+    let has_layers = from
+        .items
+        .iter()
+        .flatten()
+        .any(|i| i.role.as_deref() == Some("layer_solid"));
     Ok(from
         .items
         .iter()
         .flatten()
         .filter(|item| {
-            let hidden = view.is_some_and(|v| {
-                table.resolve(item.category, v, from.lod, d.lod_exceptions.as_ref())
-                    != Visibility::Show
-            });
-            !hidden
-                && item.role.as_deref() != Some("void")
-                && !d
-                    .exclude_parts
-                    .iter()
-                    .flatten()
-                    .any(|p| item.part.as_deref() == Some(p.as_str()))
+            (!has_layers || item.role.as_deref() == Some("layer_solid")) && {
+                let hidden = view.is_some_and(|v| {
+                    table.resolve(item.category, v, from.lod, d.lod_exceptions.as_ref())
+                        != Visibility::Show
+                });
+                !hidden
+                    && item.role.as_deref() != Some("void")
+                    && !d
+                        .exclude_parts
+                        .iter()
+                        .flatten()
+                        .any(|p| item.part.as_deref() == Some(p.as_str()))
+            }
         })
         .collect())
 }
