@@ -337,8 +337,30 @@ pub enum Profile {
 impl Profile {
     /// The exact profile of polygons (whose edges are straight, so exact as they are).
     pub fn polygons(shape: &MultiPolygon<f64>) -> Profile {
+        // Points closer than a micrometre to the one before are dropped: polygon operations leave
+        // such specks, and edges of a few nanometres make some kernels fail to mesh the solid.
         let ring = |ls: &geo::LineString<f64>| -> Vec<[f64; 3]> {
-            ls.coords().map(|c| [c.x, c.y, 0.0]).collect()
+            let mut pts: Vec<[f64; 3]> = Vec::new();
+            for c in ls.coords() {
+                let q = [c.x, c.y, 0.0];
+                if pts
+                    .last()
+                    .is_none_or(|l| (l[0] - q[0]).hypot(l[1] - q[1]) > 1e-6)
+                {
+                    pts.push(q);
+                }
+            }
+            // The ring's last point is its first: keep it closed.
+            if pts.len() > 1 {
+                let first = pts[0];
+                let n = pts.len();
+                if (pts[n - 1][0] - first[0]).hypot(pts[n - 1][1] - first[1]) <= 1e-6 {
+                    pts[n - 1] = first;
+                } else {
+                    pts.push(first);
+                }
+            }
+            pts
         };
         let area = |p: &Polygon<f64>| {
             use geo::orient::{Direction, Orient};
@@ -1627,5 +1649,30 @@ mod tests {
             panic!()
         };
         assert!(outer.0[0].points.iter().all(|p| p[2].abs() < 1e-12));
+    }
+
+    #[test]
+    fn the_profile_of_polygons_drops_points_a_few_nanometres_apart() {
+        // Polygon operations leave such points; edges that short make some kernels (IfcOpenShell)
+        // fail to mesh the solid.
+        let shape = MultiPolygon(vec![Polygon::new(
+            geo::LineString::from(vec![
+                (0.0, 0.0),
+                (1.0, 0.0),
+                (1.0 + 4e-9, 1e-9),
+                (1.0, 1.0),
+                (0.0, 1.0),
+                (0.0, 0.0),
+            ]),
+            vec![],
+        )]);
+        let Profile::Area { outer, .. } = Profile::polygons(&shape) else {
+            panic!("one area");
+        };
+        assert_eq!(outer.0.len(), 4);
+        for c in &outer.0 {
+            let (a, b) = (c.points[0], c.points[1]);
+            assert!((a[0] - b[0]).hypot(a[1] - b[1]) > 1e-6);
+        }
     }
 }
