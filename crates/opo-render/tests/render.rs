@@ -433,6 +433,79 @@ fn a_hosted_door_shows_in_elevation_section_and_3d() {
 }
 
 #[test]
+fn a_door_flipped_on_y_cuts_the_wall_as_the_unflipped_one_does() {
+    // opo-rs#319: the drawing path seated a flipped door's void on the wrong side, so most
+    // of its opening was not cut. A through opening takes the same volume out either way.
+    // With OPO_LIBRARY_BUILD (the library's build folder) the library's brick cavity wall and
+    // single swing door are used: that door seats off the wall's location line.
+    let lib = std::env::var_os("OPO_LIBRARY_BUILD").map(PathBuf::from);
+    let spec = spec_dir().join("conformance/fixtures");
+    let root = lib.clone().unwrap_or_else(|| spec.clone());
+    let resolver = DirResolver {
+        prefix: "opo-format.org/".into(),
+        root: root.clone(),
+    };
+    let (wall_dir, door_dir) = if lib.is_some() {
+        (
+            "library/objects/wall-brick-cavity",
+            "library/objects/door-single-swing",
+        )
+    } else {
+        (
+            "library/templates/IfcWall",
+            "examples/door/single-swing-door",
+        )
+    };
+    let wall = load_type(&root.join(wall_dir)).unwrap();
+    let mut win = Input::default();
+    win.inputs
+        .insert("path".into(), serde_json::json!([[-1.5, 0], [1.5, 0]]));
+    let wev = run(&wall, &win, &resolver).unwrap();
+    let host = opo_recipe::host::provides(&wall, &wev).unwrap();
+    let door = load_type(&root.join(door_dir)).unwrap();
+    let host_volume = |flip: Option<serde_json::Value>| {
+        let mut values = serde_json::Map::new();
+        if let Some(f) = flip {
+            values.insert("flip".into(), f);
+        }
+        let input = Input {
+            context: opo_recipe::host::hosted_context_for(&door, &values, &host),
+            values,
+            ..Input::default()
+        };
+        let dev = run(&door, &input, &resolver).unwrap();
+        let parts = opo_recipe::host::hosted_model(
+            &wall,
+            &wev,
+            "layer_solids",
+            &door,
+            &dev,
+            "model.medium",
+            0.0,
+            false,
+            None,
+        )
+        .unwrap();
+        parts
+            .iter()
+            .filter(|p| p.from_host)
+            .map(|p| p.solid.volume())
+            .sum::<f64>()
+    };
+    let plain = host_volume(None);
+    for flip in [
+        serde_json::json!({"y": "back"}),
+        serde_json::json!({"x": "right", "y": "back"}),
+    ] {
+        let flipped = host_volume(Some(flip.clone()));
+        assert!(
+            (flipped - plain).abs() < 1e-6 * plain,
+            "{flip}: {flipped} against {plain}"
+        );
+    }
+}
+
+#[test]
 fn joined_walls_draw_as_one_outline() {
     // Decision 0026: an L corner, a T and a crossing drawn together.
     let spec = spec_dir().join("conformance/fixtures");
