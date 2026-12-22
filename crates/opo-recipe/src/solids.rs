@@ -287,8 +287,9 @@ fn check_loop(what: &str, curves: &[crate::exact::NurbsCurve]) -> Result<(), Str
 }
 
 /// The convex pieces of a solid: extrusions of straight flat loops, unions of them, and
-/// differences. Pieces do not overlap each other for a body without overlapping unions.
-fn pieces(body: &Body) -> Result<Vec<Convex>, String> {
+/// differences. Pieces do not overlap each other for a body without overlapping unions. The
+/// reason is in words when the solid has curved edges or is not a solid of those kinds.
+pub fn pieces(body: &Body) -> Result<Vec<Convex>, String> {
     match body {
         Body::Extrusion { .. } => crate::convex::from_body(body).ok_or_else(|| {
             "it has curved edges or an outline that is not flat; only extrusions of flat loops \
@@ -547,7 +548,7 @@ fn mesh_of(pieces: &[Convex]) -> Option<Solid> {
                             return None;
                         }
                         let q = add(a, scale(ab, t));
-                        (len(sub(*p, q)) < 1e-7).then_some((t, *p))
+                        (len(sub(*p, q)) < 5e-7).then_some((t, *p))
                     })
                     .collect();
                 on.sort_by(|x, y| x.0.total_cmp(&y.0));
@@ -602,7 +603,7 @@ fn mesh_of(pieces: &[Convex]) -> Option<Solid> {
                 let l2 = dot(ab, ab);
                 let found = corners.iter().copied().find(|p| {
                     let k = dot(sub(*p, a), ab) / l2;
-                    k > 1e-9 && k < 1.0 - 1e-9 && len(sub(*p, add(a, scale(ab, k)))) < 1e-7
+                    k > 1e-9 && k < 1.0 - 1e-9 && len(sub(*p, add(a, scale(ab, k)))) < 5e-7
                 });
                 if let Some(m) = found {
                     next.push([a, m, c]);
@@ -647,7 +648,7 @@ struct Weld {
 }
 
 /// Corners closer than this, in metres, are the same corner.
-const WELD: f64 = 5e-8;
+const WELD: f64 = 5e-7;
 
 impl Weld {
     fn new() -> Weld {
@@ -854,6 +855,79 @@ impl Worked {
     pub fn adds(&self) -> bool {
         self.0.iter().any(|w| w.entry.op == Op::Add)
     }
+
+    /// The solid of a layer or of a layer's part (an element's `CutPart`), with the list
+    /// applied, last writer wins: it loses every entry that overlaps it, and if `gains` (the
+    /// core layer) it gains what is added. The exact body and the same solid as straight-edged
+    /// convex pieces. `None` when no entry touches it, or when the solid has curved edges (it is
+    /// left as it is).
+    pub fn apply_to_solid(&self, body: &Body, gains: bool) -> Option<(Body, Vec<Convex>)> {
+        let pieces = pieces(body).ok()?;
+        rebuild_one(body, &pieces, &self.0, gains)
+    }
+
+    /// The same for convex pieces that stand for the solid (a layer under a top line, which is
+    /// not an extrusion): only the pieces come back, there is no exact body for them.
+    pub fn apply_to_pieces(&self, pieces: &[Convex], gains: bool) -> Option<Vec<Convex>> {
+        let body = Body::Union { of: Vec::new() };
+        rebuild_one(&body, pieces, &self.0, gains).map(|(_, p)| p)
+    }
+
+    /// The volume the list adds to the core layer: each added solid less the entries after it.
+    pub fn added_volume(&self) -> f64 {
+        add_terms(&self.0).iter().map(Body::volume).sum()
+    }
+
+    /// Every effective entry in list order: what it does and its pieces, for a vertical section
+    /// across a wall ([`vertical_section`]).
+    pub fn entries(&self) -> Vec<(Op, Vec<Convex>)> {
+        self.0
+            .iter()
+            .map(|w| (w.entry.op, w.pieces.clone()))
+            .collect()
+    }
+}
+
+/// Where a vertical plane cuts the pieces of an entry, as a region of `(height, offset)`: the
+/// plane stands on the point `at` of the plan and runs across the direction `dir` (a unit
+/// vector), and the offset is the distance to the left of `dir` (the offset of a wall's
+/// section). The first coordinate is the height, as in a wall's section.
+pub fn vertical_section(pieces: &[Convex], at: [f64; 2], dir: [f64; 2]) -> MultiPolygon<f64> {
+    let n = [dir[0], dir[1], 0.0];
+    let c = dir[0] * at[0] + dir[1] * at[1];
+    let mut acc = MultiPolygon::<f64>(vec![]);
+    for p in pieces {
+        let Some(mut pts) = p.section(n, c) else {
+            continue;
+        };
+        let m = scale(
+            pts.iter().fold([0.0; 3], |a, q| add(a, *q)),
+            1.0 / pts.len() as f64,
+        );
+        let to2 = |q: &V| (q[2], -dir[1] * (q[0] - at[0]) + dir[0] * (q[1] - at[1]));
+        let cm = to2(&m);
+        pts.sort_by(|a, b| {
+            let (a, b) = (to2(a), to2(b));
+            (a.1 - cm.1)
+                .atan2(a.0 - cm.0)
+                .total_cmp(&(b.1 - cm.1).atan2(b.0 - cm.0))
+        });
+        let poly = Polygon::new(
+            LineString::new(
+                pts.iter()
+                    .map(|q| {
+                        let (x, y) = to2(q);
+                        Coord { x, y }
+                    })
+                    .collect(),
+            ),
+            vec![],
+        );
+        if poly.unsigned_area() > 1e-12 {
+            acc = crate::joins::union_exact(&acc, &MultiPolygon(vec![poly]));
+        }
+    }
+    acc
 }
 
 /// The exact body with the list applied, in the last-writer-wins form, for a body that is not
@@ -966,6 +1040,62 @@ pub fn apply_to_area(
     area
 }
 
+/// One solid rebuilt by the entries, last writer wins: it loses what any entry that overlaps it
+/// adds or takes away, and, if `gains`, gains the added solids (each less the entries after it).
+/// The exact body, and the convex pieces of the same solid. `None` when no entry touches it and
+/// it gains nothing.
+fn rebuild_one(
+    body: &Body,
+    pieces: &[Convex],
+    work: &[Work],
+    gains: bool,
+) -> Option<(Body, Vec<Convex>)> {
+    let hits: Vec<&Work> = work.iter().filter(|w| overlap(&w.pieces, pieces)).collect();
+    let adds: Vec<(usize, &Work)> = work
+        .iter()
+        .enumerate()
+        .filter(|(_, w)| w.entry.op == Op::Add)
+        .collect();
+    let gains = gains && !adds.is_empty();
+    if hits.is_empty() && !gains {
+        return None;
+    }
+    let mut mesh_pieces = pieces.to_vec();
+    for w in &hits {
+        mesh_pieces = take_away(mesh_pieces, &w.pieces);
+    }
+    let mut terms: Vec<Body> = vec![minus_all(
+        body,
+        hits.iter().map(|w| w.entry.solid.clone()).collect(),
+    )];
+    if gains {
+        for (a, w) in &adds {
+            let later: Vec<&Work> = work[a + 1..]
+                .iter()
+                .filter(|l| overlap(&l.pieces, &w.pieces))
+                .collect();
+            let mut kept = w.pieces.clone();
+            for l in &later {
+                kept = take_away(kept, &l.pieces);
+            }
+            if volume(&kept) <= TOUCH {
+                continue;
+            }
+            mesh_pieces.extend(kept);
+            terms.push(minus_all(
+                &w.entry.solid,
+                later.iter().map(|l| l.entry.solid.clone()).collect(),
+            ));
+        }
+    }
+    let exact = if terms.len() == 1 {
+        terms.pop().expect("one term")
+    } else {
+        Body::Union { of: terms }
+    };
+    Some((exact, mesh_pieces))
+}
+
 /// The parts rebuilt by the entries, last writer wins: each part loses what any entry that
 /// overlaps it adds or takes away, and the part named `attach` gains the added solids (each
 /// less the entries after it). A part the entries do not touch is not in the result.
@@ -982,46 +1112,9 @@ fn rebuild(
         .filter(|(_, w)| w.entry.op == Op::Add)
         .collect();
     for (k, part) in parts.iter().enumerate() {
-        let hits: Vec<&Work> = work
-            .iter()
-            .filter(|w| overlap(&w.pieces, &part.pieces))
-            .collect();
         let gains = k == attach && !adds.is_empty();
-        if hits.is_empty() && !gains {
+        let Some((exact, mesh_pieces)) = rebuild_one(&part.body, &part.pieces, work, gains) else {
             continue;
-        }
-        let mut mesh_pieces = part.pieces.clone();
-        for w in &hits {
-            mesh_pieces = take_away(mesh_pieces, &w.pieces);
-        }
-        let mut terms: Vec<Body> = vec![minus_all(
-            &part.body,
-            hits.iter().map(|w| w.entry.solid.clone()).collect(),
-        )];
-        if gains {
-            for (a, w) in &adds {
-                let later: Vec<&Work> = work[a + 1..]
-                    .iter()
-                    .filter(|l| overlap(&l.pieces, &w.pieces))
-                    .collect();
-                let mut kept = w.pieces.clone();
-                for l in &later {
-                    kept = take_away(kept, &l.pieces);
-                }
-                if volume(&kept) <= TOUCH {
-                    continue;
-                }
-                mesh_pieces.extend(kept);
-                terms.push(minus_all(
-                    &w.entry.solid,
-                    later.iter().map(|l| l.entry.solid.clone()).collect(),
-                ));
-            }
-        }
-        let exact = if terms.len() == 1 {
-            terms.pop().expect("one term")
-        } else {
-            Body::Union { of: terms }
         };
         let mut ng = part.geometry.clone();
         if mesh_pieces.is_empty() {
@@ -1415,5 +1508,82 @@ mod tests {
         let mut all = pieces(&cuboid([0.0; 3], [6.0, 4.0, 0.2])).unwrap();
         all.extend(pieces(&cuboid([5.5, 1.0, 0.2], [6.0, 1.5, 0.3])).unwrap());
         assert!((mesh_volume(&all) - 4.825).abs() < 1e-9);
+    }
+
+    #[test]
+    fn the_boundary_of_a_wall_with_a_niche_open_to_its_face() {
+        let wall = pieces(&cuboid([0.0, -0.115, 0.0], [5.0, 0.115, 3.0])).unwrap();
+        let niche = pieces(&cuboid([2.2, -0.005, 1.0], [2.8, 0.115, 2.0])).unwrap();
+        let left = take_away(wall, &niche);
+        assert!((mesh_volume(&left) - (3.45 - 0.072)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn debug_open_edges() {
+        let wall = pieces(&cuboid([0.0, 0.0, -0.26], [6.0, 4.0, 0.0])).unwrap();
+        let niche = pieces(&cuboid([1.0, 1.0, -0.16], [2.0, 2.0, 0.1])).unwrap();
+        let left = take_away(wall, &niche);
+        eprintln!("pieces {}", left.len());
+        for p in &left {
+            eprintln!("  piece {:?} vol {}", p.bounds(), p.volume());
+        }
+        let s = mesh_of(&left).unwrap();
+        let mut edges: HashMap<(usize, usize), i32> = HashMap::new();
+        for f in &s.faces {
+            for i in 0..3 {
+                let (a, b) = (f[i], f[(i + 1) % 3]);
+                *edges.entry((a, b)).or_insert(0) += 1;
+            }
+        }
+        for (&(a, b), &n) in &edges {
+            if n != 1 || edges.get(&(b, a)) != Some(&1) {
+                eprintln!(
+                    "open {:?}->{:?} n={n} rev={:?}",
+                    s.points[a],
+                    s.points[b],
+                    edges.get(&(b, a))
+                );
+            }
+        }
+        eprintln!("vol {} want {}", s.volume(), volume(&left));
+    }
+
+    #[test]
+    fn a_vertical_section_is_in_height_and_offset_to_the_left() {
+        // A box 2 m along x, y from -0.1 to 0.3, 3 m high, cut across the direction +x at x = 1:
+        // the offset is the distance to the left (+y), the first coordinate the height.
+        let b = pieces(&cuboid([0.0, -0.1, 0.0], [2.0, 0.3, 3.0])).unwrap();
+        let region = vertical_section(&b, [1.0, 0.0], [1.0, 0.0]);
+        assert!((region.unsigned_area() - 3.0 * 0.4).abs() < 1e-9);
+        let xs: Vec<f64> = region
+            .0
+            .iter()
+            .flat_map(|p| p.exterior().coords())
+            .map(|c| c.x)
+            .collect();
+        let ys: Vec<f64> = region
+            .0
+            .iter()
+            .flat_map(|p| p.exterior().coords())
+            .map(|c| c.y)
+            .collect();
+        let (lo, hi) = (
+            ys.iter().cloned().fold(f64::INFINITY, f64::min),
+            ys.iter().cloned().fold(f64::NEG_INFINITY, f64::max),
+        );
+        assert!((lo + 0.1).abs() < 1e-9 && (hi - 0.3).abs() < 1e-9);
+        assert!(xs.iter().all(|x| (-1e-9..=3.0 + 1e-9).contains(x)));
+        // Across the direction -x the left is the other way round.
+        let back = vertical_section(&b, [1.0, 0.0], [-1.0, 0.0]);
+        let ys: Vec<f64> = back
+            .0
+            .iter()
+            .flat_map(|p| p.exterior().coords())
+            .map(|c| c.y)
+            .collect();
+        let lo = ys.iter().cloned().fold(f64::INFINITY, f64::min);
+        assert!((lo + 0.3).abs() < 1e-9);
+        // A plane that misses the box gives nothing.
+        assert!(vertical_section(&b, [5.0, 0.0], [1.0, 0.0]).0.is_empty());
     }
 }

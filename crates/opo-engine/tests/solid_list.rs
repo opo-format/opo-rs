@@ -126,8 +126,11 @@ fn an_added_solid_joins_the_wall_in_the_scene() {
     let pier = json!({"op": "add", "solid": block([1.0, 1.3], [0.12, 0.22], [0.0, 2.0])});
     let r = scene(&wall(&lib, &o, json!([pier])));
     near(r.walls[0].body.volume(), 4.0 * 0.24 * 3.26 + 0.06);
-    // The layers are not measured when a solid is added.
-    assert!(r.walls[0].layer_volumes.is_empty());
+    // The core layer gains it (the pier starts at the core's face: 0.3 x 0.12 x 2 = 0.072 m3 of
+    // the pier is over the finish, taken from it) and the layers add up to the wall.
+    let v = &r.walls[0].layer_volumes;
+    assert_eq!(v.len(), 3);
+    near(v.iter().map(|p| p[1]).sum(), 4.0 * 0.24 * 3.26 + 0.06);
 }
 
 #[test]

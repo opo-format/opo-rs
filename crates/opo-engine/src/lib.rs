@@ -828,8 +828,9 @@ pub struct SceneWall {
     /// out; an empty union where nothing of a layer is left).
     pub layers: Vec<(Profile, Option<String>)>,
     /// Its layers after the cuts between elements (proposal 0011), as solids with their
-    /// volumes, in the order of `layers`. Empty when the scene has no other element and for a
-    /// wall along an arc. The openings are taken as prisms at the plan's cut height.
+    /// volumes, in the order of `layers`. Empty when the scene has no other element (unless the
+    /// wall has a list of added and subtracted solids, proposal 0047: the layers are then the
+    /// wall's own, less the openings and with the list) and for a wall along an arc. The openings are taken as prisms at the plan's cut height.
     pub cut: Vec<CutPart>,
     /// What a vertical section across the wall needs (see [`SceneWall::section`]); `None` for
     /// a wall along an arc.
@@ -873,6 +874,14 @@ pub struct WallSection {
     /// The path of the wall, for a face on a bent path (the face is one plane in the frame of
     /// the first leg; a section across a later leg sees it turned).
     pub path: Vec<[f64; 2]>,
+    /// The wall's list of added and subtracted solids (proposal 0047), each entry that had an
+    /// effect, in list order, as straight-edged convex pieces. A section is cut by them.
+    #[serde(skip)]
+    pub solids: Vec<(opo_recipe::solids::Op, Vec<opo_recipe::convex::Convex>)>,
+    /// The position (from 1) of the core layer, where an added solid is drawn as one part of
+    /// the hatch; `None` when the wall has no core layer (an added solid then joins every layer
+    /// it overlaps as a whole outline).
+    pub core: Option<usize>,
 }
 
 impl SceneWall {
@@ -949,6 +958,26 @@ impl SceneWall {
             for a in &mut areas {
                 if !a.0.is_empty() {
                     *a = opo_recipe::joins::difference_exact(a, &above);
+                }
+            }
+        }
+        // Added and subtracted solids (proposal 0047), in order: a subtract is taken out of every
+        // layer, an add is united into the core layer and taken out of the others.
+        if !s.solids.is_empty() {
+            let (pt, d) = opo_recipe::joins::point_at(&s.path, at);
+            for (op, pieces) in &s.solids {
+                let cut = opo_recipe::solids::vertical_section(pieces, pt, d);
+                if cut.0.is_empty() {
+                    continue;
+                }
+                for (k, a) in areas.iter_mut().enumerate() {
+                    let whole = s.core.is_none() || s.core == Some(k + 1);
+                    *a = match (op, whole) {
+                        (opo_recipe::solids::Op::Add, true) => {
+                            opo_recipe::joins::union_exact(a, &cut)
+                        }
+                        _ => opo_recipe::joins::difference_exact(a, &cut),
+                    };
                 }
             }
         }
@@ -2347,6 +2376,8 @@ pub fn build_scene_with_areas(
                 .as_ref()
                 .map(|f| [f.height, f.slope_along, f.slope_across]),
             path: plan.path.clone(),
+            solids: Vec::new(),
+            core: None,
         });
         w.layers = areas
             .into_iter()
@@ -2376,14 +2407,21 @@ pub fn build_scene_with_areas(
         )?
     };
     // Added and subtracted solids (proposal 0047), after the joins, the openings and the cuts
-    // between elements. A subtract is one more cutter of the wall's solid, so the layer volumes
-    // below follow it like an opening; the plan layers lose its section at the plan cut.
-    let mut with_adds = vec![false; scene_walls.len()];
+    // between elements. A subtract is one more cutter of the wall's solid; the plan layers lose
+    // its section at the plan cut; the layers cut between elements, the vertical section and
+    // the volume of each layer follow the same list below.
+    let mut lists: Vec<Option<(opo_recipe::solids::Worked, Vec<Body>)>> =
+        (0..scene_walls.len()).map(|_| None).collect();
     for (i, sw) in scene_walls.iter_mut().enumerate() {
         let Some(list) = walls[i].solid_list() else {
             continue;
         };
         let (entries, mut problems) = opo_recipe::solids::parse(&list);
+        // What was cut from the wall before the list: its openings and the cuts of the others.
+        let before = match &sw.body {
+            Body::Difference { minus, .. } => minus.clone(),
+            _ => Vec::new(),
+        };
         if let Some((body, worked)) =
             opo_recipe::solids::apply_to_body(entries, &sw.body, &mut problems)
         {
@@ -2394,29 +2432,84 @@ pub fn build_scene_with_areas(
                 .ok()
                 .and_then(|v| v.as_f64())
                 .map(|n| n as usize);
+            let role_of = |k: usize| {
+                if core.is_none() || core == Some(k + 1) {
+                    opo_recipe::solids::AreaRole::Whole
+                } else {
+                    opo_recipe::solids::AreaRole::Layer
+                }
+            };
             for (k, (profile, _)) in sw.layers.iter_mut().enumerate() {
                 let Some(area) = profile.to_polygons() else {
                     continue;
                 };
-                let role = if core.is_none() || core == Some(k + 1) {
-                    opo_recipe::solids::AreaRole::Whole
-                } else {
-                    opo_recipe::solids::AreaRole::Layer
-                };
-                let area = opo_recipe::solids::apply_to_area(&area, &worked, z, role);
+                let area = opo_recipe::solids::apply_to_area(&area, &worked, z, role_of(k));
                 *profile = if area.0.is_empty() {
                     Profile::Union { of: Vec::new() }
                 } else {
                     Profile::polygons(&area)
                 };
             }
-            with_adds[i] = worked.adds();
+            // A wall with no other element to be cut by has no cut layers; with a list it gets
+            // its layers whole (less the openings), so that the list can work on them and a
+            // section of the wall is drawn from the wall as built. A wall under a top line, a
+            // bottom line or a top face keeps what it had.
+            if sw.cut.is_empty()
+                && plans[i].curve.is_none()
+                && top_lines[i].is_none()
+                && bottom_lines[i].is_none()
+                && faces[i].is_none()
+            {
+                if let (Some(bottom), Some(top)) = (
+                    walls[i].value("bottom").ok().and_then(|v| v.as_f64()),
+                    walls[i].value("top").ok().and_then(|v| v.as_f64()),
+                ) {
+                    let whole = opo_recipe::cuts::Element::from_wall(&joined[i], bottom, top);
+                    for (k, (layer, (_, material, _))) in
+                        whole.layers.iter().zip(&joined[i].layers).enumerate()
+                    {
+                        let now = elements::with_voids(&elements::whole(layer), &void_boxes[i]);
+                        sw.cut.push(CutPart {
+                            material: material.clone(),
+                            body: elements::solid(&now),
+                            volume: elements::volume(&now),
+                            footprint: elements::footprint(&now),
+                            trimmed: None,
+                            layer: k,
+                        });
+                    }
+                }
+            }
+            // The layers after the cuts between elements, as the drawings of the others see
+            // them: each loses the entries that overlap it, the core layer gains what is added.
+            for part in &mut sw.cut {
+                let gains = role_of(part.layer) == opo_recipe::solids::AreaRole::Whole;
+                if let Some(pieces) = &part.trimmed {
+                    if let Some(now) = worked.apply_to_pieces(pieces, gains) {
+                        part.volume = now.iter().map(opo_recipe::convex::Convex::volume).sum();
+                        part.footprint = footprint_of_pieces(&now);
+                        part.trimmed = Some(now);
+                    }
+                } else if let Some((body, now)) = worked.apply_to_solid(&part.body, gains) {
+                    part.volume = body.volume();
+                    part.body = body;
+                    part.footprint = footprint_of_pieces(&now);
+                    // A section is drawn from the straight-edged pieces: a solid that is a
+                    // difference has no other form for the drawing.
+                    part.trimmed = Some(now);
+                }
+            }
+            if let Some(section) = &mut sw.section {
+                section.solids = worked.entries();
+                section.core = core;
+            }
             sw.notes.push(
-                "the wall's list of added and subtracted solids is in its solid, its plan layers \
-                 and the volume of each layer; the vertical section across the wall and the cuts \
-                 with other elements are made without it (proposal 0047)"
+                "the wall's list of added and subtracted solids is in its solid, its plan layers, \
+                 its layers where it meets other elements, its vertical section and the volume of \
+                 each layer (proposal 0047)"
                     .into(),
             );
+            lists[i] = Some((worked, before));
         }
         sw.notes.extend(problems);
     }
@@ -2433,31 +2526,52 @@ pub fn build_scene_with_areas(
         ) else {
             continue;
         };
-        let minus = match &sw.body {
-            Body::Difference { minus, .. } => minus.clone(),
+        // What was cut from the wall without the list: the list is applied to each layer below.
+        let minus = match (&lists[i], &sw.body) {
+            (Some((_, before)), _) => before.clone(),
+            (None, Body::Difference { minus, .. }) => minus.clone(),
             _ => Vec::new(),
         };
+        let core = walls[i]
+            .value("core_index")
+            .ok()
+            .and_then(|v| v.as_f64())
+            .map(|n| n as usize);
         let mut volumes = Vec::new();
-        for (region, _, _) in &joined[i].layers {
+        for (k, (region, _, _)) in joined[i].layers.iter().enumerate() {
             let Some(layer) =
                 Profile::polygons(region).extruded(opo_recipe::Plane::Xy, bottom, top)
             else {
                 volumes.clear();
                 break;
             };
-            let gross = layer.volume();
-            let net = if minus.is_empty() {
-                gross
+            let mut gross = layer.volume();
+            let mut left = if minus.is_empty() {
+                layer
             } else {
                 Body::Difference {
                     from: Box::new(layer),
                     minus: minus.clone(),
                 }
-                .volume()
             };
+            let mut net = left.volume();
+            // The list (proposal 0047): the layer loses every entry that overlaps it, and the
+            // core layer (or the only one) gains what is added, as the wall's solid does.
+            if let Some((worked, _)) = &lists[i] {
+                let gains = core.is_none() || core == Some(k + 1);
+                if let Some((body, _)) = worked.apply_to_solid(&left, gains) {
+                    left = body;
+                    net = left.volume();
+                } else if gains && worked.adds() {
+                    net = left.volume() + worked.added_volume();
+                }
+                if gains {
+                    gross += worked.added_volume();
+                }
+            }
             volumes.push([gross, net]);
         }
-        sw.layer_volumes = if with_adds[i] { Vec::new() } else { volumes };
+        sw.layer_volumes = volumes;
     }
     for a in area_objects {
         scene_objects.push(areas::place(a, &mut elements[a.host], lod)?);
@@ -2467,6 +2581,17 @@ pub fn build_scene_with_areas(
         objects: scene_objects,
         elements,
     })
+}
+
+/// The plan footprint of straight-edged convex solids: the union of their outlines in plan.
+fn footprint_of_pieces(pieces: &[opo_recipe::convex::Convex]) -> Profile {
+    let layer = opo_recipe::cuts::CutLayer {
+        pieces: Vec::new(),
+        volume: 0.0,
+        solids: Some(pieces.to_vec()),
+        beaten_by: Vec::new(),
+    };
+    elements::footprint_of(&layer)
 }
 
 /// The exact profile of a wall's recipe step that gives a region (a wall along an arc).
