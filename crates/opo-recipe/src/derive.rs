@@ -306,9 +306,20 @@ pub fn visible_edges_below(solids: &[&Solid], h: f64) -> Vec<[[f64; 2]; 2]> {
         }
         all
     };
+    // An edge on the outline of the cut (the sides of a post, a thin baluster) is not inside it:
+    // it is covered only if it is clear of the outline all round.
+    let margin = 3e-3_f64.max(2.0 * depth.px);
     let covered = |x: f64, y: f64| {
         use geo::Contains;
-        cut_area.contains(&geo::Point::new(x, y))
+        [
+            [0.0, 0.0],
+            [margin, 0.0],
+            [-margin, 0.0],
+            [0.0, margin],
+            [0.0, -margin],
+        ]
+        .iter()
+        .all(|d| cut_area.contains(&geo::Point::new(x + d[0], y + d[1])))
     };
     let tol = 1e-3 + 2.0 * depth.px;
     let mut out = Vec::new();
@@ -621,6 +632,26 @@ mod tests {
         );
         let no_cut = visible_edges_below(&[&small], 10.0);
         assert!(!no_cut.is_empty(), "alone, the small cube is seen");
+    }
+
+    #[test]
+    fn the_sides_of_a_thin_post_cut_through_are_still_drawn() {
+        // A post 2 cm square, cut at half its height: its sides lie on the outline of the cut,
+        // not inside it, so they are drawn (a baluster in a plan of a stair).
+        let post = cube(0.0, 0.0, 0.02);
+        let tall = {
+            let mut p = post.clone();
+            for v in &mut p.points {
+                v[2] *= 50.0;
+            }
+            p
+        };
+        let lines = visible_edges_below(&[&tall], 0.5);
+        let total: f64 = lines
+            .iter()
+            .map(|[p, q]| ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2)).sqrt())
+            .sum();
+        assert!((total - 0.08).abs() < 0.005, "four sides of 2 cm: {total}");
     }
 
     #[test]
