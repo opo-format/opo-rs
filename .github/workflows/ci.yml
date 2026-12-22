@@ -36,3 +36,39 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: fsfe/reuse-action@v5
+
+  library-ifc:
+    name: "Library objects as IFC"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: true
+      - uses: actions/checkout@v5
+        with:
+          repository: opo-format/library
+          path: library
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just
+      - name: "Build the library with this opo"
+        run: |
+          cargo build --release -p opo-cli
+          cargo build --release -p opo-ifc --example library_ifc --example building_ifc
+          cd library
+          OPO=$GITHUB_WORKSPACE/target/release/opo just build
+      - name: "Write every object as IFC"
+        run: |
+          set +e
+          target/release/examples/library_ifc library/build ifc-out | tee ifc-run.log
+          exit 0
+      # IfcOpenShell is only an outside checker, never a dependency of OPO.
+      - name: "Check the files with IfcOpenShell"
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install ifcopenshell pytest
+          .venv/bin/python -I ci/validate_library_ifc.py ifc-run.log ifc-out
+          target/release/examples/building_ifc library/build building.ifc
+          .venv/bin/python -I ci/validate_building_ifc.py building.ifc

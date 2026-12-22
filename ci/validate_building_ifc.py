@@ -1,0 +1,81 @@
+#!/usr/bin/env python3
+"""Check the one-file building that `building_ifc` writes: relationships, not only shapes.
+
+    python3 -I ci/validate_building_ifc.py building.ifc
+
+IfcOpenShell is an outside checker only. Exits 1 on any problem.
+"""
+import sys
+
+import ifcopenshell
+import ifcopenshell.util.element as element
+import ifcopenshell.validate
+
+CHECKER_BUGS = ("IfcSurfaceWeightsPositive",)
+
+
+def main(path):
+    f = ifcopenshell.open(path)
+    problems = []
+    logger = ifcopenshell.validate.json_logger()
+    ifcopenshell.validate.validate(f, logger, express_rules=True)
+    for s in logger.statements:
+        text = str(s.get("message", "")).replace("\n", " ")
+        if not any(b in text for b in CHECKER_BUGS):
+            problems.append(f"invalid: {text[:160]}")
+    ids = [e.GlobalId for e in f.by_type("IfcRoot")]
+    if len(ids) != len(set(ids)):
+        problems.append("two entities share a GlobalId")
+    storeys = {s.Name: s for s in f.by_type("IfcBuildingStorey")}
+    if sorted((n, s.Elevation) for n, s in storeys.items()) != [("First", 3.0), ("Ground", 0.0)]:
+        problems.append("the storeys are not Ground at 0 and First at 3 m")
+    counts = {}
+    for e in f.by_type("IfcProduct"):
+        counts[e.is_a()] = counts.get(e.is_a(), 0) + 1
+    for cls, n in [("IfcWall", 9), ("IfcDoor", 2), ("IfcWindow", 3), ("IfcSlab", 2), ("IfcRoof", 1),
+                   ("IfcStair", 1), ("IfcSpace", 3), ("IfcOpeningElement", 5)]:
+        if counts.get(cls) != n:
+            problems.append(f"{cls}: {counts.get(cls)} written, {n} expected")
+    # Every element is in one storey or is part of another element, never both.
+    for e in f.by_type("IfcElement"):
+        if e.is_a("IfcOpeningElement"):
+            if not e.VoidsElements:
+                problems.append(f"{e.Name} voids no wall")
+            continue
+        direct = element.get_container(e, should_get_direct=True)
+        part_of = element.get_aggregate(e)
+        if (direct is None) == (part_of is None):
+            problems.append(f"{e.is_a()} {e.Name}: contained {direct is not None}, part of {part_of is not None}")
+        if part_of is None and not element.get_psets(e):
+            problems.append(f"{e.is_a()} {e.Name} has no property set")
+    # A door or window fills an opening that voids a wall of its own storey.
+    for e in f.by_type("IfcDoor") + f.by_type("IfcWindow"):
+        if not e.FillsVoids:
+            problems.append(f"{e.Name} fills no opening")
+            continue
+        wall = e.FillsVoids[0].RelatingOpeningElement.VoidsElements[0].RelatingBuildingElement
+        if element.get_container(wall) != element.get_container(e):
+            problems.append(f"{e.Name} and its wall are on different storeys")
+    # Walls: one solid, layers as a material layer set.
+    for w in f.by_type("IfcWall"):
+        m = element.get_material(w)
+        if m is None or not m.is_a("IfcMaterialLayerSetUsage"):
+            problems.append(f"{w.Name}: no material layers")
+        reps = [r for r in w.Representation.Representations if r.RepresentationIdentifier == "Body"]
+        if len(reps) != 1 or len(reps[0].Items) != 1:
+            problems.append(f"{w.Name}: not one solid")
+    # Rooms are below their storey, with a net floor area (the outline less its holes).
+    wanted = {"G01": ("Ground", 22.04), "G02": ("Ground", 21.88), "F01": ("First", 45.24)}
+    for sp in f.by_type("IfcSpace"):
+        storey, area = wanted[sp.Name]
+        got = element.get_psets(sp, qtos_only=True)["Qto_SpaceBaseQuantities"]["NetFloorArea"]
+        if element.get_aggregate(sp).Name != storey or abs(got - area) > 0.01:
+            problems.append(f"room {sp.Name}: storey {element.get_aggregate(sp).Name}, area {got}")
+    for p in problems:
+        print(p)
+    print(f"{len(problems)} problem(s)")
+    return 1 if problems else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1]))
