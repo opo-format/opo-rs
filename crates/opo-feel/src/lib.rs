@@ -26,6 +26,7 @@ pub mod offset;
 mod overlap;
 mod parser;
 pub mod roof;
+pub mod roof_arcs;
 mod value;
 
 pub use builtins::is_builtin;
