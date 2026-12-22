@@ -1231,16 +1231,28 @@ fn join_active(
                         })
                     })
                     .collect();
-                // Each gap goes whole to the wall zone whose own band covers most of it.
+                // Each gap goes whole to the wall zone whose own band covers most of it. A wall has
+                // one plan shape over all its height, so it only takes a gap that no other wall
+                // sharing some of its height covers: a wall that runs up through a floor must not
+                // take a gap that a wall of the upper storey fills there.
                 for hole in holes {
                     let hole = MultiPolygon(vec![hole]);
-                    let best = (0..n)
+                    let mut candidates: Vec<(f64, usize, usize)> = (0..n)
                         .flat_map(|i| (0..3).map(move |z| (i, z)))
                         .map(|(i, z)| (hole.intersection(&pristine[i][z]).unsigned_area(), i, z))
-                        .max_by(|a, b| a.0.total_cmp(&b.0));
-                    if let Some((a, i, z)) = best
-                        && a > 0.0
-                    {
+                        .filter(|c| c.0 > 0.0)
+                        .collect();
+                    candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
+                    let free = |i: usize| {
+                        (0..n)
+                            .filter(|&j| j != i && active[j] && walls[i].meets_in_height(&walls[j]))
+                            .all(|j| {
+                                zones[j]
+                                    .iter()
+                                    .all(|m| hole.intersection(m).unsigned_area() < 1e-9)
+                            })
+                    };
+                    if let Some(&(_, i, z)) = candidates.iter().find(|c| free(c.1)) {
                         zones[i][z] = zones[i][z].union(&hole);
                     }
                 }
@@ -2127,5 +2139,27 @@ mod tests {
                 close(a.0.unsigned_area(), b.0.unsigned_area());
             }
         }
+    }
+
+    #[test]
+    fn a_wall_through_a_floor_does_not_take_a_gap_that_an_upper_wall_fills() {
+        // The example house: the south and east walls run up through the floor, the west wall
+        // is of the upper storey only. At the south-west corner the ground floor has no west
+        // wall, so the south wall's corner is bare there, but the south wall has one plan shape
+        // over its whole height: it must not take the corner that the upper west wall mitres.
+        let mut walls = vec![
+            wall(vec![[9.0, 0.0], [0.0, 0.0]], 0.3),
+            wall(vec![[9.0, 6.0], [9.0, 0.0]], 0.3),
+            wall(vec![[0.0, 6.0], [9.0, 6.0]], 0.3),
+            wall(vec![[0.0, 0.0], [0.0, 6.0]], 0.3),
+        ];
+        for w in &mut walls[..3] {
+            w.top = 6.0;
+        }
+        walls[3].bottom = 3.0;
+        walls[3].top = 6.0;
+        let j = join(&walls);
+        let shared = j[0].shape.intersection(&j[3].shape).unsigned_area();
+        assert!(shared < 1e-9, "{shared}");
     }
 }
