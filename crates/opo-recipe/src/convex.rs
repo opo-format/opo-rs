@@ -378,6 +378,60 @@ fn loop_points(l: &Loop) -> Option<Vec<V>> {
     (pts.len() >= 3).then_some(pts)
 }
 
+/// The convex pieces of a solid of straight edges, with differences cut out piece by piece and
+/// the parts of a union that overlap counted once: each is cut by those before it. `None` for
+/// anything with a curve, a loft or a revolution, which are not measured exactly this way.
+pub fn exact_pieces(body: &Body) -> Option<Vec<Convex>> {
+    match body {
+        Body::Difference { from, minus } => {
+            let mut left = exact_pieces(from)?;
+            for m in minus {
+                for c in exact_pieces(m)? {
+                    left = left.iter().flat_map(|p| p.minus(&c)).collect();
+                }
+            }
+            Some(left)
+        }
+        Body::Union { of } => {
+            let mut all: Vec<Convex> = Vec::new();
+            for x in of {
+                let mut fresh = exact_pieces(x)?;
+                for old in &all {
+                    fresh = fresh.iter().flat_map(|p| p.minus(old)).collect();
+                }
+                all.extend(fresh);
+            }
+            Some(all)
+        }
+        Body::Face { .. } => Some(Vec::new()),
+        _ => from_body(body),
+    }
+}
+
+/// The volume of several solids together, where space they share counts once. Exact (to
+/// rounding) because every solid is cut into convex pieces with straight faces; `None` as soon
+/// as one solid has a curved edge or is a loft or a revolution.
+pub fn union_volume(bodies: &[&Body]) -> Option<f64> {
+    let mut all: Vec<Convex> = Vec::new();
+    for b in bodies {
+        let mut fresh = exact_pieces(b)?;
+        // The pieces must add up to the solid's own volume; a cut that does not is not used.
+        let want = match b {
+            Body::Difference { .. } => b.exact_volume().ok()?,
+            _ => b.volume(),
+        };
+        let got: f64 = fresh.iter().map(Convex::volume).sum();
+        if (got - want).abs() > 1e-9 * want.abs().max(1e-3) {
+            return None;
+        }
+        for old in &all {
+            fresh = fresh.iter().flat_map(|p| p.minus(old)).collect();
+        }
+        all.extend(fresh);
+    }
+    Some(all.iter().map(Convex::volume).sum())
+}
+
 /// The convex pieces of a solid made of extrusions of flat straight-edged loops (with holes)
 /// and unions of them. `None` for anything else (curves, differences).
 pub fn from_body(body: &Body) -> Option<Vec<Convex>> {
@@ -484,6 +538,48 @@ mod tests {
 
     fn vol(v: &[Convex]) -> f64 {
         v.iter().map(Convex::volume).sum()
+    }
+
+    fn cube_body(x: f64, y: f64, z: f64, s: f64) -> Body {
+        Body::Extrusion {
+            outer: Loop::polygon(&[[x, y, z], [x + s, y, z], [x + s, y + s, z], [x, y + s, z]]),
+            holes: vec![],
+            direction: [0.0, 0.0, s],
+        }
+    }
+
+    #[test]
+    fn solids_together_count_shared_space_once() {
+        let (a, b) = (cube_body(0.0, 0.0, 0.0, 2.0), cube_body(1.0, 1.0, 1.0, 2.0));
+        // 8 + 8 less the 1 they share.
+        assert!((union_volume(&[&a, &b]).unwrap() - 15.0).abs() < 1e-9);
+        // Apart or touching: the sum.
+        let c = cube_body(2.0, 0.0, 0.0, 2.0);
+        assert!((union_volume(&[&a, &c]).unwrap() - 16.0).abs() < 1e-9);
+        // One cut by another.
+        let d = Body::Difference {
+            from: Box::new(a.clone()),
+            minus: vec![cube_body(1.0, 1.0, 1.0, 1.0)],
+        };
+        assert!((union_volume(&[&d]).unwrap() - 7.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_curved_solid_is_not_measured() {
+        let round = Body::Revolution {
+            outer: Loop::polygon(&[
+                [1.0, 0.0, 0.0],
+                [2.0, 0.0, 0.0],
+                [2.0, 0.0, 1.0],
+                [1.0, 0.0, 1.0],
+            ]),
+            holes: vec![],
+            center: [0.0, 0.0, 0.0],
+            axis: [0.0, 0.0, 1.0],
+            angle: 90.0,
+            rise: 0.0,
+        };
+        assert!(union_volume(&[&round]).is_none());
     }
 
     #[test]

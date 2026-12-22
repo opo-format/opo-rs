@@ -9,6 +9,9 @@ For a longer walk through a move, see [upgrading-the-engine.md](https://github.c
 ## Unreleased
 
 - `opo check` now warns when an object passes a value or input to a nested object (an `instance` step or call, or `reported`) that the nested object does not declare, and suggests the closest declared name. `opo_recipe::Evaluation` has a new field `warnings` (filled by `run`); end a struct literal with `warnings: Vec::new()`.
+- `AreaPlacement` and `build_scene_with_areas` (proposal 0048): an object placed in a slab, covering or roof of the scene (by its position in `others`) cuts that element by its own void, as far as the void goes: a void that stops inside makes a pocket, one that passes through makes a hole, in the element's layers, body, volumes and plan areas. The object is evaluated with the host's `Evaluated::provides` (`top`, `bottom`, `thickness`). The new objects come in `Scene::objects` after those placed in walls. `build_scene_with_elements` is unchanged.
+- A hosted object's input with `from: "<name>"` is now read from the host's value of that name (`opo_recipe::host::host_for`): an input `underside` with `from: "bottom"` is `host.underside`. An input whose name is its `from`, as every wall-hosted object has, reads as before.
+- `opo exact` takes `elements` and objects with `element`, `at` and `angle` (JSON output; IFC output says it is not written yet).
 
 ## 0.4.0 (breaking)
 
@@ -30,6 +33,7 @@ Upgrade once, from your pin straight to this version, not through 0.3.0.
 
 ### Added (not breaking)
 
+- Two layers of one element keep the line between them in drawings (decision 0032): `CutPart::layer` says which layer a solid belongs to, and `merge_by_layer` joins regions by material across elements but never two layers of one element (a roof layer is many solids). `merge_by_material` is unchanged. `opo scene` and `opo section` use it.
 - `opo section` draws the cones of a curved roof (a revolved layer, as in roof-pitched 0.13) as small straight pieces, so each layer of a rounded corner is hatched. Only the drawing is approximate; volumes and IFC stay exact.
 - `opo_ifc::Free::transform` and `Free::with_transform`: a free object with a placement in 3D, a tilt or a mirror, before its turn about the vertical (opo-rs#118).
 - `SceneWall::layer_volumes`: each layer's volume, gross and net, in m³ (proposal 0021: weights by layer for layers of different length).

@@ -8,10 +8,58 @@ IfcOpenShell is an outside checker only. Exits 1 on any problem.
 import sys
 
 import ifcopenshell
+import ifcopenshell.geom
+import numpy as np
 import ifcopenshell.util.element as element
 import ifcopenshell.validate
 
 CHECKER_BUGS = ("IfcSurfaceWeightsPositive",)
+
+
+def box(f_settings, e):
+    """Lowest and highest corner of an element's shape (or of its parts, all the way down)."""
+    pts = []
+    todo = [e]
+    while todo:
+        x = todo.pop()
+        todo += element.get_parts(x)
+        try:
+            pts.append(np.array(ifcopenshell.geom.create_shape(f_settings, x).geometry.verts).reshape(-1, 3))
+        except RuntimeError:
+            pass  # an element with no body of its own (its parts have it)
+    v = np.vstack(pts)
+    return v.min(0), v.max(0)
+
+
+def circulation(f):
+    """Things that must not come back: an open gap at the end of the curtain wall, a stair that
+    starts against the glass, and an open stair side without a guard."""
+    out = []
+    st = ifcopenshell.geom.settings()
+    st.set("use-world-coords", True)
+    by_name = {e.Name: e for e in f.by_type("IfcProduct") if e.Name}
+    cw = [e for e in f.by_type("IfcCurtainWall")][0]
+    cw_lo, cw_hi = box(st, cw)
+    # 1. Both ends of the curtain wall meet the walls beside it (within 2 mm).
+    south = box(st, by_name["South wall"])[1][1]
+    north = box(st, by_name["North wall"])[0][1]
+    if cw_lo[1] - south > 0.002 or north - cw_hi[1] > 0.002:
+        out.append(f"the curtain wall does not meet the walls at its ends: gaps {cw_lo[1] - south:.3f} and {north - cw_hi[1]:.3f} m")
+    # 2. At least the stair's own width is clear between the stair's first step and the glass.
+    flight = [e for e in f.by_type("IfcStairFlight")][0]
+    f_lo, f_hi = box(st, flight)
+    width = f_hi[1] - f_lo[1]
+    if f_lo[0] - cw_hi[0] < width - 0.01:
+        out.append(f"the stair starts {f_lo[0] - cw_hi[0]:.2f} m from the glass; its width is {width:.2f} m")
+    # 3. A guard along the open side of the stair well on the first floor, at least 0.9 m high.
+    guards = []
+    for r in f.by_type("IfcRailing"):
+        lo, hi = box(st, r)
+        if lo[2] > 2.9 and hi[2] - lo[2] >= 0.9:
+            guards.append((lo, hi))
+    if not any(lo[0] <= f_lo[0] and hi[0] >= f_hi[0] - 0.1 for lo, hi in guards):
+        out.append("no guard of 0.9 m or more along the open side of the stair well on the first floor")
+    return out
 
 
 def main(path):
@@ -67,7 +115,7 @@ def main(path):
             problems.append(f"{w.Name}: not one solid")
     # Rooms are below their storey, with a net floor area (the outline less its holes).
     wanted = {"G01": ("Ground", 30.55), "G02": ("Ground", 17.39), "G03": ("Ground", 12.69),
-              "F01": ("First", 22.09), "F02": ("First", 22.09), "F03": ("First", 11.22)}
+              "F01": ("First", 22.09), "F02": ("First", 22.09), "F03": ("First", 12.11)}
     for sp in f.by_type("IfcSpace"):
         storey, area = wanted[sp.Name]
         got = element.get_psets(sp, qtos_only=True)["Qto_SpaceBaseQuantities"]["NetFloorArea"]
@@ -77,13 +125,14 @@ def main(path):
     # about 5 m2, and stops at the inner faces of the outside walls (not at their outer faces).
     slab = [s for s in f.by_type("IfcSlab") if s.Name == "First floor slab"][0]
     q = element.get_psets(slab, qtos_only=True).get("Qto_SlabBaseQuantities", {})
-    if not q or not 58.0 < q["GrossArea"] < 59.0:
+    if not q or not 59.0 < q["GrossArea"] < 60.0:
         problems.append(f"first-floor slab is not cut back for the stair: {q}")
     # The stair stands on the ground floor and the curtain wall is a glazed facade.
     for cls in ("IfcStair", "IfcCurtainWall", "IfcRoof"):
         for e in f.by_type(cls):
             if not e.Representation and not element.get_parts(e):
                 problems.append(f"{cls} {e.Name} has no shape")
+    problems += circulation(f)
     for p in problems:
         print(p)
     print(f"{len(problems)} problem(s)")

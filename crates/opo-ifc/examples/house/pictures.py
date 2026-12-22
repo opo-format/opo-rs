@@ -160,7 +160,7 @@ def plan(storey, name, title):
         for p in cut(wanted, 2, 1.2):
             g.append(f'<path d="{path_of(p)}" fill="#fff" stroke="#000" stroke-width="0.02"/>')
     else:
-        wanted = lambda c: c not in SKIP_PLAN and c not in ("IfcStair", "IfcStairFlight", "IfcCurtainWall", "IfcMember", "IfcPlate")
+        wanted = lambda c: c not in SKIP_PLAN and c not in ("IfcWall", "IfcStair", "IfcStairFlight", "IfcCurtainWall", "IfcMember", "IfcPlate")
         # Only what stands on the first floor: meshes whose lowest point is above 2.9 m.
         keep = [(c, n, v, t) for c, n, v, t in meshes if wanted(c) and v[:, 2].min() > 2.9]
         for c, n, v, t in keep:
@@ -172,7 +172,7 @@ def plan(storey, name, title):
                 for hole in [r["opening"]]:
                     pts = " L".join(f"{x:.3f} {-y:.3f}" for x, y in hole)
                     g.append(f'<path d="M{pts} Z" fill="none" stroke="#000" stroke-width="0.015" stroke-dasharray="0.08 0.05"/>')
-                    g.append('<text x="1.0" y="-6.1" font-size="0.17" fill="#000">stair opening</text>')
+                    g.append('<text x="2.2" y="-6.2" font-size="0.17" fill="#000">stair opening</text>')
     for r in house["rooms"]:
         if r["storey"] != storey:
             continue
@@ -225,28 +225,6 @@ def section(axis, at, name):
     g.append("</g>")
     inject(svg, "\n".join(g))
     svg_to_png(svg, os.path.join(OUT, f"{name}.png"), 1300)
-
-
-def stair_run(name):
-    """A section along the stair (y = 6.2 m) drawn from the IFC file: every element, no hatches."""
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-    from matplotlib.patches import Polygon as MP
-    fig, ax = plt.subplots(figsize=(11, 7), dpi=120)
-    for cls, _, v, t in meshes:
-        pass
-    colours = {c: tuple(x / 255 for x in COLOURS.get(c, (160, 160, 160))) for c in COLOURS}
-    for cls in COLOURS:
-        for p in cut(lambda c, cls=cls: c == cls, 1, 6.2):
-            ax.add_patch(MP(np.array(p.exterior.coords), fc=colours[cls], ec="k", lw=0.5))
-    ax.set_xlim(-1, 11)
-    ax.set_ylim(-0.6, 8.3)
-    ax.set_aspect("equal")
-    ax.set_xlabel("x (m)")
-    ax.set_ylabel("z (m)")
-    ax.set_title("Section along the stair (y = 6.2 m), from the IFC file")
-    fig.savefig(os.path.join(OUT, name + ".png"), bbox_inches="tight")
 
 
 # ---- 3D, with a depth buffer ------------------------------------------------------------
@@ -334,7 +312,7 @@ plan(0, "plan-ground", "Ground floor")
 plan(1, "plan-first", "First floor")
 section("x", 3.5, "section-stair")
 section("x", 6.2, "section-cross")
-stair_run("section-stair-run")
+section("y", 6.2, "section-stair-run")
 render(-35, 30, "3d-south-east")
 render(145, 30, "3d-north-west")
 render(-35, 55, "3d-no-roof", hide=("IfcRoof",))

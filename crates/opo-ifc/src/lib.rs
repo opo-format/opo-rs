@@ -707,7 +707,16 @@ pub fn write_scene(
                 .map(|k| parts[*k].body.mapped(&place))
                 .collect();
             let shape = w.shape(&body_ctx, &solids)?;
-            below.push(w.part(&format!("{path}/part/{g}"), group, &pl, shape.as_deref()));
+            let part_id = w.part(&format!("{path}/part/{g}"), group, &pl, shape.as_deref());
+            // A flight's volume: its parts together, where they share space counted once.
+            // Only written where that is exact (straight edges only).
+            if group.class == "IFCSTAIRFLIGHT" {
+                let bodies: Vec<&Body> = group.parts.iter().map(|k| &parts[*k].body).collect();
+                if let Some(v) = opo_recipe::convex::union_volume(&bodies) {
+                    w.flight_quantities(&format!("{path}/part/{g}"), &part_id, v);
+                }
+            }
+            below.push(part_id);
         }
         if !below.is_empty() {
             w.relate(&format!("{path}/parts"), "IFCRELAGGREGATES", &id, &below);
@@ -1908,6 +1917,24 @@ impl Writer {
             "{class}({gid},$,{},$,$,{placement},{shape},$,{tail})",
             text(&group.name)
         ))
+    }
+
+    /// `Qto_StairFlightBaseQuantities` of a flight: its gross and net volume (the solids are
+    /// written uncut, so the two are the same).
+    fn flight_quantities(&mut self, path: &str, element: &str, volume: f64) {
+        let (class, value) = quantity_kind("GrossVolume", volume);
+        let gross = self.add(format!("{class}({},$,$,{value},$)", text("GrossVolume")));
+        let (class, value) = quantity_kind("NetVolume", volume);
+        let net = self.add(format!("{class}({},$,$,{value},$)", text("NetVolume")));
+        let gid = self.gid(&format!("{path}/qto/Qto_StairFlightBaseQuantities"));
+        let qto = self.add(format!(
+            "IFCELEMENTQUANTITY({gid},$,{},$,$,({gross},{net}))",
+            text("Qto_StairFlightBaseQuantities")
+        ));
+        let gid = self.gid(&format!("{path}/qto/Qto_StairFlightBaseQuantities/rel"));
+        self.add(format!(
+            "IFCRELDEFINESBYPROPERTIES({gid},$,$,$,({element}),{qto})"
+        ));
     }
 
     /// An element of the object's IFC class.

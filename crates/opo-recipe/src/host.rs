@@ -74,6 +74,34 @@ pub fn hosted_context(host: &Map<String, Json>) -> Map<String, Json> {
     c
 }
 
+/// The host's values with each declared input of the hosted object read by its own name: an
+/// input `underside` with `from: "bottom"` (proposal 0048) is `host.underside`, the value the
+/// host provides as `bottom`. An input with no `from`, or whose `from` the host does not
+/// provide, is left as it is (the host gives it by its own name, or the object's default
+/// stands).
+pub fn host_for(def: &TypeDefinition, host: &Map<String, Json>) -> Map<String, Json> {
+    match def.host.as_ref().and_then(|h| h.inputs.as_ref()) {
+        Some(inputs) => read_inputs(inputs, host),
+        None => host.clone(),
+    }
+}
+
+/// [`host_for`] for the declared inputs themselves.
+fn read_inputs(inputs: &Map<String, Json>, host: &Map<String, Json>) -> Map<String, Json> {
+    let mut out = host.clone();
+    for (name, decl) in inputs {
+        if let Some(v) = decl
+            .get("from")
+            .and_then(Json::as_str)
+            .filter(|f| *f != name)
+            .and_then(|f| host.get(f))
+        {
+            out.insert(name.clone(), v.clone());
+        }
+    }
+    out
+}
+
 /// The first declared value of a flip axis of a hosted object (`opo::host.flip`): the way the
 /// object is drawn.
 fn first_flip_value(def: &TypeDefinition, axis: &str) -> Option<Json> {
@@ -153,10 +181,11 @@ pub fn hosted_context_for(
     values: &Map<String, Json>,
     host: &Map<String, Json>,
 ) -> Map<String, Json> {
+    let host = host_for(def, host);
     if flips_in(def, values.get("flip"))[1] {
-        hosted_context(&swapped(host))
+        hosted_context(&swapped(&host))
     } else {
-        hosted_context(host)
+        hosted_context(&host)
     }
 }
 
@@ -645,6 +674,28 @@ mod tests {
         assert_eq!(plane_y("core_front", &h), 0.12);
         assert_eq!(plane_y("core_back", &h), -0.03);
         assert!((plane_y("core_centre", &h) - 0.045).abs() < 1e-12);
+    }
+
+    #[test]
+    fn an_input_is_read_from_the_value_it_names() {
+        let inputs = json!({
+            "underside": {"type": "length", "from": "bottom", "default": null},
+            "thickness": {"type": "length", "from": "thickness", "default": 0.0},
+            "kept": {"type": "length", "from": "missing", "default": 1.0}
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let slab = json!({"thickness": 0.26, "bottom": 2.74, "top": 3.0})
+            .as_object()
+            .unwrap()
+            .clone();
+        let h = read_inputs(&inputs, &slab);
+        assert_eq!(h["underside"], json!(2.74));
+        assert_eq!(h["bottom"], json!(2.74));
+        assert_eq!(h["thickness"], json!(0.26));
+        // A name the host does not provide is not invented.
+        assert!(!h.contains_key("kept"));
     }
 
     #[test]

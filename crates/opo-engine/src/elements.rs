@@ -28,6 +28,9 @@ pub struct CutPart {
     /// a top face and so is not an extrusion (for drawing sections); `None` otherwise.
     #[serde(skip)]
     pub trimmed: Option<Vec<opo_recipe::convex::Convex>>,
+    /// The layer it belongs to, as a position in the element's `layers`. An element can give
+    /// several solids for one layer (a roof: a plane for each slope, a cone for each corner).
+    pub layer: usize,
 }
 
 /// An element of a scene other than a wall (a slab, a column…) with its layers cut by the
@@ -98,6 +101,8 @@ pub(crate) struct Read {
     pub element: Element,
     pub materials: Vec<Option<String>>,
     pub original: Vec<Body>,
+    /// The layer of each part, as a position in `layers`.
+    pub layer_of: Vec<usize>,
 }
 
 /// Read an evaluated object as an element: its class, and its layer solids (the medium model,
@@ -108,7 +113,9 @@ pub(crate) fn read(ev: &Evaluated<'_>, lod: opo_model::Lod) -> Result<Read, Erro
     // The layers are the items with `role: layer_solid` (decision 0031); an object that has none
     // (an older one) is read from its model, whose solids are then its layers.
     let mut parts = ev.layer_parts(opo_model::Lod::Medium)?;
+    let mut layer_of = ev.layer_indices(opo_model::Lod::Medium)?;
     if parts.is_empty() {
+        layer_of.clear();
         parts = ev
             .model(opo_model::Lod::Medium)
             .or_else(|_| ev.model(lod))?;
@@ -184,6 +191,7 @@ pub(crate) fn read(ev: &Evaluated<'_>, lod: opo_model::Lod) -> Result<Read, Erro
         element: Element::new(kind, layers),
         materials: parts.iter().map(|p| p.material.clone()).collect(),
         original: parts.into_iter().map(|p| p.body).collect(),
+        layer_of,
     })
 }
 
@@ -414,23 +422,25 @@ pub(crate) fn result(
 ) -> SceneElement {
     let mut layers = Vec::new();
     if r.kind == Kind::Other {
-        for (b, m) in r.original.iter().zip(&r.materials) {
+        for (i, (b, m)) in r.original.iter().zip(&r.materials).enumerate() {
             layers.push(CutPart {
                 material: m.clone(),
                 body: b.clone(),
                 volume: b.volume(),
                 footprint: Profile::Union { of: Vec::new() },
                 trimmed: None,
+                layer: r.layer_of.get(i).copied().unwrap_or(i),
             });
         }
     } else {
-        for (((l, c), b), m) in r
+        for (i, (((l, c), b), m)) in r
             .element
             .layers
             .iter()
             .zip(cuts)
             .zip(&r.original)
             .zip(&r.materials)
+            .enumerate()
         {
             let (body, whole_volume) = if l.solid.is_some() || c.solids.is_some() {
                 (
@@ -455,6 +465,7 @@ pub(crate) fn result(
                 volume: c.volume,
                 footprint: footprint_of(c),
                 trimmed: None,
+                layer: r.layer_of.get(i).copied().unwrap_or(i),
             });
         }
     }
@@ -495,6 +506,30 @@ pub fn merge_by_material(regions: &[(Profile, Option<String>)]) -> Vec<(Profile,
         .into_iter()
         .filter(|(_, mp)| !mp.0.is_empty())
         .map(|(m, mp)| (Profile::polygons(&mp), m))
+        .chain(curved)
+        .collect()
+}
+
+/// Like [`merge_by_material`], but never two layers of one element (decision 0032): the hatch
+/// follows the layers as set up, so double plasterboard keeps the line between its layers.
+/// Each region is `(shape, material, element, layer)`; the same layer of one element in pieces
+/// (a roof's slopes and corners) and the same material of different elements join. Regions
+/// with a curved edge are kept as they are.
+pub fn merge_by_layer(
+    regions: &[(Profile, Option<String>, usize, usize)],
+) -> Vec<(Profile, Option<String>)> {
+    let mut straight = Vec::new();
+    let mut curved: Vec<(Profile, Option<String>)> = Vec::new();
+    for (p, m, e, l) in regions {
+        match p.to_polygons() {
+            Some(mp) => straight.push((m.clone(), *e, *l, mp)),
+            None => curved.push((p.clone(), m.clone())),
+        }
+    }
+    opo_recipe::cuts::merge_by_layer(straight)
+        .into_iter()
+        .filter(|(_, _, mp)| !mp.0.is_empty())
+        .map(|(m, _, mp)| (Profile::polygons(&mp), m))
         .chain(curved)
         .collect()
 }

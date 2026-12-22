@@ -81,6 +81,9 @@ Commands:
           {\"context\": {\"level_elevation\": M, \"level_height\": M, \"cut_height\": M}}
           (default: a 3 m storey at 0, cut at 1.2 m). With -o FILE.ifc, write the scene as
           an IFC 4.3 file instead (walls, openings and objects, exact solids, property sets).
+          \"elements\" (slabs, coverings, roofs: folder, values, inputs) may be added, and objects
+          with \"element\" (a position in elements), \"at\": [x, y] and \"angle\" in degrees are
+          placed in them and cut them by their void (proposal 0048; JSON output only).
 
 Options:
   --root DIR   Folder that object ids 'opo-format.org/<path>' resolve under (default: .)
@@ -677,16 +680,16 @@ fn scene_section(args: &[String]) -> Result<bool, String> {
     // Where parts of different elements overlap and both stay whole, the overlap is drawn as
     // part of one only (proposal 0023): a core layer before a finish layer, then the element
     // listed first. The one drawn last is on top, so the others come first.
-    let core_flags = |ev: &opo_engine::Evaluated<'_>, n: usize| -> Vec<bool> {
+    let core_flags = |ev: &opo_engine::Evaluated<'_>| -> Vec<bool> {
         match ev.value("layers") {
-            Ok(serde_json::Value::Array(ls)) if ls.len() == n => ls
+            Ok(serde_json::Value::Array(ls)) => ls
                 .iter()
                 .map(|l| {
                     l.get("core").and_then(|c| c.as_bool()) == Some(true)
                         || l.get("function").and_then(|f| f.as_str()) == Some("structure")
                 })
                 .collect(),
-            _ => vec![false; n],
+            _ => Vec::new(),
         }
     };
     type Part<'a> = (
@@ -698,15 +701,17 @@ fn scene_section(args: &[String]) -> Result<bool, String> {
     let mut parts: Vec<Part<'_>> = Vec::new();
     let mut listed = 0usize;
     for (w, ev) in scene.walls.iter().zip(&walls) {
-        let core = core_flags(ev, w.cut.len());
-        for (p, c) in w.cut.iter().zip(core) {
+        let core = core_flags(ev);
+        for p in &w.cut {
+            let c = core.get(p.layer).copied().unwrap_or(false);
             parts.push((c, listed, p, ev.object().definition()));
         }
         listed += 1;
     }
     for (e, ev) in scene.elements.iter().zip(&elements) {
-        let core = core_flags(ev, e.layers.len());
-        for (p, c) in e.layers.iter().zip(core) {
+        let core = core_flags(ev);
+        for p in &e.layers {
+            let c = core.get(p.layer).copied().unwrap_or(false);
             parts.push((c, listed, p, ev.object().definition()));
         }
         listed += 1;
@@ -714,9 +719,11 @@ fn scene_section(args: &[String]) -> Result<bool, String> {
     parts.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
     // A layer of a roof is made of many solids (a plane for each slope, a cone for each rounded
     // corner); the pieces of one layer of one element are one area, with no line between them.
-    // Pieces of one element that share a material and core flag are taken as one layer.
-    let mut keys: Vec<(usize, bool, Option<String>)> = Vec::new();
-    for (core, listed, part, def) in parts {
+    // Which layer a piece belongs to is told by the element, never guessed from its material,
+    // so two equal layers side by side keep the line between them.
+    let mut cut = Vec::new();
+    let mut defs = std::collections::HashMap::new();
+    for (_core, listed, part, def) in parts {
         if part.volume <= 0.0 {
             continue;
         }
@@ -766,21 +773,17 @@ fn scene_section(args: &[String]) -> Result<bool, String> {
             let poly = opo_recipe::Polygon::new(opo_recipe::LineString::from(ring), vec![]);
             shape = shape.union(&opo_recipe::MultiPolygon(vec![poly]));
         }
-        let key = (listed, core, part.material.clone());
-        match keys.iter().position(|k| *k == key) {
-            Some(at) => {
-                let merged = regions[at].shape.union(&shape);
-                regions[at].shape = merged;
-            }
-            None => {
-                keys.push(key);
-                regions.push(opo_render::SectionRegion {
-                    shape,
-                    def,
-                    material: part.material.clone(),
-                });
-            }
-        }
+        cut.push((part.material.clone(), listed, part.layer, shape));
+        defs.insert(listed, def);
+    }
+    // One area for each layer, joined with the same material of other elements, never with
+    // another layer of its own element (decision 0032).
+    for (material, element, shape) in opo_recipe::cuts::merge_by_layer(cut) {
+        regions.push(opo_render::SectionRegion {
+            shape,
+            def: defs[&element],
+            material,
+        });
     }
     let svg = opo_render::regions_section_svg(&regions, lod == opo_model::Lod::Low, scale);
     match out {
@@ -852,7 +855,9 @@ fn exact(args: &[String]) -> Result<bool, String> {
             .map_err(|e| e.to_string())
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let objects = list("objects");
+    let (area_objects, objects): (Vec<_>, Vec<_>) = list("objects")
+        .into_iter()
+        .partition(|o| o.get("element").is_some());
     let object_types = objects
         .iter()
         .map(|o| lib.load(&folder(o)?).map_err(|e| e.to_string()))
@@ -906,10 +911,78 @@ fn exact(args: &[String]) -> Result<bool, String> {
         })
         .collect();
     let wall_refs: Vec<_> = walls.iter().collect();
+    // Slabs, coverings and roofs, and the objects placed in them (proposal 0048): an object
+    // with `element` (its position in `elements`), `at` as `[x, y]` and `angle` in degrees.
+    let element_types = list("elements")
+        .iter()
+        .map(|w| lib.load(&folder(w)?).map_err(|e| e.to_string()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let elements = list("elements")
+        .iter()
+        .zip(&element_types)
+        .map(|(w, t)| {
+            t.evaluate_in(
+                &lib,
+                &obj(w.get("values")),
+                &obj(w.get("inputs")),
+                None,
+                &context,
+            )
+            .map_err(|e| e.to_string())
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let area_types = area_objects
+        .iter()
+        .map(|o| lib.load(&folder(o)?).map_err(|e| e.to_string()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut area_evaluated = Vec::new();
+    let mut area_at = Vec::new();
+    for (o, t) in area_objects.iter().zip(&area_types) {
+        let element =
+            o.get("element")
+                .and_then(|v| v.as_u64())
+                .ok_or("`element` is the position of the host in `elements`")? as usize;
+        let host = elements
+            .get(element)
+            .ok_or_else(|| format!("an object names element {element}, which is not in the scene"))?
+            .provides()
+            .map_err(|e| e.to_string())?;
+        area_evaluated.push(
+            t.evaluate_in(
+                &lib,
+                &obj(o.get("values")),
+                &obj(o.get("inputs")),
+                Some(&host),
+                &context,
+            )
+            .map_err(|e| e.to_string())?,
+        );
+        let at = match o.get("at").and_then(|v| v.as_array()).map(Vec::as_slice) {
+            Some([x, y]) => [x.as_f64().unwrap_or(0.0), y.as_f64().unwrap_or(0.0)],
+            None => [0.0, 0.0],
+            _ => return Err("an object in an element has `at` as [x, y]".into()),
+        };
+        let angle = o.get("angle").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        area_at.push((element, at, angle));
+    }
+    let area_placements: Vec<_> = area_evaluated
+        .iter()
+        .zip(&area_at)
+        .map(|(e, (element, at, angle))| {
+            opo_engine::AreaPlacement::new(e, *element, *at).with_angle(*angle)
+        })
+        .collect();
+    let element_refs: Vec<_> = elements.iter().collect();
     let text = if out
         .as_ref()
         .is_some_and(|f| f.extension().is_some_and(|x| x.eq_ignore_ascii_case("ifc")))
     {
+        if !elements.is_empty() || !area_placements.is_empty() {
+            return Err(
+                "elements and objects placed in them are not written to IFC yet (proposal 0048)"
+                    .into(),
+            );
+        }
         let options = opo_ifc::Options {
             context,
             lod,
@@ -917,8 +990,16 @@ fn exact(args: &[String]) -> Result<bool, String> {
         };
         opo_ifc::write(&wall_refs, &placements, &options).map_err(|e| e.to_string())?
     } else {
-        let scene =
-            opo_engine::build_scene(&wall_refs, &placements, lod).map_err(|e| e.to_string())?;
+        let scene = opo_engine::build_scene_with_areas(
+            &wall_refs,
+            &placements,
+            &element_refs,
+            &area_placements,
+            lod,
+            &[],
+            &[],
+        )
+        .map_err(|e| e.to_string())?;
         serde_json::to_string_pretty(&scene).map_err(|e| e.to_string())?
     };
     match out {

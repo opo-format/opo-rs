@@ -15,9 +15,10 @@ use std::path::Path;
 
 use opo_model::{Lod, PartCategory, TypeDefinition};
 pub use opo_recipe::cuts;
+mod areas;
 mod elements;
 mod shaped;
-pub use elements::{CutPart, SceneElement, merge_by_material};
+pub use elements::{CutPart, SceneElement, merge_by_layer, merge_by_material};
 use opo_recipe::exact::Exact;
 pub use opo_recipe::exact::{Body, LoftFace, Loop, NurbsCurve, Profile, area_vector, loft_faces};
 use serde::{Deserialize, Serialize};
@@ -501,6 +502,37 @@ impl Evaluated<'_> {
         self.parts(&id, items, true)
     }
 
+    /// The layer each part of [`Evaluated::layer_parts`] belongs to, as a position in `layers`.
+    /// An item that gives a whole number of solids for each layer (a plane for each slope of a
+    /// roof, a cone for each corner) gives them layer by layer; any other item gives one solid
+    /// for each layer.
+    pub fn layer_indices(&self, lod: Lod) -> Result<Vec<usize>, Error> {
+        let id = format!("model.{}", lod_suffix(lod));
+        let Some(rep) = self.object.def.representation(&id) else {
+            return Ok(Vec::new());
+        };
+        let layers = match self.ev.eval("layers") {
+            Ok(opo_feel::Value::List(ls)) => ls.len(),
+            _ => 0,
+        };
+        let mut out = Vec::new();
+        for item in rep
+            .items
+            .iter()
+            .flatten()
+            .filter(|i| i.role.as_deref() == Some("layer_solid"))
+        {
+            let count = self.parts(&id, [item], true)?.len();
+            let each = if layers > 0 && count % layers == 0 {
+                count / layers
+            } else {
+                1
+            };
+            out.extend((0..count).map(|j| j / each.max(1)));
+        }
+        Ok(out)
+    }
+
     /// The exact solids of representation items (voids left out), as parts. `id` names the
     /// representation in errors.
     fn parts<'r>(
@@ -877,6 +909,43 @@ pub struct Scene {
     /// The other elements (slabs, columns…) in the order given, with their layers cut
     /// (proposal 0011).
     pub elements: Vec<SceneElement>,
+}
+
+/// An object placed in a slab, covering or roof of a scene (proposal 0048). It is evaluated
+/// with the values its host provides ([`Evaluated::provides`]), which give it `host.top`,
+/// `host.bottom` and `host.thickness`; it names the host by its place in the `others` of the
+/// scene, so a ceiling is a host only when the object says so. Nothing is moved: the object's
+/// z is its own, read from the host's `bottom` by an input with `from: "bottom"`.
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub struct AreaPlacement<'a, 'b> {
+    /// The evaluated object.
+    pub object: &'b Evaluated<'a>,
+    /// Index of its host in the `others` of the scene.
+    pub host: usize,
+    /// Where the object's origin lies in plan (the host's own coordinates), in metres.
+    pub at: [f64; 2],
+    /// The turn of the object about the vertical axis, in degrees, counter-clockwise.
+    pub angle: f64,
+}
+
+impl<'a, 'b> AreaPlacement<'a, 'b> {
+    /// An object in the element `host`, at a point, not turned.
+    pub fn new(object: &'b Evaluated<'a>, host: usize, at: [f64; 2]) -> AreaPlacement<'a, 'b> {
+        AreaPlacement {
+            object,
+            host,
+            at,
+            angle: 0.0,
+        }
+    }
+
+    /// The turn of the object about the vertical axis, in degrees.
+    #[must_use]
+    pub fn with_angle(mut self, angle: f64) -> Self {
+        self.angle = angle;
+        self
+    }
 }
 
 /// Where the distance `at` of a [`Placement`] is measured from (proposal 0026).
@@ -1459,6 +1528,30 @@ pub fn build_scene_with_elements(
     joins: &[opo_recipe::joins::JoinOverride],
     whole: &[(usize, usize)],
 ) -> Result<Scene, Error> {
+    build_scene_with_areas(walls, objects, others, &[], lod, joins, whole)
+}
+
+/// [`build_scene_with_elements`] with objects placed in the slabs, coverings and roofs of
+/// `others` (proposal 0048): each cuts its host by its own void, as far as the void goes. The
+/// objects come in [`Scene::objects`] after those placed in walls, in the order given.
+#[allow(clippy::too_many_arguments)]
+pub fn build_scene_with_areas(
+    walls: &[&Evaluated<'_>],
+    objects: &[Placement<'_, '_>],
+    others: &[&Evaluated<'_>],
+    area_objects: &[AreaPlacement<'_, '_>],
+    lod: Lod,
+    joins: &[opo_recipe::joins::JoinOverride],
+    whole: &[(usize, usize)],
+) -> Result<Scene, Error> {
+    for a in area_objects {
+        if a.host >= others.len() {
+            return Err(Error(format!(
+                "an object names element {}, which is not in the scene",
+                a.host
+            )));
+        }
+    }
     // The joins saved on the walls (proposal 0046), before the application's own.
     let saved: Vec<_> = walls
         .iter()
@@ -2217,7 +2310,7 @@ pub fn build_scene_with_elements(
             })
             .collect();
     }
-    let elements = if others.is_empty() {
+    let mut elements = if others.is_empty() {
         Vec::new()
     } else {
         cut_elements(
@@ -2270,6 +2363,9 @@ pub fn build_scene_with_elements(
             volumes.push([gross, net]);
         }
         sw.layer_volumes = volumes;
+    }
+    for a in area_objects {
+        scene_objects.push(areas::place(a, &mut elements[a.host], lod)?);
     }
     Ok(Scene {
         walls: scene_walls,
@@ -2451,6 +2547,7 @@ fn cut_elements(
                     volume: cut_layer.volume,
                     footprint: elements::footprint_of(&cut_layer),
                     trimmed: shape.is_some().then(|| left_for_section.clone()),
+                    layer: k,
                 });
                 let _ = k;
                 continue;
@@ -2464,6 +2561,7 @@ fn cut_elements(
                 volume: elements::volume(&now),
                 footprint: elements::footprint(&now),
                 trimmed: None,
+                layer: k,
             });
         }
         if !minus.is_empty() {

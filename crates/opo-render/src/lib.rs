@@ -473,7 +473,8 @@ pub fn hosted_plan_svg(
 /// A plan of several walls joined (decision 0026): their plan shapes trimmed by
 /// [`opo_recipe::joins::join`]. At low detail all walls are one region, filled solid where
 /// the core is mass construction; at medium and high, layers of the same material are merged
-/// across walls and hatched, so a core runs into a core without a line, and the walls'
+/// across walls and hatched (never two layers of one wall), so a core runs into a core without a
+/// line, and the walls'
 /// outline is drawn over them. Materials and hatches come from each wall's definition.
 pub fn walls_plan_svg(
     walls: &[(&TypeDefinition, &Evaluation)],
@@ -531,9 +532,11 @@ pub fn scene_plan_svg(
         let void =
             opo_recipe::host::void_footprint(o.def, o.ev, origin, dir, seat, h).map_err(rec)?;
         for j in &mut joined {
-            j.shape = j.shape.difference(&void);
+            // Exact, so a corner shared by two walls keeps the same coordinates in both and
+            // the union of the layers later draws no seam along the mitre.
+            j.shape = opo_recipe::joins::difference_exact(&j.shape, &void);
             for l in &mut j.layers {
-                l.0 = l.0.difference(&void);
+                l.0 = opo_recipe::joins::difference_exact(&l.0, &void);
             }
         }
         seats.push((origin, dir, seat));
@@ -574,15 +577,17 @@ pub fn scene_plan_svg(
         );
     } else {
         // Merge layers by material across walls, in order of first appearance.
-        let mut merged: Vec<(Option<String>, opo_recipe::MultiPolygon<f64>, usize)> = Vec::new();
-        for (wi, j) in joined.iter().enumerate() {
-            for (shape, m, _) in &j.layers {
-                match merged.iter_mut().find(|(k, _, _)| k == m) {
-                    Some(e) => e.1 = e.1.union(shape),
-                    None => merged.push((m.clone(), shape.clone(), wi)),
-                }
-            }
-        }
+        // Two layers of one wall keep the line between them, even of one material.
+        let merged: Vec<_> =
+            opo_recipe::cuts::merge_by_layer(joined.iter().enumerate().flat_map(|(wi, j)| {
+                j.layers
+                    .iter()
+                    .enumerate()
+                    .map(move |(li, (shape, m, _))| (m.clone(), wi, li, shape.clone()))
+            }))
+            .into_iter()
+            .map(|(m, wi, shape)| (m, shape, wi))
+            .collect();
         region_fill(&all, &mut body, "#ffffff");
         for (m, shape, wi) in &merged {
             let (hatch, _) = material_look(walls[*wi].0, m.as_deref());
