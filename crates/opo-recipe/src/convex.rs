@@ -54,6 +54,11 @@ fn face_normal(f: &[V]) -> V {
 }
 
 impl Convex {
+    /// The faces: flat polygons of corners, counter-clockwise seen from outside.
+    pub(crate) fn faces(&self) -> &[Vec<V>] {
+        &self.faces
+    }
+
     /// A triangle swept along `d`.
     pub fn prism(t: [V; 3], d: V) -> Convex {
         let u: Vec<V> = t.iter().map(|p| add(*p, d)).collect();

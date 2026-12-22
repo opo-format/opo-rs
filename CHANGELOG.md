@@ -8,6 +8,7 @@ For a longer walk through a move, see [upgrading-the-engine.md](https://github.c
 
 ## Unreleased
 
+- Added and subtracted solids (proposal 0047, stage 2). A new slot kind `solid_list` holds a list of `{op: add|subtract, solid}` entries. The engine applies the list after the recipe, to the body and to the layer solids, so the model, IFC and quantities follow the result. An entry that cannot be used (open, curved, flat, nothing left) is left out and reported: `Evaluated::warnings()` is new and a scene wall's `notes` carry the text. `opo_model::SlotType` has a new variant `SolidList` (a `match` on it without a catch-all arm needs one); `opo_recipe::exact::Body` now implements `Deserialize`. An object without a list gives the result it gave before. `SceneWall::layer_volumes` is empty for a wall with an added solid.
 - `opo check` now warns when an object passes a value or input to a nested object (an `instance` step or call, or `reported`) that the nested object does not declare, and suggests the closest declared name. `opo_recipe::Evaluation` has a new field `warnings` (filled by `run`); end a struct literal with `warnings: Vec::new()`.
 
 ## 0.4.0 (breaking)

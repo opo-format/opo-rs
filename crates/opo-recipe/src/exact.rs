@@ -12,12 +12,12 @@
 //!   boolean results, and onto any B-rep modeller.
 
 use geo::{MultiPolygon, Polygon};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::geometry::Plane;
 
 /// A clamped NURBS curve in 3D (2D curves have z = 0 in their plane's coordinates).
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NurbsCurve {
     /// Degree.
     pub degree: usize,
@@ -151,7 +151,7 @@ const GAUSS: [(f64, f64); 5] = [
 ];
 
 /// A closed loop of curves, each starting where the one before ends.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Loop(pub Vec<NurbsCurve>);
 
 impl Loop {
@@ -533,7 +533,7 @@ impl Profile {
 }
 
 /// A solid.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum Body {

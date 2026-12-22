@@ -408,6 +408,26 @@ impl Evaluated<'_> {
         self.object
     }
 
+    /// The value of the object's `solid_list` slot (proposal 0047), if it has one.
+    fn solid_list(&self) -> Option<Json> {
+        let slot = self
+            .object
+            .def
+            .slots
+            .iter()
+            .flatten()
+            .find(|s| s.kind == opo_model::SlotType::SolidList)?;
+        self.ev.eval(&slot.name).ok().map(|v| v.to_json())
+    }
+
+    /// Problems the evaluation reports without stopping, in words for the user: a nested object
+    /// given a value or input it does not declare, and every entry of the object's list of added
+    /// and subtracted solids (proposal 0047) that could not be used, with its position in the
+    /// list and why. Such an entry is left out, so the object is as it was before it.
+    pub fn warnings(&self) -> &[String] {
+        &self.ev.warnings
+    }
+
     /// Whether the object is mirrored across x = 0 (flip `x`, a door's hinge side) and across
     /// y = 0 (flip `y`, its swing side): an axis given a value other than its first declared
     /// one. Everything the engine returns for the object is already mirrored.
@@ -2225,6 +2245,51 @@ pub fn build_scene_with_elements(
             (&top_lines, &bottom_lines, &faces),
         )?
     };
+    // Added and subtracted solids (proposal 0047), after the joins, the openings and the cuts
+    // between elements. A subtract is one more cutter of the wall's solid, so the layer volumes
+    // below follow it like an opening; the plan layers lose its section at the plan cut.
+    let mut with_adds = vec![false; scene_walls.len()];
+    for (i, sw) in scene_walls.iter_mut().enumerate() {
+        let Some(list) = walls[i].solid_list() else {
+            continue;
+        };
+        let (entries, mut problems) = opo_recipe::solids::parse(&list);
+        if let Some((body, worked)) =
+            opo_recipe::solids::apply_to_body(entries, &sw.body, &mut problems)
+        {
+            sw.body = body;
+            let z = opo_recipe::derive::cut_height(&walls[i].ev);
+            let core = walls[i]
+                .value("core_index")
+                .ok()
+                .and_then(|v| v.as_f64())
+                .map(|n| n as usize);
+            for (k, (profile, _)) in sw.layers.iter_mut().enumerate() {
+                let Some(area) = profile.to_polygons() else {
+                    continue;
+                };
+                let role = if core.is_none() || core == Some(k + 1) {
+                    opo_recipe::solids::AreaRole::Whole
+                } else {
+                    opo_recipe::solids::AreaRole::Layer
+                };
+                let area = opo_recipe::solids::apply_to_area(&area, &worked, z, role);
+                *profile = if area.0.is_empty() {
+                    Profile::Union { of: Vec::new() }
+                } else {
+                    Profile::polygons(&area)
+                };
+            }
+            with_adds[i] = worked.adds();
+            sw.notes.push(
+                "the wall's list of added and subtracted solids is in its solid, its plan layers \
+                 and the volume of each layer; the vertical section across the wall and the cuts \
+                 with other elements are made without it (proposal 0047)"
+                    .into(),
+            );
+        }
+        sw.notes.extend(problems);
+    }
     // Each layer's volume, gross and net (proposal 0021), where the joins are the same at every
     // height: the layer's region over the wall's height, and the same less everything cut from
     // the wall (the openings and the cuts between elements).
@@ -2262,7 +2327,7 @@ pub fn build_scene_with_elements(
             };
             volumes.push([gross, net]);
         }
-        sw.layer_volumes = volumes;
+        sw.layer_volumes = if with_adds[i] { Vec::new() } else { volumes };
     }
     Ok(Scene {
         walls: scene_walls,

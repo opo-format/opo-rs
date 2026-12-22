@@ -213,6 +213,19 @@ fn check_case(def: &TypeDefinition, ev: &Evaluation, expected: &Json, out: &mut 
             cmp(out, format!("step expression {expr}"), got, &st["expected"]);
         }
     }
+    // `warnings`: the problems the run reports without stopping (proposal 0047): one text for
+    // each, which the warning contains, in order; an empty list means there are none.
+    if let Some(Json::Array(want)) = expected.get("warnings") {
+        let got = &ev.warnings;
+        let ok = got.len() == want.len()
+            && got
+                .iter()
+                .zip(want)
+                .all(|(g, w)| g.contains(w.as_str().unwrap()));
+        if !ok {
+            out.push(format!("warnings {got:?}, want texts {want:?}"));
+        }
+    }
     for (rep, items) in obj(expected.get("geometry")) {
         for item in items.as_array().unwrap() {
             let step = item["geometry"].as_str().unwrap();
@@ -257,9 +270,12 @@ fn check_case(def: &TypeDefinition, ev: &Evaluation, expected: &Json, out: &mut 
                         continue;
                     }
                 };
+                // Plan areas that went through the engine's polygon operations are good to a few
+                // nanometres of coordinate; an item may say so with `tolerance` (relative).
+                let tol = item.get("tolerance").and_then(Json::as_f64).unwrap_or(1e-9);
                 let ok = got.len() == want.len()
                     && got.iter().zip(want).all(|(g, w)| {
-                        (g - w.as_f64().unwrap()).abs() <= 1e-9 * w.as_f64().unwrap().abs().max(1.0)
+                        (g - w.as_f64().unwrap()).abs() <= tol * w.as_f64().unwrap().abs().max(1.0)
                     });
                 if !ok {
                     out.push(format!("{rep} {step}: areas {got:?}, want {want:?}"));
