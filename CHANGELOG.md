@@ -25,6 +25,7 @@ Upgrade once, from your pin straight to this version, not through 0.3.0.
 
 ### Added (not breaking)
 
+- IFC: a screw-shaped part (a revolve with a rise: helical handrail, spiral stringer) is written as an `IfcAdvancedBrep` with B-spline faces within about 0.01 mm of the true helix, and the file's header says so (decision 0054). Before, the whole file was refused.
 - `opo_ifc::Room` and `write_scene`: rooms as `IfcSpace` (floor outline with holes, height, type, long name, `Qto_SpaceBaseQuantities`), below their storey (opo-rs#242). `write_all` is unchanged.
 - `opo_ifc::Property` and `PropertyValue`: text, length (m), angle (degrees), real, integer and boolean properties in property sets of the application's choosing, on walls, hosted objects and free objects.
 - Provenance for a number inside a formula and for options of a choice (proposal 0042): the type node's `opo::values` holds named constants that formulas and recipe arguments read by name; their provenance path is `values.<name>`. `parameters.<name>.options.<value>` names an option. `opo build` copies a top-level `values:` and a top-level `provenance:` map of `object.yaml` into `opo::values` and `opo::provenance`. `opo check --sources` lists every value to verify. (The `@<number>` path selectors of the first draft were never released and are gone.) New in `opo_model`: `check_provenance_path`; in `opo_check`: `provenance_names_value`.

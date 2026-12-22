@@ -794,6 +794,9 @@ struct Writer {
     /// `IfcMaterial`s made so far, by name, and layer sets, by their key.
     materials: BTreeMap<String, String>,
     layer_sets: BTreeMap<String, String>,
+    /// The largest distance, in metres, between a screw-shaped part and its B-spline
+    /// approximation in the file (proposal 0054); `None` when every part is exact.
+    approximation: Option<f64>,
 }
 
 impl Writer {
@@ -805,6 +808,7 @@ impl Writer {
             plan: None,
             materials: BTreeMap::new(),
             layer_sets: BTreeMap::new(),
+            approximation: None,
         }
     }
 
@@ -985,10 +989,18 @@ impl Writer {
                 rise,
             } => {
                 if rise.abs() > 1e-12 {
-                    // IFC 4.3 has no solid for a screw motion (proposal 0015 §5).
-                    return Err(Error(
-                        "a revolution with a rise has no IFC solid yet".into(),
-                    ));
+                    // IFC 4.3 has no solid for a screw motion (proposal 0015 §5): an
+                    // advanced B-rep with B-spline faces, within a stated distance of it
+                    // (proposal 0054).
+                    if !holes.is_empty() {
+                        return Err(Error(
+                            "a screw-shaped part with holes has no IFC solid yet".into(),
+                        ));
+                    }
+                    return Ok(Some((
+                        self.screw_brep(outer, *center, *axis, *angle, *rise)?,
+                        SolidKind::Brep,
+                    )));
                 }
                 Some((
                     self.revolution(outer, holes, *center, *axis, *angle)?,
@@ -1270,6 +1282,294 @@ impl Writer {
         }
         let closed = self.add(format!("IFCCLOSEDSHELL(({}))", shell.join(",")));
         Ok(self.add(format!("IFCADVANCEDBREP({closed})")))
+    }
+
+    /// A screw-shaped solid (a flat area turned about an axis and moved along it in proportion,
+    /// proposal 0015) as an `IfcAdvancedBrep`: each edge of the profile sweeps a B-spline
+    /// surface (the profile's own degree one way, a cubic the other), and the two ends are
+    /// planar caps. IFC has no exact helix, so each path is a chain of cubic Béziers of at most
+    /// 15 degrees; the largest distance from the true helix is kept in
+    /// `approximation` and written in the file's header (proposal 0054).
+    fn screw_brep(
+        &mut self,
+        outer: &Loop,
+        center: [f64; 3],
+        axis: [f64; 3],
+        angle: f64,
+        rise: f64,
+    ) -> Result<String, Error> {
+        let theta = angle.to_radians();
+        let k = unit(axis).ok_or_else(|| Error("a screw part has no axis".into()))?;
+        let spans = ((theta.abs() / 15f64.to_radians()) - 1e-9).ceil().max(1.0) as usize;
+        let step = theta / spans as f64;
+        let rate = rise / theta;
+        // The point at turn `phi` and its derivative with respect to `phi`.
+        let at = |p: [f64; 3], phi: f64| -> ([f64; 3], [f64; 3]) {
+            let v = sub(p, center);
+            let par = scale(k, dot(v, k));
+            let perp = sub(v, par);
+            let q = cross(k, perp);
+            let pos = add(
+                add(center, par),
+                add(
+                    add(scale(perp, phi.cos()), scale(q, phi.sin())),
+                    scale(k, rate * phi),
+                ),
+            );
+            let d = add(
+                add(scale(perp, -phi.sin()), scale(q, phi.cos())),
+                scale(k, rate),
+            );
+            (pos, d)
+        };
+        // The Bézier control points of the path of one point, and the worst distance.
+        let mut worst: f64 = 0.0;
+        let mut path = |p: [f64; 3]| -> Vec<[f64; 3]> {
+            let mut out = vec![at(p, 0.0).0];
+            for j in 0..spans {
+                let (p0, d0) = at(p, step * j as f64);
+                let (p1, d1) = at(p, step * (j + 1) as f64);
+                let h = step / 3.0;
+                let (c0, c1) = (add(p0, scale(d0, h)), sub(p1, scale(d1, h)));
+                out.extend([c0, c1, p1]);
+                for t in [0.25, 0.5, 0.75] {
+                    let b = |a: [f64; 3], b: [f64; 3], c: [f64; 3], d: [f64; 3]| {
+                        let u = 1.0 - t;
+                        [0, 1, 2].map(|i| {
+                            u * u * u * a[i]
+                                + 3.0 * u * u * t * b[i]
+                                + 3.0 * u * t * t * c[i]
+                                + t * t * t * d[i]
+                        })
+                    };
+                    let approx = b(p0, c0, c1, p1);
+                    let exact = at(p, step * (j as f64 + t)).0;
+                    worst = worst.max(norm(sub(approx, exact)));
+                }
+            }
+            out
+        };
+        // The profile's edges, one per span of each curve (a circle is four arcs), so that a
+        // closed edge never has to be one face's seam.
+        let mut pieces: Vec<NurbsCurve> = Vec::new();
+        for c in &outer.0 {
+            let d = c.degree;
+            if d == 0 || c.points.len() < d + 1 || (c.points.len() - 1) % d != 0 {
+                return Err(Error(
+                    "a screw part's profile has a curve of unknown shape".into(),
+                ));
+            }
+            for i in 0..(c.points.len() - 1) / d {
+                let (a, b) = (c.knots[(i + 1) * d], c.knots[(i + 1) * d + 1]);
+                let mut knots = vec![a; d + 1];
+                knots.extend(vec![b; d + 1]);
+                pieces.push(NurbsCurve {
+                    degree: d,
+                    knots,
+                    points: c.points[i * d..=(i + 1) * d].to_vec(),
+                    weights: c.weights[i * d..=(i + 1) * d].to_vec(),
+                });
+            }
+        }
+        let curves = &pieces;
+        let n = curves.len();
+        if n < 2 {
+            return Err(Error(
+                "a screw part needs a profile of two edges or more".into(),
+            ));
+        }
+        // Everything is in the profile's first position (turn 0) or its last (turn theta).
+        let ends = |phi: f64, w: &mut Writer| -> Vec<String> {
+            curves
+                .iter()
+                .map(|c| {
+                    let p = at(c.ends().0, phi).0;
+                    let pt = w.point3(p);
+                    w.add(format!("IFCVERTEXPOINT({pt})"))
+                })
+                .collect()
+        };
+        let v0 = ends(0.0, self);
+        let v1 = ends(theta, self);
+        // The cubic path of each corner, as an edge from its first position to its last.
+        let (mut mults, mut knots) = (vec![4usize], vec![0.0]);
+        for j in 1..spans {
+            mults.push(3);
+            knots.push(j as f64);
+        }
+        mults.push(4);
+        knots.push(spans as f64);
+        let mults_s: Vec<String> = mults.iter().map(|m| m.to_string()).collect();
+        let knots_s: Vec<String> = knots.iter().map(|x| real(*x)).collect();
+        let mut helix_edges = Vec::new();
+        let mut helix_points: Vec<Vec<[f64; 3]>> = Vec::new();
+        for (c, (a, b)) in curves.iter().zip(v0.iter().zip(&v1)) {
+            let pts = path(c.ends().0);
+            let list: Vec<String> = pts.iter().map(|p| self.point3(*p)).collect();
+            let curve = self.add(format!(
+                "IFCBSPLINECURVEWITHKNOTS(3,({}),.UNSPECIFIED.,.F.,.F.,({}),({}),.UNSPECIFIED.)",
+                list.join(","),
+                mults_s.join(","),
+                knots_s.join(",")
+            ));
+            helix_edges.push(self.add(format!("IFCEDGECURVE({a},{b},{curve},.T.)")));
+            helix_points.push(pts);
+        }
+        // The profile's edges at both ends.
+        let mut profile_edges: [Vec<String>; 2] = [Vec::new(), Vec::new()];
+        for (end, phi) in [0.0, theta].into_iter().enumerate() {
+            let v = if end == 0 { &v0 } else { &v1 };
+            for (i, c) in curves.iter().enumerate() {
+                let pts: Vec<[f64; 3]> = c.points.iter().map(|p| at(*p, phi).0).collect();
+                let curve = self.nurbs_curve(c, &pts);
+                profile_edges[end].push(self.add(format!(
+                    "IFCEDGECURVE({},{},{curve},.T.)",
+                    v[i],
+                    v[(i + 1) % n]
+                )));
+            }
+        }
+        // Which way the profile moves, against its own normal.
+        let area = outer.vector_area();
+        let centroid = {
+            let all: Vec<[f64; 3]> = curves.iter().flat_map(|c| c.points.clone()).collect();
+            scale(
+                all.iter().fold([0.0; 3], |s, p| add(s, *p)),
+                1.0 / all.len() as f64,
+            )
+        };
+        let motion = at(centroid, 0.0).1;
+        let forward = dot(area, scale(motion, theta.signum())) > 0.0;
+        let mut shell = Vec::new();
+        // The side faces.
+        for i in 0..n {
+            let c = &curves[i];
+            let (e0, e1) = (&profile_edges[0][i], &profile_edges[1][i]);
+            let (h_a, h_b) = (&helix_edges[i], &helix_edges[(i + 1) % n]);
+            let oriented = [
+                self.add(format!("IFCORIENTEDEDGE(*,*,{e0},.T.)")),
+                self.add(format!("IFCORIENTEDEDGE(*,*,{h_b},.T.)")),
+                self.add(format!("IFCORIENTEDEDGE(*,*,{e1},.F.)")),
+                self.add(format!("IFCORIENTEDEDGE(*,*,{h_a},.F.)")),
+            ];
+            let edge_loop = self.add(format!("IFCEDGELOOP(({}))", oriented.join(",")));
+            let bound = self.add(format!("IFCFACEOUTERBOUND({edge_loop},.T.)"));
+            // The surface: the edge's control points, each carried along its cubic path.
+            let rows: Vec<String> = c
+                .points
+                .iter()
+                .map(|p| {
+                    let pts = path(*p);
+                    let l: Vec<String> = pts.iter().map(|q| self.point3(*q)).collect();
+                    format!("({})", l.join(","))
+                })
+                .collect();
+            let (um, uk) = knot_runs(&c.knots);
+            let um: Vec<String> = um.iter().map(|m| m.to_string()).collect();
+            let uk: Vec<String> = uk.iter().map(|x| real(*x)).collect();
+            let head = format!(
+                "{},3,({}),.UNSPECIFIED.,.F.,.F.,.F.,({}),({}),({}),({}),.UNSPECIFIED.",
+                c.degree,
+                rows.join(","),
+                um.join(","),
+                mults_s.join(","),
+                uk.join(","),
+                knots_s.join(",")
+            );
+            let surface = if c.weights.iter().all(|w| (w - 1.0).abs() < 1e-15) {
+                self.add(format!("IFCBSPLINESURFACEWITHKNOTS({head})"))
+            } else {
+                let w: Vec<String> = c
+                    .weights
+                    .iter()
+                    .map(|w| {
+                        let row = vec![real(*w); 3 * spans + 1];
+                        format!("({})", row.join(","))
+                    })
+                    .collect();
+                self.add(format!(
+                    "IFCRATIONALBSPLINESURFACEWITHKNOTS({head},({}))",
+                    w.join(",")
+                ))
+            };
+            let sense = if forward { ".T." } else { ".F." };
+            shell.push(self.add(format!("IFCADVANCEDFACE(({bound}),{surface},{sense})")));
+        }
+        // The caps: outward normals along and against the motion; the outline runs counter-
+        // clockwise about the normal.
+        for (end, edges) in profile_edges.iter().enumerate() {
+            let phi = if end == 0 { 0.0 } else { theta };
+            // The profile's normal at this end.
+            let a = {
+                let o = at(add(center, area), phi).0;
+                sub(o, at(center, phi).0)
+            };
+            // Rotation keeps lengths, so `a` is the area vector turned with the profile.
+            let normal_up = (end == 1) == forward;
+            let nrm = unit(if normal_up { a } else { scale(a, -1.0) })
+                .ok_or_else(|| Error("a screw part's profile has no plane".into()))?;
+            // The profile is counter-clockwise about its own normal `a`.
+            let same = normal_up;
+            let mut oriented = Vec::new();
+            if same {
+                for e in edges {
+                    oriented.push(self.add(format!("IFCORIENTEDEDGE(*,*,{e},.T.)")));
+                }
+            } else {
+                for e in edges.iter().rev() {
+                    oriented.push(self.add(format!("IFCORIENTEDEDGE(*,*,{e},.F.)")));
+                }
+            }
+            let edge_loop = self.add(format!("IFCEDGELOOP(({}))", oriented.join(",")));
+            let bound = self.add(format!("IFCFACEOUTERBOUND({edge_loop},.T.)"));
+            let o = at(curves[0].ends().0, phi).0;
+            let first = at(curves[0].ends().1, phi).0;
+            let x = unit(sub(sub(first, o), scale(nrm, dot(sub(first, o), nrm))))
+                .ok_or_else(|| Error("a screw part's profile edge is a point".into()))?;
+            let at_o = self.point3(o);
+            let zd = self.direction(nrm);
+            let xd = self.direction(x);
+            let axes = self.add(format!("IFCAXIS2PLACEMENT3D({at_o},{zd},{xd})"));
+            let plane = self.add(format!("IFCPLANE({axes})"));
+            shell.push(self.add(format!("IFCADVANCEDFACE(({bound}),{plane},.T.)")));
+        }
+        let _ = helix_points;
+        self.approximation = Some(self.approximation.unwrap_or(0.0).max(worst));
+        let closed = self.add(format!("IFCCLOSEDSHELL(({}))", shell.join(",")));
+        Ok(self.add(format!("IFCADVANCEDBREP({closed})")))
+    }
+
+    /// A NURBS curve of the file, from its (moved) control points.
+    fn nurbs_curve(&mut self, c: &NurbsCurve, pts: &[[f64; 3]]) -> String {
+        if c.degree == 1 {
+            let (a, b) = (pts[0], pts[pts.len() - 1]);
+            let d = sub(b, a);
+            let len = norm(d);
+            let origin = self.point3(a);
+            let dir = self.direction(scale(d, 1.0 / len));
+            let vector = self.add(format!("IFCVECTOR({dir},{})", real(len)));
+            return self.add(format!("IFCLINE({origin},{vector})"));
+        }
+        let list: Vec<String> = pts.iter().map(|p| self.point3(*p)).collect();
+        let (mults, knots) = knot_runs(&c.knots);
+        let mults: Vec<String> = mults.iter().map(|m| m.to_string()).collect();
+        let knots: Vec<String> = knots.iter().map(|k| real(*k)).collect();
+        let head = format!(
+            "{},({}),.UNSPECIFIED.,.F.,.F.,({}),({}),.UNSPECIFIED.",
+            c.degree,
+            list.join(","),
+            mults.join(","),
+            knots.join(",")
+        );
+        if c.weights.iter().all(|w| (w - 1.0).abs() < 1e-15) {
+            self.add(format!("IFCBSPLINECURVEWITHKNOTS({head})"))
+        } else {
+            let weights: Vec<String> = c.weights.iter().map(|w| real(*w)).collect();
+            self.add(format!(
+                "IFCRATIONALBSPLINECURVEWITHKNOTS({head},({}))",
+                weights.join(",")
+            ))
+        }
     }
 
     /// An extruded area solid: the loops placed in their own plane, pulled along `direction`.
@@ -2062,7 +2362,19 @@ impl Writer {
     fn finish(self, options: &Options) -> String {
         let mut s = String::new();
         s.push_str("ISO-10303-21;\nHEADER;\n");
-        s.push_str("FILE_DESCRIPTION(('ViewDefinition [ReferenceView]'),'2;1');\n");
+        match self.approximation {
+            Some(worst) => {
+                let _ = writeln!(
+                    s,
+                    "FILE_DESCRIPTION(('ViewDefinition [ReferenceView]',{}),'2;1');",
+                    text(&format!(
+                        "opo: screw-shaped parts (helical rails, stringers) are approximated by cubic B-spline faces, at most {:.4} mm from the true helix",
+                        worst * 1000.0
+                    ))
+                );
+            }
+            None => s.push_str("FILE_DESCRIPTION(('ViewDefinition [ReferenceView]'),'2;1');\n"),
+        }
         let _ = writeln!(
             s,
             "FILE_NAME({},{},(''),(''),'opo-ifc {v}','opo-ifc {v}','');",
@@ -3133,9 +3445,30 @@ mod tests {
             "{f}"
         );
         assert!(f.contains("'SweptSolid'"));
+        // A climbing one (a screw) is a B-rep with B-spline faces, and the file says it is
+        // approximated (proposal 0054).
+        let f = file_of(&[rev(3.0)]);
+        assert!(f.contains("IFCADVANCEDBREP("), "{f}");
+        assert!(f.contains("IFCBSPLINESURFACEWITHKNOTS("));
+        assert!(f.contains("approximated by cubic B-spline faces"));
+        // With a hole it is still refused.
+        let hole = Loop::polygon(&[
+            [3.95, 0.0, -0.1],
+            [4.05, 0.0, -0.1],
+            [4.05, 0.0, 0.1],
+            [3.95, 0.0, 0.1],
+        ]);
+        let holed = Body::Revolution {
+            outer: outer.clone(),
+            holes: vec![hole],
+            center: [0.0; 3],
+            axis: [0.0, 0.0, 1.0],
+            angle: 90.0,
+            rise: 3.0,
+        };
         let mut w = Writer::new("test");
-        let e = w.shape("#1", &[rev(3.0)]).unwrap_err();
-        assert!(e.0.contains("rise"), "{}", e.0);
+        let e = w.shape("#1", &[holed]).unwrap_err();
+        assert!(e.0.contains("holes"), "{}", e.0);
     }
 
     #[test]
