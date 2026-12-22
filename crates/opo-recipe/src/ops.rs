@@ -456,6 +456,32 @@ pub(crate) fn apply(op: Op, plane: Plane, a: &[Value]) -> Result<Value, Error> {
                     ),
                     _ => None,
                 };
+                // A disc cut by straight edges: its boundary is arcs and pieces of lines.
+                if let Some(Exact::Profile {
+                    profile: Profile::Difference { from, minus },
+                    ..
+                }) = &g.exact
+                    && let Some(loops) = crate::clip::disc_minus_polygons(from, minus)
+                {
+                    for l in loops {
+                        let mut pts: Vec<[f64; 2]> = l
+                            .faceted(24)
+                            .0
+                            .iter()
+                            .map(|c| [c.points[0][0], c.points[0][1]])
+                            .collect();
+                        pts.push(pts[0]);
+                        out.push(
+                            Geometry::new(Shape::Curve {
+                                plane: *p,
+                                points: pts,
+                            })
+                            .with_exact(exact_curves(*p, l.0))
+                            .into_value(),
+                        );
+                    }
+                    continue;
+                }
                 let straight = g.exact.as_ref().is_some_and(
                     |e| matches!(e, Exact::Profile { profile, .. } if polygonal(profile)),
                 );
@@ -2833,6 +2859,33 @@ mod tests {
             panic!()
         };
         assert_eq!(points.len(), 10); // floor(32 × 90 / 360) + 2
+    }
+
+    #[test]
+    fn a_circle_cut_by_a_straight_edge_has_exact_boundary_curves() {
+        // opo-rs#266: the half of a unit circle left by a rectangle over its upper half.
+        let c = apply(
+            Op::Circle,
+            Plane::Xy,
+            &[pt(&[0.0, 0.0]), Value::Number(1.0)],
+        )
+        .unwrap();
+        let r = apply(
+            Op::Rectangle,
+            Plane::Xy,
+            &[pt(&[-2.0, 0.0]), pt(&[2.0, 2.0])],
+        )
+        .unwrap();
+        let d = apply(Op::Difference, Plane::Xy, &[c, r]).unwrap();
+        let rings = apply(Op::BoundaryCurves, Plane::Xy, &[d]).unwrap();
+        let rings = flatten(&rings).unwrap();
+        assert_eq!(rings.len(), 1);
+        let Some(Exact::Curves { curves, .. }) = &rings[0].exact else {
+            panic!("the boundary has no exact curves");
+        };
+        // A line along the cut and the arcs of the lower half circle.
+        assert_eq!(curves.iter().filter(|c| c.degree == 1).count(), 1);
+        assert!(curves.iter().any(|c| c.degree == 2));
     }
 
     #[test]
