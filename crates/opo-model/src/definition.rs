@@ -76,6 +76,9 @@ pub struct TypeDefinition {
     pub ports: Option<Vec<Port>>,
     /// `opo::interface` (objects that fill component slots).
     pub interface: Option<Interface>,
+    /// `opo::values` of the type node: named constants that formulas and recipe arguments read
+    /// by name (proposal 0042). A name may not be a parameter, slot or derived value.
+    pub values: Option<Map<String, Json>>,
     /// `opo::ifc`.
     pub ifc: Ifc,
 }
@@ -161,6 +164,7 @@ impl TypeDefinition {
             hatches: read_map(attrs, "opo::hatches")?,
             ports: read(attrs, "opo::ports")?,
             interface: read(attrs, "opo::interface")?,
+            values: read(attrs, "opo::values")?,
             ifc: required(attrs, "opo::ifc")?,
         })
     }
@@ -196,6 +200,9 @@ impl TypeDefinition {
         }
         if let Some(v) = &self.interface {
             write(&mut a, "opo::interface", v);
+        }
+        if let Some(v) = &self.values {
+            write(&mut a, "opo::values", v);
         }
         write(&mut a, "opo::ifc", &self.ifc);
         a
@@ -293,6 +300,26 @@ mod tests {
         assert_eq!(def.parameter("width").unwrap().kind, ParameterType::Length);
         assert!(def.representation("model.medium").is_some());
         assert!(def.derived().is_empty() && def.checks().is_empty());
+    }
+
+    #[test]
+    fn constants_need_free_snake_case_names() {
+        assert!(
+            issues(|a| {
+                a.insert("opo::values".into(), json!({"tube_pitch": 0.046}));
+            })
+            .is_empty()
+        );
+        for bad in [
+            json!({"Pitch": 1}),
+            json!({"width": 1}),
+            json!({"pitch": null}),
+        ] {
+            let got = issues(|a| {
+                a.insert("opo::values".into(), bad.clone());
+            });
+            assert_eq!(got.len(), 1, "{bad}: {got:?}");
+        }
     }
 
     #[test]
