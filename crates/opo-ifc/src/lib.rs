@@ -585,9 +585,15 @@ pub fn write_scene(
         let (info, wall, sw) = (&wall.info, wall.object, &scenes[g].walls[j]);
         let storey_pl = &storey_ids[s].1;
         let wcs = &shifted(&mut w, g, s);
-        let solid = match &sw.body {
-            Body::Difference { from, .. } => from.as_ref(),
-            b => b,
+        if let Some(why) = &sw.listed_refusal {
+            return Err(Error(format!("wall {}: {why}", i + 1)));
+        }
+        let solid = match (&sw.listed, &sw.body) {
+            // The list of added and subtracted solids (proposal 0047) is in the solid; the
+            // openings are elements of their own.
+            (Some(listed), _) => listed,
+            (None, Body::Difference { from, .. }) => from.as_ref(),
+            (None, b) => b,
         };
         let plan: Vec<PlanItem> = sw
             .layers
