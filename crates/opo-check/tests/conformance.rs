@@ -58,7 +58,10 @@ fn reference_objects_are_valid() {
         let r = check_dir(&spec.join("library/templates").join(name), &opts);
         problems.extend(r.errors.iter().map(|e| format!("{name}: {e}")));
         let slab_with_centre = name == "IfcSlab" && (r.cases, r.volume_checks) == (20, 20);
-        if (r.cases, r.volume_checks) != (cases, volumes) && !slab_with_centre {
+        // The IfcWall fixture follows the library template (one layer, a volume check per case):
+        // 29 cases and 29 volume checks; the older copy has 27 and 0.
+        let wall_current = name == "IfcWall" && (r.cases, r.volume_checks) == (29, 29);
+        if (r.cases, r.volume_checks) != (cases, volumes) && !slab_with_centre && !wall_current {
             problems.push(format!(
                 "{name}: {} cases, {} volume checks; want {cases}, {volumes}",
                 r.cases, r.volume_checks
