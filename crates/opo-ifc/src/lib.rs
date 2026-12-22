@@ -505,6 +505,8 @@ pub fn write_scene(
     w.relate("aggregates/building", "IFCRELAGGREGATES", &building, &all);
 
     let mut contained: Vec<Vec<String>> = vec![Vec::new(); storeys.len()];
+    // Spaces are aggregated by their storey, not contained in it.
+    let mut spaces: Vec<Vec<String>> = vec![Vec::new(); storeys.len()];
     // Every element with its evaluated object, for the type objects.
     let mut occurrences: Vec<(&Evaluated<'_>, String)> = Vec::new();
 
@@ -578,7 +580,11 @@ pub fn write_scene(
             &Measured::of_parts(p.object, &so.parts),
         )?;
         w.material(&path, p.object, &id, &so.parts)?;
-        contained[s].push(id.clone());
+        if is_space(p.object) {
+            spaces[s].push(id.clone());
+        } else {
+            contained[s].push(id.clone());
+        }
         occurrences.push((p.object, id.clone()));
         if let Some(void) = &so.void {
             let shape = w.shape(&body_ctx, std::slice::from_ref(void))?;
@@ -657,12 +663,15 @@ pub fn write_scene(
         if !below.is_empty() {
             w.relate(&format!("{path}/parts"), "IFCRELAGGREGATES", &id, &below);
         }
-        contained[f.storey].push(id.clone());
+        if is_space(f.object) {
+            spaces[f.storey].push(id.clone());
+        } else {
+            contained[f.storey].push(id.clone());
+        }
         occurrences.push((f.object, id));
     }
 
     // Rooms: spaces below their storey.
-    let mut spaces: Vec<Vec<String>> = vec![Vec::new(); storeys.len()];
     for (i, r) in rooms.iter().enumerate() {
         let ring = |pts: &[[f64; 2]], flip: bool| {
             let mut p: Vec<[f64; 3]> = pts.iter().map(|q| [q[0], q[1], r.elevation]).collect();
@@ -781,6 +790,15 @@ pub fn write_scene(
         }
     }
     Ok(w.finish(options))
+}
+
+/// Whether an object's IFC class is `IfcSpace`, which a storey aggregates.
+fn is_space(ev: &Evaluated<'_>) -> bool {
+    ev.object()
+        .definition()
+        .ifc
+        .class
+        .eq_ignore_ascii_case("IfcSpace")
 }
 
 /// The entities of a file, numbered from 1.
