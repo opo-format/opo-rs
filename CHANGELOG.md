@@ -19,7 +19,8 @@ Upgrade once, from your pin straight to this version, not through 0.3.0.
 
 ### Added (not breaking)
 
-- Provenance for numbers inside formulas and for options of a choice (proposal 0042): `opo::provenance` paths may end in `@<number>` or `@<number>#<n>`, and `parameters.<name>.options.<value>` names an option. New in `opo_model`: `split_provenance_path`, `numeric_literals`, `LiteralSelector`; in `opo_check`: `provenance_names_value`. `opo build` copies a top-level `provenance:` map of `object.yaml` into `opo::provenance`. `opo check --sources` lists every value to verify.
+- Provenance for a number inside a formula and for options of a choice (proposal 0042): the type node's `opo::values` holds named constants that formulas and recipe arguments read by name; their provenance path is `values.<name>`. `parameters.<name>.options.<value>` names an option. `opo build` copies a top-level `values:` and a top-level `provenance:` map of `object.yaml` into `opo::values` and `opo::provenance`. `opo check --sources` lists every value to verify. (The `@<number>` path selectors of the first draft were never released and are gone.) New in `opo_model`: `check_provenance_path`; in `opo_check`: `provenance_names_value`.
+- **Do, if you build a `TypeDefinition` by writing out its fields:** it has a new field `values: Option<Map<String, Json>>` (the type node's `opo::values`); set it to `None`. `TypeDefinition::from_attributes` reads it.
 
 ## 0.2.0 and 0.3.0 (compared with 0.1.0)
 

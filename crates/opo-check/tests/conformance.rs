@@ -197,32 +197,26 @@ fn provenance_is_checked_and_to_verify_reported() {
     assert!(r.ok(), "{:?}", r.errors);
     assert_eq!(r.to_verify.len(), 1);
 
-    // Paths to a formula's literal and to an option of a choice (proposal 0042).
-    let d = copy(&src, "provenance-selectors");
+    // A path to a whole formula, and to a value (proposals 0002 and 0042). The `@<number>`
+    // form of the first draft of 0042 is gone: a number in a formula gets a name in `values`.
+    let d = copy(&src, "provenance-formula");
     edit(&d, |a| {
-        let expr = a["opo::rules"]["derived"]
-            .as_array()
-            .and_then(|l| {
-                l.iter().find_map(|e| {
-                    let x = e["expr"].as_str()?;
-                    let lit = opo_model::numeric_literals(x).first().copied()?;
-                    Some(format!("{}.expr@{lit}", e["name"].as_str()?))
-                })
-            })
-            .expect("a derived value with a number in the fixture");
-        let (name, sel) = expr.split_once(".expr").unwrap();
+        let name = a["opo::rules"]["derived"][0]["name"]
+            .as_str()
+            .expect("a derived value in the fixture")
+            .to_owned();
         a.insert(
             "opo::provenance".into(),
             serde_json::json!({
-                format!("rules.derived.{name}.expr{sel}"): {"status": "to_verify", "note": "Check."},
-                format!("rules.derived.{name}.expr@987654"): {"status": "illustrative", "note": "No such number."}
+                format!("rules.derived.{name}.expr"): {"status": "to_verify", "note": "Check."},
+                format!("rules.derived.{name}.expr@0.5"): {"status": "illustrative", "note": "Not a path."}
             }),
         );
     });
     let r = check_dir(&d, &opts);
     assert_eq!(r.to_verify.len(), 1, "{:?}", r.to_verify);
     assert!(
-        r.errors.iter().any(|e| e.contains("@987654' on")),
+        r.errors.iter().any(|e| e.contains("expr@0.5")),
         "{:?}",
         r.errors
     );
@@ -357,11 +351,11 @@ fn provenance_paths_follow_the_conformance_cases() {
     let suite: serde_json::Value = serde_json::from_str(&text).unwrap();
     let attrs = suite["node"]["attributes"].as_object().unwrap();
     let cases = suite["cases"].as_array().unwrap();
-    assert!(cases.len() > 20);
+    assert!(cases.len() >= 15);
     let mut problems = Vec::new();
     for c in cases {
         let path = c["path"].as_str().unwrap();
-        let got = match opo_model::split_provenance_path(path) {
+        let got = match opo_model::check_provenance_path(path) {
             Err(e) => Some(e),
             Ok(_) if !opo_check::provenance_names_value(attrs, path) => {
                 Some(format!("provenance '{path}' names no value"))

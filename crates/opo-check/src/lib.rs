@@ -337,7 +337,7 @@ fn structure(
                         }
                         for path in p.keys() {
                             // A malformed path is already reported by `check_provenance`.
-                            if opo_model::split_provenance_path(path).is_ok()
+                            if opo_model::check_provenance_path(path).is_ok()
                                 && !comp
                                     .node(&n.path)
                                     .is_some_and(|c| provenance_names_value(&c.attributes, path))
@@ -380,17 +380,9 @@ fn structure(
 ///
 /// The path is `<attribute>.<key>…`: the first part is the attribute without `opo::`, objects
 /// are entered by key, lists by the `name` or `id` of an element, and a list of strings (the
-/// `options` of a choice) by the string itself. A path ending in `@<number>[#<n>]` must reach
-/// a formula (a string) that has that numeric literal (the n-th occurrence of it).
+/// `options` of a choice) by the string itself.
 pub fn provenance_names_value(attrs: &Map<String, Json>, path: &str) -> bool {
-    let Ok((value_path, selector)) = opo_model::split_provenance_path(path) else {
-        return false;
-    };
-    match (provenance_target(attrs, value_path), selector) {
-        (Some(_), None) => true,
-        (Some(Json::String(expr)), Some(sel)) => sel.matches(expr) > 0,
-        _ => false,
-    }
+    opo_model::check_provenance_path(path).is_ok() && provenance_target(attrs, path).is_some()
 }
 
 fn provenance_target<'a>(attrs: &'a Map<String, Json>, path: &str) -> Option<&'a Json> {
