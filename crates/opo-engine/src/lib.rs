@@ -1363,6 +1363,79 @@ pub fn build_scene_with_elements(
     joins: &[opo_recipe::joins::JoinOverride],
     whole: &[(usize, usize)],
 ) -> Result<Scene, Error> {
+    build(walls, objects, others, lod, joins, whole, None)
+}
+
+/// One region of a plan or section drawn through a scene (see [`scene_drawing`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DrawnRegion {
+    /// The element it belongs to, as a position in the list of all elements: the walls first,
+    /// then the other elements, in the order given.
+    pub element: usize,
+    /// The layer of that element, in the order of its model (a wall's front to back).
+    pub layer: usize,
+    /// The layer's material key.
+    pub material: Option<String>,
+    /// What the plane cuts of the layer after the cuts between elements, in the drawing's
+    /// coordinates ([`cuts::DrawingCut`]): `(y, z)` for a section `x = c`, `(x, z)` for a
+    /// section `y = c`, `(x, y)` for a plan. Heights are measured from the storey.
+    pub region: opo_recipe::MultiPolygon<f64>,
+}
+
+/// What a plan or a vertical section cuts through a scene (proposal 0011, spec §4 "Joins merge
+/// by material"): the scene is built as [`build_scene_with_elements`] builds it, the layers of
+/// walls, slabs, columns and roofs are cut against each other, the openings are taken out of
+/// the walls, and each layer that the plane passes through gives one region. Regions come in
+/// the order of the elements and their layers; merge them by material to draw them
+/// ([`cuts::merge_by_material`]).
+///
+/// The walls are drawn between their bottom and top as the cuts take them: a wall under a top
+/// line, over a bottom line or under a top face is drawn flat between its lowest and highest
+/// point, and the layers that wrap round an opening (proposal 0010) are not turned; for those
+/// use [`SceneWall::section`]. A wall along an arc is drawn from its plan as joined, and an
+/// element whose layers are not straight-edged solids (an arc) is left out.
+#[allow(clippy::too_many_arguments)]
+pub fn scene_drawing(
+    walls: &[&Evaluated<'_>],
+    objects: &[Placement<'_, '_>],
+    others: &[&Evaluated<'_>],
+    lod: Lod,
+    joins: &[opo_recipe::joins::JoinOverride],
+    whole: &[(usize, usize)],
+    plane: cuts::DrawingCut,
+) -> Result<Vec<DrawnRegion>, Error> {
+    let mut layers = Vec::new();
+    build(walls, objects, others, lod, joins, whole, Some(&mut layers))?;
+    Ok(layers
+        .into_iter()
+        .filter_map(|(element, layer, cut, material)| {
+            let region = cut.drawn(plane);
+            (!region.0.is_empty()).then_some(DrawnRegion {
+                element,
+                layer,
+                material,
+                region,
+            })
+        })
+        .collect())
+}
+
+/// A layer of an element after the cuts, kept for a drawing: (element, layer, what is left,
+/// material key).
+type DrawnLayer = (usize, usize, cuts::CutLayer, Option<String>);
+
+/// [`build_scene_with_elements`], also keeping each layer after the cuts in `drawn` when it is
+/// given (then the cuts are run even with no element other than walls).
+#[allow(clippy::too_many_arguments)]
+fn build(
+    walls: &[&Evaluated<'_>],
+    objects: &[Placement<'_, '_>],
+    others: &[&Evaluated<'_>],
+    lod: Lod,
+    joins: &[opo_recipe::joins::JoinOverride],
+    whole: &[(usize, usize)],
+    drawn: Option<&mut Vec<DrawnLayer>>,
+) -> Result<Scene, Error> {
     let mut plans = walls
         .iter()
         .map(|w| opo_recipe::joins::WallPlan::from_evaluation(&w.ev))
@@ -2063,7 +2136,7 @@ pub fn build_scene_with_elements(
             })
             .collect();
     }
-    let elements = if others.is_empty() {
+    let elements = if others.is_empty() && drawn.is_none() {
         Vec::new()
     } else {
         cut_elements(
@@ -2075,6 +2148,7 @@ pub fn build_scene_with_elements(
             others,
             lod,
             whole,
+            drawn,
         )?
     };
     Ok(Scene {
@@ -2120,6 +2194,7 @@ fn cut_elements(
     others: &[&Evaluated<'_>],
     lod: Lod,
     whole: &[(usize, usize)],
+    mut drawn: Option<&mut Vec<DrawnLayer>>,
 ) -> Result<Vec<SceneElement>, Error> {
     let heights = |w: &Evaluated<'_>| -> Result<(f64, f64), Error> {
         let n = |k: &str| {
@@ -2157,6 +2232,25 @@ fn cut_elements(
     };
     for (i, sw) in scene_walls.iter_mut().enumerate() {
         if plans[i].curve.is_some() {
+            // Left whole by the cuts; a drawing takes its layers as joined in plan.
+            if let Some(d) = drawn.as_deref_mut() {
+                let (bottom, top) = spans[i];
+                for (k, (region, material, _)) in joined[i].layers.iter().enumerate() {
+                    let pieces =
+                        elements::with_voids(&[(bottom, top, region.clone())], &void_boxes[i]);
+                    d.push((
+                        i,
+                        k,
+                        cuts::CutLayer {
+                            volume: elements::volume(&pieces),
+                            pieces,
+                            solids: None,
+                            beaten_by: Vec::new(),
+                        },
+                        material.clone(),
+                    ));
+                }
+            }
             continue;
         }
         let mut minus = Vec::new();
@@ -2188,7 +2282,9 @@ fn cut_elements(
                     volume: cut_layer.volume,
                     footprint: elements::footprint_of(&cut_layer),
                 });
-                let _ = k;
+                if let Some(d) = drawn.as_deref_mut() {
+                    d.push((i, k, cut_layer, material.clone()));
+                }
                 continue;
             }
             let was = elements::with_voids(&elements::whole(layer), &void_boxes[i]);
@@ -2200,6 +2296,19 @@ fn cut_elements(
                 volume: elements::volume(&now),
                 footprint: elements::footprint(&now),
             });
+            if let Some(d) = drawn.as_deref_mut() {
+                d.push((
+                    i,
+                    k,
+                    cuts::CutLayer {
+                        volume: elements::volume(&now),
+                        pieces: now,
+                        solids: None,
+                        beaten_by: c.beaten_by.clone(),
+                    },
+                    material.clone(),
+                ));
+            }
         }
         if !minus.is_empty() {
             sw.body = match std::mem::replace(&mut sw.body, Body::Union { of: Vec::new() }) {
@@ -2212,6 +2321,14 @@ fn cut_elements(
                     minus,
                 },
             };
+        }
+    }
+    if let Some(d) = drawn {
+        for (k, r) in reads.iter().enumerate() {
+            let e = walls.len() + k;
+            for (l, (cut, material)) in result[e].iter().zip(&r.materials).enumerate() {
+                d.push((e, l, cut.clone(), material.clone()));
+            }
         }
     }
     Ok(reads

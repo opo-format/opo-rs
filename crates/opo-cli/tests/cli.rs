@@ -441,3 +441,53 @@ fn exact_scene_on_a_storey() {
         "{dir}"
     );
 }
+
+#[test]
+fn draw_a_section_and_a_plan_through_a_wall_on_a_slab() {
+    let spec = spec_dir().join("conformance/fixtures");
+    let file = std::env::temp_dir().join(format!("opo-draw-{}.json", std::process::id()));
+    let scene = serde_json::json!({
+        "root": spec,
+        "walls": [{
+            "folder": "library/templates/IfcWall",
+            "values": {"base_offset": -0.26},
+            "inputs": {"path": [[0, 0], [4, 0]]}
+        }],
+        "elements": [{
+            "folder": "library/templates/IfcSlab",
+            "values": {"elevation_offset": 0.0},
+            "inputs": {"boundary": [[0, -0.5], [4, -0.5], [4, 3], [0, 3]]}
+        }]
+    });
+    std::fs::write(&file, scene.to_string()).unwrap();
+    let draw = |cut: Option<&str>| {
+        let mut c = opo();
+        c.arg("draw").arg(&file);
+        if let Some(cut) = cut {
+            c.args(["--cut", cut]);
+        }
+        let out = c.output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let (section, plan) = (draw(Some("x=2")), draw(None));
+    let bad = opo()
+        .args(["draw"])
+        .arg(&file)
+        .args(["--cut", "w=2"])
+        .output()
+        .unwrap();
+    std::fs::remove_file(&file).ok();
+    for svg in [&section, &plan] {
+        assert!(svg.starts_with("<?xml") && svg.trim_end().ends_with("</svg>"));
+        assert!(svg.contains("<path"), "{svg}");
+    }
+    // The section crosses the wall and the slab; the plan, cut 1.2 m above the slab, shows
+    // only the wall. An axis other than x, y or z is a usage error.
+    assert_ne!(section, plan);
+    assert_eq!(bad.status.code(), Some(2));
+}

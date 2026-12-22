@@ -26,6 +26,7 @@ Usage:
              [--in HOST_FOLDER [--at X] [--host-values JSON] [--host-inputs JSON]]
   opo scene SPEC.json [-o FILE.svg]
   opo exact SPEC.json [-o FILE.json|FILE.ifc]
+  opo draw SPEC.json [--cut x=C|y=C|z=C] [-o FILE.svg]
 
 Commands:
   check   Validate unpacked object folders (object.ifcx + layers/): schema, names,
@@ -77,6 +78,16 @@ Commands:
           {\"context\": {\"level_elevation\": M, \"level_height\": M, \"cut_height\": M}}
           (default: a 3 m storey at 0, cut at 1.2 m). With -o FILE.ifc, write the scene as
           an IFC 4.3 file instead (walls, openings and objects, exact solids, property sets).
+          Other elements (slabs, columns, roofs) may be listed like walls under
+          \"elements\": [{\"folder\": DIR, \"values\": {...}, \"inputs\": {...}}, ...];
+          they are cut against the walls and each other (proposal 0011). The IFC file
+          does not take them yet.
+  draw    Draw a plan or a vertical section through the same scene as SVG: every wall,
+          slab, column and roof cut against each other (proposal 0011), the openings
+          taken out, and regions of one material merged with no line between them.
+          SPEC.json as for 'exact' (\"lod\" and \"scale\" as for 'scene'). --cut x=C or
+          y=C draws a section on that plane, z=C a plan at that height above the storey
+          (default: a plan at the context's cut height).
 
 Options:
   --root DIR   Folder that object ids 'opo-format.org/<path>' resolve under (default: .)
@@ -515,20 +526,48 @@ fn walls(args: &[String]) -> Result<bool, String> {
     Ok(true)
 }
 
-/// `opo exact SPEC.json [-o FILE]`: a scene's exact geometry as JSON.
-fn exact(args: &[String]) -> Result<bool, String> {
+/// The command line of a scene command: the SPEC.json, `-o FILE`, and the options `extra`
+/// takes (it is given each other option and the argument iterator, and says whether it took it).
+fn scene_args<'a>(
+    args: &'a [String],
+    what: &str,
+    mut extra: impl FnMut(&str, &mut std::slice::Iter<'a, String>) -> Result<bool, String>,
+) -> Result<(PathBuf, Option<PathBuf>), String> {
     let (mut spec, mut out) = (None::<PathBuf>, None::<PathBuf>);
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "-o" => out = Some(it.next().ok_or("-o needs a file")?.into()),
-            s if s.starts_with('-') => return Err(format!("unknown option {s}")),
+            s if s.starts_with('-') => {
+                if !extra(s, &mut it)? {
+                    return Err(format!("unknown option {s}"));
+                }
+            }
             s if spec.is_none() => spec = Some(s.into()),
             s => return Err(format!("unexpected argument {s}")),
         }
     }
-    let spec = spec.ok_or("exact needs a SPEC.json")?;
-    let text = std::fs::read_to_string(&spec).map_err(|e| format!("{}: {e}", spec.display()))?;
+    let spec = spec.ok_or(format!("{what} needs a SPEC.json"))?;
+    Ok((spec, out))
+}
+
+/// A scene of a SPEC.json, evaluated (see `opo exact`).
+struct SceneSpec<'s, 'a> {
+    walls: &'s [&'a opo_engine::Evaluated<'a>],
+    objects: &'s [opo_engine::Placement<'a, 'a>],
+    others: &'s [&'a opo_engine::Evaluated<'a>],
+    lod: opo_model::Lod,
+    context: opo_engine::Context,
+    scale: f64,
+}
+
+/// Read a scene's SPEC.json, evaluate its walls, objects and other elements with the engine
+/// for applications, and hand them to `f`.
+fn with_scene<R>(
+    spec: &Path,
+    f: impl for<'s, 'a> FnOnce(SceneSpec<'s, 'a>) -> Result<R, String>,
+) -> Result<R, String> {
+    let text = std::fs::read_to_string(spec).map_err(|e| format!("{}: {e}", spec.display()))?;
     let j: serde_json::Value =
         serde_json::from_str(&text).map_err(|e| format!("{}: {e}", spec.display()))?;
     let root = PathBuf::from(j.get("root").and_then(|v| v.as_str()).unwrap_or("."));
@@ -538,6 +577,7 @@ fn exact(args: &[String]) -> Result<bool, String> {
         "high" => opo_model::Lod::High,
         _ => opo_model::Lod::Medium,
     };
+    let scale = j.get("scale").and_then(|v| v.as_f64()).unwrap_or(50.0);
     let obj = |v: Option<&serde_json::Value>| match v {
         Some(serde_json::Value::Object(m)) => m.clone(),
         _ => Default::default(),
@@ -559,29 +599,42 @@ fn exact(args: &[String]) -> Result<bool, String> {
         Some(c) => serde_json::from_value(c.clone()).map_err(|e| format!("context: {e}"))?,
         None => Default::default(),
     };
-    let wall_types = list("walls")
-        .iter()
-        .map(|w| lib.load(&folder(w)?).map_err(|e| e.to_string()))
-        .collect::<Result<Vec<_>, _>>()?;
-    let walls = list("walls")
-        .iter()
-        .zip(&wall_types)
-        .map(|(w, t)| {
-            t.evaluate_in(
-                &lib,
-                &obj(w.get("values")),
-                &obj(w.get("inputs")),
-                None,
-                &context,
-            )
-            .map_err(|e| e.to_string())
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let load = |k: &str| {
+        list(k)
+            .iter()
+            .map(|w| lib.load(&folder(w)?).map_err(|e| e.to_string()))
+            .collect::<Result<Vec<_>, _>>()
+    };
+    // Walls and other elements: evaluated on the storey, with no host.
+    let unhosted = |k: &str| -> Result<Vec<(opo_engine::Object, _, _)>, String> {
+        list(k)
+            .iter()
+            .map(|w| {
+                Ok((
+                    lib.load(&folder(w)?).map_err(|e| e.to_string())?,
+                    obj(w.get("values")),
+                    obj(w.get("inputs")),
+                ))
+            })
+            .collect()
+    };
+    let wall_types = unhosted("walls")?;
+    let element_types = unhosted("elements")?;
+    let mut evaluated_unhosted = [Vec::new(), Vec::new()];
+    for (out, types) in evaluated_unhosted
+        .iter_mut()
+        .zip([&wall_types, &element_types])
+    {
+        for (t, values, inputs) in types {
+            out.push(
+                t.evaluate_in(&lib, values, inputs, None, &context)
+                    .map_err(|e| e.to_string())?,
+            );
+        }
+    }
+    let [walls, elements] = evaluated_unhosted;
     let objects = list("objects");
-    let object_types = objects
-        .iter()
-        .map(|o| lib.load(&folder(o)?).map_err(|e| e.to_string()))
-        .collect::<Result<Vec<_>, _>>()?;
+    let object_types = load("objects")?;
     let mut evaluated = Vec::new();
     let mut at = Vec::new();
     for (o, t) in objects.iter().zip(&object_types) {
@@ -633,24 +686,111 @@ fn exact(args: &[String]) -> Result<bool, String> {
         )
         .collect();
     let wall_refs: Vec<_> = walls.iter().collect();
-    let text = if out
+    let element_refs: Vec<_> = elements.iter().collect();
+    f(SceneSpec {
+        walls: &wall_refs,
+        objects: &placements,
+        others: &element_refs,
+        lod,
+        context,
+        scale,
+    })
+}
+
+/// `opo exact SPEC.json [-o FILE]`: a scene's exact geometry as JSON.
+fn exact(args: &[String]) -> Result<bool, String> {
+    let (spec, out) = scene_args(args, "exact", |_, _| Ok(false))?;
+    let to_ifc = out
         .as_ref()
-        .is_some_and(|f| f.extension().is_some_and(|x| x.eq_ignore_ascii_case("ifc")))
-    {
-        let options = opo_ifc::Options {
-            context,
-            lod,
-            ..Default::default()
-        };
-        opo_ifc::write(&wall_refs, &placements, &options).map_err(|e| e.to_string())?
-    } else {
-        let scene =
-            opo_engine::build_scene(&wall_refs, &placements, lod).map_err(|e| e.to_string())?;
-        serde_json::to_string_pretty(&scene).map_err(|e| e.to_string())?
-    };
+        .is_some_and(|f| f.extension().is_some_and(|x| x.eq_ignore_ascii_case("ifc")));
+    let text = with_scene(&spec, |s| {
+        if to_ifc {
+            if !s.others.is_empty() {
+                return Err("the IFC writer does not take elements other than walls yet".into());
+            }
+            let options = opo_ifc::Options {
+                context: s.context,
+                lod: s.lod,
+                ..Default::default()
+            };
+            opo_ifc::write(s.walls, s.objects, &options).map_err(|e| e.to_string())
+        } else {
+            let scene = opo_engine::build_scene_with_elements(
+                s.walls,
+                s.objects,
+                s.others,
+                s.lod,
+                &[],
+                &[],
+            )
+            .map_err(|e| e.to_string())?;
+            serde_json::to_string_pretty(&scene).map_err(|e| e.to_string())
+        }
+    })?;
     match out {
         Some(f) => std::fs::write(&f, text).map_err(|e| format!("{}: {e}", f.display()))?,
         None => println!("{text}"),
+    }
+    Ok(true)
+}
+
+/// `opo draw SPEC.json [--cut x=C|y=C|z=C] [-o FILE.svg]`: a plan or a section cut through a
+/// scene, with its walls, slabs, columns and roofs cut against each other (proposal 0011) and
+/// merged by material.
+fn draw(args: &[String]) -> Result<bool, String> {
+    let mut cut = None::<String>;
+    let (spec, out) = scene_args(args, "draw", |opt, it| match opt {
+        "--cut" => {
+            cut = Some(it.next().ok_or("--cut needs x=C, y=C or z=C")?.clone());
+            Ok(true)
+        }
+        _ => Ok(false),
+    })?;
+    let plane = |context: &opo_engine::Context| -> Result<opo_engine::cuts::DrawingCut, String> {
+        use opo_engine::cuts::DrawingCut;
+        let Some(c) = &cut else {
+            return Ok(DrawingCut::Plan(context.cut_height));
+        };
+        let bad = || format!("--cut takes x=C, y=C or z=C in metres, not `{c}`");
+        let (axis, value) = c.split_once('=').ok_or_else(bad)?;
+        let v: f64 = value.trim().parse().map_err(|_| bad())?;
+        match axis.trim() {
+            "x" => Ok(DrawingCut::SectionX(v)),
+            "y" => Ok(DrawingCut::SectionY(v)),
+            "z" => Ok(DrawingCut::Plan(v)),
+            _ => Err(bad()),
+        }
+    };
+    let svg = with_scene(&spec, |s| {
+        let regions = opo_engine::scene_drawing(
+            s.walls,
+            s.objects,
+            s.others,
+            s.lod,
+            &[],
+            &[],
+            plane(&s.context)?,
+        )
+        .map_err(|e| e.to_string())?;
+        let defs: Vec<&opo_model::TypeDefinition> = s
+            .walls
+            .iter()
+            .chain(s.others)
+            .map(|e| e.object().definition())
+            .collect();
+        let cut: Vec<_> = regions
+            .iter()
+            .map(|r| opo_render::CutRegion {
+                def: defs[r.element],
+                material: r.material.as_deref(),
+                region: &r.region,
+            })
+            .collect();
+        Ok(opo_render::cut_view_svg(&cut, s.lod, s.scale))
+    })?;
+    match out {
+        Some(f) => std::fs::write(&f, svg).map_err(|e| format!("{}: {e}", f.display()))?,
+        None => print!("{svg}"),
     }
     Ok(true)
 }
@@ -1043,6 +1183,7 @@ fn main() -> ExitCode {
         Some("render") => render(&args[1..]),
         Some("walls" | "scene") => walls(&args[1..]),
         Some("exact") => exact(&args[1..]),
+        Some("draw") => draw(&args[1..]),
         Some("build") => build(&args[1..]),
         Some("export") => export(&args[1..]),
         Some("generate") => generate(&args[1..]),

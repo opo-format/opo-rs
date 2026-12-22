@@ -674,6 +674,83 @@ pub fn scene_plan_svg(
     Ok(svg_document(bounds, &out, true))
 }
 
+/// One region of a plan or section cut through a scene (see [`cut_view_svg`]).
+#[derive(Debug, Clone, Copy)]
+pub struct CutRegion<'a> {
+    /// The definition of the object the region belongs to, which gives its material's look.
+    pub def: &'a TypeDefinition,
+    /// The material key of the region's layer.
+    pub material: Option<&'a str>,
+    /// The region, in the drawing's coordinates (across, up), in metres.
+    pub region: &'a opo_recipe::MultiPolygon<f64>,
+}
+
+/// A plan or section cut through a scene, from the cut regions of its layers (proposal 0011,
+/// spec §4 "Joins merge by material"), as the engine gives them (`opo_engine::scene_drawing`).
+/// Regions of the same material are merged so no line is drawn between them; the hatch of a
+/// material comes from the first region's definition that has it. At low detail each material
+/// is filled solid if it is mass construction (concrete, masonry, earth) and white otherwise,
+/// with only the outline of all regions drawn; at medium and high each material is hatched
+/// with a thin line round it and the outline of all regions is drawn as a cut line over them.
+/// The drawing is y up, as plans are.
+pub fn cut_view_svg(regions: &[CutRegion<'_>], lod: opo_model::Lod, scale: f64) -> String {
+    use opo_recipe::BooleanOps;
+    let merged =
+        opo_recipe::cuts::merge_by_material(regions.iter().map(|r| (r.material, r.region.clone())));
+    let look = |m: Option<&str>| {
+        regions
+            .iter()
+            .find(|r| r.material == m)
+            .map(|r| material_look(r.def, m))
+            .unwrap_or((None, false))
+    };
+    let all = merged.iter().fold(
+        opo_recipe::MultiPolygon::<f64>(Vec::new()),
+        |acc, (_, s)| acc.union(s),
+    );
+    let (mut defs, mut body, mut bounds) = (String::new(), String::new(), Bounds::new());
+    let p = pen(Some(LineClass::Cut), None);
+    let thin = pen(Some(LineClass::Projected), None);
+    let mut clip = 9000usize;
+    if lod == opo_model::Lod::Low {
+        for (m, shape) in &merged {
+            let mass = look(*m).1;
+            region_fill(shape, &mut body, if mass { POCHE } else { "#ffffff" });
+        }
+    } else {
+        region_fill(&all, &mut body, "#ffffff");
+        for (m, shape) in &merged {
+            let (hatch, _) = look(*m);
+            region_svg(
+                shape,
+                hatch.as_ref(),
+                &thin,
+                scale,
+                &mut defs,
+                &mut body,
+                &mut clip,
+                &mut bounds,
+            );
+        }
+    }
+    region_svg(
+        &all,
+        None,
+        &p,
+        scale,
+        &mut defs,
+        &mut body,
+        &mut clip,
+        &mut bounds,
+    );
+    let mut out = String::new();
+    if !defs.is_empty() {
+        writeln!(out, "<defs>\n{defs}</defs>").unwrap();
+    }
+    out.push_str(&body);
+    svg_document(bounds, &out, true)
+}
+
 /// A material's cut hatch, and whether it is mass construction (concrete, masonry, earth),
 /// which is filled solid at low detail.
 fn material_look(def: &TypeDefinition, key: Option<&str>) -> (Option<opo_model::Hatch>, bool) {

@@ -533,3 +533,49 @@ fn a_scene_places_doors_in_joined_walls() {
     };
     assert!(opo_render::scene_plan_svg(&walls, &[missing], opo_model::Lod::Low, 50.0).is_err());
 }
+
+#[test]
+fn cut_view_merges_regions_of_one_material() {
+    use opo_recipe::{LineString, MultiPolygon, Polygon};
+    use opo_render::{CutRegion, cut_view_svg};
+    let spec = spec_dir().join("conformance/fixtures");
+    let def = load_type(&spec.join("library/templates/IfcWall")).unwrap();
+    let rect = |x: [f64; 2], y: [f64; 2]| {
+        MultiPolygon(vec![Polygon::new(
+            LineString::from(vec![
+                (x[0], y[0]),
+                (x[1], y[0]),
+                (x[1], y[1]),
+                (x[0], y[1]),
+                (x[0], y[0]),
+            ]),
+            vec![],
+        )])
+    };
+    let (a, b) = (rect([0.0, 0.2], [0.0, 1.0]), rect([0.0, 0.2], [1.0, 3.0]));
+    let ab = rect([0.0, 0.2], [0.0, 3.0]);
+    let p = rect([0.2, 0.22], [0.0, 3.0]);
+    let region = |m: &'static str, r| CutRegion {
+        def: &def,
+        material: Some(m),
+        region: r,
+    };
+    for lod in [opo_model::Lod::Low, opo_model::Lod::Medium] {
+        // Two pieces of brick that touch are drawn as one, with no line between them.
+        let split = cut_view_svg(
+            &[
+                region("brick", &a),
+                region("plaster", &p),
+                region("brick", &b),
+            ],
+            lod,
+            50.0,
+        );
+        let joined = cut_view_svg(&[region("brick", &ab), region("plaster", &p)], lod, 50.0);
+        assert!(balanced(&split));
+        let paths = |svg: &str| svg.matches("<path").count();
+        assert_eq!(paths(&split), paths(&joined), "{lod:?}");
+    }
+    // Nothing cut: an empty drawing.
+    assert!(balanced(&cut_view_svg(&[], opo_model::Lod::Medium, 50.0)));
+}
