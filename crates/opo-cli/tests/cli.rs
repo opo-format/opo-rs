@@ -800,3 +800,51 @@ fn a_section_draws_a_wall_alone_a_round_wall_and_a_round_slab_and_names_what_it_
         );
     }
 }
+
+#[test]
+fn a_full_circle_wall_has_no_spike_at_its_closing_point_in_plan() {
+    // The outline of every layer is a circle; a spike to the path point at the seam made the
+    // wall look cut across.
+    let fixtures = spec_dir().join("conformance/fixtures");
+    let scene = serde_json::json!({
+        "root": fixtures,
+        "context": {"level_height": 3.0},
+        "walls": [{
+            "folder": "library/templates/IfcWall",
+            "values": {"layers": [{"material": "concrete", "thickness": 0.2, "function": "structure", "core": true}]},
+            "inputs": {"path": {"type": "path", "closed": true, "segments": [{"arc": {
+                "start": [2.0, 0.0], "end": [2.0, 0.0], "center": [0, 0], "ccw": true}}]}}
+        }],
+        "elements": []
+    });
+    let file = std::env::temp_dir().join(format!("opo-circle-{}.json", std::process::id()));
+    std::fs::write(&file, scene.to_string()).unwrap();
+    let out = opo().arg("scene").arg(&file).output().unwrap();
+    std::fs::remove_file(&file).ok();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let svg = String::from_utf8_lossy(&out.stdout);
+    let first = svg
+        .split("<path d=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
+    for ring in first.split('M').skip(1) {
+        let radii: Vec<f64> = ring
+            .split(['L', 'Z'])
+            .filter_map(|p| {
+                let mut n = p.split_whitespace().map(|v| v.parse::<f64>());
+                Some((n.next()?.ok()?).hypot(n.next()?.ok()?))
+            })
+            .collect();
+        let (lo, hi) = radii
+            .iter()
+            .fold((f64::MAX, f64::MIN), |(a, b), r| (a.min(*r), b.max(*r)));
+        assert!(hi - lo < 1e-3, "radii from {lo} to {hi}");
+    }
+}
