@@ -432,7 +432,7 @@ dependencies = [
 
 [[package]]
 name = "opo-build"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "opo-check",
  "opo-feel",
@@ -446,7 +446,7 @@ dependencies = [
 
 [[package]]
 name = "opo-check"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "opo-feel",
  "opo-ifcx",
@@ -458,7 +458,7 @@ dependencies = [
 
 [[package]]
 name = "opo-cli"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "opo-build",
  "opo-check",
@@ -474,7 +474,7 @@ dependencies = [
 
 [[package]]
 name = "opo-engine"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "opo-feel",
  "opo-model",
@@ -486,7 +486,7 @@ dependencies = [
 
 [[package]]
 name = "opo-feel"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "geo",
  "serde_json",
@@ -494,7 +494,7 @@ dependencies = [
 
 [[package]]
 name = "opo-ifc"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "opo-engine",
  "opo-model",
@@ -505,7 +505,7 @@ dependencies = [
 
 [[package]]
 name = "opo-ifcx"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -513,7 +513,7 @@ dependencies = [
 
 [[package]]
 name = "opo-model"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -521,7 +521,7 @@ dependencies = [
 
 [[package]]
 name = "opo-recipe"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "earcutr",
  "geo",
@@ -534,7 +534,7 @@ dependencies = [
 
 [[package]]
 name = "opo-render"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "opo-check",
  "opo-feel",
@@ -546,7 +546,7 @@ dependencies = [
 
 [[package]]
 name = "opo-source"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "opo-build",
  "opo-check",
