@@ -1,6 +1,6 @@
-//! `overlap_area(a, b)` (proposal 0040): the area that two simple polygons have in common.
+//! `overlap_area(a, b, ...)` (proposal 0040): the area that simple polygons have in common.
 
-use geo::{Area, BooleanOps, Coord, LineString, Polygon};
+use geo::{Area, BooleanOps, Coord, LineString, MultiPolygon, Polygon};
 
 use crate::value::Value;
 
@@ -24,16 +24,22 @@ fn polygon(v: &Value) -> Option<Polygon<f64>> {
     Some(Polygon::new(LineString::new(ring), vec![]))
 }
 
-/// The area common to the polygons `a` and `b`, in the units of the points squared: `0` when they
-/// do not overlap, `null` when an argument is not a list of at least three `[x, y]` points.
+/// The area common to all the polygons given (two or more), in the units of the points squared:
+/// `0` when they do not all overlap, `null` when an argument is not a list of at least three
+/// `[x, y]` points.
 pub fn call(args: &[Value]) -> Value {
-    match (
-        args.first().and_then(polygon),
-        args.get(1).and_then(polygon),
-    ) {
-        (Some(a), Some(b)) => Value::Number(a.intersection(&b).unsigned_area()),
-        _ => Value::Null,
+    let Some(polys) = args.iter().map(polygon).collect::<Option<Vec<_>>>() else {
+        return Value::Null;
+    };
+    let mut it = polys.into_iter();
+    let Some(first) = it.next() else {
+        return Value::Null;
+    };
+    let mut common = MultiPolygon::new(vec![first]);
+    for p in it {
+        common = common.intersection(&p);
     }
+    Value::Number(common.unsigned_area())
 }
 
 #[cfg(test)]
@@ -76,6 +82,15 @@ mod tests {
         let r =
             num("overlap_area([[0, 0], [1, 0], [1, 1], [0, 1]], [[1, 0], [2, 0], [2, 1], [1, 1]])");
         assert_eq!(r, Some(0.0));
+    }
+
+    #[test]
+    fn three_polygons() {
+        let n = num(
+            "overlap_area([[0, 0], [4, 0], [4, 4], [0, 4]], [[1, 1], [5, 1], [5, 5], [1, 5]], [[2, 0], [6, 0], [6, 3], [2, 3]])",
+        );
+        // The three share [2, 4] x [1, 3].
+        assert!((n.unwrap() - 4.0).abs() < 1e-12);
     }
 
     #[test]
