@@ -7,7 +7,7 @@ use serde_json::{Map, Value as Json};
 use crate::attributes::*;
 
 /// Every `opo::` attribute declared by schema 0.1 (`schema/opo@v0.1.ifcx`).
-pub const ATTRIBUTE_NAMES: [&str; 20] = [
+pub const ATTRIBUTE_NAMES: [&str; 21] = [
     "opo::object",
     "opo::parameters",
     "opo::slots",
@@ -24,6 +24,7 @@ pub const ATTRIBUTE_NAMES: [&str; 20] = [
     "opo::hatches",
     "opo::ports",
     "opo::line_class",
+    "opo::kind",
     "opo::note",
     "opo::ruleset",
     "opo::provenance",

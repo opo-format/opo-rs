@@ -289,7 +289,10 @@ pub fn from_body(body: &Body) -> Option<Vec<Convex>> {
             }
             Some(all)
         }
-        Body::Difference { .. } | Body::Revolution { .. } | Body::Loft { .. } => None,
+        Body::Difference { .. }
+        | Body::Revolution { .. }
+        | Body::Loft { .. }
+        | Body::Face { .. } => None,
         Body::Extrusion {
             outer,
             holes,

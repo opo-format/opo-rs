@@ -463,6 +463,19 @@ pub fn bounds(body: &Body) -> Option<([f64; 3], [f64; 3])> {
                     }
                 }
             }
+            // The control points of a face bound it.
+            Body::Face { outer, holes } => {
+                for p in std::iter::once(outer)
+                    .chain(holes)
+                    .flat_map(|l| l.0.iter().flat_map(|c| &c.points))
+                {
+                    *any = true;
+                    for k in 0..3 {
+                        lo[k] = lo[k].min(p[k]);
+                        hi[k] = hi[k].max(p[k]);
+                    }
+                }
+            }
             // The corners of a loft body bound it (its faces are ruled between them).
             Body::Loft { sections } => {
                 for q in sections.iter().flatten() {

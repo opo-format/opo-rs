@@ -143,7 +143,10 @@ pub fn bake(doc: &mut Document, resolver: &dyn Resolver, base: &str) -> Result<B
                 let mut a = Map::new();
                 a.insert("opo::representation".into(), json!(rid));
                 match &g.shape {
-                    Shape::Solid(s) => {
+                    Shape::Solid(s) | Shape::Face(s) => {
+                        if matches!(g.shape, Shape::Face(_)) {
+                            a.insert("opo::kind".into(), json!("face"));
+                        }
                         let points: Vec<Json> = s
                             .points
                             .iter()
@@ -357,7 +360,7 @@ fn curves_of(shape: &Shape) -> Result<Vec<Vec<[f64; 3]>>, opo_recipe::Error> {
                 .collect::<Result<Vec<_>, _>>()?,
         ],
         Shape::Curve3 { points } => vec![points.clone()],
-        Shape::Solid(_) | Shape::Text { .. } => Vec::new(),
+        Shape::Solid(_) | Shape::Face(_) | Shape::Text { .. } => Vec::new(),
     })
 }
 

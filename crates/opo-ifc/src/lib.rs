@@ -647,6 +647,20 @@ impl Writer {
         bodies: &[Body],
         mut reps: Vec<String>,
     ) -> Result<Option<String>, Error> {
+        // Faces (proposal 0033) are written as one surface model, beside the solids.
+        let mut faces = Vec::new();
+        for b in bodies {
+            collect_faces(b, &mut faces);
+        }
+        if !faces.is_empty() {
+            let model = self.surface_model(&faces)?;
+            reps.insert(
+                0,
+                self.add(format!(
+                    "IFCSHAPEREPRESENTATION({ctx},'Body','SurfaceModel',({model}))"
+                )),
+            );
+        }
         let mut items = Vec::new();
         let mut swept = true;
         for b in bodies {
@@ -726,6 +740,8 @@ impl Writer {
                 ))
             }
             Body::Loft { sections } => Some((self.loft_brep(sections)?, SolidKind::Brep)),
+            // A face is no solid: `shape_and` writes it as a surface model.
+            Body::Face { .. } => None,
             Body::Union { of } => {
                 let mut acc: Option<String> = None;
                 let mut kind = SolidKind::Swept;
@@ -758,6 +774,86 @@ impl Writer {
                 Some((acc, kind))
             }
         })
+    }
+
+    /// Faces (proposal 0033) as an `IfcShellBasedSurfaceModel` of one `IfcOpenShell`: each is an
+    /// `IfcAdvancedFace` on an `IfcPlane`, bounded by edge loops (lines as `IfcLine`, arcs as
+    /// rational B-spline curves, so arcs stay arcs), holes as inner bounds. A face is
+    /// single-sided; its outline turns counter-clockwise about the plane's normal.
+    fn surface_model(&mut self, faces: &[(&Loop, &[Loop])]) -> Result<String, Error> {
+        let mut out = Vec::new();
+        for (outer, holes) in faces {
+            let mut bounds = Vec::new();
+            for (k, l) in std::iter::once(*outer).chain(holes.iter()).enumerate() {
+                let mut oriented = Vec::new();
+                for c in &l.0 {
+                    let (a, b) = c.ends();
+                    let (va, vb) = (self.point3(a), self.point3(b));
+                    let (va, vb) = (
+                        self.add(format!("IFCVERTEXPOINT({va})")),
+                        self.add(format!("IFCVERTEXPOINT({vb})")),
+                    );
+                    let curve = if c.degree == 1 {
+                        let d = sub(b, a);
+                        let len = norm(d);
+                        let origin = self.point3(a);
+                        let dir = self.direction(scale(d, 1.0 / len));
+                        let vector = self.add(format!("IFCVECTOR({dir},{})", real(len)));
+                        self.add(format!("IFCLINE({origin},{vector})"))
+                    } else {
+                        let pts: Vec<String> = c.points.iter().map(|p| self.point3(*p)).collect();
+                        let (mults, knots) = knot_runs(&c.knots);
+                        let mults: Vec<String> = mults.iter().map(|m| m.to_string()).collect();
+                        let knots: Vec<String> = knots.iter().map(|k| real(*k)).collect();
+                        let head = format!(
+                            "{},({}),.UNSPECIFIED.,.F.,.F.,({}),({}),.UNSPECIFIED.",
+                            c.degree,
+                            pts.join(","),
+                            mults.join(","),
+                            knots.join(",")
+                        );
+                        if c.weights.iter().all(|w| (w - 1.0).abs() < 1e-15) {
+                            self.add(format!("IFCBSPLINECURVEWITHKNOTS({head})"))
+                        } else {
+                            let weights: Vec<String> = c.weights.iter().map(|w| real(*w)).collect();
+                            self.add(format!(
+                                "IFCRATIONALBSPLINECURVEWITHKNOTS({head},({}))",
+                                weights.join(",")
+                            ))
+                        }
+                    };
+                    let edge = self.add(format!("IFCEDGECURVE({va},{vb},{curve},.T.)"));
+                    oriented.push(self.add(format!("IFCORIENTEDEDGE(*,*,{edge},.T.)")));
+                }
+                let edge_loop = self.add(format!("IFCEDGELOOP(({}))", oriented.join(",")));
+                bounds.push(if k == 0 {
+                    self.add(format!("IFCFACEOUTERBOUND({edge_loop},.T.)"))
+                } else {
+                    self.add(format!("IFCFACEBOUND({edge_loop},.T.)"))
+                });
+            }
+            let pts: Vec<[f64; 3]> = outer.0.iter().flat_map(|c| c.points.clone()).collect();
+            let n = unit(outer.vector_area()).ok_or_else(|| Error("a face has no plane".into()))?;
+            let o = pts[0];
+            let x = pts
+                .iter()
+                .find_map(|p| {
+                    let e = sub(*p, o);
+                    unit(sub(e, scale(n, dot(e, n))))
+                })
+                .ok_or_else(|| Error("a face is a point".into()))?;
+            let at = self.point3(o);
+            let zd = self.direction(n);
+            let xd = self.direction(x);
+            let axes = self.add(format!("IFCAXIS2PLACEMENT3D({at},{zd},{xd})"));
+            let plane = self.add(format!("IFCPLANE({axes})"));
+            out.push(self.add(format!(
+                "IFCADVANCEDFACE(({}),{plane},.T.)",
+                bounds.join(",")
+            )));
+        }
+        let shell = self.add(format!("IFCOPENSHELL(({}))", out.join(",")));
+        Ok(self.add(format!("IFCSHELLBASEDSURFACEMODEL(({shell}))")))
     }
 
     /// A loft body (proposal 0027) as an `IfcAdvancedBrep`: flat faces on `IfcPlane`, twisted
@@ -1885,6 +1981,12 @@ fn lowest(body: &Body) -> Option<f64> {
         Body::Union { of } => of.iter().filter_map(lowest).reduce(f64::min),
         Body::Difference { from, .. } => lowest(from),
         Body::Revolution { .. } => None,
+        Body::Face { outer, .. } => outer
+            .0
+            .iter()
+            .flat_map(|c| &c.points)
+            .map(|p| p[2])
+            .reduce(f64::min),
         Body::Loft { sections } => sections.iter().flatten().map(|p| p[2]).reduce(f64::min),
     }
 }
@@ -2031,6 +2133,15 @@ fn outlines(p: &Profile) -> Vec<PlanItem> {
             .collect(),
         Profile::Union { of } => of.iter().flat_map(outlines).collect(),
         Profile::Difference { from, .. } => outlines(from),
+    }
+}
+
+/// The faces of a body: a face, or the faces of a union.
+fn collect_faces<'a>(b: &'a Body, out: &mut Vec<(&'a Loop, &'a [Loop])>) {
+    match b {
+        Body::Face { outer, holes } => out.push((outer, holes)),
+        Body::Union { of } => of.iter().for_each(|x| collect_faces(x, out)),
+        _ => {}
     }
 }
 

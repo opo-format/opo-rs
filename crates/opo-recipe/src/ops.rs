@@ -155,6 +155,7 @@ fn kind(s: &Shape) -> &'static str {
         Shape::Curve { .. } => "curve",
         Shape::Curve3 { .. } => "3D curve",
         Shape::Solid(_) => "solid",
+        Shape::Face(_) => "face",
         Shape::Text { .. } => "text",
     }
 }
@@ -510,6 +511,14 @@ pub(crate) fn apply(op: Op, plane: Plane, a: &[Value]) -> Result<Value, Error> {
             opt_num(op, "roll", a.get(2), 0.0)?,
             &Ends::read(op, &a[2.min(a.len())..])?,
         )?,
+        Op::Face => {
+            let holes = a.get(1).filter(|h| !matches!(h, Value::Null));
+            let region = match holes {
+                Some(h) => apply(Op::Difference, plane, &[arg(0).clone(), h.clone()])?,
+                None => arg(0).clone(),
+            };
+            face(&region)?
+        }
         Op::Loft => {
             let list = arg(0).as_list().ok_or_else(|| {
                 Error::Op("loft: 'sections' must be a list of closed 3D point lists".into())
@@ -825,6 +834,18 @@ fn transform_2d(
         .collect())
 }
 
+/// A mesh with its points mapped; a mirror also flips the triangles.
+fn move_mesh(s: Solid, f: &impl Fn(V3) -> V3, mirror: bool) -> Solid {
+    let mut faces = s.faces;
+    if mirror {
+        faces.iter_mut().for_each(|t| t.swap(1, 2));
+    }
+    Solid {
+        points: s.points.into_iter().map(f).collect(),
+        faces,
+    }
+}
+
 /// Apply a 3D map to solids and 3D curves; 2D geometry is an error. A mirror also flips the
 /// faces so they stay outward.
 fn transform_3d(
@@ -842,16 +863,8 @@ fn transform_3d(
                 other => other,
             };
             g.shape = match g.shape {
-                Shape::Solid(s) => {
-                    let mut faces = s.faces;
-                    if mirror {
-                        faces.iter_mut().for_each(|t| t.swap(1, 2));
-                    }
-                    Shape::Solid(Solid {
-                        points: s.points.into_iter().map(&f).collect(),
-                        faces,
-                    })
-                }
+                Shape::Solid(s) => Shape::Solid(move_mesh(s, &f, mirror)),
+                Shape::Face(s) => Shape::Face(move_mesh(s, &f, mirror)),
                 Shape::Curve3 { points } => Shape::Curve3 {
                     points: points.into_iter().map(&f).collect(),
                 },
@@ -1047,6 +1060,110 @@ pub(crate) fn extrude(profile: &Value, lo: f64, hi: f64) -> Result<Value, Error>
             let body = exact.and_then(|p| p.extruded(plane, lo, hi));
             let solid = Shape::Solid(Solid::new(pts, prism_faces(&t)));
             out.push(Geometry::new(solid).with_exact(body.map(|body| Exact::Body { body })));
+        }
+    }
+    Ok(list_value(out))
+}
+
+/// The exact faces of a profile placed in `plane` (proposal 0033): an area is one face, a union
+/// of areas a union of faces. A difference that is not an area with holes is only exact where
+/// its edges are straight.
+fn exact_face(profile: &Profile, place: &impl Fn([f64; 3]) -> V3, normal: V3) -> Option<Body> {
+    let one = |outer: &Loop, holes: &[Loop]| {
+        let mut face = Body::Face {
+            outer: outer.mapped(place),
+            holes: holes.iter().map(|h| h.mapped(place)).collect(),
+        };
+        // Loops turn counter-clockwise about the plane's normal.
+        if face.face_normal().is_some_and(|n| dot(n, normal) < 0.0)
+            && let Body::Face { outer, holes } = face
+        {
+            face = Body::Face {
+                outer: outer.reversed(),
+                holes: holes.iter().map(Loop::reversed).collect(),
+            };
+        }
+        face
+    };
+    match profile {
+        Profile::Area { outer, holes } => Some(one(outer, holes)),
+        Profile::Union { of } => of
+            .iter()
+            .map(|p| exact_face(p, place, normal))
+            .collect::<Option<Vec<_>>>()
+            .map(|of| Body::Union { of }),
+        Profile::Difference { .. } => {
+            let shape = profile.to_polygons()?;
+            exact_face(&Profile::polygons(&shape), place, normal)
+        }
+    }
+}
+
+/// `face` (proposal 0033): each region as flat surfaces of no thickness, placed where the
+/// region's plane puts it. The normal is the plane's: +z for `xy`, +y for `xz`, +x for `yz`.
+fn face(region: &Value) -> Result<Value, Error> {
+    let mut out = Vec::new();
+    for g in flatten(region)? {
+        let Shape::Region { plane, shape } = g.shape else {
+            return Err(Error::Op(format!(
+                "face: expected a region, got {}",
+                kind(&g.shape)
+            )));
+        };
+        let normal = match plane {
+            Plane::Xy => [0.0, 0.0, 1.0],
+            Plane::Xz => [0.0, 1.0, 0.0],
+            Plane::Yz => [1.0, 0.0, 0.0],
+            Plane::Profile => {
+                return Err(Error::Op(
+                    "face: a profile-plane region has no place in 3D".into(),
+                ));
+            }
+        };
+        let place = |p: [f64; 3]| plane.to_3d(p[0], p[1], p[2]).unwrap_or(p);
+        if shape.0.iter().map(geo::Area::unsigned_area).sum::<f64>() < 1e-12 {
+            return Err(Error::Op("face: the region has no area".into()));
+        }
+        let whole = match g.exact {
+            Some(Exact::Profile { profile, .. }) => Some(profile),
+            _ => None,
+        };
+        for (poly, exact) in exact_parts(shape, whole) {
+            let t = triangulate(&poly)?;
+            let points = t
+                .verts
+                .iter()
+                .map(|[u, v]| plane.to_3d(*u, *v, 0.0))
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut faces = t.tris.clone();
+            // Triangles turn counter-clockwise seen from the side the normal points to.
+            let flip = faces.first().is_some_and(|&[a, b, c]| {
+                dot(
+                    cross(sub(points[b], points[a]), sub(points[c], points[a])),
+                    normal,
+                ) < 0.0
+            });
+            if flip {
+                faces.iter_mut().for_each(|f| f.swap(1, 2));
+            }
+            let body = match exact {
+                Some(p) => exact_face(&p, &place, normal),
+                None => exact_face(
+                    &Profile::polygons(&MultiPolygon(vec![poly])),
+                    &place,
+                    normal,
+                ),
+            };
+            let Some(body) = body else {
+                return Err(Error::Op(
+                    "face: the region is a difference with curved edges and has no exact outline"
+                        .into(),
+                ));
+            };
+            out.push(
+                Geometry::new(Shape::Face(Solid { points, faces }))
+                    .with_exact(Some(Exact::Body { body })),
+            );
         }
     }
     Ok(list_value(out))
@@ -2738,5 +2855,135 @@ mod tests {
         assert!(apply(Op::Rectangle, Plane::Xy, &[n(1.0), pt(&[1.0, 1.0])]).is_err());
         assert!(apply(Op::Mirror, Plane::Xy, &[V::Null, V::String("z".into())]).is_err());
         assert!(apply(Op::Difference, Plane::Xy, &[V::Null, V::Null]).is_err());
+    }
+
+    fn faces(v: &V) -> Vec<Geometry> {
+        flatten(v).unwrap()
+    }
+    fn body(g: &Geometry) -> &Body {
+        match &g.exact {
+            Some(Exact::Body { body }) => body,
+            other => panic!("no exact face: {other:?}"),
+        }
+    }
+    fn rect(plane: Plane, w: f64, h: f64) -> V {
+        apply(Op::Rectangle, plane, &[pt(&[0.0, 0.0]), pt(&[w, h])]).unwrap()
+    }
+
+    #[test]
+    fn a_face_has_the_normal_of_its_plane() {
+        for (plane, normal) in [
+            (Plane::Xy, [0.0, 0.0, 1.0]),
+            (Plane::Xz, [0.0, 1.0, 0.0]),
+            (Plane::Yz, [1.0, 0.0, 0.0]),
+        ] {
+            let f = apply(Op::Face, plane, &[rect(plane, 1.5, 2.4)]).unwrap();
+            let g = faces(&f);
+            assert_eq!(g.len(), 1);
+            let b = body(&g[0]);
+            assert!(b.is_face() && b.volume() == 0.0);
+            assert!((b.face_area().unwrap() - 3.6).abs() < 1e-12);
+            let got = b.face_normal().unwrap();
+            assert!(got.iter().zip(normal).all(|(a, e)| (a - e).abs() < 1e-12));
+            // The mesh turns the same way: its triangles' normals agree with the face's.
+            let Shape::Face(m) = &g[0].shape else {
+                panic!("not a face")
+            };
+            assert_eq!(m.faces.len(), 2);
+            for &[a, b, c] in &m.faces {
+                let t = cross(sub(m.points[b], m.points[a]), sub(m.points[c], m.points[a]));
+                assert!(dot(t, normal) > 0.0);
+            }
+            assert!(g[0].solid().is_none());
+        }
+    }
+
+    #[test]
+    fn a_face_with_holes_and_arcs_is_measured_exactly() {
+        let big = rect(Plane::Xz, 1.5, 2.4);
+        let hole = apply(Op::Circle, Plane::Xz, &[pt(&[0.75, 1.2]), n(0.2), n(24.0)]).unwrap();
+        let f = apply(Op::Face, Plane::Xz, &[big, V::List(vec![hole])]).unwrap();
+        let g = faces(&f);
+        let want = 3.6 - std::f64::consts::PI * 0.04;
+        assert!((body(&g[0]).face_area().unwrap() - want).abs() < 1e-12);
+    }
+
+    #[test]
+    fn a_face_moves_turns_and_mirrors_with_its_normal() {
+        let f = apply(Op::Face, Plane::Xz, &[rect(Plane::Xz, 1.0, 2.0)]).unwrap();
+        let moved = apply(Op::Move, Plane::Xy, &[f.clone(), pt(&[1.0, 2.0, 3.0])]).unwrap();
+        assert_eq!(
+            body(&faces(&moved)[0]).face_normal().unwrap(),
+            [0.0, 1.0, 0.0]
+        );
+        let turned = apply(
+            Op::Rotate,
+            Plane::Xy,
+            &[f.clone(), pt(&[0.0, 0.0, 0.0]), n(90.0)],
+        )
+        .unwrap();
+        let t = body(&faces(&turned)[0]).face_normal().unwrap();
+        assert!((t[0] + 1.0).abs() < 1e-12 && t[1].abs() < 1e-12);
+        let mirrored = apply(Op::Mirror, Plane::Xy, &[f, V::String("y".into())]).unwrap();
+        let g = faces(&mirrored);
+        let m = body(&g[0]).face_normal().unwrap();
+        assert!((m[1] + 1.0).abs() < 1e-12);
+        let Shape::Face(mesh) = &g[0].shape else {
+            panic!("not a face")
+        };
+        let [a, b, c] = mesh.faces[0];
+        let tri = cross(
+            sub(mesh.points[b], mesh.points[a]),
+            sub(mesh.points[c], mesh.points[a]),
+        );
+        assert!(tri[1] < 0.0);
+    }
+
+    #[test]
+    fn a_face_is_not_a_region_or_a_solid() {
+        let f = apply(Op::Face, Plane::Xz, &[rect(Plane::Xz, 1.0, 1.0)]).unwrap();
+        let e = apply(Op::Extrude, Plane::Xz, &[f.clone(), n(0.0), n(1.0)]).unwrap_err();
+        assert!(e.to_string().contains("face"), "{e}");
+        assert!(
+            apply(
+                Op::Difference,
+                Plane::Xz,
+                &[f.clone(), rect(Plane::Xz, 1.0, 1.0)]
+            )
+            .is_err()
+        );
+        let solid = apply(Op::Box, Plane::Xy, &[pt(&[0.0; 3]), pt(&[1.0; 3])]).unwrap();
+        assert!(apply(Op::Difference, Plane::Xy, &[solid, f]).is_err());
+    }
+
+    #[test]
+    fn a_region_with_no_area_or_in_the_profile_plane_has_no_face() {
+        let flat = apply(
+            Op::Rectangle,
+            Plane::Xz,
+            &[pt(&[0.0, 0.0]), pt(&[0.0, 1.0])],
+        )
+        .unwrap();
+        let e = apply(Op::Face, Plane::Xz, &[flat]).unwrap_err();
+        assert!(e.to_string().contains("no area"), "{e}");
+        let p = rect(Plane::Profile, 1.0, 1.0);
+        assert!(apply(Op::Face, Plane::Profile, &[p]).is_err());
+    }
+
+    #[test]
+    fn a_region_of_two_parts_is_two_faces() {
+        let a = rect(Plane::Xz, 1.0, 1.0);
+        let b = apply(
+            Op::Rectangle,
+            Plane::Xz,
+            &[pt(&[2.0, 0.0]), pt(&[3.0, 2.0])],
+        )
+        .unwrap();
+        let u = apply(Op::Union, Plane::Xz, &[V::List(vec![a, b])]).unwrap();
+        let f = apply(Op::Face, Plane::Xz, &[u]).unwrap();
+        let g = faces(&f);
+        assert_eq!(g.len(), 2);
+        let total: f64 = g.iter().map(|g| body(g).face_area().unwrap()).sum();
+        assert!((total - 3.0).abs() < 1e-12);
     }
 }

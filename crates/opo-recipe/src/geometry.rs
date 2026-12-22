@@ -110,6 +110,10 @@ pub enum Shape {
     },
     /// A closed mesh.
     Solid(Solid),
+    /// A face (proposal 0033): a flat surface with no thickness, as an open triangle mesh in
+    /// object coordinates. Its triangles turn counter-clockwise seen from the side its normal
+    /// points to. The exact face is [`crate::exact::Body::Face`].
+    Face(Solid),
     /// A text label.
     Text {
         /// Plane.

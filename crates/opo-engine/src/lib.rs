@@ -246,10 +246,10 @@ impl Object {
     }
 }
 
-/// One solid of an object's model.
+/// One solid of an object's model, or one face (proposal 0033).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Part {
-    /// The exact solid.
+    /// The exact solid, or the exact face.
     pub body: Body,
     /// Material key in the object's materials.
     pub material: Option<String>,
@@ -257,6 +257,30 @@ pub struct Part {
     pub part: Option<String>,
     /// Part category, for levels of detail (proposal 0005).
     pub category: Option<PartCategory>,
+}
+
+impl Part {
+    /// What the part is (proposal 0033): `"face"` for a flat surface with no thickness,
+    /// `"solid"` for everything else.
+    pub fn kind(&self) -> &'static str {
+        if self.body.is_face() { "face" } else { "solid" }
+    }
+
+    /// The area of a face, in m², exactly (arcs stay arcs); `None` for a solid.
+    pub fn area(&self) -> Option<f64> {
+        self.body.face_area()
+    }
+
+    /// The unit normal of a face by the right-hand rule on its outline; `None` for a solid
+    /// and for a union of faces.
+    pub fn normal(&self) -> Option<[f64; 3]> {
+        self.body.face_normal()
+    }
+
+    /// The volume of the part in m³: 0 for a face, which no volume or weight counts.
+    pub fn volume(&self) -> f64 {
+        self.body.volume()
+    }
 }
 
 /// Where a hosted object stands and how it flips (opo#50): its insertion point, directions and
@@ -460,7 +484,7 @@ impl Evaluated<'_> {
                 continue;
             }
             for g in self.ev.items(&item.geometry).map_err(err)? {
-                if g.solid().is_none() {
+                if g.solid().is_none() && !matches!(g.shape, opo_recipe::Shape::Face(_)) {
                     continue;
                 }
                 let body = match &g.exact {

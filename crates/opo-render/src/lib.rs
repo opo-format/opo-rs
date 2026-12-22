@@ -1019,7 +1019,7 @@ fn draw_2d(
                     )
                     .unwrap();
                 }
-                Shape::Curve3 { .. } | Shape::Solid(_) => {}
+                Shape::Curve3 { .. } | Shape::Solid(_) | Shape::Face(_) => {}
             }
         }
     }
