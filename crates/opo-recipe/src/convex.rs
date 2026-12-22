@@ -486,6 +486,14 @@ pub fn from_body(body: &Body) -> Option<Vec<Convex>> {
             Some(
                 t.tris
                     .iter()
+                    .filter(|&&[a, b, c]| {
+                        // Three corners in a line (the nosings of a stair's stringer) make a
+                        // triangle with no area, whose prism has no volume but whose faces
+                        // would be given a wrong side: it is left out.
+                        let (p, q, r) = (t.verts[a], t.verts[b], t.verts[c]);
+                        let twice = (q[0] - p[0]) * (r[1] - p[1]) - (r[0] - p[0]) * (q[1] - p[1]);
+                        twice.abs() > 1e-12
+                    })
                     .map(|&[a, b, c]| {
                         Convex::prism(
                             [from2(t.verts[a]), from2(t.verts[b]), from2(t.verts[c])],
@@ -580,6 +588,46 @@ mod tests {
             rise: 0.0,
         };
         assert!(union_volume(&[&round]).is_none());
+    }
+
+    #[test]
+    fn corners_in_a_line_leave_no_phantom_volume() {
+        // The side of a stair's stringer: a sawtooth whose nosings lie on one line.
+        let pts: Vec<V> = vec![
+            [3.24, 0.49999999999999994, 1.5882352941176472],
+            [3.24, 0.49999999999999994, 1.4382352941176473],
+            [3.24, 0.5433254343282882, 1.4382352941176473],
+            [3.24, 2.74, 2.8226940539947765],
+            [3.24, 2.74, 3.0],
+            [3.24, 2.46, 3.0],
+            [3.24, 2.46, 2.823529411764706],
+            [3.24, 2.18, 2.823529411764706],
+            [3.24, 2.18, 2.647058823529412],
+            [3.24, 1.9000000000000001, 2.647058823529412],
+            [3.24, 1.9000000000000001, 2.4705882352941178],
+            [3.24, 1.62, 2.4705882352941178],
+            [3.24, 1.62, 2.294117647058824],
+            [3.24, 1.34, 2.294117647058824],
+            [3.24, 1.34, 2.1176470588235294],
+            [3.24, 1.06, 2.1176470588235294],
+            [3.24, 1.06, 1.9411764705882355],
+            [3.24, 0.78, 1.9411764705882355],
+            [3.24, 0.78, 1.7647058823529413],
+            [3.24, 0.49999999999999994, 1.7647058823529413],
+        ];
+        let body = Body::Extrusion {
+            outer: Loop::polygon(&pts),
+            holes: vec![],
+            direction: [-1.0, 0.0, 0.0],
+        };
+        let pieces = from_body(&body).unwrap();
+        assert!(
+            (vol(&pieces) - body.volume()).abs() < 1e-9,
+            "{} {}",
+            vol(&pieces),
+            body.volume()
+        );
+        assert!((union_volume(&[&body]).unwrap() - body.volume()).abs() < 1e-9);
     }
 
     #[test]
