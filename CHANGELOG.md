@@ -6,7 +6,17 @@ The rules for what is listed and when it may break are in [BREAKING-CHANGES.md](
 
 For a longer walk through a move, see [upgrading-the-engine.md](https://github.com/opo-format/opo/blob/main/docs/applications/upgrading-the-engine.md) in the standard.
 
-## Unreleased
+## 0.5.0 (breaking)
+
+### Fault in 0.4.0, fixed here
+
+`Body::exact_volume` in 0.4.0 counted the shared space twice when a body that was already a difference was cut again by a cutter overlapping the first cutters (opo-rs#305). The volume came out too small, and an audit could report an overlap that does not exist. It is fixed (opo-rs#309). **Do:** move to 0.5.0 from 0.4.0 or earlier. When one of the cutters is curved and they overlap, `exact_volume` now returns an error instead of a number (as before 0.4.0's change). **Do:** handle that error, for example by measuring the body in pieces.
+
+### Breaking for applications
+
+- `opo_recipe::Evaluation` has a new field `warnings` (filled by `run`). **Do:** end a struct literal with `warnings: Vec::new()`. Code that only reads an `Evaluation` is not affected. Read the warnings with `Evaluated::warnings()`.
+
+### Added
 
 - Fix (no API change): `opo scene` drew nothing for a wall along an arc that meets no other wall (a regression of the join change just before); it is drawn from its own path again.
 - Wall joins with arcs (no API change): a wall along an arc and a straight wall now join as a T when the stem ends on the other wall's face or anywhere inside its thickness, not only on its core line (it was refused with "lies along ... not supported"). `Profile::polygons` drops points closer than a micrometre, so a joined arc wall's outline no longer has edges of a few nanometres that IfcOpenShell could not mesh.
