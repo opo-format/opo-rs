@@ -268,7 +268,11 @@ fn property_sets_take_values_from_ifc_properties_first() {
             .unwrap_or_else(|| panic!("no property {name}"))
     };
     let lining = set("Pset_DoorLiningProperties");
-    assert!(property(&lining, "LiningThickness").contains("IFCPOSITIVELENGTHMEASURE(0.017)"));
+    // IFC 4.3 types LiningThickness and ThresholdThickness as non-negative lengths: the door
+    // has no threshold, and 0 is not a positive length.
+    assert!(property(&lining, "LiningThickness").contains("IFCNONNEGATIVELENGTHMEASURE(0.017)"));
+    assert!(property(&lining, "ThresholdThickness").contains("IFCNONNEGATIVELENGTHMEASURE(0.0)"));
+    assert!(!f.contains("IFCPOSITIVELENGTHMEASURE(0.0)"));
     assert!(property(&lining, "CasingThickness").contains("IFCPOSITIVELENGTHMEASURE(0.06)"));
     // The door has no threshold: its depth is null and is not written.
     assert!(!lining.is_empty());
