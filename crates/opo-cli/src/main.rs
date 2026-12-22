@@ -2,6 +2,7 @@
 
 mod audit;
 mod changes;
+mod sheet;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -27,7 +28,7 @@ Usage:
   opo render FOLDER [--root DIR] [--view plan|model|elevation|section] [--axis x|y] [--representation ID]
              [--side front|back] [--scale N] [--values JSON] [--inputs JSON] [-o FILE.svg]
              [--in HOST_FOLDER [--at X] [--host-values JSON] [--host-inputs JSON]]
-  opo scene SPEC.json [-o FILE.svg]
+  opo scene SPEC.json [--view plan|ceiling] [--cut-height M] [--beams] [-o FILE.svg]
   opo section SPEC.json [--axis x|y] [--at N] [-o FILE.svg]
   opo exact SPEC.json [-o FILE.json|FILE.ifc] [--schema ifc4x3|ifc4]
   opo fingerprint BUILT_ROOT [-o FILE.json] [OBJECT...]
@@ -477,6 +478,72 @@ fn render(args: &[String]) -> Result<bool, String> {
         None => print!("{svg}"),
     }
     Ok(true)
+}
+
+/// `opo scene SPEC.json [--view plan|ceiling] [--cut-height M] [--beams] [-o FILE.svg]`: the plan
+/// of a scene. A scene with slabs, coverings or objects placed in them, or `--view ceiling`, is
+/// drawn as a sheet (see [`sheet`]); any other scene as `opo walls`.
+fn scene(args: &[String]) -> Result<bool, String> {
+    let mut o = sheet::Options::default();
+    let mut rest = Vec::new();
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--view" => match it.next().map(String::as_str) {
+                Some("plan") => o.ceiling = false,
+                Some("ceiling") => o.ceiling = true,
+                _ => return Err("--view of a scene is plan or ceiling".into()),
+            },
+            "--cut-height" => {
+                o.cut_height = Some(
+                    it.next()
+                        .and_then(|v| v.parse().ok())
+                        .ok_or("--cut-height needs a number (metres above the storey)")?,
+                )
+            }
+            "--beams" => o.beams = true,
+            _ => rest.push(arg.clone()),
+        }
+    }
+    let file = rest
+        .iter()
+        .find(|a| !a.starts_with('-') && !rest_is_out(&rest, a));
+    let spec_json = match file {
+        Some(f) => {
+            let text = std::fs::read_to_string(f).map_err(|e| format!("{f}: {e}"))?;
+            Some(
+                serde_json::from_str::<serde_json::Value>(&text)
+                    .map_err(|e| format!("{f}: {e}"))?,
+            )
+        }
+        None => None,
+    };
+    let Some(spec_json) = spec_json.filter(|j| sheet::wants_sheet(j, &o)) else {
+        if o.cut_height.is_some() || o.beams {
+            return Err(
+                "--cut-height and --beams apply to scenes with elements or --view ceiling".into(),
+            );
+        }
+        return walls(&rest);
+    };
+    let out = rest
+        .iter()
+        .position(|a| a == "-o")
+        .and_then(|i| rest.get(i + 1));
+    let svg = sheet::scene_sheet(&spec_json, &o)?;
+    match out {
+        Some(f) => std::fs::write(f, svg).map_err(|e| format!("{f}: {e}"))?,
+        None => print!("{svg}"),
+    }
+    Ok(true)
+}
+
+/// Whether `arg` is the file after `-o` in `args`.
+fn rest_is_out(args: &[String], arg: &String) -> bool {
+    args.iter()
+        .position(|a| a == "-o")
+        .and_then(|i| args.get(i + 1))
+        .is_some_and(|f| std::ptr::eq(f, arg))
 }
 
 /// `opo walls SPEC.json [-o FILE]`: several walls joined in plan.
@@ -1559,7 +1626,8 @@ fn main() -> ExitCode {
         Some("pack") => pack(&args[1..]),
         Some("unpack") => unpack(&args[1..]),
         Some("render") => render(&args[1..]),
-        Some("walls" | "scene") => walls(&args[1..]),
+        Some("scene") => scene(&args[1..]),
+        Some("walls") => walls(&args[1..]),
         Some("section") => scene_section(&args[1..]),
         Some("exact") => exact(&args[1..]),
         Some("audit") => audit(&args[1..]),
