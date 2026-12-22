@@ -26,10 +26,38 @@ def top(e):
         e = up
 
 
+def mesh_of(shape):
+    v = np.array(shape.geometry.verts).reshape(-1, 3)
+    t = np.array(shape.geometry.faces).reshape(-1, 3)
+    return trimesh.Trimesh(v, t, process=True)
+
+
+def with_openings(e, plain, settings):
+    """The element with each of its openings taken out one at a time, as IFC defines it.
+
+    IfcOpenShell fuses all the openings of an element into one solid before it subtracts them,
+    and drops a notch that touches the main opening along a line only (a round window and the
+    notch for its sill board). The wall is taken without openings and cut by each in turn.
+    """
+    openings = [r.RelatedOpeningElement for r in (e.HasOpenings or [])]
+    if len(openings) < 2:
+        return None
+    try:
+        m = mesh_of(ifcopenshell.geom.create_shape(plain, e))
+        for o in openings:
+            m = trimesh.boolean.difference([m, mesh_of(ifcopenshell.geom.create_shape(settings, o))], engine="manifold")
+        return m
+    except (RuntimeError, ValueError):
+        return None
+
+
 def main(path):
     f = ifcopenshell.open(path)
     settings = ifcopenshell.geom.settings()
     settings.set("use-world-coords", True)
+    plain = ifcopenshell.geom.settings()
+    plain.set("use-world-coords", True)
+    plain.set("disable-opening-subtractions", True)
     items = []
     skipped = []
     for e in f.by_type("IfcElement"):
@@ -39,9 +67,9 @@ def main(path):
             s = ifcopenshell.geom.create_shape(settings, e)
         except RuntimeError:
             continue  # no body
-        v = np.array(s.geometry.verts).reshape(-1, 3)
-        t = np.array(s.geometry.faces).reshape(-1, 3)
-        m = trimesh.Trimesh(v, t, process=True)
+        m = with_openings(e, plain, settings)
+        if m is None:
+            m = mesh_of(s)
         # An element can be several closed pieces (a door's leaf and frame, a window's panes).
         for piece in m.split(only_watertight=False):
             if piece.is_volume:
