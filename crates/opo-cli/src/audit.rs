@@ -111,6 +111,35 @@ fn variants(obj: &opo_engine::Object) -> Vec<(String, Map<String, Value>)> {
     out
 }
 
+/// Each length at half and at twice its default (kept within its limits), one at a time: the
+/// extremes of a realistic size.
+fn size_variants(obj: &opo_engine::Object) -> Vec<(String, Map<String, Value>)> {
+    let mut out = Vec::new();
+    for p in &obj.definition().parameters {
+        let Some(d) = p.default.as_f64().filter(|d| *d > 0.0) else {
+            continue;
+        };
+        if serde_json::to_value(p.kind).ok() != Some(json!("length")) {
+            continue;
+        }
+        for (label, k) in [("x0.5", 0.5), ("x2", 2.0)] {
+            let mut v = d * k;
+            if let Some(l) = &p.limits {
+                v = v
+                    .max(l.min.unwrap_or(f64::MIN))
+                    .min(l.max.unwrap_or(f64::MAX));
+            }
+            if (v - d).abs() > 1e-9 {
+                out.push((
+                    format!("{}={label}", p.name),
+                    Map::from_iter([(p.name.clone(), json!(v))]),
+                ));
+            }
+        }
+    }
+    out
+}
+
 /// Findings for the parts of one model: `(is_error, finding)`.
 fn check_parts(parts: &[Part], base: &Value) -> Vec<(bool, Value)> {
     let mut out = Vec::new();
@@ -287,9 +316,10 @@ fn check_plan(
 }
 
 /// Audit the built objects under `root/library/objects` (all, or those named).
+/// With `sizes`, build only each length at half and twice its default instead.
 /// With `plans`, also compare each plan with the 3D model (warnings only: a plan may show
 /// clearances, swings and simplified shapes on purpose).
-pub fn run(root: &Path, only: &[String], plans: bool) -> Result<bool, String> {
+pub fn run(root: &Path, only: &[String], plans: bool, sizes: bool) -> Result<bool, String> {
     let built = root.join("library/objects");
     let lib = Library::new(root);
     let mut ids: Vec<String> = std::fs::read_dir(&built)
@@ -311,7 +341,11 @@ pub fn run(root: &Path, only: &[String], plans: bool) -> Result<bool, String> {
         let obj = lib
             .load(&built.join(id))
             .map_err(|e| format!("{id}: {e}"))?;
-        for (variant, values) in variants(&obj) {
+        for (variant, values) in if sizes {
+            size_variants(&obj)
+        } else {
+            variants(&obj)
+        } {
             let base = json!({ "id": id, "variant": variant });
             let ev = match obj.evaluate(&lib, &values, &Map::new(), None) {
                 Ok(e) => e,

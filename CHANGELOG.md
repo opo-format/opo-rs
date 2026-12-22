@@ -14,12 +14,14 @@ These types are now `#[non_exhaustive]`, so that adding a field or a variant lat
 
 - You can no longer write a struct of these types out in full, or match one without `..`. **Do:** for a placement, `Placement::new(object, wall, at)` with `.with_height()`, `.with_offset()`, `.with_from()` and `.with_width()`. A value you already hold can still have its fields changed.
 - A `match` on `Body` (or on `Anchor`) needs a catch-all arm. **Do:** make that arm report the part you do not know (an error, or a message to the user). Never skip it silently: the part would vanish from the model.
+- `opo_ifc::Info` has a new field `properties` (property sets the application adds to an element). **Do:** end a literal with `..Info::default()`.
 
 Upgrade once, from your pin straight to this version, not through 0.3.0.
 
 ### Added (not breaking)
 
 - `Evaluated::plan_texts(lod)` and `PlanText`: the texts an object draws in its plan (a stair's `UP`/`DN`), each with its string, position, angle and height on paper in millimetres, class, role and category. `plan_symbols` still gives only curves and areas.
+- `opo_ifc::Property` and `PropertyValue`: text, length (m), angle (degrees), real, integer and boolean properties in property sets of the application's choosing, on walls, hosted objects and free objects.
 - Provenance for numbers inside formulas and for options of a choice (proposal 0042): `opo::provenance` paths may end in `@<number>` or `@<number>#<n>`, and `parameters.<name>.options.<value>` names an option. New in `opo_model`: `split_provenance_path`, `numeric_literals`, `LiteralSelector`; in `opo_check`: `provenance_names_value`. `opo build` copies a top-level `provenance:` map of `object.yaml` into `opo::provenance`. `opo check --sources` lists every value to verify.
 
 ## 0.2.0 and 0.3.0 (compared with 0.1.0)
