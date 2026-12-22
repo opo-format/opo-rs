@@ -133,9 +133,9 @@ pub fn bake(doc: &mut Document, resolver: &dyn Resolver, base: &str) -> Result<B
             continue;
         };
         let table = opo_model::LodTable::default();
-        // Layer solids (`role: layer`, decision 0031) are not part of the 3D shape: not baked.
+        // Layer solids (`role: layer_solid`, decision 0031) are not part of the 3D shape: not baked.
         let drawn = opo_recipe::derive::drawn_items(rep, &table)
-            .filter(|i| i.role.as_deref() != Some("layer"));
+            .filter(|i| i.role.as_deref() != Some("layer_solid"));
         for (k, item) in drawn.enumerate() {
             for (j, g) in ev
                 .items(&item.geometry)

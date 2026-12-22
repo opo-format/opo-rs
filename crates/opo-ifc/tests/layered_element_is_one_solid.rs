@@ -1,5 +1,5 @@
 //! Every layered element is one solid; its layers are drawn, not modelled (decision 0031). A
-//! slab whose layer solids have `role: layer` is written as one solid, with its layer set.
+//! slab whose layer solids have `role: layer_solid` is written as one solid, with its layer set.
 
 use std::path::{Path, PathBuf};
 
@@ -31,7 +31,7 @@ fn copy(from: &Path, to: &Path) {
 }
 
 /// Every `items` list of the medium and high models: the body, then the layer solids with
-/// `role: layer` (what the library writes after decision 0031).
+/// `role: layer_solid` (what the library writes after decision 0031).
 fn one_solid_models(v: &mut Value) {
     match v {
         Value::Object(m) => {
@@ -44,7 +44,7 @@ fn one_solid_models(v: &mut Value) {
                     "items".into(),
                     json!([
                         {"geometry": "body", "material": "layers[core_index].material"},
-                        {"geometry": "layer_solids", "material": "each.material", "part": "Layer", "role": "layer"}
+                        {"geometry": "layer_solids", "material": "each.material", "part": "Layer", "role": "layer_solid"}
                     ]),
                 );
             }

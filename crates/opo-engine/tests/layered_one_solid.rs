@@ -1,4 +1,4 @@
-//! A slab whose layer solids have `role: layer` (decision 0031): one solid in 3D, and the same
+//! A slab whose layer solids have `role: layer_solid` (decision 0031): one solid in 3D, and the same
 //! layers, cuts and volumes as before.
 
 use std::path::{Path, PathBuf};
@@ -41,7 +41,7 @@ fn one_solid_models(v: &mut Value) {
                     "items".into(),
                     json!([
                         {"geometry": "body", "material": "layers[core_index].material"},
-                        {"geometry": "layer_solids", "material": "each.material", "part": "Layer", "role": "layer"}
+                        {"geometry": "layer_solids", "material": "each.material", "part": "Layer", "role": "layer_solid"}
                     ]),
                 );
             }
@@ -115,5 +115,5 @@ fn layers_of_a_slab_are_read_from_role_layer_and_the_model_is_one_solid() {
     let table = opo_model::LodTable::default();
     let items = opo_recipe::derive::source_items(def, &d, None, &table).unwrap();
     assert_eq!(items.len(), 1);
-    assert_eq!(items[0].role.as_deref(), Some("layer"));
+    assert_eq!(items[0].role.as_deref(), Some("layer_solid"));
 }

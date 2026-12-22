@@ -471,7 +471,7 @@ impl Evaluated<'_> {
         self.parts(&id, rep.items.iter().flatten(), false)
     }
 
-    /// The layer solids of the model at `lod`: the items with `role: layer` (decision 0031).
+    /// The layer solids of the model at `lod`: the items with `role: layer_solid` (decision 0031).
     /// They are for hatching, cuts between elements and quantities, never part of the object's
     /// 3D shape, so [`Evaluated::model`] leaves them out. Empty when the model has none.
     pub fn layer_parts(&self, lod: Lod) -> Result<Vec<Part>, Error> {
@@ -483,7 +483,7 @@ impl Evaluated<'_> {
             .items
             .iter()
             .flatten()
-            .filter(|i| i.role.as_deref() == Some("layer"));
+            .filter(|i| i.role.as_deref() == Some("layer_solid"));
         self.parts(&id, items, true)
     }
 
@@ -498,7 +498,7 @@ impl Evaluated<'_> {
         let mut out = Vec::new();
         for item in items {
             if item.role.as_deref() == Some("void")
-                || (!with_layers && item.role.as_deref() == Some("layer"))
+                || (!with_layers && item.role.as_deref() == Some("layer_solid"))
             {
                 continue;
             }
