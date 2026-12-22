@@ -6,7 +6,7 @@ The rules for what is listed and when it may break are in [BREAKING-CHANGES.md](
 
 For a longer walk through a move, see [upgrading-the-engine.md](https://github.com/opo-format/opo/blob/main/docs/applications/upgrading-the-engine.md) in the standard.
 
-## Unreleased (the next version raises `y`: breaking)
+## 0.4.0 (breaking)
 
 ### Breaking for applications
 
