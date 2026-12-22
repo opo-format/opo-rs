@@ -550,9 +550,20 @@ fn xy_box(pts: impl Iterator<Item = [f64; 3]>) -> Option<[f64; 4]> {
 
 fn curve_points(c: &opo_engine::NurbsCurve) -> Vec<[f64; 3]> {
     let (t0, t1) = (c.knots[c.degree], c.knots[c.points.len()]);
-    (0..=16)
-        .map(|k| c.point_at(t0 + (t1 - t0) * k as f64 / 16.0))
+    (0..=64)
+        .map(|k| c.point_at(t0 + (t1 - t0) * k as f64 / 64.0))
         .collect()
+}
+
+/// Points along the outer boundaries of a profile that is not all straight lines (a difference
+/// counts as its first profile: a box that may be a little too big, for a warning).
+fn profile_points(p: &opo_engine::Profile) -> Vec<[f64; 3]> {
+    use opo_engine::Profile;
+    match p {
+        Profile::Area { outer, .. } => outer.0.iter().flat_map(curve_points).collect(),
+        Profile::Union { of } => of.iter().flat_map(profile_points).collect(),
+        Profile::Difference { from, .. } => profile_points(from),
+    }
 }
 
 /// Where an object's plan reaches (x, y) at a level of detail: what is cut from the 3D and
@@ -573,10 +584,14 @@ fn plan_box(ev: &opo_engine::Evaluated, lod: Lod) -> Option<[f64; 4]> {
             pts.extend(curve_points(c));
         }
         if let Some(area) = &item.area {
-            if let Some(mp) = area.to_polygons() {
-                for poly in &mp.0 {
-                    pts.extend(poly.exterior().coords().map(|c| [c.x, c.y, 0.0]));
+            match area.to_polygons() {
+                Some(mp) => {
+                    for poly in &mp.0 {
+                        pts.extend(poly.exterior().coords().map(|c| [c.x, c.y, 0.0]));
+                    }
                 }
+                // An area with a curved edge (a round table top): its outer boundary.
+                None => pts.extend(profile_points(area)),
             }
         }
     }
@@ -809,5 +824,42 @@ mod tests {
         ];
         let f = check_parts(&over, &base);
         assert!(f.len() == 1 && f[0].0 && f[0].1["kind"] == "overlap");
+    }
+
+    /// A round area (a table top) reaches its whole circle in plan, not nothing.
+    #[test]
+    fn a_circle_area_gives_its_whole_box() {
+        let top = opo_engine::Profile::Area {
+            outer: opo_engine::Loop::circle([0.0, 0.8], 0.8, 0.0),
+            holes: Vec::new(),
+        };
+        assert!(top.to_polygons().is_none(), "a circle is not made of lines");
+        let b = xy_box(profile_points(&top).into_iter()).unwrap();
+        for (got, want) in b.iter().zip([-0.8, 0.0, 0.8, 1.6]) {
+            assert!((got - want).abs() < 1e-9, "box {b:?}");
+        }
+    }
+
+    /// A union counts every part; a difference its first.
+    #[test]
+    fn a_union_counts_every_part() {
+        let disc = |x: f64| opo_engine::Profile::Area {
+            outer: opo_engine::Loop::circle([x, 0.0], 0.5, 0.0),
+            holes: Vec::new(),
+        };
+        let both = opo_engine::Profile::Union {
+            of: vec![disc(0.0), disc(2.0)],
+        };
+        let b = xy_box(profile_points(&both).into_iter()).unwrap();
+        assert!(
+            (b[0] + 0.5).abs() < 1e-9 && (b[2] - 2.5).abs() < 1e-9,
+            "box {b:?}"
+        );
+        let cut = opo_engine::Profile::Difference {
+            from: Box::new(disc(0.0)),
+            minus: vec![disc(2.0)],
+        };
+        let b = xy_box(profile_points(&cut).into_iter()).unwrap();
+        assert!((b[2] - 0.5).abs() < 1e-9, "box {b:?}");
     }
 }
