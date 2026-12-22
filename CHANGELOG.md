@@ -30,6 +30,7 @@ Upgrade once, from your pin straight to this version, not through 0.3.0.
 
 ### Added (not breaking)
 
+- Two layers of one element keep the line between them in drawings (decision 0032): `CutPart::layer` says which layer a solid belongs to, and `merge_by_layer` joins regions by material across elements but never two layers of one element (a roof layer is many solids). `merge_by_material` is unchanged. `opo scene` and `opo section` use it.
 - `opo section` draws the cones of a curved roof (a revolved layer, as in roof-pitched 0.13) as small straight pieces, so each layer of a rounded corner is hatched. Only the drawing is approximate; volumes and IFC stay exact.
 - `opo_ifc::Free::transform` and `Free::with_transform`: a free object with a placement in 3D, a tilt or a mirror, before its turn about the vertical (opo-rs#118).
 - `SceneWall::layer_volumes`: each layer's volume, gross and net, in m³ (proposal 0021: weights by layer for layers of different length).

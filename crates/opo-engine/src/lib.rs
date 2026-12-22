@@ -17,7 +17,7 @@ use opo_model::{Lod, PartCategory, TypeDefinition};
 pub use opo_recipe::cuts;
 mod elements;
 mod shaped;
-pub use elements::{CutPart, SceneElement, merge_by_material};
+pub use elements::{CutPart, SceneElement, merge_by_layer, merge_by_material};
 use opo_recipe::exact::Exact;
 pub use opo_recipe::exact::{Body, LoftFace, Loop, NurbsCurve, Profile, area_vector, loft_faces};
 use serde::{Deserialize, Serialize};
@@ -499,6 +499,37 @@ impl Evaluated<'_> {
             .flatten()
             .filter(|i| i.role.as_deref() == Some("layer_solid"));
         self.parts(&id, items, true)
+    }
+
+    /// The layer each part of [`Evaluated::layer_parts`] belongs to, as a position in `layers`.
+    /// An item that gives a whole number of solids for each layer (a plane for each slope of a
+    /// roof, a cone for each corner) gives them layer by layer; any other item gives one solid
+    /// for each layer.
+    pub fn layer_indices(&self, lod: Lod) -> Result<Vec<usize>, Error> {
+        let id = format!("model.{}", lod_suffix(lod));
+        let Some(rep) = self.object.def.representation(&id) else {
+            return Ok(Vec::new());
+        };
+        let layers = match self.ev.eval("layers") {
+            Ok(opo_feel::Value::List(ls)) => ls.len(),
+            _ => 0,
+        };
+        let mut out = Vec::new();
+        for item in rep
+            .items
+            .iter()
+            .flatten()
+            .filter(|i| i.role.as_deref() == Some("layer_solid"))
+        {
+            let count = self.parts(&id, [item], true)?.len();
+            let each = if layers > 0 && count % layers == 0 {
+                count / layers
+            } else {
+                1
+            };
+            out.extend((0..count).map(|j| j / each.max(1)));
+        }
+        Ok(out)
     }
 
     /// The exact solids of representation items (voids left out), as parts. `id` names the
@@ -2444,6 +2475,7 @@ fn cut_elements(
                     volume: cut_layer.volume,
                     footprint: elements::footprint_of(&cut_layer),
                     trimmed: shape.is_some().then(|| left_for_section.clone()),
+                    layer: k,
                 });
                 let _ = k;
                 continue;
@@ -2457,6 +2489,7 @@ fn cut_elements(
                 volume: elements::volume(&now),
                 footprint: elements::footprint(&now),
                 trimmed: None,
+                layer: k,
             });
         }
         if !minus.is_empty() {

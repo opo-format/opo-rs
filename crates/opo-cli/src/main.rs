@@ -677,16 +677,16 @@ fn scene_section(args: &[String]) -> Result<bool, String> {
     // Where parts of different elements overlap and both stay whole, the overlap is drawn as
     // part of one only (proposal 0023): a core layer before a finish layer, then the element
     // listed first. The one drawn last is on top, so the others come first.
-    let core_flags = |ev: &opo_engine::Evaluated<'_>, n: usize| -> Vec<bool> {
+    let core_flags = |ev: &opo_engine::Evaluated<'_>| -> Vec<bool> {
         match ev.value("layers") {
-            Ok(serde_json::Value::Array(ls)) if ls.len() == n => ls
+            Ok(serde_json::Value::Array(ls)) => ls
                 .iter()
                 .map(|l| {
                     l.get("core").and_then(|c| c.as_bool()) == Some(true)
                         || l.get("function").and_then(|f| f.as_str()) == Some("structure")
                 })
                 .collect(),
-            _ => vec![false; n],
+            _ => Vec::new(),
         }
     };
     type Part<'a> = (
@@ -698,15 +698,17 @@ fn scene_section(args: &[String]) -> Result<bool, String> {
     let mut parts: Vec<Part<'_>> = Vec::new();
     let mut listed = 0usize;
     for (w, ev) in scene.walls.iter().zip(&walls) {
-        let core = core_flags(ev, w.cut.len());
-        for (p, c) in w.cut.iter().zip(core) {
+        let core = core_flags(ev);
+        for p in &w.cut {
+            let c = core.get(p.layer).copied().unwrap_or(false);
             parts.push((c, listed, p, ev.object().definition()));
         }
         listed += 1;
     }
     for (e, ev) in scene.elements.iter().zip(&elements) {
-        let core = core_flags(ev, e.layers.len());
-        for (p, c) in e.layers.iter().zip(core) {
+        let core = core_flags(ev);
+        for p in &e.layers {
+            let c = core.get(p.layer).copied().unwrap_or(false);
             parts.push((c, listed, p, ev.object().definition()));
         }
         listed += 1;
@@ -714,9 +716,11 @@ fn scene_section(args: &[String]) -> Result<bool, String> {
     parts.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
     // A layer of a roof is made of many solids (a plane for each slope, a cone for each rounded
     // corner); the pieces of one layer of one element are one area, with no line between them.
-    // Pieces of one element that share a material and core flag are taken as one layer.
-    let mut keys: Vec<(usize, bool, Option<String>)> = Vec::new();
-    for (core, listed, part, def) in parts {
+    // Which layer a piece belongs to is told by the element, never guessed from its material,
+    // so two equal layers side by side keep the line between them.
+    let mut cut = Vec::new();
+    let mut defs = std::collections::HashMap::new();
+    for (_core, listed, part, def) in parts {
         if part.volume <= 0.0 {
             continue;
         }
@@ -766,21 +770,17 @@ fn scene_section(args: &[String]) -> Result<bool, String> {
             let poly = opo_recipe::Polygon::new(opo_recipe::LineString::from(ring), vec![]);
             shape = shape.union(&opo_recipe::MultiPolygon(vec![poly]));
         }
-        let key = (listed, core, part.material.clone());
-        match keys.iter().position(|k| *k == key) {
-            Some(at) => {
-                let merged = regions[at].shape.union(&shape);
-                regions[at].shape = merged;
-            }
-            None => {
-                keys.push(key);
-                regions.push(opo_render::SectionRegion {
-                    shape,
-                    def,
-                    material: part.material.clone(),
-                });
-            }
-        }
+        cut.push((part.material.clone(), listed, part.layer, shape));
+        defs.insert(listed, def);
+    }
+    // One area for each layer, joined with the same material of other elements, never with
+    // another layer of its own element (decision 0032).
+    for (material, element, shape) in opo_recipe::cuts::merge_by_layer(cut) {
+        regions.push(opo_render::SectionRegion {
+            shape,
+            def: defs[&element],
+            material,
+        });
     }
     let svg = opo_render::regions_section_svg(&regions, lod == opo_model::Lod::Low, scale);
     match out {
