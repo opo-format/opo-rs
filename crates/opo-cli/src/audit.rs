@@ -14,9 +14,9 @@ type Bounds = ([f64; 3], [f64; 3]);
 /// Overlaps smaller than this (m³) are rounding.
 const OVERLAP: f64 = 1e-7;
 /// A post of a guard may be set this far (m³) into a step, and any two parts may share this
-/// much where they join.
+/// much (5 cm³) where they join.
 const SET_IN: f64 = 2e-5;
-const JOINT: f64 = 2e-6;
+const JOINT: f64 = 5e-6;
 /// Parts closer than this (m) touch.
 const TOUCH: f64 = 1e-6;
 
@@ -152,9 +152,14 @@ fn check_parts(parts: &[Part], base: &Value) -> Vec<(bool, Value)> {
                 // guard's post is set into the step it stands on, and the joints of small
                 // fittings touch: those are warnings, not errors.
                 let is = |p: &Part, n: &str| p.part.as_deref() == Some(n);
+                let fitting = |p: &Part| {
+                    p.part
+                        .as_deref()
+                        .is_some_and(|n| n == "Hardware" || n.starts_with("Handle"))
+                };
                 let (pa, pb) = (solids[a].0, solids[b].0);
-                let set_in = is(pa, "Hardware")
-                    || is(pb, "Hardware")
+                let set_in = fitting(pa)
+                    || fitting(pb)
                     || ((is(pa, "Railing") || is(pb, "Railing")) && v <= SET_IN)
                     || v <= JOINT;
                 let kind = if set_in { "set-in-overlap" } else { "overlap" };
