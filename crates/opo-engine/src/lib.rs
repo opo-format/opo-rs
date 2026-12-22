@@ -1390,10 +1390,16 @@ pub struct DrawnRegion {
 /// ([`cuts::merge_by_material`]).
 ///
 /// A wall under a top line or a top face, or over a bottom line (proposals 0019, 0024), is cut
-/// and drawn by its true shape. The layers that wrap round an opening (proposal 0010) are not
-/// turned; for those use [`SceneWall::section`]. A wall along an arc is drawn from its plan as
-/// joined, flat between its bottom and top, and an element whose layers are not straight-edged
-/// solids (an arc) is left out.
+/// and drawn by its true shape. Where a section runs square across a straight leg of a wall
+/// through one of its openings, the wall is drawn from its own section ([`SceneWall::section`]):
+/// the layers that wrap turn under the head and over the sill and stop on a frame (proposal
+/// 0010), and an arched head is drawn arched. Likewise a plan at the walls' own cut height
+/// (`view.cut_height`) draws a wall whose layers wrap from its layers in plan
+/// ([`SceneWall::layers`]), wrapped round the sides of its openings. What the other elements
+/// took from such a wall is then taken out of it. Elsewhere layers are cut square at
+/// openings, and an opening is taken out as the box round it. A wall along an arc is drawn from its plan as joined, flat between
+/// its bottom and top, and an element whose layers are not straight-edged solids (an arc) is
+/// left out.
 #[allow(clippy::too_many_arguments)]
 pub fn scene_drawing(
     walls: &[&Evaluated<'_>],
@@ -1404,25 +1410,206 @@ pub fn scene_drawing(
     whole: &[(usize, usize)],
     plane: cuts::DrawingCut,
 ) -> Result<Vec<DrawnRegion>, Error> {
+    use opo_recipe::BooleanOps;
     let mut layers = Vec::new();
-    build(walls, objects, others, lod, joins, whole, Some(&mut layers))?;
-    Ok(layers
-        .into_iter()
-        .filter_map(|(element, layer, cut, material)| {
-            let region = cut.drawn(plane);
-            (!region.0.is_empty()).then_some(DrawnRegion {
-                element,
-                layer,
-                material,
-                region,
-            })
+    let scene = build(walls, objects, others, lod, joins, whole, Some(&mut layers))?;
+    let mut out: Vec<DrawnRegion> = Vec::new();
+    // Walls drawn from their own section or plan: what the other elements took from each.
+    let mut own: Vec<Option<Own>> = scene
+        .walls
+        .iter()
+        .zip(walls)
+        .map(|(w, ev)| match plane {
+            cuts::DrawingCut::Plan(z) => {
+                let wraps = opo_recipe::wrap::layer_wraps(&ev.ev)
+                    .iter()
+                    .any(|x| *x != opo_recipe::wrap::Wrap::None);
+                let at_cut = (opo_recipe::derive::cut_height(&ev.ev) - z).abs() < 1e-9;
+                (wraps && at_cut && w.section.is_some()).then_some(Own::Plan)
+            }
+            _ => w
+                .section
+                .as_ref()
+                .and_then(|s| across_opening(s, plane))
+                .map(|(at, to)| Own::Across(at, to)),
         })
-        .collect())
+        .collect();
+    let mut lost: Vec<opo_recipe::MultiPolygon<f64>> =
+        vec![opo_recipe::MultiPolygon(Vec::new()); scene.walls.len()];
+    for d in layers {
+        let region = d.cut.drawn(plane);
+        if let (Some(Some(_)), Some(w)) = (own.get(d.element), &d.whole) {
+            let taken = w.drawn(plane).difference(&region);
+            lost[d.element] = lost[d.element].union(&taken);
+            continue;
+        }
+        if !region.0.is_empty() {
+            out.push(DrawnRegion {
+                element: d.element,
+                layer: d.layer,
+                material: d.material,
+                region,
+            });
+        }
+    }
+    for (i, w) in scene.walls.iter().enumerate() {
+        let (areas, to_drawing): (_, ToDrawing) = match own[i].take() {
+            None => continue,
+            Some(Own::Across(at, to)) => (w.section(at), to),
+            Some(Own::Plan) => (w.layers.clone(), Box::new(|q| q)),
+        };
+        for (k, (area, material)) in areas.into_iter().enumerate() {
+            let Some(mp) = area.to_polygons() else {
+                continue;
+            };
+            let moved = opo_recipe::MultiPolygon(
+                mp.0.iter()
+                    .map(|p| {
+                        let ring = |r: &opo_recipe::LineString<f64>| {
+                            opo_recipe::LineString::from(
+                                r.coords()
+                                    .map(|c| {
+                                        let q = to_drawing([c.x, c.y]);
+                                        (q[0], q[1])
+                                    })
+                                    .collect::<Vec<_>>(),
+                            )
+                        };
+                        opo_recipe::Polygon::new(
+                            ring(p.exterior()),
+                            p.interiors().iter().map(ring).collect(),
+                        )
+                    })
+                    .collect(),
+            );
+            let region = if lost[i].0.is_empty() {
+                moved
+            } else {
+                opo_recipe::joins::difference_exact(&moved, &lost[i])
+            };
+            if !region.0.is_empty() {
+                out.push(DrawnRegion {
+                    element: i,
+                    layer: k,
+                    material,
+                    region,
+                });
+            }
+        }
+    }
+    out.sort_by_key(|r| (r.element, r.layer));
+    Ok(out)
 }
 
-/// A layer of an element after the cuts, kept for a drawing: (element, layer, what is left,
-/// material key).
-type DrawnLayer = (usize, usize, cuts::CutLayer, Option<String>);
+/// Places a point of a wall's own section or plan in a drawing.
+type ToDrawing = Box<dyn Fn([f64; 2]) -> [f64; 2]>;
+
+/// How a wall is drawn from what the scene already gives for it.
+enum Own {
+    /// From its own section across it at a distance along its path; the function places a
+    /// point of that section (height, offset from the path) in the drawing.
+    Across(f64, ToDrawing),
+    /// From its layers in plan where the plan cuts it ([`SceneWall::layers`]).
+    Plan,
+}
+
+/// Whether a point lies inside a region (by the even-odd rule over all its rings).
+fn contains(region: &opo_recipe::MultiPolygon<f64>, p: [f64; 2]) -> bool {
+    let mut inside = false;
+    for poly in &region.0 {
+        for ring in std::iter::once(poly.exterior()).chain(poly.interiors()) {
+            let pts: Vec<_> = ring.coords().collect();
+            for w in pts.windows(2) {
+                let (a, b) = (w[0], w[1]);
+                if (a.y > p[1]) != (b.y > p[1])
+                    && p[0] < a.x + (p[1] - a.y) * (b.x - a.x) / (b.y - a.y)
+                {
+                    inside = !inside;
+                }
+            }
+        }
+    }
+    inside
+}
+
+/// Where a section runs square across a straight leg of a wall through one of its openings:
+/// the distance along the wall's path, and how a point of the wall's own section (height,
+/// offset from the path) lies in the drawing. `None` for a plan, a section that runs along
+/// or aslant the wall, one that meets the wall near a bend, and one that misses its openings.
+fn across_opening(s: &WallSection, plane: cuts::DrawingCut) -> Option<(f64, ToDrawing)> {
+    let (c, axis) = match plane {
+        cuts::DrawingCut::SectionX(c) => (c, 0),
+        cuts::DrawingCut::SectionY(c) => (c, 1),
+        cuts::DrawingCut::Plan(_) => return None,
+    };
+    for leg in opo_recipe::top_line::legs(&s.path, s.left, s.thickness) {
+        let [a0, a1] = leg.path;
+        let len = (a1[0] - a0[0]).hypot(a1[1] - a0[1]);
+        if len < 1e-9 {
+            continue;
+        }
+        let u = [(a1[0] - a0[0]) / len, (a1[1] - a0[1]) / len];
+        // Square across: the leg runs along the plane's normal.
+        if (u[axis].abs() - 1.0).abs() > 1e-9 {
+            continue;
+        }
+        let along = (c - a0[axis]) * u[axis];
+        if along <= 0.0 || along >= len {
+            continue;
+        }
+        let at = leg.start + along;
+        let p = [a0[0] + u[0] * along, a0[1] + u[1] * along];
+        let n = [-u[1], u[0]];
+        // The whole width of the wall there belongs to this leg (not near a mitre).
+        let inside = [s.left, s.left - s.thickness]
+            .iter()
+            .all(|o| contains(&leg.region, [p[0] + n[0] * o, p[1] + n[1] * o]));
+        if !inside || !s.voids.iter().any(|(r, _)| r[0] < at && at < r[1]) {
+            continue;
+        }
+        let across = 1 - axis;
+        let (base, dir) = (p[across], n[across]);
+        return Some((at, Box::new(move |q: [f64; 2]| [base + q[1] * dir, q[0]])));
+    }
+    None
+}
+
+/// A layer of an element after the cuts, kept for a drawing.
+struct DrawnLayer {
+    /// Position in the list of all elements (walls first).
+    element: usize,
+    /// The layer of that element.
+    layer: usize,
+    /// What is left of it.
+    cut: cuts::CutLayer,
+    /// Its material key.
+    material: Option<String>,
+    /// For a wall's layer: the layer before the cuts, with the openings taken out.
+    whole: Option<cuts::CutLayer>,
+}
+
+/// Pieces as a cut layer, for drawing.
+fn as_cut(pieces: Vec<elements::Piece>, beaten_by: Vec<(usize, usize)>) -> cuts::CutLayer {
+    cuts::CutLayer {
+        volume: elements::volume(&pieces),
+        pieces,
+        solids: None,
+        beaten_by,
+    }
+}
+
+/// Convex solids less the openings (as prisms).
+fn without_voids(
+    mut left: Vec<opo_recipe::convex::Convex>,
+    voids: &[elements::Void],
+) -> Vec<opo_recipe::convex::Convex> {
+    for (foot, a, b) in voids {
+        for v in cuts::region_solids(foot, *a, *b) {
+            left = left.iter().flat_map(|p| p.minus(&v)).collect();
+        }
+    }
+    left
+}
 
 /// [`build_scene_with_elements`], also keeping each layer after the cuts in `drawn` when it is
 /// given (then the cuts are run even with no element other than walls).
@@ -2262,17 +2449,13 @@ fn cut_elements(
                 for (k, (region, material, _)) in joined[i].layers.iter().enumerate() {
                     let pieces =
                         elements::with_voids(&[(bottom, top, region.clone())], &void_boxes[i]);
-                    d.push((
-                        i,
-                        k,
-                        cuts::CutLayer {
-                            volume: elements::volume(&pieces),
-                            pieces,
-                            solids: None,
-                            beaten_by: Vec::new(),
-                        },
-                        material.clone(),
-                    ));
+                    d.push(DrawnLayer {
+                        element: i,
+                        layer: k,
+                        cut: as_cut(pieces, Vec::new()),
+                        material: material.clone(),
+                        whole: None,
+                    });
                 }
             }
             continue;
@@ -2289,12 +2472,7 @@ fn cut_elements(
             if let Some(solids) = &c.solids {
                 // Beaten by a sloped or leaning layer: the layer's solids, less the openings.
                 use opo_recipe::convex::Convex;
-                let mut left: Vec<Convex> = solids.clone();
-                for (foot, a, b) in &void_boxes[i] {
-                    for v in cuts::region_solids(foot, *a, *b) {
-                        left = left.iter().flat_map(|p| p.minus(&v)).collect();
-                    }
-                }
+                let left: Vec<Convex> = without_voids(solids.clone(), &void_boxes[i]);
                 let was = elements::with_voids(&elements::whole(layer), &void_boxes[i]);
                 let from = elements::solid(&was);
                 let mut cut_layer = c.clone();
@@ -2307,7 +2485,22 @@ fn cut_elements(
                     footprint: elements::footprint_of(&cut_layer),
                 });
                 if let Some(d) = drawn.as_deref_mut() {
-                    d.push((i, k, cut_layer, material.clone()));
+                    let original = layer.solid.clone().unwrap_or_else(|| {
+                        cuts::region_solids(&layer.region, layer.bottom, layer.top)
+                    });
+                    let whole = without_voids(original, &void_boxes[i]);
+                    d.push(DrawnLayer {
+                        element: i,
+                        layer: k,
+                        cut: cut_layer,
+                        material: material.clone(),
+                        whole: Some(cuts::CutLayer {
+                            pieces: Vec::new(),
+                            volume: whole.iter().map(Convex::volume).sum(),
+                            solids: Some(whole),
+                            beaten_by: Vec::new(),
+                        }),
+                    });
                 }
                 continue;
             }
@@ -2321,17 +2514,13 @@ fn cut_elements(
                 footprint: elements::footprint(&now),
             });
             if let Some(d) = drawn.as_deref_mut() {
-                d.push((
-                    i,
-                    k,
-                    cuts::CutLayer {
-                        volume: elements::volume(&now),
-                        pieces: now,
-                        solids: None,
-                        beaten_by: c.beaten_by.clone(),
-                    },
-                    material.clone(),
-                ));
+                d.push(DrawnLayer {
+                    element: i,
+                    layer: k,
+                    cut: as_cut(now, c.beaten_by.clone()),
+                    material: material.clone(),
+                    whole: Some(as_cut(was, Vec::new())),
+                });
             }
         }
         if !minus.is_empty() {
@@ -2351,7 +2540,13 @@ fn cut_elements(
         for (k, r) in reads.iter().enumerate() {
             let e = walls.len() + k;
             for (l, (cut, material)) in result[e].iter().zip(&r.materials).enumerate() {
-                d.push((e, l, cut.clone(), material.clone()));
+                d.push(DrawnLayer {
+                    element: e,
+                    layer: l,
+                    cut: cut.clone(),
+                    material: material.clone(),
+                    whole: None,
+                });
             }
         }
     }

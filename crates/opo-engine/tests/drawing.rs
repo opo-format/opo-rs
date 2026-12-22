@@ -195,3 +195,140 @@ fn walls_alone_are_drawn_with_their_openings_taken_out() {
     .unwrap();
     near(total(&beside), 0.24 * 3.26);
 }
+
+/// The wall of [`wall`] with the front plaster wrapping at openings or not, on the slab of
+/// [`slab`], with an empty opening placed 1.8 m along it; the areas of the wall's layers in a
+/// section across it at x = 2.
+fn wall_layers_through_opening(wrap: &str) -> Vec<f64> {
+    let lib = Library::new(&fixtures());
+    let (wo, so, oo) = (
+        template(&lib, "IfcWall"),
+        template(&lib, "IfcSlab"),
+        template(&lib, "IfcOpeningElement"),
+    );
+    let w = wo
+        .evaluate(
+            &lib,
+            &map(json!({
+                "layers": [
+                    {"material": "plaster", "thickness": 0.02, "function": "finish", "wrap": wrap},
+                    {"material": "brick", "thickness": 0.2, "function": "structure", "core": true},
+                    {"material": "plaster", "thickness": 0.02, "function": "finish"},
+                ],
+                "base_offset": -0.26,
+            })),
+            &map(json!({"path": [[0, 0], [4, 0]]})),
+            None,
+        )
+        .unwrap();
+    let s = slab(&lib, &so);
+    let none = Map::new();
+    let o = oo
+        .evaluate(&lib, &none, &none, Some(&w.provides().unwrap()))
+        .unwrap();
+    let r = scene_drawing(
+        &[&w],
+        &[Placement::new(&o, 0, 1.8)],
+        &[&s],
+        Lod::Medium,
+        &[],
+        &[],
+        DrawingCut::SectionX(2.0),
+    )
+    .unwrap();
+    // The slab is drawn as before.
+    let slab_areas: Vec<f64> = r
+        .iter()
+        .filter(|d| d.element == 1)
+        .map(|d| d.region.unsigned_area())
+        .collect();
+    assert_eq!(slab_areas.len(), 2);
+    near(slab_areas[0], 2.92 * 0.06);
+    near(slab_areas[1], 2.92 * 0.2);
+    let mut layers = vec![0.0; 3];
+    for d in r.iter().filter(|d| d.element == 0) {
+        layers[d.layer] += d.region.unsigned_area();
+    }
+    layers
+}
+
+#[test]
+fn a_section_through_an_opening_wraps_the_layers_that_wrap() {
+    let square = wall_layers_through_opening("none");
+    let wrapped = wall_layers_through_opening("openings");
+    // Cut square: the wall less the opening (1 m high through the wall's 0.24 m) and less the
+    // plaster that the slab's concrete took at its foot (two strips 0.02 m by 0.2 m).
+    near(square.iter().sum(), 0.24 * 3.26 - 0.24 - 2.0 * 0.02 * 0.2);
+    near(square[1], 0.2 * 3.26 - 0.2);
+    // Wrapped: the same in all, but the front plaster turns under the head and over the sill,
+    // each a return 0.02 m deep across the 0.22 m of the layers inside it.
+    near(wrapped.iter().sum(), square.iter().sum());
+    near(wrapped[0] - square[0], 2.0 * 0.02 * 0.22);
+}
+
+#[test]
+fn a_plan_at_the_cut_height_wraps_round_the_sides_of_an_opening() {
+    use opo_engine::build_scene;
+    let lib = Library::new(&fixtures());
+    let (wo, oo) = (
+        template(&lib, "IfcWall"),
+        template(&lib, "IfcOpeningElement"),
+    );
+    let layers_of = |wrap: &str, z: f64| -> (Vec<f64>, Vec<f64>) {
+        let w = wo
+            .evaluate(
+                &lib,
+                &map(json!({
+                    "layers": [
+                        {"material": "plaster", "thickness": 0.02, "function": "finish", "wrap": wrap},
+                        {"material": "brick", "thickness": 0.2, "function": "structure", "core": true},
+                        {"material": "plaster", "thickness": 0.02, "function": "finish"},
+                    ],
+                })),
+                &map(json!({"path": [[0, 0], [4, 0]]})),
+                None,
+            )
+            .unwrap();
+        let none = Map::new();
+        let o = oo
+            .evaluate(&lib, &none, &none, Some(&w.provides().unwrap()))
+            .unwrap();
+        let place = [Placement::new(&o, 0, 1.8)];
+        let r = scene_drawing(
+            &[&w],
+            &place,
+            &[],
+            Lod::Medium,
+            &[],
+            &[],
+            DrawingCut::Plan(z),
+        )
+        .unwrap();
+        let mut drawn = vec![0.0; 3];
+        for d in &r {
+            drawn[d.layer] += d.region.unsigned_area();
+        }
+        let scene = build_scene(&[&w], &place, Lod::Medium).unwrap();
+        let own = scene.walls[0]
+            .layers
+            .iter()
+            .map(|(p, _)| p.area())
+            .collect();
+        (drawn, own)
+    };
+    // At the walls' cut height (1.2 m) the plan is the wall's own plan, wrapped at the jambs.
+    let (wrapped, own) = layers_of("openings", 1.2);
+    for (a, b) in wrapped.iter().zip(&own) {
+        near(*a, *b);
+    }
+    let (square, _) = layers_of("none", 1.2);
+    near(wrapped.iter().sum(), square.iter().sum());
+    // Two jamb returns 0.02 m along the wall across the 0.22 m inside the front plaster.
+    near(wrapped[0] - square[0], 2.0 * 0.02 * 0.22);
+    // At another height the layers are cut square.
+    let (other, _) = layers_of("openings", 1.5);
+    let (other_square, _) = layers_of("none", 1.5);
+    for (a, b) in other.iter().zip(&other_square) {
+        near(*a, *b);
+    }
+}
