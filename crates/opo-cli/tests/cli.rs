@@ -443,6 +443,63 @@ fn exact_scene_on_a_storey() {
 }
 
 #[test]
+fn exact_scene_with_an_object_in_a_slab() {
+    // Proposal 0048: a terminal that names the slab as its host cuts it; the 0.4 m square is
+    // cut right through 0.26 m of slab.
+    let spec = spec_dir().join("conformance/fixtures");
+    let file = std::env::temp_dir().join(format!("opo-exact-area-{}.json", std::process::id()));
+    let scene = serde_json::json!({
+        "root": spec,
+        "elements": [{
+            "folder": "library/templates/IfcSlab",
+            "values": {
+                "layers": [
+                    {"material": "plaster", "thickness": 0.06, "function": "finish"},
+                    {"material": "concrete", "thickness": 0.2, "function": "structure", "core": true}
+                ],
+                "elevation_offset": 3.0
+            },
+            "inputs": {"boundary": [[0, 0], [6, 0], [6, 4], [0, 4]]}
+        }],
+        "objects": [{
+            "folder": "examples/hosted/ceiling-terminal",
+            "element": 0,
+            "at": [3, 2],
+            "values": {"through": true}
+        }]
+    });
+    std::fs::write(&file, scene.to_string()).unwrap();
+    let out = opo().arg("exact").arg(&file).output().unwrap();
+    let ifc = opo()
+        .arg("exact")
+        .arg(&file)
+        .arg("-o")
+        .arg(file.with_extension("ifc"))
+        .output()
+        .unwrap();
+    std::fs::remove_file(&file).ok();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let j: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(j["objects"].as_array().map(Vec::len), Some(1), "{j}");
+    assert!(j["objects"][0]["void"].is_object());
+    assert!(
+        j["elements"][0]["body"]
+            .to_string()
+            .to_lowercase()
+            .contains("difference"),
+        "{}",
+        j["elements"][0]["body"]
+    );
+    // IFC is not written for elements yet, and says so.
+    assert!(!ifc.status.success());
+    assert!(String::from_utf8_lossy(&ifc.stderr).contains("not written to IFC yet"));
+}
+
+#[test]
 fn a_section_of_a_slab_hatches_each_layer() {
     let fixtures = spec_dir().join("conformance/fixtures");
     let out = opo()

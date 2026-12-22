@@ -81,6 +81,9 @@ Commands:
           {\"context\": {\"level_elevation\": M, \"level_height\": M, \"cut_height\": M}}
           (default: a 3 m storey at 0, cut at 1.2 m). With -o FILE.ifc, write the scene as
           an IFC 4.3 file instead (walls, openings and objects, exact solids, property sets).
+          \"elements\" (slabs, coverings, roofs: folder, values, inputs) may be added, and objects
+          with \"element\" (a position in elements), \"at\": [x, y] and \"angle\" in degrees are
+          placed in them and cut them by their void (proposal 0048; JSON output only).
 
 Options:
   --root DIR   Folder that object ids 'opo-format.org/<path>' resolve under (default: .)
@@ -852,7 +855,9 @@ fn exact(args: &[String]) -> Result<bool, String> {
             .map_err(|e| e.to_string())
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let objects = list("objects");
+    let (area_objects, objects): (Vec<_>, Vec<_>) = list("objects")
+        .into_iter()
+        .partition(|o| o.get("element").is_some());
     let object_types = objects
         .iter()
         .map(|o| lib.load(&folder(o)?).map_err(|e| e.to_string()))
@@ -906,10 +911,78 @@ fn exact(args: &[String]) -> Result<bool, String> {
         })
         .collect();
     let wall_refs: Vec<_> = walls.iter().collect();
+    // Slabs, coverings and roofs, and the objects placed in them (proposal 0048): an object
+    // with `element` (its position in `elements`), `at` as `[x, y]` and `angle` in degrees.
+    let element_types = list("elements")
+        .iter()
+        .map(|w| lib.load(&folder(w)?).map_err(|e| e.to_string()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let elements = list("elements")
+        .iter()
+        .zip(&element_types)
+        .map(|(w, t)| {
+            t.evaluate_in(
+                &lib,
+                &obj(w.get("values")),
+                &obj(w.get("inputs")),
+                None,
+                &context,
+            )
+            .map_err(|e| e.to_string())
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let area_types = area_objects
+        .iter()
+        .map(|o| lib.load(&folder(o)?).map_err(|e| e.to_string()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut area_evaluated = Vec::new();
+    let mut area_at = Vec::new();
+    for (o, t) in area_objects.iter().zip(&area_types) {
+        let element =
+            o.get("element")
+                .and_then(|v| v.as_u64())
+                .ok_or("`element` is the position of the host in `elements`")? as usize;
+        let host = elements
+            .get(element)
+            .ok_or_else(|| format!("an object names element {element}, which is not in the scene"))?
+            .provides()
+            .map_err(|e| e.to_string())?;
+        area_evaluated.push(
+            t.evaluate_in(
+                &lib,
+                &obj(o.get("values")),
+                &obj(o.get("inputs")),
+                Some(&host),
+                &context,
+            )
+            .map_err(|e| e.to_string())?,
+        );
+        let at = match o.get("at").and_then(|v| v.as_array()).map(Vec::as_slice) {
+            Some([x, y]) => [x.as_f64().unwrap_or(0.0), y.as_f64().unwrap_or(0.0)],
+            None => [0.0, 0.0],
+            _ => return Err("an object in an element has `at` as [x, y]".into()),
+        };
+        let angle = o.get("angle").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        area_at.push((element, at, angle));
+    }
+    let area_placements: Vec<_> = area_evaluated
+        .iter()
+        .zip(&area_at)
+        .map(|(e, (element, at, angle))| {
+            opo_engine::AreaPlacement::new(e, *element, *at).with_angle(*angle)
+        })
+        .collect();
+    let element_refs: Vec<_> = elements.iter().collect();
     let text = if out
         .as_ref()
         .is_some_and(|f| f.extension().is_some_and(|x| x.eq_ignore_ascii_case("ifc")))
     {
+        if !elements.is_empty() || !area_placements.is_empty() {
+            return Err(
+                "elements and objects placed in them are not written to IFC yet (proposal 0048)"
+                    .into(),
+            );
+        }
         let options = opo_ifc::Options {
             context,
             lod,
@@ -917,8 +990,16 @@ fn exact(args: &[String]) -> Result<bool, String> {
         };
         opo_ifc::write(&wall_refs, &placements, &options).map_err(|e| e.to_string())?
     } else {
-        let scene =
-            opo_engine::build_scene(&wall_refs, &placements, lod).map_err(|e| e.to_string())?;
+        let scene = opo_engine::build_scene_with_areas(
+            &wall_refs,
+            &placements,
+            &element_refs,
+            &area_placements,
+            lod,
+            &[],
+            &[],
+        )
+        .map_err(|e| e.to_string())?;
         serde_json::to_string_pretty(&scene).map_err(|e| e.to_string())?
     };
     match out {
