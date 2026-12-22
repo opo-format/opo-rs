@@ -101,6 +101,9 @@ pub struct Report {
     /// Values marked `to_verify` in `opo::provenance` (`file: node: path`); not errors, but
     /// they block a stable release (decision 0017).
     pub to_verify: Vec<String>,
+    /// Warnings that do not make the object invalid: a name of `opo::ifc.property_sets` with
+    /// no source, or with a key and a parameter whose values differ (proposal 0022).
+    pub warnings: Vec<String>,
 }
 
 impl Report {
@@ -181,6 +184,7 @@ pub fn check_dir(dir: &Path, opts: &Options) -> Report {
     structure(&docs, &comp, &obj.layers, &def, &mut r.errors);
     r.to_verify = to_verify(&docs);
     names(&def, &mut r.errors);
+    property_sources(&def, &mut r.warnings);
     components(&def, opts, &mut r.errors);
     if let Some(t) = opts.ifc {
         ifc_names(&def, t, &mut r.errors);
@@ -188,6 +192,76 @@ pub fn check_dir(dir: &Path, opts: &Options) -> Report {
     evaluation(&docs, &comp, &def, opts, &mut r);
     baked(&obj.base, &def, opts, &mut r.errors);
     r
+}
+
+/// The sources of a name listed in `opo::ifc.property_sets` (proposal 0022): the expression at
+/// `bsi::ifc::prop::<name>` of `opo::ifc.properties` first, else the parameter of that name.
+/// Warns about each listed name that has neither.
+fn property_sources(def: &TypeDefinition, warnings: &mut Vec<String>) {
+    let Some(Json::Object(sets)) = &def.ifc.property_sets else {
+        return;
+    };
+    for (set, names) in sets {
+        for name in names
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Json::as_str)
+        {
+            let key = format!("bsi::ifc::prop::{name}");
+            let in_keys = def.ifc.properties.iter().flatten().any(|(k, _)| *k == key);
+            let in_params = def.parameters.iter().any(|p| p.name == name);
+            if !in_keys && !in_params {
+                warnings.push(format!(
+                    "opo::ifc.property_sets: {set}.{name} has no source (no {key} in opo::ifc.properties and no parameter {name})"
+                ));
+            }
+        }
+    }
+}
+
+/// Warns about a listed property that has both a key and a parameter whose values differ in
+/// this evaluation: the key's value is used (proposal 0022).
+fn shadowed_properties(
+    def: &TypeDefinition,
+    ev: &opo_recipe::Evaluation,
+    warnings: &mut Vec<String>,
+) {
+    let Some(Json::Object(sets)) = &def.ifc.property_sets else {
+        return;
+    };
+    for (set, names) in sets {
+        for name in names
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Json::as_str)
+        {
+            let key = format!("bsi::ifc::prop::{name}");
+            let Some(expr) = def
+                .ifc
+                .properties
+                .iter()
+                .flatten()
+                .find(|(k, _)| **k == key)
+                .map(|(_, e)| e)
+            else {
+                continue;
+            };
+            let Some(param) = opo_feel::Env::get(&ev.env, name).map(Value::to_json) else {
+                continue;
+            };
+            let from_key = match expr {
+                Json::String(s) => ev.eval(s).map(|v| v.to_json()).ok(),
+                lit => Some(lit.clone()),
+            };
+            if from_key.is_some_and(|k| k != param) {
+                warnings.push(format!(
+                    "opo::ifc.property_sets: {set}.{name} is both a parameter and the key {key}, and the values differ; the key's value is used"
+                ));
+            }
+        }
+    }
 }
 
 /// Every object a component parameter names resolves, declares the parameter's interface
@@ -717,6 +791,9 @@ fn evaluation(
                 r.errors
                     .push(format!("{label}: material {m} not in opo::materials"));
             }
+        }
+        if label == "default" {
+            shadowed_properties(def, &ev, &mut r.warnings);
         }
         let mut failed = Vec::new();
         for c in def.checks() {
