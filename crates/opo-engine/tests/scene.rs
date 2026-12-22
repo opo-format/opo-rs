@@ -1132,20 +1132,50 @@ fn an_arc_and_a_straight_wall_meet_at_an_l_without_gap_or_overlap() {
         )
         .unwrap();
     let scene = build_scene(&[&arc, &line], &[], Lod::Medium).unwrap();
-    // The arc wall: the annulus between 3.85 and 4.15 from the cut line to the end at 90°.
-    let expect_arc = integrate(3.85, 4.15, |r| {
-        let theta0 = std::f64::consts::FRAC_PI_4 - (4.0 / (r * 2f64.sqrt())).asin();
-        r * (std::f64::consts::FRAC_PI_2 - theta0)
-    });
+    // Zone by zone (proposal 0007) each wall is split on the line through the points where the
+    // two walls' boundaries cross. The arc leaves (4, 0) upwards and the straight wall goes
+    // right, so the corner's outside is at the lower left: the faces at y = -0.15 and r = 3.85,
+    // the core's faces at y = -0.05, r = 3.95 and y = 0.05, r = 4.05, the faces on the inside of
+    // the corner at y = 0.15, r = 4.15. A crossing is the exact one of the line and the circle,
+    // not that of the tangent.
+    let crossing = |r: f64, y: f64| [(r * r - y * y).sqrt(), y];
+    let pts = [
+        crossing(3.85, -0.15),
+        crossing(3.95, -0.05),
+        crossing(4.05, 0.05),
+        crossing(4.15, 0.15),
+    ];
+    let mut expect_arc = 0.0;
+    let mut expect_line = 0.0;
+    for k in 0..3 {
+        let (p, q) = (pts[k], pts[k + 1]);
+        let (r_lo, r_hi) = ([3.85, 3.95, 4.05][k], [3.95, 4.05, 4.15][k]);
+        let d = [q[0] - p[0], q[1] - p[1]];
+        let l = d[0].hypot(d[1]);
+        let d = [d[0] / l, d[1] / l];
+        // Where the line crosses the circle of radius `r`, nearer to `p` than to the other root.
+        let theta = |r: f64| {
+            let b = p[0] * d[0] + p[1] * d[1];
+            let disc = (b * b - (p[0] * p[0] + p[1] * p[1] - r * r)).sqrt();
+            let t = [-b - disc, -b + disc]
+                .into_iter()
+                .min_by(|u, v| u.abs().total_cmp(&v.abs()))
+                .unwrap();
+            let (x, y) = (p[0] + d[0] * t, p[1] + d[1] * t);
+            y.atan2(x)
+        };
+        expect_arc += integrate(r_lo, r_hi, |r| r * (std::f64::consts::FRAC_PI_2 - theta(r)));
+        expect_line += 0.1 * (8.0 - (p[0] + q[0]) / 2.0);
+    }
     let got = layer_area(&scene, 0);
     assert!((got - expect_arc).abs() < 1e-6, "{got} vs {expect_arc}");
-    // The straight wall: 0.3 m wide, from the cut line y = x - 4 to x = 8.
+    // The straight wall: 0.3 m wide, from the zones' lines to x = 8.
     let got = layer_area(&scene, 1);
-    assert!((got - 1.2).abs() < 1e-6, "{got}");
+    assert!((got - expect_line).abs() < 1e-6, "{got} vs {expect_line}");
     // One solid each, as tall as the walls: volumes follow the plan areas.
     let height = arc.value("top").unwrap().as_f64().unwrap()
         - arc.value("bottom").unwrap().as_f64().unwrap();
-    for (i, area) in [(0, expect_arc), (1, 1.2)] {
+    for (i, area) in [(0, expect_arc), (1, expect_line)] {
         let v = scene.walls[i].body.volume();
         assert!((v - area * height).abs() < 1e-5, "wall {i}: {v}");
     }
