@@ -5,7 +5,9 @@
 use std::path::PathBuf;
 
 use geo::{Area, BooleanOps, LineString, MultiPolygon, Polygon};
-use opo_recipe::cuts::{DrawingCut, Element, Kind, Layer, cut, merge_by_material, region_solids};
+use opo_recipe::cuts::{
+    DrawingCut, Element, Kind, Layer, cut, drawn_in_order, merge_by_material, region_solids,
+};
 use serde_json::Value;
 
 fn spec_dir() -> PathBuf {
@@ -73,6 +75,19 @@ fn perimeter(p: &MultiPolygon<f64>) -> f64 {
 /// Total length of the lines drawn: every region's boundary, a line shared by two regions
 /// counted once.
 fn lines(regions: &[MultiPolygon<f64>]) -> f64 {
+    // The cuts leave corners a few nanometres apart; shared lines are found on a grid of 0.1 µm.
+    use geo::MapCoords;
+    let snap = |v: f64| (v * 1e7).round() / 1e7;
+    let regions: Vec<MultiPolygon<f64>> = regions
+        .iter()
+        .map(|r| {
+            r.map_coords(|c| geo::Coord {
+                x: snap(c.x),
+                y: snap(c.y),
+            })
+        })
+        .collect();
+    let regions = regions.as_slice();
     let mut total: f64 = regions.iter().map(perimeter).sum();
     for i in 0..regions.len() {
         for j in i + 1..regions.len() {
@@ -132,13 +147,27 @@ fn check_cases(as_solids: bool) {
             DrawingCut::Plan(c["plan"]["z"].as_f64().unwrap())
         };
         let got = cut(&elements, &whole);
-        let drawn = got.iter().zip(given).flat_map(|(layers, e)| {
-            layers
-                .iter()
-                .zip(e["layers"].as_array().unwrap())
-                .map(|(l, g)| (g["material"].as_str().unwrap().to_string(), l.drawn(plane)))
-        });
-        let mut merged = merge_by_material(drawn);
+        // Every layer in listed order with its material, whether it is core and its cut region;
+        // where layers of different materials overlap, the first in the drawing order draws the
+        // overlap (proposal 0023).
+        let listed: Vec<(String, bool, MultiPolygon<f64>)> = got
+            .iter()
+            .zip(given.iter().zip(&elements))
+            .flat_map(|(layers, (e, el))| {
+                layers
+                    .iter()
+                    .zip(e["layers"].as_array().unwrap().iter().zip(&el.layers))
+                    .map(|(l, (g, own))| {
+                        (
+                            g["material"].as_str().unwrap().to_string(),
+                            own.core,
+                            l.drawn(plane),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let mut merged = merge_by_material(drawn_in_order(&listed));
         merged.retain(|(_, s)| s.unsigned_area() > 1e-12);
         merged.sort_by(|a, b| a.0.cmp(&b.0));
         let want = case["expected"]["regions"].as_array().unwrap();
