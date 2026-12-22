@@ -103,6 +103,9 @@ pub(crate) struct Read {
     pub original: Vec<Body>,
     /// The layer of each part, as a position in `layers`.
     pub layer_of: Vec<usize>,
+    /// Whether the object has a list of added and subtracted solids (proposal 0047): its parts
+    /// are then given their straight-edged pieces for a drawing of a section.
+    pub listed: bool,
 }
 
 /// Read an evaluated object as an element: its class, and its layer solids (the medium model,
@@ -133,6 +136,10 @@ pub(crate) fn read(ev: &Evaluated<'_>, lod: opo_model::Lod) -> Result<Read, Erro
             .collect(),
         _ => vec![false; parts.len()],
     };
+    // Whether the object has a list of added and subtracted solids (proposal 0047).
+    let listed = ev
+        .solid_list()
+        .is_some_and(|l| l.as_array().is_some_and(|a| !a.is_empty()));
     // A layer is a vertical prism, or else straight-edged solids (a sloped slab, a roof).
     let layers: Option<Vec<Layer>> = parts
         .iter()
@@ -147,7 +154,13 @@ pub(crate) fn read(ev: &Evaluated<'_>, lod: opo_model::Lod) -> Result<Read, Erro
                     solid: None,
                 });
             }
-            let solid = opo_recipe::convex::from_body(&p.body)?;
+            // A layer the list of added and subtracted solids changed is a difference or a union
+            // of them (proposal 0047): its straight-edged pieces are its solid.
+            let solid = opo_recipe::convex::from_body(&p.body).or_else(|| {
+                listed
+                    .then(|| opo_recipe::solids::pieces(&p.body).ok())
+                    .flatten()
+            })?;
             let [mut lo, mut hi] = [[f64::INFINITY; 3], [f64::NEG_INFINITY; 3]];
             let mut foot = MultiPolygon::<f64>(Vec::new());
             for s in &solid {
@@ -192,6 +205,7 @@ pub(crate) fn read(ev: &Evaluated<'_>, lod: opo_model::Lod) -> Result<Read, Erro
         materials: parts.iter().map(|p| p.material.clone()).collect(),
         original: parts.into_iter().map(|p| p.body).collect(),
         layer_of,
+        listed,
     })
 }
 
@@ -428,7 +442,10 @@ pub(crate) fn result(
                 body: b.clone(),
                 volume: b.volume(),
                 footprint: Profile::Union { of: Vec::new() },
-                trimmed: None,
+                trimmed: r
+                    .listed
+                    .then(|| opo_recipe::solids::pieces(b).ok())
+                    .flatten(),
                 layer: r.layer_of.get(i).copied().unwrap_or(i),
             });
         }
@@ -464,7 +481,8 @@ pub(crate) fn result(
                 body,
                 volume: c.volume,
                 footprint: footprint_of(c),
-                trimmed: None,
+                // The pieces of a layer the list changed, for a drawing of a section.
+                trimmed: if r.listed { c.solids.clone() } else { None },
                 layer: r.layer_of.get(i).copied().unwrap_or(i),
             });
         }

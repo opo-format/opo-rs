@@ -578,6 +578,25 @@ pub fn difference_exact(a: &MultiPolygon<f64>, b: &MultiPolygon<f64>) -> MultiPo
     lines.snapped(&a.difference(b), tol)
 }
 
+/// `a` united with `b`, with every vertex put back on the lines of the two shapes' edges (see
+/// [`difference_exact`]).
+pub fn union_exact(a: &MultiPolygon<f64>, b: &MultiPolygon<f64>) -> MultiPolygon<f64> {
+    let mut lines = Lines::default();
+    let mut extent = 0.0f64;
+    for shape in [a, b] {
+        for poly in &shape.0 {
+            for ring in std::iter::once(poly.exterior()).chain(poly.interiors()) {
+                for w in ring.0.windows(2) {
+                    lines.add([w[0].x, w[0].y], [w[1].x - w[0].x, w[1].y - w[0].y]);
+                    extent = extent.max(w[0].x.abs()).max(w[0].y.abs());
+                }
+            }
+        }
+    }
+    let tol = ((extent * 2.0 + 10.0) * 2e-8).max(1e-7);
+    lines.snapped(&a.union(b), tol)
+}
+
 fn dist(a: [f64; 2], b: [f64; 2]) -> f64 {
     ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt()
 }
