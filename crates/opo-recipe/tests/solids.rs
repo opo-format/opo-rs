@@ -310,7 +310,9 @@ fn solids_the_engine_cannot_use_are_refused_not_meshed() {
     .unwrap();
     let ev = go(&def, json!([{"op": "subtract", "solid": circle}]));
     assert_eq!(ev.warnings.len(), 1, "{:?}", ev.warnings);
-    assert!(ev.warnings[0].contains("entry 1 (subtract)") && ev.warnings[0].contains("right cylinder"));
+    assert!(
+        ev.warnings[0].contains("entry 1 (subtract)") && ev.warnings[0].contains("right cylinder")
+    );
     near(measure(&ev, "body").1, 4.8);
 }
 
