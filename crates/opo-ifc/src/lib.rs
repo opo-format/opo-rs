@@ -92,6 +92,52 @@ pub struct Info {
     /// the same when elements are added, removed or put in another order. Without one they
     /// come from the element's place in its list.
     pub key: Option<String>,
+    /// Properties the application adds to the element, each in a property set of its name
+    /// (fields a user adds to an object). They come after the object's own, and replace one of
+    /// the same set and name.
+    pub properties: Vec<Property>,
+}
+
+/// A property the application puts on an element, from [`Info::properties`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct Property {
+    /// The property set it goes in (`IfcPropertySet.Name`), made if there is none.
+    pub set: String,
+    /// The property's `Name`.
+    pub name: String,
+    /// Its value.
+    pub value: PropertyValue,
+}
+
+/// The value of a [`Property`]. Lengths are in metres and angles in degrees, as everywhere
+/// (decision 0005); the file gets its own units.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PropertyValue {
+    /// A text (`IfcLabel`).
+    Text(String),
+    /// A length in metres (`IfcLengthMeasure`).
+    Length(f64),
+    /// An angle in degrees (`IfcPlaneAngleMeasure`, in radians in the file).
+    Angle(f64),
+    /// A number without unit (`IfcReal`).
+    Real(f64),
+    /// A whole number (`IfcInteger`).
+    Integer(i64),
+    /// Yes or no (`IfcBoolean`).
+    Bool(bool),
+}
+
+impl PropertyValue {
+    fn measure(&self) -> String {
+        match self {
+            PropertyValue::Text(s) => format!("IFCLABEL({})", text(s)),
+            PropertyValue::Length(v) => format!("IFCLENGTHMEASURE({})", real(*v)),
+            PropertyValue::Angle(v) => format!("IFCPLANEANGLEMEASURE({})", real(v.to_radians())),
+            PropertyValue::Real(v) => format!("IFCREAL({})", real(*v)),
+            PropertyValue::Integer(v) => format!("IFCINTEGER({v})"),
+            PropertyValue::Bool(b) => format!("IFCBOOLEAN({})", if *b { ".T." } else { ".F." }),
+        }
+    }
 }
 
 /// A wall of the building and the storey it stands on.
@@ -408,7 +454,7 @@ pub fn write_all(
         let net = sw.body.volume();
         let gross = solid.volume();
         let measured = Measured::of_wall(wall, sw, solid, gross, net);
-        w.psets(&path, wall, &id, &measured)?;
+        w.psets(&path, wall, info, &id, &measured)?;
         w.material(&path, wall, &id, &[])?;
         contained[s].push(id.clone());
         occurrences.push((wall, id.clone()));
@@ -431,6 +477,7 @@ pub fn write_all(
         w.psets(
             &path,
             p.object,
+            info,
             &id,
             &Measured::of_parts(p.object, &so.parts),
         )?;
@@ -493,7 +540,13 @@ pub fn write_all(
         let pl = w.add(format!("IFCLOCALPLACEMENT({storey_pl},{wcs})"));
         let path = element_path("free", i, &f.info);
         let id = w.element(&path, f.object, &f.info, i, &pl, shape.as_deref())?;
-        w.psets(&path, f.object, &id, &Measured::of_parts(f.object, &parts))?;
+        w.psets(
+            &path,
+            f.object,
+            &f.info,
+            &id,
+            &Measured::of_parts(f.object, &parts),
+        )?;
         w.material(&path, f.object, &id, &parts)?;
         let mut below = Vec::new();
         for (g, group) in groups.iter().enumerate() {
@@ -1542,6 +1595,7 @@ impl Writer {
         &mut self,
         path: &str,
         ev: &Evaluated<'_>,
+        info: &Info,
         element: &str,
         measured: &Measured,
     ) -> Result<(), Error> {
@@ -1607,6 +1661,11 @@ impl Writer {
             if let Some(v) = feel(ev, expr).and_then(|v| measure("", &v)) {
                 sets.entry(set.into()).or_default().insert(prop.into(), v);
             }
+        }
+        for p in &info.properties {
+            sets.entry(p.set.clone())
+                .or_default()
+                .insert(p.name.clone(), p.value.measure());
         }
         for (set, props) in sets {
             let values: Vec<String> = props
