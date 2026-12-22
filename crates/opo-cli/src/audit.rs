@@ -635,6 +635,114 @@ fn render_path_removed(
     Ok(plain_volume - host)
 }
 
+/// A curtain wall meeting walls and the floor slab, as in the example house: a curtain wall
+/// on the west side between the south and north walls, on the ground slab (its base is 30 mm
+/// above the slab). No curtain
+/// part may share space with a wall or the slab. (Its ends and foot stand 25 mm and 30 mm clear
+/// of the walls and the slab in the example, so touching is not asked.)
+fn curtain_scene(lib: &Library, built: &Path, report: &mut impl FnMut((bool, Value))) {
+    let (Ok(wall_t), Ok(curtain_t), Ok(slab_t)) = (
+        lib.load(&built.join("wall-brick-cavity")),
+        lib.load(&built.join("curtain-wall-stick")),
+        lib.load(&built.join("../templates/IfcSlab")),
+    ) else {
+        return;
+    };
+    let none = Map::new();
+    let ctx = opo_engine::Context::default();
+    let wall = |path: Value| {
+        let inputs = json!({ "path": path });
+        wall_t.evaluate_in(
+            lib,
+            &Map::from_iter([("is_external".to_string(), json!(true))]),
+            inputs.as_object().unwrap_or(&none),
+            None,
+            &ctx,
+        )
+    };
+    let (south, north) = match (
+        wall(json!([[9.813, 0.187], [0.187, 0.187]])),
+        wall(json!([[0.187, 6.813], [9.813, 6.813]])),
+    ) {
+        (Ok(e), Ok(w)) => (e, w),
+        (Err(e), _) | (_, Err(e)) => {
+            report((
+                false,
+                json!({"kind": "scene-wall-error", "scene": "curtain-wall", "message": e.to_string()}),
+            ));
+            return;
+        }
+    };
+    let curtain_in =
+        json!({"surface": {"baseline": [[0.151, 0.25], [0.151, 6.75]], "base": 0.03, "top": 2.68}});
+    let curtain = match curtain_t.evaluate_in(
+        lib,
+        &none,
+        curtain_in.as_object().unwrap_or(&none),
+        None,
+        &ctx,
+    ) {
+        Ok(c) => c,
+        Err(e) => {
+            report((
+                true,
+                json!({"kind": "scene-evaluate-error", "scene": "curtain-wall", "id": "curtain-wall-stick", "message": e.to_string()}),
+            ));
+            return;
+        }
+    };
+    let foot = json!({"boundary": [[0, 0], [10, 0], [10, 7], [0, 7]]});
+    let slab = slab_t.evaluate_in(lib, &none, foot.as_object().unwrap_or(&none), None, &ctx);
+    let refs: Vec<&opo_engine::Evaluated> = vec![&south, &north];
+    let Ok(scene) = build_scene(&refs, &[], Lod::High) else {
+        return;
+    };
+    let Ok(parts) = curtain.model(Lod::High) else {
+        return;
+    };
+    let solids: Vec<&Part> = parts.iter().filter(|p| p.kind() == "solid").collect();
+    let slab_parts = slab
+        .as_ref()
+        .ok()
+        .and_then(|s| s.model(Lod::High).ok())
+        .unwrap_or_default();
+    let slab_solids: Vec<&Part> = slab_parts.iter().filter(|p| p.kind() == "solid").collect();
+    let neighbours: Vec<(&str, &Body)> = vec![
+        ("south wall", &scene.walls[0].body),
+        ("north wall", &scene.walls[1].body),
+    ];
+    for (what, body) in &neighbours {
+        for p in &solids {
+            match shared(body, &p.body) {
+                Some(v) if v > OVERLAP => report((
+                    true,
+                    json!({"kind": "curtain-in-neighbour", "scene": "curtain-wall", "with": what, "part": name(p), "m3": v}),
+                )),
+                Some(_) => {}
+                None => report((
+                    true,
+                    json!({"kind": "unmeasured", "scene": "curtain-wall", "with": what, "part": name(p)}),
+                )),
+            }
+        }
+    }
+    for sp in &slab_solids {
+        for p in &solids {
+            match shared(&sp.body, &p.body) {
+                Some(v) if v > OVERLAP => report((
+                    true,
+                    json!({"kind": "curtain-in-slab", "scene": "curtain-wall", "part": name(p), "m3": v}),
+                )),
+                Some(_) => {}
+                None => report((
+                    true,
+                    json!({"kind": "unmeasured", "scene": "curtain-wall", "with": "slab", "part": name(p)}),
+                )),
+            }
+        }
+    }
+}
+
 /// A house's first storey under a pitched roof, as in the example house: the walls end on the
 /// roof's underside (a plane under the eaves, a line up to the ridge at the gables). No wall
 /// may share space with a roof part, and each wall's top must meet the roof, not stop short.
@@ -1297,6 +1405,7 @@ pub fn run(
             .collect();
         scenes(&lib, &built, &hosted, &mut report);
         roof_scene(&lib, &built, &mut report);
+        curtain_scene(&lib, &built, &mut report);
         println!(
             "audited {} hosted objects in scenes: {errors} errors, {warnings} warnings",
             hosted.len()
