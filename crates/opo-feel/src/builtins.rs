@@ -4,7 +4,7 @@
 use crate::Error;
 use crate::value::{EPSILON, Value};
 
-const NAMES: [&str; 45] = [
+const NAMES: [&str; 46] = [
     "layout",
     "component_for",
     "cells_with_component",
@@ -13,6 +13,7 @@ const NAMES: [&str; 45] = [
     "support_runs",
     "roof_planes",
     "roof_planes_problem",
+    "overlap_area",
     "mm",
     "cm",
     "m",
@@ -187,6 +188,11 @@ pub(crate) fn call(name: &str, args: &[Value]) -> Result<Value, Error> {
                 ("roof_planes_problem", Err(e)) => Value::String(e),
                 _ => Value::Null,
             }
+        }
+        // The area two polygons have in common (proposal 0040): `overlap_area(a, b)`.
+        "overlap_area" => {
+            arity(name, args, |n| n == 2)?;
+            crate::overlap::call(args)
         }
         // Every piece of every cell of a grid that is not empty or subdivided, with the data of its cell:
         // `pieces(g)`. A piece replaces the cell's `outline`, `panel_outline`, `insets` and
