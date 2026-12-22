@@ -367,7 +367,7 @@ pub struct ModelPart {
 /// pair: the host as one solid with the hosted object's void cut out square (decision 0028),
 /// or, with `layers`, one solid per layer (for hatching a section by layer), and the hosted
 /// object's solids of `hosted_model` moved onto their seat. Straight hosts along +x with
-/// box-shaped voids; applications with a solid modeller subtract the void.
+/// voids of any number of boxes; applications with a solid modeller subtract the void.
 /// With `drawing`, the hosted object's parts follow the level-of-detail table for that view.
 #[allow(clippy::too_many_arguments)]
 pub fn hosted_model(
@@ -390,15 +390,20 @@ pub fn hosted_model(
         .and_then(|v| v.get("geometry"))
         .and_then(Json::as_str)
         .unwrap_or("void");
-    let (mut v0, mut v1) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+    // Every void solid on its own (its box, in host coordinates): the host is cut by each
+    // one, not by the box around all of them, so notches stay notches.
+    let mut voids: Vec<[f64; 6]> = Vec::new();
     for g in hosted_ev.items(void_step)? {
         if let Some(s) = g.solid() {
+            let mut b = [f64::INFINITY; 3].to_vec();
+            b.extend([f64::NEG_INFINITY; 3]);
             for p in &translated(s, [x, seat, 0.0]).points {
                 for k in 0..3 {
-                    v0[k] = v0[k].min(p[k]);
-                    v1[k] = v1[k].max(p[k]);
+                    b[k] = b[k].min(p[k]);
+                    b[k + 3] = b[k + 3].max(p[k]);
                 }
             }
+            voids.push([b[0], b[1], b[2], b[3], b[4], b[5]]);
         }
     }
     let functions: Vec<Option<String>> = host
@@ -443,13 +448,9 @@ pub fn hosted_model(
                 })
         };
         let ((lx0, lx1), (ly0, ly1)) = (ext(|c| c.x), ext(|c| c.y));
-        // The layer's face in elevation (x, z) minus the void, made thick along y.
-        let mut face = rectangle(lx0, zb, lx1, zt);
-        if v0[0] < v1[0] {
-            face = face.difference(&rectangle(v0[0], v0[2], v1[0], v1[2]));
-        }
+        // The layer's outline in elevation (x, z); the voids are cut out when it is made thick.
         bands.push((
-            face,
+            rectangle(lx0, zb, lx1, zt),
             ly0,
             ly1,
             material,
@@ -457,19 +458,21 @@ pub fn hosted_model(
         ));
     }
     let slab = |face: MultiPolygon<f64>, y0: f64, y1: f64| -> Result<Vec<Solid>, Error> {
-        if face.0.is_empty() || y1 - y0 < 1e-9 {
-            return Ok(Vec::new());
+        let mut out = Vec::new();
+        for (face, a, b) in cut_slices(&face, y0, y1, &voids) {
+            let region = crate::geometry::Geometry::new(crate::geometry::Shape::Region {
+                plane: crate::geometry::Plane::Xz,
+                shape: face,
+            })
+            .into_value();
+            let v = crate::ops::extrude(&region, a, b)?;
+            out.extend(
+                crate::geometry::flatten(&v)?
+                    .iter()
+                    .filter_map(|g| g.solid().cloned()),
+            );
         }
-        let region = crate::geometry::Geometry::new(crate::geometry::Shape::Region {
-            plane: crate::geometry::Plane::Xz,
-            shape: face,
-        })
-        .into_value();
-        let v = crate::ops::extrude(&region, y0, y1)?;
-        Ok(crate::geometry::flatten(&v)?
-            .iter()
-            .filter_map(|g| g.solid().cloned())
-            .collect())
+        Ok(out)
     };
     if layers {
         for (face, y0, y1, material, _) in bands {
@@ -532,6 +535,54 @@ pub fn for_x_section(s: &Solid) -> Solid {
         s.points.iter().map(|p| [-p[1], p[2], -p[0]]).collect(),
         s.faces.clone(),
     )
+}
+
+/// The outline `face` (in x and z) thick from `y0` to `y1`, less each void box
+/// `[x0, y0, z0, x1, y1, z1]`: cut into slices along y wherever a void starts or stops, each
+/// slice with the outlines of the voids that cross it taken out. Neighbouring slices cut by
+/// the same voids are one.
+fn cut_slices(
+    face: &MultiPolygon<f64>,
+    y0: f64,
+    y1: f64,
+    voids: &[[f64; 6]],
+) -> Vec<(MultiPolygon<f64>, f64, f64)> {
+    const EPS: f64 = 1e-9;
+    if face.0.is_empty() || y1 - y0 < EPS {
+        return Vec::new();
+    }
+    let mut cuts = vec![y0, y1];
+    for v in voids {
+        for y in [v[1], v[4]] {
+            if y > y0 + EPS && y < y1 - EPS {
+                cuts.push(y);
+            }
+        }
+    }
+    cuts.sort_by(f64::total_cmp);
+    cuts.dedup_by(|a, b| (*a - *b).abs() < EPS);
+    let mut slices: Vec<(Vec<usize>, f64, f64)> = Vec::new();
+    for w in cuts.windows(2) {
+        let mid = (w[0] + w[1]) / 2.0;
+        let set: Vec<usize> = (0..voids.len())
+            .filter(|&i| voids[i][0] < voids[i][3] && voids[i][1] < mid && mid < voids[i][4])
+            .collect();
+        match slices.last_mut() {
+            Some(last) if last.0 == set => last.2 = w[1],
+            _ => slices.push((set, w[0], w[1])),
+        }
+    }
+    slices
+        .into_iter()
+        .filter_map(|(set, a, b)| {
+            let mut f = face.clone();
+            for i in set {
+                let v = voids[i];
+                f = f.difference(&rectangle(v[0], v[2], v[3], v[5]));
+            }
+            (!f.0.is_empty()).then_some((f, a, b))
+        })
+        .collect()
 }
 
 fn rectangle(x0: f64, y0: f64, x1: f64, y1: f64) -> MultiPolygon<f64> {
@@ -633,6 +684,24 @@ mod tests {
         // A wall running towards +y: local x is world y, local y (front) is world −x.
         let t = placed(&s, [10.0, 0.0], [0.0, 1.0], 0.25);
         assert_eq!(t.points[0], [9.25, 1.0, 2.0]);
+    }
+
+    #[test]
+    fn a_notch_in_the_void_stays_a_notch() {
+        use geo::Area;
+        let face = rectangle(0.0, 0.0, 4.0, 3.0);
+        // The opening x 1..3, z 1..2 through the depth y -0.1..0.1, and a notch of the sill
+        // 0.02 wider and 0.02 lower, in the front half only.
+        let voids = [
+            [1.0, -0.1, 1.0, 3.0, 0.1, 2.0],
+            [0.98, 0.0, 0.98, 3.02, 0.1, 1.0],
+        ];
+        let s = cut_slices(&face, -0.1, 0.1, &voids);
+        assert_eq!(s.len(), 2, "back half and front half");
+        assert!((s[0].2 - 0.0).abs() < 1e-12 && (s[1].1 - 0.0).abs() < 1e-12);
+        assert!((s[0].0.unsigned_area() - 10.0).abs() < 1e-9);
+        assert!((s[1].0.unsigned_area() - (10.0 - 2.04 * 0.02)).abs() < 1e-9);
+        assert_eq!(cut_slices(&face, -0.1, 0.1, &[]).len(), 1, "no void");
     }
 
     #[test]
