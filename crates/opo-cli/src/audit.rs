@@ -1,6 +1,6 @@
 //! `opo audit`: build every object of a built library at each of its choices and levels of
 //! detail, and look for solids that overlap (two parts, or a part and the wall it stands in).
-//! Parts that float free of the rest, parts with no volume and hardware set into its host are
+//! Parts that float free of the rest, parts with no volume and hardware and posts set into their host are
 //! reported as warnings.
 
 use std::path::Path;
@@ -13,6 +13,10 @@ type Bounds = ([f64; 3], [f64; 3]);
 
 /// Overlaps smaller than this (m³) are rounding.
 const OVERLAP: f64 = 1e-7;
+/// A post of a guard may be set this far (m³) into a step, and any two parts may share this
+/// much where they join.
+const SET_IN: f64 = 2e-5;
+const JOINT: f64 = 2e-6;
 /// Parts closer than this (m) touch.
 const TOUCH: f64 = 1e-6;
 
@@ -144,22 +148,17 @@ fn check_parts(parts: &[Part], base: &Value) -> Vec<(bool, Value)> {
                     "a": name(solids[a].0), "b": name(solids[b].0), "m3": v,
                     "a_box": [ba.0, ba.1], "b_box": [bb.0, bb.1],
                 });
-                // Hardware (hinges, handles, spindles) is set into the part it is fixed to:
-                // that is a warning, not an error.
-                let hardware = [&solids[a].0, &solids[b].0]
-                    .iter()
-                    .any(|p| p.part.as_deref() == Some("Hardware"));
-                out.push((
-                    !hardware,
-                    add(
-                        if hardware {
-                            "hardware-overlap"
-                        } else {
-                            "overlap"
-                        },
-                        f,
-                    ),
-                ));
+                // Hardware (hinges, handles, spindles) is set into the part it is fixed to, a
+                // guard's post is set into the step it stands on, and the joints of small
+                // fittings touch: those are warnings, not errors.
+                let is = |p: &Part, n: &str| p.part.as_deref() == Some(n);
+                let (pa, pb) = (solids[a].0, solids[b].0);
+                let set_in = is(pa, "Hardware")
+                    || is(pb, "Hardware")
+                    || ((is(pa, "Railing") || is(pb, "Railing")) && v <= SET_IN)
+                    || v <= JOINT;
+                let kind = if set_in { "set-in-overlap" } else { "overlap" };
+                out.push((!set_in, add(kind, f)));
             }
         }
     }
