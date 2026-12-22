@@ -12,7 +12,7 @@ const USAGE: &str = "\
 opo — tools for OPO objects (Open Parametric Object)
 
 Usage:
-  opo check [--root DIR] [--ifc FILE] FOLDER...
+  opo check [--root DIR] [--ifc FILE] [--sources] FOLDER...
   opo bake [--root DIR] [--base PATH] FOLDER...
   opo pack FOLDER [-o FILE]
   opo unpack FILE [-o FOLDER]
@@ -94,6 +94,8 @@ Options:
 struct CheckArgs {
     root: PathBuf,
     ifc: Option<PathBuf>,
+    /// `--sources`: list every value still to verify.
+    sources: bool,
     folders: Vec<PathBuf>,
 }
 
@@ -101,6 +103,7 @@ fn parse_check(args: &[String]) -> Result<CheckArgs, String> {
     let mut a = CheckArgs {
         root: PathBuf::from("."),
         ifc: None,
+        sources: false,
         folders: Vec::new(),
     };
     let mut it = args.iter();
@@ -108,6 +111,7 @@ fn parse_check(args: &[String]) -> Result<CheckArgs, String> {
         match arg.as_str() {
             "--root" => a.root = it.next().ok_or("--root needs a folder")?.into(),
             "--ifc" => a.ifc = Some(it.next().ok_or("--ifc needs a file")?.into()),
+            "--sources" => a.sources = true,
             s if s.starts_with('-') => return Err(format!("unknown option {s}")),
             s => a.folders.push(s.into()),
         }
@@ -166,6 +170,11 @@ fn check(args: &[String]) -> Result<bool, String> {
         }
         for w in &r.warnings {
             println!("  warning: {w}");
+        }
+        if a.sources {
+            for v in &r.to_verify {
+                println!("  to verify: {v}");
+            }
         }
     }
     if ifc.is_none() {
