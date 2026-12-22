@@ -133,8 +133,22 @@ fn a_walls_lengths_and_areas_come_from_its_solid() {
     // Without an opening: 5 m long, 3 m high, 0.2 m thick.
     let f = opo_ifc::write_all(&walls, &[], &[], &opts).unwrap();
     assert!((one(&f, "IFCQUANTITYLENGTH", "Length") - 5.0).abs() < 1e-9);
-    assert!((one(&f, "IFCQUANTITYAREA", "GrossFootPrintArea") - 1.0).abs() < 1e-9);
-    assert!((one(&f, "IFCQUANTITYAREA", "NetFootPrintArea") - 1.0).abs() < 1e-9);
+    // The template names the footprint areas; IFC spells them `GrossFootprintArea` and
+    // `NetFootprintArea`, templates before opo-format/opo#99 `…FootPrint…`. Either is read.
+    let footprint = |f: &str, kind: &str| {
+        let mut v = quantity(f, "IFCQUANTITYAREA", &format!("{kind}FootprintArea"));
+        v.extend(quantity(
+            f,
+            "IFCQUANTITYAREA",
+            &format!("{kind}FootPrintArea"),
+        ));
+        v
+    };
+    for kind in ["Gross", "Net"] {
+        let v = footprint(&f, kind);
+        assert_eq!(v.len(), 1, "{kind} footprint: {v:?}");
+        assert!((v[0] - 1.0).abs() < 1e-9, "{kind} footprint: {v:?}");
+    }
     assert!((one(&f, "IFCQUANTITYAREA", "GrossSideArea") - 15.0).abs() < 1e-9);
     assert!((one(&f, "IFCQUANTITYAREA", "NetSideArea") - 15.0).abs() < 1e-9);
     assert!((one(&f, "IFCQUANTITYWEIGHT", "GrossWeight") - 7500.0).abs() < 1e-6);
@@ -147,7 +161,7 @@ fn a_walls_lengths_and_areas_come_from_its_solid() {
     assert!((one(&f, "IFCQUANTITYAREA", "GrossSideArea") - 15.0).abs() < 1e-9);
     let net_side = one(&f, "IFCQUANTITYAREA", "NetSideArea");
     assert!(net_side < 15.0 - 1.0 && net_side > 10.0, "{net_side}");
-    assert!(quantity(&f, "IFCQUANTITYAREA", "NetFootPrintArea").is_empty());
+    assert!(footprint(&f, "Net").is_empty());
     let net_weight = one(&f, "IFCQUANTITYWEIGHT", "NetWeight");
     assert!((net_weight - net_side * 0.2 * 2500.0).abs() < 1e-6);
 }

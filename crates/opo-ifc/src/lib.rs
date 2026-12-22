@@ -1822,8 +1822,10 @@ impl Measured {
             "GrossWeight" => self.gross_weight,
             "NetWeight" => self.net_weight,
             "Length" => self.length,
-            "GrossFootPrintArea" => self.gross_footprint_area,
-            "NetFootPrintArea" => self.net_footprint_area,
+            // IFC spells these `GrossFootprintArea` and `NetFootprintArea`; templates before
+            // opo-format/opo#99 spelt them with a capital P, so both are read.
+            "GrossFootprintArea" | "GrossFootPrintArea" => self.gross_footprint_area,
+            "NetFootprintArea" | "NetFootPrintArea" => self.net_footprint_area,
             "GrossSideArea" => self.gross_side_area,
             "NetSideArea" => self.net_side_area,
             "OuterSurfaceArea" | "GrossSurfaceArea" | "NetSurfaceArea" | "TotalSurfaceArea" => {
