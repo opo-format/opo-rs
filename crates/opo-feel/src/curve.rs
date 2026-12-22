@@ -514,14 +514,31 @@ impl Curve {
     /// Read a curve value. `closed` is the default for a value that does not say (a point
     /// list, a context without `closed`).
     pub fn from_value(v: &Value, closed: bool) -> Result<Curve, CurveError> {
+        Curve::from_value_rounded(v, closed).map(|(c, _)| c)
+    }
+
+    /// Read a curve value, and for a wall path of lines (`type: path`) what its
+    /// `corner_radius` did to it (proposal 0026): where the drawn vertices are, and the corners
+    /// that were rounded or reduced. `None` for any other value.
+    pub fn from_value_rounded(
+        v: &Value,
+        closed: bool,
+    ) -> Result<(Curve, Option<crate::fillet::Rounding>), CurveError> {
+        if let Value::Context(c) = v {
+            if c.get("type") == Some(&Value::String("path".into())) {
+                return Curve::wall_path(c);
+            }
+        }
+        let curve = Curve::read(v, closed)?;
+        Ok((curve, None))
+    }
+
+    fn read(v: &Value, closed: bool) -> Result<Curve, CurveError> {
         match v {
             Value::List(l) => Curve::from_points(l, closed),
             Value::Context(c) => {
                 if let Some(Value::Context(circle)) = c.get("circle") {
                     return Curve::circle(circle);
-                }
-                if c.get("type") == Some(&Value::String("path".into())) {
-                    return Curve::wall_path(c);
                 }
                 let start_v = c
                     .get("start")
@@ -653,7 +670,9 @@ impl Curve {
     /// A wall path (proposal 0013): `{type: "path", closed, segments}` with `{line: {start, end}}`
     /// and `{arc: {start, end, center, ccw}}` segments. An arc whose start equals its end is a
     /// full circle. Each segment starts where the one before ends (to 1e-6 m).
-    fn wall_path(c: &std::collections::BTreeMap<String, Value>) -> Result<Curve, CurveError> {
+    fn wall_path(
+        c: &std::collections::BTreeMap<String, Value>,
+    ) -> Result<(Curve, Option<crate::fillet::Rounding>), CurveError> {
         let segs = c
             .get("segments")
             .and_then(Value::as_list)
@@ -733,11 +752,58 @@ impl Curve {
                 return Err("a closed path must end where it starts".into());
             }
         }
-        Ok(Curve {
-            pieces,
-            closed,
-            plan: true,
-        })
+        // Rounded corners (proposal 0026): a path of lines may carry `corner_radius`.
+        let radii = match c.get("corner_radius") {
+            None | Some(Value::Null) => None,
+            Some(Value::Number(r)) => Some(vec![*r]),
+            Some(Value::List(l)) => Some(
+                l.iter()
+                    .map(|r| r.as_number().ok_or("`corner_radius` must be numbers"))
+                    .collect::<Result<Vec<_>, _>>()?,
+            ),
+            Some(_) => return Err("`corner_radius` must be a number or a list of numbers".into()),
+        };
+        let all_lines = pieces.iter().all(|p| matches!(p, Piece::Line { .. }));
+        if radii.is_some() && !all_lines {
+            return Err(
+                "`corner_radius` is for a path of lines; draw the arcs of a path with arcs".into(),
+            );
+        }
+        if !all_lines {
+            return Ok((
+                Curve {
+                    pieces,
+                    closed,
+                    plan: true,
+                },
+                None,
+            ));
+        }
+        let mut points: Vec<P> = pieces.iter().map(Piece::start).collect();
+        if !closed {
+            points.push(pieces[pieces.len() - 1].end());
+        }
+        let corners = if closed {
+            points.len()
+        } else {
+            points.len() - 1
+        };
+        let radii = match radii {
+            None => vec![0.0; corners.saturating_sub(if closed { 0 } else { 1 })],
+            Some(r) if r.len() == 1 => {
+                vec![r[0]; corners.saturating_sub(if closed { 0 } else { 1 })]
+            }
+            Some(r) => r,
+        };
+        let (pieces, rounding) = crate::fillet::round(&points, closed, &radii)?;
+        Ok((
+            Curve {
+                pieces,
+                closed,
+                plan: true,
+            },
+            Some(rounding),
+        ))
     }
 
     fn circle(c: &std::collections::BTreeMap<String, Value>) -> Result<Curve, CurveError> {

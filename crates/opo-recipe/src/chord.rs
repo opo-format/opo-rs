@@ -325,6 +325,38 @@ pub fn arc_layer(
     })
 }
 
+/// A layer of a wall whose path is a chain of lines and arcs (proposal 0026), with openings
+/// cut out: the layer's exact profile less one strip for each opening, the strip between the
+/// chord's two parallel sides, `reach` metres each side of the chord's middle across the wall,
+/// so it goes right through.
+pub fn strip_layer(layer: Profile, openings: &[(Chord, f64, f64)], reach: f64) -> Profile {
+    let strips: Vec<Profile> = openings
+        .iter()
+        .map(|(ch, x0, x1)| {
+            let (d, n) = (ch.direction, [-ch.direction[1], ch.direction[0]]);
+            let at = |x: f64, y: f64| geo::Coord {
+                x: ch.middle[0] + d[0] * x + n[0] * y,
+                y: ch.middle[1] + d[1] * x + n[1] * y,
+            };
+            let r = reach + ch.sagitta.abs();
+            Profile::polygons(&geo::MultiPolygon(vec![geo::Polygon::new(
+                geo::LineString::new(vec![
+                    at(*x0, -r),
+                    at(*x1, -r),
+                    at(*x1, r),
+                    at(*x0, r),
+                    at(*x0, -r),
+                ]),
+                Vec::new(),
+            )]))
+        })
+        .collect();
+    Profile::Difference {
+        from: Box::new(layer),
+        minus: strips,
+    }
+}
+
 /// A layer of a joined wall along arcs (given as the polygons of its joined shape, arcs
 /// tessellated finely) with openings cut out: each opening is the strip between the chord's
 /// two parallel sides, `reach` metres each side of the chord's middle across the wall, so it
