@@ -390,7 +390,15 @@ fn material_key(
 
 /// An empty union: a solid already covered by a sibling (see `opo_recipe::exact`).
 fn is_nothing(b: &Body) -> bool {
-    matches!(b, Body::Union { of } if of.is_empty())
+    match b {
+        Body::Union { of } => of.is_empty(),
+        // An extrusion of a loop that encloses no area (a part of zero width) is no solid.
+        Body::Extrusion { outer, .. } => {
+            let a = outer.vector_area();
+            a.iter().map(|x| x * x).sum::<f64>().sqrt() < 1e-12
+        }
+        _ => false,
+    }
 }
 
 impl Evaluated<'_> {
@@ -2281,4 +2289,37 @@ fn cut_elements(
         .enumerate()
         .map(|(k, r)| elements::result(r, &result[walls.len() + k], &body_of))
         .collect())
+}
+
+#[cfg(test)]
+mod nothing_tests {
+    use super::*;
+
+    #[test]
+    fn an_extrusion_of_a_loop_without_area_is_nothing() {
+        let flat = Loop::polygon(&[
+            [1.0, 0.0, 0.0],
+            [1.0, 2.0, 0.0],
+            [1.0, 2.0, 0.0],
+            [1.0, 0.0, 0.0],
+        ]);
+        let line = Body::Extrusion {
+            outer: flat,
+            holes: Vec::new(),
+            direction: [0.0, 0.0, 1.0],
+        };
+        assert!(is_nothing(&line));
+        let square = Loop::polygon(&[
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+        ]);
+        let solid = Body::Extrusion {
+            outer: square,
+            holes: Vec::new(),
+            direction: [0.0, 0.0, 1.0],
+        };
+        assert!(!is_nothing(&solid));
+    }
 }
