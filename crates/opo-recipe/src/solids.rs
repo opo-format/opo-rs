@@ -1,0 +1,1419 @@
+//! Added and subtracted solids (proposal 0047): an optional ordered list on a wall, a slab or a
+//! roof, applied after the recipe.
+//!
+//! The list is the value of a slot of type `solid_list`: `[{op, solid}, ...]` with `op` either
+//! `add` or `subtract` and `solid` an exact solid given inline, in the form `opo exact` writes
+//! it ([`Body`] as JSON). Each entry works on the result of the entries before it. The body of
+//! the object, and its layer solids (the items with `role: layer_solid`), are rebuilt from it:
+//!
+//! - **Exact form.** The result is written in the *last writer wins* form: every part of the
+//!   body, and every added solid, is cut by the later entries that overlap it, so the terms
+//!   never overlap, and a union of them has the volume of its parts. A subtract is a
+//!   difference; an add is a union.
+//! - **Mesh form** (drawings, sections, baked geometry): the boundary of the same pieces, made
+//!   of the convex pieces of [`crate::convex`], one closed mesh for each body of the recipe.
+//! - **Layer solids** follow the subtracts only. An added solid is not a layer.
+//!
+//! Supported: bodies and solids made of extrusions of flat loops of straight edges (with holes),
+//! and unions and differences of them. An inline solid that is a revolution, a loft body, a face
+//! or has curved edges is refused, with the reason and its position in the list; so is a solid
+//! that is not closed. A refused entry is left out: the body is as it was before it. When the
+//! body of the object cannot be handled (curved edges, for example) every entry is refused.
+//! Nothing ever stands in as a mesh (decision 0029).
+
+use std::collections::HashMap;
+
+use geo::orient::{Direction, Orient};
+use geo::{Area, BooleanOps, Coord, LineString, MultiPolygon, Polygon};
+use opo_feel::{Env, Value};
+use opo_model::{SlotType, TypeDefinition};
+use serde_json::Value as Json;
+
+use crate::convex::Convex;
+use crate::exact::{Body, Exact};
+use crate::geometry::{Geometry, Shape, Solid, flatten, list_value};
+
+type V = [f64; 3];
+
+/// A volume smaller than this, in m³, is no overlap: the solids only touch.
+const TOUCH: f64 = 1e-10;
+/// A gap in a loop larger than this, in metres, makes the loop open.
+const CLOSED: f64 = 1e-6;
+/// Largest distance of a corner from the plane of its loop, in metres.
+const FLAT: f64 = 1e-7;
+
+/// What an entry does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Op {
+    /// The solid is united into the body.
+    Add,
+    /// The solid is taken out of the body.
+    Subtract,
+}
+
+impl Op {
+    fn word(self) -> &'static str {
+        match self {
+            Op::Add => "add",
+            Op::Subtract => "subtract",
+        }
+    }
+}
+
+/// One valid entry of the list.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Entry {
+    /// Position in the list, from 1.
+    pub position: usize,
+    /// Add or subtract.
+    pub op: Op,
+    /// The solid.
+    pub solid: Body,
+}
+
+/// Read a list: its valid entries, and one message for each entry that is not valid (naming
+/// its position and why, and saying it is left out). A missing list (`null`) or an empty one
+/// is no entries and no messages.
+pub fn parse(list: &Json) -> (Vec<Entry>, Vec<String>) {
+    let items = match list {
+        Json::Null => return (Vec::new(), Vec::new()),
+        Json::Array(a) => a,
+        _ => {
+            return (
+                Vec::new(),
+                vec![
+                    "solids: the list is not a list of {op, solid} entries; nothing is applied"
+                        .to_string(),
+                ],
+            );
+        }
+    };
+    let (mut entries, mut problems) = (Vec::new(), Vec::new());
+    for (i, item) in items.iter().enumerate() {
+        let position = i + 1;
+        let fail = |op: Option<Op>, why: String| {
+            let what = op.map_or(String::new(), |o| format!(" ({})", o.word()));
+            format!("solids: entry {position}{what}: {why}; the entry is left out")
+        };
+        let Some(obj) = item.as_object() else {
+            problems.push(fail(None, "it is not an object {op, solid}".into()));
+            continue;
+        };
+        let op = match obj.get("op").and_then(Json::as_str) {
+            Some("add") => Op::Add,
+            Some("subtract") => Op::Subtract,
+            Some(other) => {
+                problems.push(fail(
+                    None,
+                    format!("op is \"{other}\", it must be \"add\" or \"subtract\""),
+                ));
+                continue;
+            }
+            None => {
+                problems.push(fail(None, "it has no op (\"add\" or \"subtract\")".into()));
+                continue;
+            }
+        };
+        let Some(solid) = obj.get("solid").filter(|s| !s.is_null()) else {
+            problems.push(fail(Some(op), "it has no solid".into()));
+            continue;
+        };
+        let mut solid = solid.clone();
+        integral(&mut solid);
+        let body: Body = match serde_json::from_value(solid) {
+            Ok(b) => b,
+            Err(e) => {
+                problems.push(fail(
+                    Some(op),
+                    format!("the solid is not in the form `opo exact` writes ({e})"),
+                ));
+                continue;
+            }
+        };
+        match validate(&body) {
+            Ok(()) => entries.push(Entry {
+                position,
+                op,
+                solid: body,
+            }),
+            Err(why) => problems.push(fail(Some(op), why)),
+        }
+    }
+    (entries, problems)
+}
+
+/// Numbers that are whole are written as integers: a list that went through formulas has every
+/// number as a float (`degree: 1.0`), and a degree is an integer.
+fn integral(j: &mut Json) {
+    match j {
+        Json::Number(n) => {
+            if let Some(f) = n.as_f64() {
+                if n.is_f64() && f.fract() == 0.0 && f.abs() < 9.0e15 {
+                    *j = Json::from(f as i64);
+                }
+            }
+        }
+        Json::Array(a) => a.iter_mut().for_each(integral),
+        Json::Object(o) => o.values_mut().for_each(integral),
+        _ => {}
+    }
+}
+
+fn sub(a: V, b: V) -> V {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+fn dot(a: V, b: V) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+fn cross(a: V, b: V) -> V {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+fn len(a: V) -> f64 {
+    dot(a, a).sqrt()
+}
+fn scale(a: V, k: f64) -> V {
+    [a[0] * k, a[1] * k, a[2] * k]
+}
+fn add(a: V, b: V) -> V {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+/// Whether an inline solid is one the list can use: a closed extrusion of straight, flat
+/// loops, or a union of such. The reason is in words for the user.
+fn validate(body: &Body) -> Result<(), String> {
+    match body {
+        Body::Extrusion {
+            outer,
+            holes,
+            direction,
+        } => {
+            if direction.iter().any(|x| !x.is_finite()) {
+                return Err("the extrusion direction is not a number".into());
+            }
+            let mut corners: Vec<V> = Vec::new();
+            for (what, l) in
+                std::iter::once(("outer", outer)).chain(holes.iter().map(|h| ("hole", h)))
+            {
+                check_loop(what, &l.0)?;
+                corners.extend(l.0.iter().map(|c| c.points[0]));
+            }
+            let n = outer.vector_area();
+            if len(n) < 1e-12 {
+                return Err("the outer outline encloses no area".into());
+            }
+            let n = scale(n, 1.0 / len(n));
+            if let Some(p) = corners
+                .iter()
+                .find(|p| dot(sub(**p, corners[0]), n).abs() > FLAT)
+            {
+                return Err(format!(
+                    "the outline is not flat (the corner {p:?} is off its plane)"
+                ));
+            }
+            if dot(*direction, n).abs() < 1e-9 {
+                return Err(
+                    "the solid has no thickness: its direction lies in the plane of its outline, \
+                     or is zero (it is not closed)"
+                        .into(),
+                );
+            }
+            Ok(())
+        }
+        Body::Union { of } => {
+            if of.is_empty() {
+                return Err("the union has no solids".into());
+            }
+            of.iter().try_for_each(validate)
+        }
+        Body::Difference { .. } => Err(
+            "a solid that is itself a difference is not supported in a list yet; give its \
+             parts as separate entries"
+                .into(),
+        ),
+        Body::Revolution { .. } => Err(
+            "a revolution is not supported in a list yet (extrusions with straight edges, and \
+             unions of them, are)"
+                .into(),
+        ),
+        Body::Loft { .. } => Err(
+            "a loft body is not supported in a list yet (extrusions with straight edges, and \
+             unions of them, are)"
+                .into(),
+        ),
+        Body::Face { .. } => Err("a face has no volume: it is not a solid".into()),
+    }
+}
+
+/// A loop of straight edges that closes on itself.
+fn check_loop(what: &str, curves: &[crate::exact::NurbsCurve]) -> Result<(), String> {
+    for (i, c) in curves.iter().enumerate() {
+        if c.degree != 1 || c.points.len() != 2 {
+            return Err(format!(
+                "edge {} of the {what} outline is curved: only straight edges are supported in a \
+                 list yet",
+                i + 1
+            ));
+        }
+        if c.points.iter().flatten().any(|x| !x.is_finite()) {
+            return Err(format!(
+                "edge {} of the {what} outline has a corner that is not a number",
+                i + 1
+            ));
+        }
+    }
+    if curves.len() < 3 {
+        return Err(format!(
+            "the {what} outline has {} edges, it needs at least three",
+            curves.len()
+        ));
+    }
+    for (i, c) in curves.iter().enumerate() {
+        let next = &curves[(i + 1) % curves.len()];
+        let gap = len(sub(c.points[1], next.points[0]));
+        if gap > CLOSED {
+            return Err(format!(
+                "the {what} outline is not closed: edge {} ends {gap:.6} m from where edge {} \
+                 starts",
+                i + 1,
+                (i + 1) % curves.len() + 1
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The convex pieces of a solid: extrusions of straight flat loops, unions of them, and
+/// differences. Pieces do not overlap each other for a body without overlapping unions.
+fn pieces(body: &Body) -> Result<Vec<Convex>, String> {
+    match body {
+        Body::Extrusion { .. } => crate::convex::from_body(body).ok_or_else(|| {
+            "it has curved edges or an outline that is not flat; only extrusions of flat loops \
+             of straight edges can be added to or subtracted from"
+                .to_string()
+        }),
+        Body::Union { of } => {
+            let mut all = Vec::new();
+            for b in of {
+                all.extend(pieces(b)?);
+            }
+            Ok(all)
+        }
+        Body::Difference { from, minus } => {
+            let mut left = pieces(from)?;
+            for m in minus {
+                left = take_away(left, &pieces(m)?);
+            }
+            Ok(left)
+        }
+        Body::Revolution { .. } => Err("it contains a revolution".into()),
+        Body::Loft { .. } => Err("it contains a loft body".into()),
+        Body::Face { .. } => Err("it contains a face".into()),
+    }
+}
+
+/// `left` less the solid made of `cutter`.
+fn take_away(left: Vec<Convex>, cutter: &[Convex]) -> Vec<Convex> {
+    let mut left = left;
+    for c in cutter {
+        left = left.iter().flat_map(|p| p.minus(c)).collect();
+    }
+    left
+}
+
+fn volume(pieces: &[Convex]) -> f64 {
+    pieces.iter().map(Convex::volume).sum()
+}
+
+/// Whether two solids share volume (not only a face or an edge).
+fn overlap(a: &[Convex], b: &[Convex]) -> bool {
+    a.iter().any(|p| {
+        b.iter()
+            .any(|q| p.meet(q).is_some_and(|m| m.volume() > TOUCH))
+    })
+}
+
+/// A body as the part it cuts from (a leaf) and what it has cut from it already.
+fn cut_from(body: &Body) -> (Body, Vec<Body>) {
+    match body {
+        Body::Difference { from, minus } => {
+            let (leaf, mut cuts) = cut_from(from);
+            cuts.extend(minus.iter().cloned());
+            (leaf, cuts)
+        }
+        other => (other.clone(), Vec::new()),
+    }
+}
+
+/// `body` less `cutters`, as one difference (a body that is a difference takes them too).
+fn minus_all(body: &Body, cutters: Vec<Body>) -> Body {
+    if cutters.is_empty() {
+        return body.clone();
+    }
+    let (leaf, mut cuts) = cut_from(body);
+    cuts.extend(cutters);
+    Body::Difference {
+        from: Box::new(leaf),
+        minus: cuts,
+    }
+}
+
+/// An entry with its pieces, for the work below.
+struct Work {
+    entry: Entry,
+    pieces: Vec<Convex>,
+}
+
+/// The mesh of the boundary of a set of pieces that do not overlap, or `None` if it cannot be
+/// made closed. Faces that two pieces share are left out, and faces in the same plane are
+/// joined.
+fn boundary(pieces: &[Convex]) -> Option<Solid> {
+    let solid = mesh_of(pieces)?;
+    let want = volume(pieces);
+    let tol = 1e-6 * want.abs().max(1.0);
+    (is_closed(&solid) && (solid.volume() - want).abs() <= tol).then_some(solid)
+}
+
+fn mesh_of(pieces: &[Convex]) -> Option<Solid> {
+    struct Cluster {
+        n: V,
+        d: f64,
+        faces: Vec<Vec<V>>,
+    }
+    let mut clusters: Vec<Cluster> = Vec::new();
+    for p in pieces {
+        for f in p.faces() {
+            let mut n = [0.0; 3];
+            for i in 0..f.len() {
+                let (a, b) = (f[i], f[(i + 1) % f.len()]);
+                n[0] += (a[1] - b[1]) * (a[2] + b[2]);
+                n[1] += (a[2] - b[2]) * (a[0] + b[0]);
+                n[2] += (a[0] - b[0]) * (a[1] + b[1]);
+            }
+            let l = len(n);
+            if l < 1e-12 {
+                continue;
+            }
+            let n = scale(n, 1.0 / l);
+            let d = dot(n, f[0]);
+            match clusters
+                .iter_mut()
+                .find(|c| len(sub(c.n, n)) < 1e-9 && (c.d - d).abs() < 1e-7)
+            {
+                Some(c) => c.faces.push(f.clone()),
+                None => clusters.push(Cluster {
+                    n,
+                    d,
+                    faces: vec![f.clone()],
+                }),
+            }
+        }
+    }
+    // One outline of 3D corners (its first ring is the outer one) with the plane's basis.
+    struct Outline {
+        o: V,
+        u: V,
+        v: V,
+        flip: bool,
+        rings: Vec<Vec<V>>,
+    }
+    let mut weld = Weld::new();
+    for p in pieces.iter().flat_map(|c| c.points()) {
+        weld.at(p);
+    }
+    let mut outlines: Vec<Outline> = Vec::new();
+    let mut done = vec![false; clusters.len()];
+    for i in 0..clusters.len() {
+        if done[i] {
+            continue;
+        }
+        done[i] = true;
+        let (n, d) = (clusters[i].n, clusters[i].d);
+        let opposite = (0..clusters.len()).find(|&j| {
+            !done[j] && len(add(clusters[j].n, n)) < 1e-9 && (clusters[j].d + d).abs() < 1e-7
+        });
+        if let Some(j) = opposite {
+            done[j] = true;
+        }
+        let o = scale(n, d);
+        let u = {
+            let helper = if n[2].abs() < 0.9 {
+                [0.0, 0.0, 1.0]
+            } else {
+                [1.0, 0.0, 0.0]
+            };
+            let c = cross(n, helper);
+            scale(c, 1.0 / len(c))
+        };
+        let v = cross(n, u);
+        let to2 = |p: V| Coord {
+            x: dot(sub(p, o), u),
+            y: dot(sub(p, o), v),
+        };
+        // The union of the faces of one side, in this plane's (u, v) coordinates; the faces of
+        // the other side turn clockwise there, so they are turned round first.
+        let region = |faces: &[Vec<V>], reverse: bool| -> MultiPolygon<f64> {
+            let mut acc = MultiPolygon::<f64>(vec![]);
+            for f in faces {
+                let mut pts: Vec<Coord<f64>> = f.iter().map(|p| to2(*p)).collect();
+                if reverse {
+                    pts.reverse();
+                }
+                let poly = Polygon::new(LineString::new(pts), vec![]).orient(Direction::Default);
+                if poly.unsigned_area() < 1e-14 {
+                    continue;
+                }
+                acc = acc.union(&MultiPolygon(vec![poly]));
+            }
+            acc
+        };
+        let plus = region(&clusters[i].faces, false);
+        let minus = match opposite {
+            Some(j) => region(&clusters[j].faces, true),
+            None => MultiPolygon(vec![]),
+        };
+        for (shape, flip) in [
+            (plus.difference(&minus), false),
+            (minus.difference(&plus), true),
+        ] {
+            for poly in shape.0 {
+                if poly.unsigned_area() < 1e-10 {
+                    continue;
+                }
+                let mut ring = |ls: &LineString<f64>| -> Vec<V> {
+                    let mut r: Vec<V> = ls
+                        .coords()
+                        .map(|c| weld.at(add(o, add(scale(u, c.x), scale(v, c.y)))))
+                        .collect();
+                    if r.len() > 1 && r[0] == r[r.len() - 1] {
+                        r.pop();
+                    }
+                    r.dedup();
+                    r
+                };
+                let mut rings = vec![ring(poly.exterior())];
+                for h in poly.interiors() {
+                    if Polygon::new(h.clone(), vec![]).unsigned_area() >= 1e-10 {
+                        rings.push(ring(h));
+                    }
+                }
+                if rings[0].len() >= 3 {
+                    outlines.push(Outline {
+                        o,
+                        u,
+                        v,
+                        flip,
+                        rings,
+                    });
+                }
+            }
+        }
+    }
+    // Corners that lie on the edge of another outline's ring join that ring, so the mesh has
+    // no T-junctions.
+    let mut corners: Vec<V> = Vec::new();
+    {
+        let mut seen: HashMap<(i64, i64, i64), ()> = HashMap::new();
+        for p in outlines.iter().flat_map(|o| o.rings.iter().flatten()) {
+            let k = (
+                (p[0] / 1e-7).round() as i64,
+                (p[1] / 1e-7).round() as i64,
+                (p[2] / 1e-7).round() as i64,
+            );
+            if seen.insert(k, ()).is_none() {
+                corners.push(*p);
+            }
+        }
+    }
+    for outline in &mut outlines {
+        for ring in &mut outline.rings {
+            let mut out: Vec<V> = Vec::with_capacity(ring.len());
+            for i in 0..ring.len() {
+                let (a, b) = (ring[i], ring[(i + 1) % ring.len()]);
+                out.push(a);
+                let ab = sub(b, a);
+                let l2 = dot(ab, ab);
+                if l2 < 1e-18 {
+                    continue;
+                }
+                let mut on: Vec<(f64, V)> = corners
+                    .iter()
+                    .filter_map(|p| {
+                        let t = dot(sub(*p, a), ab) / l2;
+                        if t <= 1e-9 || t >= 1.0 - 1e-9 {
+                            return None;
+                        }
+                        let q = add(a, scale(ab, t));
+                        (len(sub(*p, q)) < 1e-7).then_some((t, *p))
+                    })
+                    .collect();
+                on.sort_by(|x, y| x.0.total_cmp(&y.0));
+                out.extend(on.into_iter().map(|(_, p)| p));
+            }
+            *ring = out;
+        }
+    }
+    let mut tris: Vec<[V; 3]> = Vec::new();
+    for outline in &outlines {
+        let to2 = |p: V| Coord {
+            x: dot(sub(p, outline.o), outline.u),
+            y: dot(sub(p, outline.o), outline.v),
+        };
+        let ring2 = |r: &Vec<V>| LineString::new(r.iter().map(|p| to2(*p)).collect());
+        let poly = Polygon::new(
+            ring2(&outline.rings[0]),
+            outline.rings[1..].iter().map(ring2).collect(),
+        );
+        // The triangulation reorders the corners (exterior, then holes), so match them back to
+        // the 3D corners by the position in the plane.
+        let all: Vec<V> = outline.rings.iter().flatten().copied().collect();
+        let tri = crate::mesh::triangulate(&poly).ok()?;
+        let find = |q: [f64; 2]| -> Option<V> {
+            all.iter().copied().find(|p| {
+                let c = to2(*p);
+                (c.x - q[0]).abs() < 1e-9 && (c.y - q[1]).abs() < 1e-9
+            })
+        };
+        for t in &tri.tris {
+            let (a, b, c) = (
+                find(tri.verts[t[0]])?,
+                find(tri.verts[t[1]])?,
+                find(tri.verts[t[2]])?,
+            );
+            tris.push(if outline.flip { [a, c, b] } else { [a, b, c] });
+        }
+    }
+    // A triangle edge that passes through another corner is split there, and a triangle with no
+    // area (three corners on a line) is dropped, so that every edge meets one edge the other
+    // way round.
+    let area2 = |t: &[V; 3]| len(cross(sub(t[1], t[0]), sub(t[2], t[0])));
+    tris.retain(|t| area2(t) > 1e-12);
+    loop {
+        let mut split = false;
+        let mut next: Vec<[V; 3]> = Vec::with_capacity(tris.len());
+        for t in &tris {
+            let mut done = false;
+            for e in 0..3 {
+                let (a, b, c) = (t[e], t[(e + 1) % 3], t[(e + 2) % 3]);
+                let ab = sub(b, a);
+                let l2 = dot(ab, ab);
+                let found = corners.iter().copied().find(|p| {
+                    let k = dot(sub(*p, a), ab) / l2;
+                    k > 1e-9 && k < 1.0 - 1e-9 && len(sub(*p, add(a, scale(ab, k)))) < 1e-7
+                });
+                if let Some(m) = found {
+                    next.push([a, m, c]);
+                    next.push([m, b, c]);
+                    done = true;
+                    break;
+                }
+            }
+            if done {
+                split = true;
+            } else {
+                next.push(*t);
+            }
+        }
+        tris = next;
+        tris.retain(|t| area2(t) > 1e-12);
+        if !split {
+            break;
+        }
+    }
+    let mut points: Vec<V> = Vec::new();
+    let mut index: HashMap<[u64; 3], usize> = HashMap::new();
+    let mut at = |p: V| -> usize {
+        let key = p.map(|x| (x + 0.0).to_bits());
+        *index.entry(key).or_insert_with(|| {
+            points.push(p);
+            points.len() - 1
+        })
+    };
+    let mut faces: Vec<[usize; 3]> = Vec::new();
+    for t in &tris {
+        faces.push([at(t[0]), at(t[1]), at(t[2])]);
+    }
+    Some(Solid::new(points, faces))
+}
+
+/// Corners that lie closer than [`WELD`] are one corner. The corners of the pieces are entered
+/// first, so they win over the corners the plane unions return, which are good to a few nm.
+struct Weld {
+    pts: Vec<V>,
+    cells: HashMap<(i64, i64, i64), Vec<usize>>,
+}
+
+/// Corners closer than this, in metres, are the same corner.
+const WELD: f64 = 5e-8;
+
+impl Weld {
+    fn new() -> Weld {
+        Weld {
+            pts: Vec::new(),
+            cells: HashMap::new(),
+        }
+    }
+
+    fn cell(p: V) -> (i64, i64, i64) {
+        (
+            (p[0] / 1e-6).floor() as i64,
+            (p[1] / 1e-6).floor() as i64,
+            (p[2] / 1e-6).floor() as i64,
+        )
+    }
+
+    /// The corner this point is, entering it if it is new.
+    fn at(&mut self, p: V) -> V {
+        let c = Weld::cell(p);
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    if let Some(list) = self.cells.get(&(c.0 + dx, c.1 + dy, c.2 + dz)) {
+                        for &i in list {
+                            if len(sub(self.pts[i], p)) < WELD {
+                                return self.pts[i];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.cells.entry(c).or_default().push(self.pts.len());
+        self.pts.push(p);
+        p
+    }
+}
+
+/// Whether every edge of the mesh is shared by exactly two triangles that run opposite ways.
+fn is_closed(s: &Solid) -> bool {
+    let mut edges: HashMap<(usize, usize), i32> = HashMap::new();
+    for f in &s.faces {
+        for i in 0..3 {
+            let (a, b) = (f[i], f[(i + 1) % 3]);
+            if a == b {
+                continue;
+            }
+            *edges.entry((a, b)).or_insert(0) += 1;
+        }
+    }
+    !edges.is_empty()
+        && edges
+            .iter()
+            .all(|(&(a, b), &n)| n == 1 && edges.get(&(b, a)) == Some(&1))
+}
+
+type Steps = std::collections::BTreeMap<String, Value>;
+
+/// The geometries of a step (nothing if the step is missing or empty).
+fn solids_of(geometry: &Steps, step: &str) -> Vec<Geometry> {
+    match geometry.get(step).map(flatten) {
+        Some(Ok(g)) => g,
+        _ => Vec::new(),
+    }
+}
+
+fn exact_body(g: &Geometry) -> Option<&Body> {
+    match (&g.shape, &g.exact) {
+        (Shape::Solid(_), Some(Exact::Body { body })) => Some(body),
+        _ => None,
+    }
+}
+
+/// The steps of the model that hold the object's body and those that hold its layer solids:
+/// the items of `model.*` representations, without voids, and the step `layer_solids` of the
+/// archetypes where a model does not list it (a wall's, which the section reads).
+fn model_steps(def: &TypeDefinition) -> (Vec<String>, Vec<String>) {
+    let (mut body, mut layers) = (Vec::<String>::new(), Vec::<String>::new());
+    for rep in &def.representations {
+        if !rep.id.starts_with("model.") {
+            continue;
+        }
+        for item in rep.items.iter().flatten() {
+            match item.role.as_deref() {
+                Some("void") => {}
+                Some("layer_solid") => {
+                    if !layers.contains(&item.geometry) {
+                        layers.push(item.geometry.clone());
+                    }
+                }
+                _ => {
+                    if !body.contains(&item.geometry) {
+                        body.push(item.geometry.clone());
+                    }
+                }
+            }
+        }
+    }
+    if def.recipe.iter().any(|s| s.id == "layer_solids")
+        && !layers.iter().any(|s| s == "layer_solids")
+    {
+        layers.push("layer_solids".into());
+    }
+    // A step that is both stays a body.
+    layers.retain(|s| !body.contains(s));
+    (body, layers)
+}
+
+/// A solid of the object that the list works on: a body or a layer solid.
+struct Part {
+    step: String,
+    at: usize,
+    geometry: Geometry,
+    body: Body,
+    pieces: Vec<Convex>,
+}
+
+/// Read the solids of some steps as parts. `Err` names the step whose solid cannot be changed.
+fn read_parts(geometry: &Steps, steps: &[String]) -> Result<Vec<Part>, (String, String)> {
+    let mut out = Vec::new();
+    for step in steps {
+        for (at, g) in solids_of(geometry, step).into_iter().enumerate() {
+            let Some(body) = exact_body(&g).cloned() else {
+                continue;
+            };
+            if matches!(&body, Body::Union { of } if of.is_empty()) {
+                continue;
+            }
+            let pieces = pieces(&body).map_err(|why| (step.clone(), why))?;
+            out.push(Part {
+                step: step.clone(),
+                at,
+                geometry: g,
+                body,
+                pieces,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// The entries that do something, in order, with their pieces. `result` is the body to start
+/// from. An entry that does nothing (a subtract that misses, an add inside the body) is left out
+/// without a word; one that cannot be used, or that would not leave one closed solid, is
+/// reported in `warnings` and left out.
+fn select(entries: Vec<Entry>, mut result: Vec<Convex>, warnings: &mut Vec<String>) -> Vec<Work> {
+    let mut work: Vec<Work> = Vec::new();
+    for entry in entries {
+        let ps = match pieces(&entry.solid) {
+            Ok(p) => p,
+            Err(why) => {
+                warnings.push(format!(
+                    "solids: entry {} ({}): {why}; the entry is left out",
+                    entry.position,
+                    entry.op.word()
+                ));
+                continue;
+            }
+        };
+        let next = match entry.op {
+            Op::Subtract => {
+                if !overlap(&ps, &result) {
+                    continue;
+                }
+                take_away(result.clone(), &ps)
+            }
+            Op::Add => {
+                let new = take_away(ps.clone(), &result);
+                if volume(&new) <= TOUCH {
+                    continue;
+                }
+                let mut r = result.clone();
+                r.extend(new);
+                r
+            }
+        };
+        if next.is_empty() || boundary(&next).is_none() {
+            warnings.push(format!(
+                "solids: entry {} ({}): the result would not be one closed solid (nothing would \
+                 be left, or the engine cannot close the faces); the entry is left out",
+                entry.position,
+                entry.op.word()
+            ));
+            continue;
+        }
+        result = next;
+        work.push(Work { entry, pieces: ps });
+    }
+    work
+}
+
+/// What a list did to a body: the entries that had an effect, for [`apply_to_body`] and
+/// [`apply_to_area`].
+pub struct Worked(Vec<Work>);
+
+impl Worked {
+    /// Whether no entry had an effect.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Whether any entry adds a solid.
+    pub fn adds(&self) -> bool {
+        self.0.iter().any(|w| w.entry.op == Op::Add)
+    }
+}
+
+/// The exact body with the list applied, in the last-writer-wins form, for a body that is not
+/// held as a recipe step (a wall of a scene, after its joins and openings). Entries that cannot
+/// be used are reported in `warnings`. `None`, with a message, when the body cannot be changed
+/// (curved edges), and `None` without one when no entry has an effect.
+pub fn apply_to_body(
+    entries: Vec<Entry>,
+    body: &Body,
+    warnings: &mut Vec<String>,
+) -> Option<(Body, Worked)> {
+    if entries.is_empty() {
+        return None;
+    }
+    let base = match pieces(body) {
+        Ok(p) => p,
+        Err(why) => {
+            warnings.push(format!(
+                "solids: the body of the object cannot be changed by the list: {why}; no entry \
+                 is applied"
+            ));
+            return None;
+        }
+    };
+    let work = select(entries, base.clone(), warnings);
+    if work.is_empty() {
+        return None;
+    }
+    let part = Part {
+        step: String::new(),
+        at: 0,
+        geometry: Geometry::new(Shape::Solid(Solid::new(Vec::new(), Vec::new()))),
+        body: body.clone(),
+        pieces: base,
+    };
+    let mut terms = vec![];
+    let hits: Vec<&Work> = work
+        .iter()
+        .filter(|w| overlap(&w.pieces, &part.pieces))
+        .collect();
+    terms.push(minus_all(
+        body,
+        hits.iter().map(|w| w.entry.solid.clone()).collect(),
+    ));
+    terms.extend(add_terms(&work));
+    let exact = if terms.len() == 1 {
+        terms.pop().expect("one term")
+    } else {
+        Body::Union { of: terms }
+    };
+    Some((exact, Worked(work)))
+}
+
+/// The added solids as terms, each less the entries after it that overlap it.
+fn add_terms(work: &[Work]) -> Vec<Body> {
+    let mut out = Vec::new();
+    for (a, w) in work
+        .iter()
+        .enumerate()
+        .filter(|(_, w)| w.entry.op == Op::Add)
+    {
+        let later: Vec<&Work> = work[a + 1..]
+            .iter()
+            .filter(|l| overlap(&l.pieces, &w.pieces))
+            .collect();
+        let mut kept = w.pieces.clone();
+        for l in &later {
+            kept = take_away(kept, &l.pieces);
+        }
+        if volume(&kept) <= TOUCH {
+            continue;
+        }
+        out.push(minus_all(
+            &w.entry.solid,
+            later.iter().map(|l| l.entry.solid.clone()).collect(),
+        ));
+    }
+    out
+}
+
+/// What part of the wall's cut area a region is, for [`apply_to_area`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AreaRole {
+    /// The whole outline, or the core layer: it gains what is added.
+    Whole,
+    /// Any other layer: it loses what is added over it.
+    Layer,
+}
+
+/// A region of the plan (a wall's outline or one layer) with the list applied at the height `z`
+/// of the plan cut: every subtract is taken out of it, and what is added is united into the
+/// outline and the core layer and taken out of the other layers, in order.
+pub fn apply_to_area(
+    area: &MultiPolygon<f64>,
+    worked: &Worked,
+    z: f64,
+    role: AreaRole,
+) -> MultiPolygon<f64> {
+    let mut area = area.clone();
+    for w in &worked.0 {
+        let cut = section_at(&w.pieces, z);
+        if cut.0.is_empty() {
+            continue;
+        }
+        area = match (w.entry.op, role) {
+            (Op::Add, AreaRole::Whole) => area.union(&cut),
+            _ => area.difference(&cut),
+        };
+    }
+    area
+}
+
+/// The parts rebuilt by the entries, last writer wins: each part loses what any entry that
+/// overlaps it adds or takes away, and the part named `attach` gains the added solids (each
+/// less the entries after it). A part the entries do not touch is not in the result.
+fn rebuild(
+    parts: &[Part],
+    attach: usize,
+    work: &[Work],
+    warnings: &mut Vec<String>,
+) -> HashMap<(String, usize), Geometry> {
+    let mut rebuilt: HashMap<(String, usize), Geometry> = HashMap::new();
+    let adds: Vec<(usize, &Work)> = work
+        .iter()
+        .enumerate()
+        .filter(|(_, w)| w.entry.op == Op::Add)
+        .collect();
+    for (k, part) in parts.iter().enumerate() {
+        let hits: Vec<&Work> = work
+            .iter()
+            .filter(|w| overlap(&w.pieces, &part.pieces))
+            .collect();
+        let gains = k == attach && !adds.is_empty();
+        if hits.is_empty() && !gains {
+            continue;
+        }
+        let mut mesh_pieces = part.pieces.clone();
+        for w in &hits {
+            mesh_pieces = take_away(mesh_pieces, &w.pieces);
+        }
+        let mut terms: Vec<Body> = vec![minus_all(
+            &part.body,
+            hits.iter().map(|w| w.entry.solid.clone()).collect(),
+        )];
+        if gains {
+            for (a, w) in &adds {
+                let later: Vec<&Work> = work[a + 1..]
+                    .iter()
+                    .filter(|l| overlap(&l.pieces, &w.pieces))
+                    .collect();
+                let mut kept = w.pieces.clone();
+                for l in &later {
+                    kept = take_away(kept, &l.pieces);
+                }
+                if volume(&kept) <= TOUCH {
+                    continue;
+                }
+                mesh_pieces.extend(kept);
+                terms.push(minus_all(
+                    &w.entry.solid,
+                    later.iter().map(|l| l.entry.solid.clone()).collect(),
+                ));
+            }
+        }
+        let exact = if terms.len() == 1 {
+            terms.pop().expect("one term")
+        } else {
+            Body::Union { of: terms }
+        };
+        let mut ng = part.geometry.clone();
+        if mesh_pieces.is_empty() {
+            // Nothing of this part is left.
+            ng.shape = Shape::Solid(Solid::new(Vec::new(), Vec::new()));
+            ng.exact = Some(Exact::Body {
+                body: Body::Union { of: Vec::new() },
+            });
+        } else if let Some(mesh) = boundary(&mesh_pieces) {
+            ng.shape = Shape::Solid(mesh);
+            ng.exact = Some(Exact::Body { body: exact });
+        } else {
+            warnings.push(format!(
+                "solids: the engine could not close the faces of the result for step {}; \
+                 that part of the object is as before the list",
+                part.step
+            ));
+            continue;
+        }
+        rebuilt.insert((part.step.clone(), part.at), ng);
+    }
+    rebuilt
+}
+
+/// Put the rebuilt geometries back into their steps.
+fn put_back(
+    geometry: &mut Steps,
+    steps: &[String],
+    mut rebuilt: HashMap<(String, usize), Geometry>,
+) {
+    for step in steps {
+        let old = solids_of(geometry, step);
+        if old.is_empty() || !rebuilt.keys().any(|(s, _)| s == step) {
+            continue;
+        }
+        let new: Vec<Geometry> = old
+            .into_iter()
+            .enumerate()
+            .map(|(i, g)| rebuilt.remove(&(step.clone(), i)).unwrap_or(g))
+            .collect();
+        geometry.insert(step.clone(), list_value(new));
+    }
+}
+
+/// Where the horizontal plane at `z` cuts a solid, in plan.
+fn section_at(pieces: &[Convex], z: f64) -> MultiPolygon<f64> {
+    let mut acc = MultiPolygon::<f64>(vec![]);
+    for p in pieces {
+        let Some(mut pts) = p.section([0.0, 0.0, 1.0], z) else {
+            continue;
+        };
+        let m = scale(
+            pts.iter().fold([0.0; 3], |a, q| add(a, *q)),
+            1.0 / pts.len() as f64,
+        );
+        pts.sort_by(|a, b| {
+            (a[1] - m[1])
+                .atan2(a[0] - m[0])
+                .total_cmp(&(b[1] - m[1]).atan2(b[0] - m[0]))
+        });
+        let poly = Polygon::new(
+            LineString::new(pts.iter().map(|q| Coord { x: q[0], y: q[1] }).collect()),
+            vec![],
+        );
+        if poly.unsigned_area() > 1e-12 {
+            acc = acc.union(&MultiPolygon(vec![poly]));
+        }
+    }
+    acc
+}
+
+/// The cut areas the plan draws (items of class `cut`): the entries are applied to them at the
+/// plan's cut height, in order. The whole outline and the core layer gain what is added; every
+/// layer loses what is taken, and the other layers what an add covers.
+fn plan_regions(
+    def: &TypeDefinition,
+    env: &opo_feel::Scope,
+    geometry: &mut Steps,
+    worked: &Worked,
+) {
+    use opo_model::LineClass;
+    let z = match env.get("view").map(Value::to_json) {
+        Some(v) => v["cut_height"].as_f64().unwrap_or(1.2),
+        None => 1.2,
+    };
+    let core = match env.get("core_index") {
+        Some(Value::Number(n)) => Some(*n as usize),
+        _ => None,
+    };
+    // (step, whether its items are layers) of every cut region item of the plan representations.
+    let mut steps: Vec<(String, bool)> = Vec::new();
+    for rep in &def.representations {
+        if !rep.id.starts_with("plan.") {
+            continue;
+        }
+        for item in rep.items.iter().flatten() {
+            if item.class != Some(LineClass::Cut) {
+                continue;
+            }
+            let layer = item.role.as_deref() == Some("layer");
+            if !steps.iter().any(|(s, _)| *s == item.geometry) {
+                steps.push((item.geometry.clone(), layer));
+            }
+        }
+    }
+    for (step, layer) in steps {
+        let old = solids_of(geometry, &step);
+        if old.is_empty() {
+            continue;
+        }
+        let mut new = Vec::with_capacity(old.len());
+        let mut changed = false;
+        for mut g in old {
+            let Shape::Region {
+                plane: crate::Plane::Xy,
+                shape,
+            } = &g.shape
+            else {
+                new.push(g);
+                continue;
+            };
+            let role = if !layer || core.is_none() || g.index == core {
+                AreaRole::Whole
+            } else {
+                AreaRole::Layer
+            };
+            let area = apply_to_area(shape, worked, z, role);
+            if area != *shape {
+                changed = true;
+                // The exact form of a region of straight edges is its polygons.
+                if let Some(Exact::Profile { plane, profile }) = &g.exact {
+                    if profile.to_polygons().is_some() {
+                        g.exact = Some(Exact::Profile {
+                            plane: *plane,
+                            profile: crate::exact::Profile::polygons(&area),
+                        });
+                    }
+                }
+                g.shape = Shape::Region {
+                    plane: crate::Plane::Xy,
+                    shape: area,
+                };
+            }
+            new.push(g);
+        }
+        if changed {
+            geometry.insert(step, list_value(new));
+        }
+    }
+}
+
+/// Apply the list of the object's `solid_list` slot to its geometry. A missing or empty list
+/// changes nothing at all. Problems with an entry, or with the body, go to `warnings`, each
+/// naming the entry; the entry is then left out and the body is as it was before it.
+pub(crate) fn apply(
+    def: &TypeDefinition,
+    env: &opo_feel::Scope,
+    geometry: &mut Steps,
+    warnings: &mut Vec<String>,
+) {
+    let Some(slot) = def
+        .slots
+        .iter()
+        .flatten()
+        .find(|s| s.kind == SlotType::SolidList)
+    else {
+        return;
+    };
+    let Some(list) = env.get(&slot.name).map(Value::to_json) else {
+        return;
+    };
+    let (entries, problems) = parse(&list);
+    warnings.extend(problems);
+    if entries.is_empty() {
+        return;
+    }
+    let (body_steps, layer_steps) = model_steps(def);
+    let bodies = match read_parts(geometry, &body_steps) {
+        Ok(b) if !b.is_empty() => b,
+        Ok(_) => {
+            warnings.push(
+                "solids: the object has no solid body with an exact form, so the list is not \
+                 applied"
+                    .into(),
+            );
+            return;
+        }
+        Err((step, why)) => {
+            warnings.push(format!(
+                "solids: the body of the object (step {step}) cannot be changed by the list: \
+                 {why}; no entry is applied"
+            ));
+            return;
+        }
+    };
+    let work = select(
+        entries,
+        bodies.iter().flat_map(|b| b.pieces.clone()).collect(),
+        warnings,
+    );
+    if work.is_empty() {
+        return;
+    }
+    let rebuilt = rebuild(&bodies, 0, &work, warnings);
+    put_back(geometry, &body_steps, rebuilt);
+    // The layer solids partition the body: they lose what the entries take and what an add
+    // covers, and the core layer gains what is added, so hatches and quantities agree.
+    match read_parts(geometry, &layer_steps) {
+        Ok(layers) if !layers.is_empty() => {
+            let core = match env.get("core_index") {
+                Some(Value::Number(n)) => Some(*n as usize),
+                _ => None,
+            };
+            let attach = layers
+                .iter()
+                .position(|l| l.geometry.index == core && core.is_some())
+                .unwrap_or(0);
+            let rebuilt = rebuild(&layers, attach, &work, warnings);
+            put_back(geometry, &layer_steps, rebuilt);
+        }
+        Ok(_) => {}
+        Err((step, why)) => warnings.push(format!(
+            "solids: the layers (step {step}) cannot be changed by the list: {why}; they are as \
+             before the list"
+        )),
+    }
+    plan_regions(def, env, geometry, &Worked(work));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::exact::Loop;
+    use serde_json::json;
+
+    fn cuboid(lo: V, hi: V) -> Body {
+        Body::cuboid(lo, hi)
+    }
+
+    fn as_json(b: &Body) -> Json {
+        serde_json::to_value(b).unwrap()
+    }
+
+    #[test]
+    fn the_inline_form_is_what_opo_exact_writes() {
+        let b = cuboid([0.0, 0.0, 0.0], [1.0, 2.0, 3.0]);
+        let text = serde_json::to_string(&b).unwrap();
+        let back: Body = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, b);
+        assert!(validate(&b).is_ok());
+    }
+
+    #[test]
+    fn an_empty_or_missing_list_is_no_entries() {
+        assert_eq!(parse(&Json::Null), (vec![], vec![]));
+        assert_eq!(parse(&json!([])), (vec![], vec![]));
+    }
+
+    #[test]
+    fn entries_are_read_in_order_with_their_positions() {
+        let a = as_json(&cuboid([0.0; 3], [1.0; 3]));
+        let list = json!([
+            {"op": "subtract", "solid": a, "ref": "any id the engine ignores"},
+            {"op": "add", "solid": a},
+        ]);
+        let (e, p) = parse(&list);
+        assert!(p.is_empty(), "{p:?}");
+        assert_eq!(e.len(), 2);
+        assert_eq!((e[0].position, e[0].op), (1, Op::Subtract));
+        assert_eq!((e[1].position, e[1].op), (2, Op::Add));
+    }
+
+    #[test]
+    fn a_bad_entry_is_reported_with_its_position_and_the_rest_are_kept() {
+        let a = as_json(&cuboid([0.0; 3], [1.0; 3]));
+        let list = json!([
+            {"op": "add", "solid": a},
+            {"op": "carve", "solid": a},
+            {"op": "add"},
+            {"op": "subtract", "solid": {"kind": "ghost"}},
+            "text",
+        ]);
+        let (e, p) = parse(&list);
+        assert_eq!(e.len(), 1);
+        assert_eq!(p.len(), 4, "{p:?}");
+        assert!(p[0].starts_with("solids: entry 2:") && p[0].contains("carve"));
+        assert!(p[1].starts_with("solids: entry 3 (add): it has no solid"));
+        assert!(p[2].starts_with("solids: entry 4 (subtract):"));
+        assert!(p[3].starts_with("solids: entry 5:"));
+        assert!(p.iter().all(|m| m.ends_with("the entry is left out")));
+    }
+
+    #[test]
+    fn an_open_loop_is_reported() {
+        let mut b = cuboid([0.0; 3], [1.0; 3]);
+        if let Body::Extrusion { outer, .. } = &mut b {
+            outer.0[3].points[0][0] += 0.01;
+            outer.0[3].points[1][0] += 0.01;
+        }
+        let why = validate(&b).unwrap_err();
+        assert!(why.contains("not closed"), "{why}");
+    }
+
+    #[test]
+    fn solids_that_are_not_supported_are_refused_with_the_reason() {
+        let circle = Body::Extrusion {
+            outer: Loop::circle([0.0, 0.0], 1.0, 0.0),
+            holes: vec![],
+            direction: [0.0, 0.0, 1.0],
+        };
+        assert!(validate(&circle).unwrap_err().contains("curved"));
+        let face = Body::Face {
+            outer: Loop::polygon(&[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0]]),
+            holes: vec![],
+        };
+        assert!(validate(&face).unwrap_err().contains("no volume"));
+        let flat = Body::Extrusion {
+            outer: Loop::polygon(&[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0]]),
+            holes: vec![],
+            direction: [0.0, 0.0, 0.0],
+        };
+        assert!(validate(&flat).unwrap_err().contains("no thickness"));
+        let diff = Body::Difference {
+            from: Box::new(cuboid([0.0; 3], [1.0; 3])),
+            minus: vec![],
+        };
+        assert!(validate(&diff).unwrap_err().contains("difference"));
+    }
+
+    fn mesh_volume(ps: &[Convex]) -> f64 {
+        let ps: Vec<Convex> = ps.to_vec();
+        match boundary(&ps) {
+            Some(s) => s.volume(),
+            None => panic!("not closed; pieces volume {}", volume(&ps)),
+        }
+    }
+
+    #[test]
+    fn the_boundary_of_one_box_is_that_box() {
+        let ps = pieces(&cuboid([0.0; 3], [2.0, 3.0, 4.0])).unwrap();
+        let s = boundary(&ps).unwrap();
+        assert!((s.volume() - 24.0).abs() < 1e-9);
+        // Six faces of two triangles each: the pieces' shared faces are gone.
+        assert_eq!(s.faces.len(), 12, "{}", s.faces.len());
+    }
+
+    fn turned_prism(c: [f64; 2], w: f64, d: f64, z: (f64, f64), deg: f64) -> Body {
+        let (s, k) = deg.to_radians().sin_cos();
+        let p = |x: f64, y: f64| [c[0] + x * k - y * s, c[1] + x * s + y * k, z.0];
+        Body::Extrusion {
+            outer: Loop::polygon(&[p(-w, -d), p(w, -d), p(w, d), p(-w, d)]),
+            holes: vec![],
+            direction: [0.0, 0.0, z.1 - z.0],
+        }
+    }
+
+    #[test]
+    fn turned_boxes_give_a_closed_solid_with_the_right_volume() {
+        // A wall turned 30 degrees, 4 × 0.2 × 3, with a niche turned 30 degrees and one at 77.
+        let wall = turned_prism([1.0, 2.0], 2.0, 0.1, (0.0, 3.0), 30.0);
+        let niche = turned_prism([1.5, 2.0], 0.25, 0.1, (1.0, 1.5), 30.0);
+        let skew = turned_prism([-0.5, 1.5], 0.4, 0.4, (2.0, 2.6), 77.0);
+        let mut left = pieces(&wall).unwrap();
+        for c in [&niche, &skew] {
+            left = take_away(left, &pieces(c).unwrap());
+        }
+        let m = boundary(&left).expect("closed");
+        // The niche (0.5 × 0.2 × 0.5, all of it in the wall) takes 0.05 and the second solid
+        // takes some more: the mesh has the volume of the pieces, to 1e-9.
+        assert!(m.volume() < 2.4 - 0.05 + 1e-9, "{}", m.volume());
+        assert!((m.volume() - volume(&left)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn the_boundary_of_a_box_with_a_hole_through_it() {
+        let slab = pieces(&cuboid([0.0; 3], [6.0, 4.0, 0.2])).unwrap();
+        let hole = pieces(&cuboid([1.0, 1.0, -0.1], [2.0, 2.0, 0.4])).unwrap();
+        let left = take_away(slab, &hole);
+        assert!((mesh_volume(&left) - 4.6).abs() < 1e-9);
+    }
+
+    #[test]
+    fn the_boundary_of_a_block_standing_on_a_slab() {
+        let mut all = pieces(&cuboid([0.0; 3], [6.0, 4.0, 0.2])).unwrap();
+        all.extend(pieces(&cuboid([1.0, 1.0, 0.2], [1.5, 1.5, 0.3])).unwrap());
+        assert!((mesh_volume(&all) - 4.825).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_block_flush_with_the_edge_of_a_slab() {
+        let mut all = pieces(&cuboid([0.0; 3], [6.0, 4.0, 0.2])).unwrap();
+        all.extend(pieces(&cuboid([5.5, 1.0, 0.2], [6.0, 1.5, 0.3])).unwrap());
+        assert!((mesh_volume(&all) - 4.825).abs() < 1e-9);
+    }
+}

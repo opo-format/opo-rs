@@ -337,6 +337,9 @@ pub enum SlotType {
     Holes,
     /// Rules for supports behind the panels of a grid (proposal 0030 §1).
     Supports,
+    /// An ordered list of solids added to or subtracted from the object, `{op, solid}` each
+    /// (proposal 0047).
+    SolidList,
 }
 
 /// Planes (spec §4.5).

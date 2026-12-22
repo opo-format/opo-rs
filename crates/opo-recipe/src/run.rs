@@ -589,6 +589,11 @@ impl Runner<'_> {
             };
             geometry.insert(step.id.clone(), value);
         }
+        // Added and subtracted solids (proposal 0047): after the recipe, before anything reads
+        // the geometry. An object without a list is left exactly as it is.
+        let mut problems = Vec::new();
+        crate::solids::apply(def, &env, &mut geometry, &mut problems);
+        self.warnings.borrow_mut().extend(problems);
         Ok(Evaluation {
             env,
             geometry,
