@@ -421,12 +421,31 @@ pub fn write_all(
         let (s, k) = object_at[i];
         let so = &scenes[s].objects[k];
         let storey_pl = &storey_ids[s].1;
+        let (wall_id, wall_pl) = wall_ids[p.wall].clone();
+        let path = element_path("object", i, info);
+        // An object that is itself an opening (a niche, a recess) is the opening element: it
+        // voids the wall, is not in the storey and fills nothing.
+        if p.object.object().definition().ifc.class == "IfcOpeningElement" {
+            if let Some(void) = &so.void {
+                let shape = w.shape(&body_ctx, std::slice::from_ref(void))?;
+                let pl = w.add(format!("IFCLOCALPLACEMENT({wall_pl},{wcs})"));
+                let id = w.element(&path, p.object, info, i, &pl, shape.as_deref())?;
+                w.psets(
+                    &path,
+                    p.object,
+                    &id,
+                    &Measured::of_parts(p.object, &so.parts),
+                )?;
+                occurrences.push((p.object, id.clone()));
+                let gid = w.gid(&format!("{path}/voids"));
+                w.add(format!("IFCRELVOIDSELEMENT({gid},$,$,$,{wall_id},{id})"));
+                continue;
+            }
+        }
         let bodies: Vec<Body> = so.parts.iter().map(|part| part.body.clone()).collect();
         let plan = symbol_items(&so.symbols);
         let shape = w.shape_with_plan(&body_ctx, &bodies, &plan)?;
-        let (wall_id, wall_pl) = wall_ids[p.wall].clone();
         let pl = w.add(format!("IFCLOCALPLACEMENT({storey_pl},{wcs})"));
-        let path = element_path("object", i, info);
         let id = w.element(&path, p.object, info, i, &pl, shape.as_deref())?;
         w.psets(
             &path,
@@ -1353,6 +1372,10 @@ impl Writer {
         for (key, ev, ids, evs) in variants {
             let def = ev.object().definition();
             let class = format!("{}TYPE", def.ifc.class.to_uppercase());
+            // IFC 4.3 has no type for an opening.
+            if class == "IFCOPENINGELEMENTTYPE" {
+                continue;
+            }
             let predefined = def
                 .ifc
                 .predefined_type
