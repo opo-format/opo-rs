@@ -274,6 +274,55 @@ impl<'a, 'b> Free<'a, 'b> {
     }
 }
 
+/// A room: a space of the storey, written as an `IfcSpace` with the outline of its floor
+/// (and the holes in it: columns, shafts), its height, its type and its quantities.
+///
+/// Points are metres on the storey, in the order round the outline (either direction).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Room {
+    /// The outline of the floor.
+    pub outline: Vec<[f64; 2]>,
+    /// Holes in the floor, each an outline.
+    pub holes: Vec<Vec<[f64; 2]>>,
+    /// Height of the room above its floor, in metres.
+    pub height: f64,
+    /// Height of the floor above the storey, in metres.
+    pub elevation: f64,
+    /// The storey it belongs to: a place in [`Options::storeys`] (0 when there is only one).
+    pub storey: usize,
+    /// The room's type (`IfcSpaceTypeEnum`: `INTERNAL`, `EXTERNAL`, `PARKING`, `SPACE`,
+    /// `GFA`, `NOTDEFINED`…). `None`: `NOTDEFINED`.
+    pub predefined_type: Option<String>,
+    /// Its long name (what the room is called on a plan: "Living room"). `None`: none.
+    pub long_name: Option<String>,
+    /// Its name (the number on a plan), description and the application's key and properties.
+    pub info: Info,
+}
+
+impl Room {
+    /// Area enclosed by a ring of points, in square metres.
+    fn ring_area(ring: &[[f64; 2]]) -> f64 {
+        let n = ring.len();
+        (0..n)
+            .map(|i| {
+                let (a, b) = (ring[i], ring[(i + 1) % n]);
+                a[0] * b[1] - b[0] * a[1]
+            })
+            .sum::<f64>()
+            / 2.0
+    }
+
+    fn ring_length(ring: &[[f64; 2]]) -> f64 {
+        let n = ring.len();
+        (0..n)
+            .map(|i| {
+                let (a, b) = (ring[i], ring[(i + 1) % n]);
+                ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt()
+            })
+            .sum()
+    }
+}
+
 /// Write walls and the objects placed in them as an IFC 4.3 STEP file (see [`write_all`] for
 /// objects that stand on their own too).
 pub fn write(
@@ -295,6 +344,21 @@ pub fn write_all(
     walls: &[Wall<'_, '_>],
     objects: &[Hosted<'_, '_>],
     free: &[Free<'_, '_>],
+    options: &Options,
+) -> Result<String, Error> {
+    write_scene(walls, objects, free, &[], options)
+}
+
+/// [`write_all`] with rooms: each is an `IfcSpace` of its storey, below the storey (an
+/// aggregation, as IFC has it), with its floor outline extruded to its height and the quantities
+/// of `Qto_SpaceBaseQuantities` that the outline gives (`Height`, `GrossFloorArea`,
+/// `NetFloorArea` (holes taken out), `GrossPerimeter`, `NetPerimeter`, `GrossVolume`,
+/// `NetVolume`).
+pub fn write_scene(
+    walls: &[Wall<'_, '_>],
+    objects: &[Hosted<'_, '_>],
+    free: &[Free<'_, '_>],
+    rooms: &[Room],
     options: &Options,
 ) -> Result<String, Error> {
     let storeys: Vec<Storey> = if options.storeys.is_empty() {
@@ -321,12 +385,24 @@ pub fn write_all(
             return Err(too_high("free object", i, f.storey));
         }
     }
+    for (i, r) in rooms.iter().enumerate() {
+        if r.storey >= storeys.len() {
+            return Err(too_high("room", i, r.storey));
+        }
+        if r.outline.len() < 3 || r.holes.iter().any(|h| h.len() < 3) {
+            return Err(Error(format!("room {i} needs an outline of three points")));
+        }
+        if r.height <= 0.0 || !r.height.is_finite() || Room::ring_area(&r.outline).abs() < 1e-12 {
+            return Err(Error(format!("room {i} has no height or no area")));
+        }
+    }
     let mut keys = std::collections::BTreeSet::new();
     let given = walls
         .iter()
         .map(|x| &x.info)
         .chain(objects.iter().map(|x| &x.info))
-        .chain(free.iter().map(|x| &x.info));
+        .chain(free.iter().map(|x| &x.info))
+        .chain(rooms.iter().map(|x| &x.info));
     for key in given.filter_map(|i| i.key.as_ref()) {
         if !keys.insert(key) {
             return Err(Error(format!("the key {key:?} is given to two elements")));
@@ -583,6 +659,114 @@ pub fn write_all(
         }
         contained[f.storey].push(id.clone());
         occurrences.push((f.object, id));
+    }
+
+    // Rooms: spaces below their storey.
+    let mut spaces: Vec<Vec<String>> = vec![Vec::new(); storeys.len()];
+    for (i, r) in rooms.iter().enumerate() {
+        let ring = |pts: &[[f64; 2]], flip: bool| {
+            let mut p: Vec<[f64; 3]> = pts.iter().map(|q| [q[0], q[1], r.elevation]).collect();
+            if flip {
+                p.reverse();
+            }
+            Loop::polygon(&p)
+        };
+        // Counter-clockwise outline, clockwise holes.
+        let ccw = Room::ring_area(&r.outline) > 0.0;
+        let body = Body::Extrusion {
+            outer: ring(&r.outline, !ccw),
+            holes: r
+                .holes
+                .iter()
+                .map(|h| ring(h, Room::ring_area(h) > 0.0))
+                .collect(),
+            direction: [0.0, 0.0, r.height],
+        };
+        let shape = w.shape(&body_ctx, std::slice::from_ref(&body))?;
+        let storey_pl = &storey_ids[r.storey].1;
+        let pl = w.add(format!("IFCLOCALPLACEMENT({storey_pl},{wcs})"));
+        let path = element_path("room", i, &r.info);
+        let gid = w.gid(&path);
+        let optional = |v: &Option<String>| v.as_deref().map_or_else(|| "$".into(), text);
+        let name = r
+            .info
+            .name
+            .as_deref()
+            .map_or_else(|| text(&format!("Room {}", i + 1)), text);
+        let predefined = r
+            .predefined_type
+            .as_deref()
+            .filter(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_uppercase() || c == '_'))
+            .map_or_else(|| ".NOTDEFINED.".to_string(), |p| format!(".{p}."));
+        let id = w.add(format!(
+            "IFCSPACE({gid},$,{name},{},$,{pl},{},{},.ELEMENT.,{predefined},$)",
+            optional(&r.info.description),
+            shape.as_deref().unwrap_or("$"),
+            optional(&r.long_name),
+        ));
+        let holes: f64 = r.holes.iter().map(|h| Room::ring_area(h).abs()).sum();
+        let gross = Room::ring_area(&r.outline).abs();
+        let net = gross - holes;
+        let perimeter = Room::ring_length(&r.outline);
+        let inner: f64 = r.holes.iter().map(|h| Room::ring_length(h)).sum();
+        let quantities = [
+            ("Height", r.height),
+            ("GrossFloorArea", gross),
+            ("NetFloorArea", net),
+            ("GrossPerimeter", perimeter),
+            ("NetPerimeter", perimeter + inner),
+            ("GrossVolume", gross * r.height),
+            ("NetVolume", net * r.height),
+        ];
+        let items: Vec<String> = quantities
+            .iter()
+            .map(|(n, x)| {
+                let (class, v) = quantity_kind(n, *x);
+                w.add(format!("{class}({},$,$,{v},$)", text(n)))
+            })
+            .collect();
+        let gid = w.gid(&format!("{path}/qto"));
+        let qto = w.add(format!(
+            "IFCELEMENTQUANTITY({gid},$,'Qto_SpaceBaseQuantities',$,$,({}))",
+            items.join(",")
+        ));
+        let gid = w.gid(&format!("{path}/qto/rel"));
+        w.add(format!(
+            "IFCRELDEFINESBYPROPERTIES({gid},$,$,$,({id}),{qto})"
+        ));
+        let mut sets: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+        for p in &r.info.properties {
+            sets.entry(p.set.clone())
+                .or_default()
+                .insert(p.name.clone(), p.value.measure());
+        }
+        for (set, props) in sets {
+            let values: Vec<String> = props
+                .iter()
+                .map(|(n, v)| w.add(format!("IFCPROPERTYSINGLEVALUE({},$,{v},$)", text(n))))
+                .collect();
+            let gid = w.gid(&format!("{path}/pset/{set}"));
+            let pset = w.add(format!(
+                "IFCPROPERTYSET({gid},$,{},$,({}))",
+                text(&set),
+                values.join(",")
+            ));
+            let gid = w.gid(&format!("{path}/pset/{set}/rel"));
+            w.add(format!(
+                "IFCRELDEFINESBYPROPERTIES({gid},$,$,$,({id}),{pset})"
+            ));
+        }
+        spaces[r.storey].push(id);
+    }
+    for (k, ids) in spaces.iter().enumerate() {
+        if !ids.is_empty() {
+            w.relate(
+                &storey_path(k, "/spaces"),
+                "IFCRELAGGREGATES",
+                &storey_ids[k].0,
+                ids,
+            );
+        }
     }
 
     w.types(&project, &occurrences);
