@@ -647,28 +647,14 @@ impl Evaluated<'_> {
         self.parts(&d.from, items, true)
     }
 
-    /// The parts a plan at a level of detail draws in full as seen from above, in the overhead
-    /// class, and does not cut or clip at the cut height: the items named in the plan's
-    /// `derive.overhead_items` (proposal 0055). An application draws every visible edge of
-    /// these from above in the overhead class, over [`Evaluated::plan_cut`]'s cut. Empty when
-    /// the plan names none, so a plan without the setting is drawn as before.
-    pub fn plan_overhead(&self, lod: Lod) -> Result<Vec<Part>, Error> {
+    /// The height a plan at a level of detail is cut at: its own `derive.cut_height` where it
+    /// has one (proposal 0056), else the view's, which is `None` here so that the application
+    /// uses its own `Context::cut_height`. Cut [`Evaluated::plan_cut`] at this height.
+    pub fn plan_cut_height(&self, lod: Lod) -> Option<f64> {
         let id = format!("plan.{}", lod_suffix(lod));
-        let Some(rep) = self.object.def.representation(&id) else {
-            return Ok(Vec::new());
-        };
-        let Some(d) = &rep.derive else {
-            return Ok(Vec::new());
-        };
-        let table = opo_model::LodTable::default();
-        let items = opo_recipe::derive::overhead_items(
-            &self.object.def,
-            d,
-            opo_model::DrawingView::of(rep.context),
-            &table,
-        )
-        .map_err(err)?;
-        self.parts(&d.from, items, true)
+        let d = self.object.def.representation(&id)?.derive.as_ref()?;
+        d.cut_height.as_ref()?;
+        Some(opo_recipe::derive::plan_cut_height(&self.ev, d))
     }
 
     /// The opening this object cuts in its host, as one exact solid, or `None` if it cuts

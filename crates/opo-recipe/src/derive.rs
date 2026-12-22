@@ -356,8 +356,21 @@ pub fn cut_height(ev: &Evaluation) -> f64 {
     }
 }
 
+/// The height a derived plan is cut at: its own `derive.cut_height` where it has one and it
+/// gives a number (proposal 0056), else the view's ([`cut_height`]).
+pub fn plan_cut_height(ev: &Evaluation, d: &Derive) -> f64 {
+    if let Some(expr) = &d.cut_height {
+        if let Ok(Value::Number(x)) = ev.eval(expr) {
+            if x.is_finite() && x >= 0.0 {
+                return x;
+            }
+        }
+    }
+    cut_height(ev)
+}
+
 /// The items of the source representation a derived representation is made from: every item
-/// except voids, excluded parts, items named in `overhead_items` (see [`overhead_items`]), and
+/// except voids, excluded parts, and
 /// parts whose category the level-of-detail table hides or draws as a symbol in `view`
 /// (proposal 0005). The level is the source representation's.
 pub fn source_items<'a>(
@@ -366,38 +379,7 @@ pub fn source_items<'a>(
     view: Option<DrawingView>,
     table: &'a LodTable,
 ) -> Result<Vec<&'a RepresentationItem>, Error> {
-    items_of(def, d, view, table, false)
-}
-
-/// The items a derived plan draws in full as seen from above, in the overhead class, without
-/// cutting or clipping them at the cut height: the items of the source representation named
-/// in `derive.overhead_items` that the level-of-detail table shows (proposal 0055).
-pub fn overhead_items<'a>(
-    def: &'a TypeDefinition,
-    d: &'a Derive,
-    view: Option<DrawingView>,
-    table: &'a LodTable,
-) -> Result<Vec<&'a RepresentationItem>, Error> {
-    items_of(def, d, view, table, true)
-}
-
-/// The names in `derive.overhead_items` that are no item of the source representation.
-pub fn unknown_overhead_items(def: &TypeDefinition, d: &Derive) -> Vec<String> {
-    let Some(from) = def.representation(&d.from) else {
-        return Vec::new();
-    };
-    d.overhead_items
-        .iter()
-        .flatten()
-        .filter(|n| {
-            !from
-                .items
-                .iter()
-                .flatten()
-                .any(|i| i.geometry.as_str() == n.as_str())
-        })
-        .cloned()
-        .collect()
+    items_of(def, d, view, table)
 }
 
 fn items_of<'a>(
@@ -405,7 +387,6 @@ fn items_of<'a>(
     d: &'a Derive,
     view: Option<DrawingView>,
     table: &'a LodTable,
-    overhead: bool,
 ) -> Result<Vec<&'a RepresentationItem>, Error> {
     let from = def
         .representation(&d.from)
@@ -427,13 +408,7 @@ fn items_of<'a>(
                     table.resolve(item.category, v, from.lod, d.lod_exceptions.as_ref())
                         != Visibility::Show
                 });
-                let named = d
-                    .overhead_items
-                    .iter()
-                    .flatten()
-                    .any(|n| item.geometry.as_str() == n.as_str());
                 !hidden
-                    && named == overhead
                     && item.role.as_deref() != Some("void")
                     && !d
                         .exclude_parts
@@ -466,30 +441,6 @@ pub fn source_solids(
         }
     }
     Ok(out)
-}
-
-/// The solids of [`overhead_items`], drawn in full as seen from above.
-pub fn overhead_solids(
-    def: &TypeDefinition,
-    ev: &Evaluation,
-    d: &Derive,
-    view: Option<DrawingView>,
-    table: &LodTable,
-) -> Result<Vec<Solid>, Error> {
-    let mut out = Vec::new();
-    for item in overhead_items(def, d, view, table)? {
-        for g in ev.items(&item.geometry)? {
-            if let Some(s) = g.solid() {
-                out.push(s.clone());
-            }
-        }
-    }
-    Ok(out)
-}
-
-/// The edges of `solids` seen from above, whole (not clipped at a cut height), as 2D lines.
-pub fn visible_edges_above(solids: &[&Solid]) -> Vec<[[f64; 2]; 2]> {
-    visible_edges_below(solids, f64::MAX / 4.0)
 }
 
 /// Whether an overlay item of a derived representation is drawn: an item with a category is

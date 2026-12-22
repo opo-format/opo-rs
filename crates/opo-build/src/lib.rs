@@ -257,8 +257,8 @@ fn bake_derived(
     report: &mut BakeReport,
 ) -> Result<(), Error> {
     use opo_model::{DeriveMethod, LineClass};
-    use opo_recipe::derive::{cut_height, section, source_solids, visible_edges_below};
-    let h = cut_height(ev);
+    use opo_recipe::derive::{plan_cut_height, section, source_solids, visible_edges_below};
+    let h = plan_cut_height(ev, d);
     let view = opo_model::DrawingView::of(
         def.representation(rid)
             .map_or(opo_model::Context::Plan, |r| r.context),
@@ -332,26 +332,6 @@ fn bake_derived(
                 format!("{base}/baked/{rid}/projected"),
                 lines,
                 LineClass::Projected,
-                None,
-            );
-        }
-    }
-    // Items named in `derive.overhead_items` (proposal 0055): every visible edge from above.
-    let overhead =
-        opo_recipe::derive::overhead_solids(def, ev, d, view, &opo_model::LodTable::default())
-            .map_err(Error::Recipe)?;
-    if !overhead.is_empty() {
-        let refs: Vec<&opo_recipe::Solid> = overhead.iter().collect();
-        let lines: Vec<Vec<[f64; 3]>> = opo_recipe::derive::visible_edges_above(&refs)
-            .into_iter()
-            .map(|[a, b]| vec![[a[0], a[1], 0.0], [b[0], b[1], 0.0]])
-            .collect();
-        if !lines.is_empty() {
-            push(
-                format!("{title}_overhead"),
-                format!("{base}/baked/{rid}/overhead"),
-                lines,
-                LineClass::Overhead,
                 None,
             );
         }
