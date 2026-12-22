@@ -473,7 +473,23 @@ impl Evaluated<'_> {
             .def
             .representation(&id)
             .ok_or_else(|| Error(format!("the object has no {id}")))?;
-        self.parts(&id, rep.items.iter().flatten())
+        self.parts(&id, rep.items.iter().flatten(), false)
+    }
+
+    /// The layer solids of the model at `lod`: the items with `role: layer_solid` (decision 0031).
+    /// They are for hatching, cuts between elements and quantities, never part of the object's
+    /// 3D shape, so [`Evaluated::model`] leaves them out. Empty when the model has none.
+    pub fn layer_parts(&self, lod: Lod) -> Result<Vec<Part>, Error> {
+        let id = format!("model.{}", lod_suffix(lod));
+        let Some(rep) = self.object.def.representation(&id) else {
+            return Ok(Vec::new());
+        };
+        let items = rep
+            .items
+            .iter()
+            .flatten()
+            .filter(|i| i.role.as_deref() == Some("layer_solid"));
+        self.parts(&id, items, true)
     }
 
     /// The exact solids of representation items (voids left out), as parts. `id` names the
@@ -482,10 +498,13 @@ impl Evaluated<'_> {
         &self,
         id: &str,
         items: impl IntoIterator<Item = &'r opo_model::RepresentationItem>,
+        with_layers: bool,
     ) -> Result<Vec<Part>, Error> {
         let mut out = Vec::new();
         for item in items {
-            if item.role.as_deref() == Some("void") {
+            if item.role.as_deref() == Some("void")
+                || (!with_layers && item.role.as_deref() == Some("layer_solid"))
+            {
                 continue;
             }
             for g in self.ev.items(&item.geometry).map_err(err)? {
@@ -537,7 +556,7 @@ impl Evaluated<'_> {
             &table,
         )
         .map_err(err)?;
-        self.parts(&d.from, items)
+        self.parts(&d.from, items, true)
     }
 
     /// The opening this object cuts in its host, as one exact solid, or `None` if it cuts
