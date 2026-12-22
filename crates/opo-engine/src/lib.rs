@@ -18,7 +18,7 @@ pub use opo_recipe::cuts;
 mod elements;
 pub use elements::{CutPart, SceneElement, merge_by_material};
 use opo_recipe::exact::Exact;
-pub use opo_recipe::exact::{Body, Loop, NurbsCurve, Profile};
+pub use opo_recipe::exact::{Body, LoftFace, Loop, NurbsCurve, Profile, area_vector, loft_faces};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as Json};
 
@@ -661,6 +661,9 @@ pub struct SceneWall {
     /// What a vertical section across the wall needs (see [`SceneWall::section`]); `None` for
     /// a wall along an arc.
     pub section: Option<WallSection>,
+    /// What the engine did that the user should know: a top line it could not use, an opening
+    /// cut off by the top line (proposal 0019). Empty when there is nothing to say.
+    pub notes: Vec<String>,
 }
 
 /// The layers of a wall and its voids, as a vertical section across the wall needs them
@@ -677,6 +680,20 @@ pub struct WallSection {
     pub heights: [f64; 2],
     /// Its voids: the range along the path, as a distance from its start, and the void.
     pub voids: Vec<([f64; 2], opo_recipe::wrap::SectionVoid)>,
+    /// The top line (proposal 0019): points `[distance along the path, height above the
+    /// wall's bottom]`. Empty: the top is flat at `heights[1]`. `heights[1]` is then the
+    /// highest point.
+    pub top_line: Vec<[f64; 2]>,
+    /// The bottom line (proposal 0024): points `[distance along the path, height above the
+    /// wall's bottom]`. Empty: the underside is flat at `heights[0]`.
+    pub bottom_line: Vec<[f64; 2]>,
+    /// The top face (proposal 0024): its height above the wall's bottom on the path at distance
+    /// 0, and its slopes along and across the wall in degrees. A section is cut by the face
+    /// where it is cut, sloped across the wall.
+    pub face: Option<[f64; 3]>,
+    /// The path of the wall, for a face on a bent path (the face is one plane in the frame of
+    /// the first leg; a section across a later leg sees it turned).
+    pub path: Vec<[f64; 2]>,
 }
 
 impl SceneWall {
@@ -696,26 +713,78 @@ impl SceneWall {
             .map(|(_, v)| v.clone())
             .collect();
         let layers: Vec<_> = s.layers.iter().map(|(l, _)| *l).collect();
-        opo_recipe::wrap::section_areas_at(
+        // Under a top line the section is as high as the line is where it is cut (a step:
+        // the higher side).
+        let top = if s.top_line.len() >= 2 {
+            let line = opo_recipe::top_line::TopLine {
+                points: s.top_line.clone(),
+            };
+            s.heights[0] + line.at_right(at).max(line.at_left(at))
+        } else {
+            s.heights[1]
+        };
+        let bottom = if s.bottom_line.len() >= 2 {
+            let line = opo_recipe::top_line::TopLine {
+                points: s.bottom_line.clone(),
+            };
+            s.heights[0] + line.at_right(at).min(line.at_left(at))
+        } else {
+            s.heights[0]
+        };
+        let mut areas = opo_recipe::wrap::section_areas_at(
             &layers,
             s.left,
             s.thickness,
-            s.heights[0],
-            s.heights[1],
+            bottom,
+            top,
             &voids,
             Some(at),
-        )
-        .into_iter()
-        .zip(&s.layers)
-        .map(|(a, (_, m))| {
-            let profile = if a.0.is_empty() {
-                Profile::Union { of: Vec::new() }
-            } else {
-                Profile::polygons(&a)
-            };
-            (profile, m.clone())
-        })
-        .collect()
+        );
+        // Under a top face the section is cut by the plane where it is cut, sloped across the
+        // wall (proposal 0024): the area above the line `x = c + k * y` goes (`x` the height, `y`
+        // the offset from the path).
+        if let Some([h, along, across]) = s.face {
+            // The plane in the frame of the first leg: gradient (kx, ky) along and across it.
+            let (kx, ky) = (along.to_radians().tan(), across.to_radians().tan());
+            let u0 = opo_recipe::joins::point_at(&s.path, 0.0).1;
+            let (pt, d) = opo_recipe::joins::point_at(&s.path, at);
+            let p0 = s.path[0];
+            let (dx, dy) = (pt[0] - p0[0], pt[1] - p0[1]);
+            let (ps, pn) = (dx * u0[0] + dy * u0[1], -dx * u0[1] + dy * u0[0]);
+            // The section's own directions in that frame.
+            let (ds, dn) = (d[0] * u0[0] + d[1] * u0[1], -d[0] * u0[1] + d[1] * u0[0]);
+            let c = s.heights[0] + h + ps * kx + pn * ky;
+            let k = kx * (-dn) + ky * ds;
+            let (y0, y1) = (s.left - s.thickness - 1.0, s.left + 1.0);
+            let ring = [
+                (c + k * y0, y0),
+                (c + k * y1, y1),
+                (c + k * y1 + 1000.0, y1),
+                (c + k * y0 + 1000.0, y0),
+                (c + k * y0, y0),
+            ];
+            let above = opo_recipe::MultiPolygon(vec![opo_recipe::Polygon::new(
+                opo_recipe::LineString::from(ring.to_vec()),
+                vec![],
+            )]);
+            for a in &mut areas {
+                if !a.0.is_empty() {
+                    *a = opo_recipe::joins::difference_exact(a, &above);
+                }
+            }
+        }
+        areas
+            .into_iter()
+            .zip(&s.layers)
+            .map(|(a, (_, m))| {
+                let profile = if a.0.is_empty() {
+                    Profile::Union { of: Vec::new() }
+                } else {
+                    Profile::polygons(&a)
+                };
+                (profile, m.clone())
+            })
+            .collect()
     }
 }
 
@@ -744,6 +813,21 @@ pub struct Scene {
     pub elements: Vec<SceneElement>,
 }
 
+/// Where the distance `at` of a [`Placement`] is measured from (proposal 0026).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Anchor {
+    /// The start of the path, along the path (the distance of proposal 0013).
+    #[default]
+    Start,
+    /// The end of the path, back along the path: the object lies `at` before the end.
+    End,
+    /// A drawn vertex of the path (the start of the path is vertex 0), along the path: `at` is
+    /// signed, positive in the direction of travel. The distance is measured on the drawn
+    /// lines, from the point where they meet, so the object keeps its place when the corner
+    /// radius changes.
+    Vertex(usize),
+}
+
 /// An object placed in a wall of a scene.
 #[derive(Debug, Clone, Copy)]
 pub struct Placement<'a, 'b> {
@@ -751,8 +835,11 @@ pub struct Placement<'a, 'b> {
     pub object: &'b Evaluated<'a>,
     /// Index of its wall.
     pub wall: usize,
-    /// Distance of its insertion point along the wall's path.
+    /// Distance of its insertion point along the wall's path, measured from `from`.
     pub at: f64,
+    /// Where `at` is measured from (proposal 0026): the start of the path (the default), its
+    /// end, or a drawn vertex.
+    pub from: Anchor,
     /// Height of the object's z = 0 above the wall's bottom (0: a door on the floor the wall
     /// stands on; a window's sill height for a window drawn from its sill).
     pub height: f64,
@@ -771,11 +858,466 @@ impl<'a, 'b> Placement<'a, 'b> {
             object,
             wall,
             at,
+            from: Anchor::Start,
             height: 0.0,
             offset: 0.0,
             width: None,
         }
     }
+}
+
+impl Placement<'_, '_> {
+    /// The distance of the object's insertion point from the start of its wall's path
+    /// (proposal 0026): `at` as given from the start; from the end, back along the path; or
+    /// from a drawn vertex, on the lines as drawn, so that rounding a corner moves nothing
+    /// that is placed from the far side of it.
+    pub fn distance(&self, wall: &Evaluated<'_>) -> Result<f64, Error> {
+        if self.from == Anchor::Start {
+            return Ok(self.at);
+        }
+        let value = wall.ev.eval("path").map_err(err)?;
+        let (length, vertices, rounding) = match &value {
+            opo_feel::Value::List(points) => {
+                let pts: Vec<[f64; 2]> = points
+                    .iter()
+                    .filter_map(|p| match p.as_list() {
+                        Some([x, y, ..]) => Some([x.as_number()?, y.as_number()?]),
+                        _ => None,
+                    })
+                    .collect();
+                let mut at = vec![0.0];
+                for w in pts.windows(2) {
+                    let d = ((w[1][0] - w[0][0]).powi(2) + (w[1][1] - w[0][1]).powi(2)).sqrt();
+                    at.push(at[at.len() - 1] + d);
+                }
+                (at[at.len() - 1], at, None)
+            }
+            v => {
+                let (curve, r) = opo_feel::curve::Curve::from_value_rounded(v, false)
+                    .map_err(|e| Error(format!("path: {e}")))?;
+                let vertices = match &r {
+                    Some(r) => r.vertices.clone(),
+                    None => Vec::new(),
+                };
+                (curve.length(), vertices, r)
+            }
+        };
+        match self.from {
+            Anchor::Start => Ok(self.at),
+            Anchor::End => Ok(length - self.at),
+            Anchor::Vertex(k) => {
+                let drawn = *vertices.get(k).ok_or_else(|| {
+                    Error(format!(
+                        "an object is placed from vertex {k}, which the path of lines does not have"
+                    ))
+                })?;
+                Ok(match rounding {
+                    Some(r) => r.place(drawn + self.at),
+                    None => drawn + self.at,
+                })
+            }
+        }
+    }
+}
+
+/// The wall's shape under its top line (proposal 0019): for each piece of its joined plan
+/// shape, the wall's outline in elevation (under the line, level beyond the ends of the path)
+/// pulled across the wall, less what lies outside the plan shape.
+fn top_line_body(
+    plan: &opo_recipe::joins::WallPlan,
+    line: &opo_recipe::top_line::TopLine,
+    under: Option<&opo_recipe::top_line::TopLine>,
+    base: f64,
+    pieces: &[(f64, f64, opo_recipe::MultiPolygon<f64>)],
+) -> Result<Body, Error> {
+    let p0 = plan.path[0];
+    let u = opo_recipe::joins::point_at(&plan.path, 0.0).1;
+    let n = [-u[1], u[0]];
+    let world = |s: f64, t: f64| [p0[0] + u[0] * s + n[0] * t, p0[1] + u[1] * s + n[1] * t];
+    let mut bodies = Vec::new();
+    for (lo, hi, shape) in pieces.iter().filter(|(_, _, s)| !s.0.is_empty()) {
+        let mut b = [
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ];
+        for poly in &shape.0 {
+            for c in poly.exterior().coords() {
+                let (dx, dy) = (c.x - p0[0], c.y - p0[1]);
+                let (s, t) = (dx * u[0] + dy * u[1], dx * n[0] + dy * n[1]);
+                b = [b[0].min(s), b[1].max(s), b[2].min(t), b[3].max(t)];
+            }
+        }
+        // The underside: flat at the base, or the bottom line (proposal 0024).
+        let mut outline = match under {
+            Some(u) => u
+                .top_between(b[0], b[1])
+                .into_iter()
+                .map(|q| [q[0], base + q[1]])
+                .collect(),
+            None => vec![[b[0], base], [b[1], base]],
+        };
+        outline.extend(
+            line.top_between(b[0], b[1])
+                .into_iter()
+                .rev()
+                .map(|q| [q[0], base + q[1]]),
+        );
+        // Under a bottom line the lowest piece reaches down to it, below the base if it goes.
+        let lo = if under.is_some() && *lo <= base + 1e-9 {
+            f64::NEG_INFINITY
+        } else {
+            *lo
+        };
+        let outline = opo_recipe::top_line::clip_heights(&outline, lo, *hi);
+        if outline.len() < 3 {
+            continue;
+        }
+        let points: Vec<[f64; 3]> = outline
+            .iter()
+            .map(|q| {
+                let w = world(q[0], b[2]);
+                [w[0], w[1], q[1]]
+            })
+            .collect();
+        let across = b[3] - b[2];
+        let solid = Body::Extrusion {
+            outer: opo_recipe::exact::Loop::polygon(&points),
+            holes: Vec::new(),
+            direction: [n[0] * across, n[1] * across, 0.0],
+        };
+        // The box of the elevation in plan, less the plan shape.
+        let corners = [
+            (b[0], b[2]),
+            (b[1], b[2]),
+            (b[1], b[3]),
+            (b[0], b[3]),
+            (b[0], b[2]),
+        ];
+        let boxed = opo_recipe::MultiPolygon(vec![opo_recipe::Polygon::new(
+            opo_recipe::LineString::from(
+                corners
+                    .iter()
+                    .map(|(s, t)| {
+                        let w = world(*s, *t);
+                        (w[0], w[1])
+                    })
+                    .collect::<Vec<_>>(),
+            ),
+            vec![],
+        )]);
+        let outside = opo_recipe::joins::difference_exact(&boxed, shape);
+        let body = if outside.0.is_empty() {
+            solid
+        } else {
+            let cutter = Profile::polygons(&outside)
+                .extruded(
+                    opo_recipe::Plane::Xy,
+                    base + under.map_or(0.0, |u| u.min().min(0.0)) - 1.0,
+                    base + line.max() + 1.0,
+                )
+                .ok_or_else(|| Error("a wall could not be extruded".into()))?;
+            Body::Difference {
+                from: Box::new(solid),
+                minus: vec![cutter],
+            }
+        };
+        bodies.push(body);
+    }
+    Ok(match bodies.len() {
+        1 => bodies.pop().expect("one"),
+        _ => Body::Union { of: bodies },
+    })
+}
+
+/// The legs of a wall with a bent path (proposal 0024), each as a wall with a straight path of
+/// its own: its plan, its top line measured from the start of the leg and the part of `shape`
+/// that belongs to it. A leg that has nothing of the shape is left out.
+fn legs_of(
+    plan: &opo_recipe::joins::WallPlan,
+    line: &opo_recipe::top_line::TopLine,
+    shape: &opo_recipe::MultiPolygon<f64>,
+) -> Vec<(
+    opo_recipe::joins::WallPlan,
+    opo_recipe::top_line::TopLine,
+    opo_recipe::MultiPolygon<f64>,
+)> {
+    opo_recipe::top_line::legs(&plan.path, plan.left, plan.thickness)
+        .into_iter()
+        .filter_map(|leg| {
+            let outside = opo_recipe::joins::difference_exact(shape, &leg.region);
+            let part = opo_recipe::joins::difference_exact(shape, &outside);
+            if part.0.is_empty() {
+                return None;
+            }
+            let mut p = plan.clone();
+            p.path = leg.path.to_vec();
+            p.top_line = None;
+            Some((p, line.shifted(-leg.start), part))
+        })
+        .collect()
+}
+
+/// The shape of a wall with a bent path under its top line (proposal 0024): one solid for each
+/// leg, as for a straight wall, over the part of the joined plan shape that belongs to the leg.
+/// The line is level over the bends, so the legs meet exactly along their mitre lines.
+fn bent_body(
+    plan: &opo_recipe::joins::WallPlan,
+    line: &opo_recipe::top_line::TopLine,
+    under: Option<&opo_recipe::top_line::TopLine>,
+    base: f64,
+    pieces: &[(f64, f64, opo_recipe::MultiPolygon<f64>)],
+) -> Result<Body, Error> {
+    let mut bodies = Vec::new();
+    for leg in &opo_recipe::top_line::legs(&plan.path, plan.left, plan.thickness) {
+        let mut p = plan.clone();
+        p.path = leg.path.to_vec();
+        p.top_line = None;
+        let leg_line = line.shifted(-leg.start);
+        let leg_pieces: Vec<_> = pieces
+            .iter()
+            .map(|(lo, hi, shape)| {
+                let outside = opo_recipe::joins::difference_exact(shape, &leg.region);
+                (
+                    *lo,
+                    *hi,
+                    opo_recipe::joins::difference_exact(shape, &outside),
+                )
+            })
+            .collect();
+        if leg_pieces.iter().all(|(_, _, s)| s.0.is_empty()) {
+            continue;
+        }
+        let leg_under = under.map(|u| u.shifted(-leg.start));
+        match top_line_body(&p, &leg_line, leg_under.as_ref(), base, &leg_pieces)? {
+            Body::Union { of } if of.is_empty() => {}
+            body => bodies.push(body),
+        }
+    }
+    Ok(match bodies.len() {
+        1 => bodies.pop().expect("one"),
+        _ => Body::Union { of: bodies },
+    })
+}
+
+/// The solid above the top face of a wall (proposal 0024), to be cut from the wall: a prism that
+/// covers the wall's plan shape, its underside the plane, its top higher than the wall can be.
+/// `base` is the wall's base, `reach` the height above it of the highest point the wall can
+/// have.
+fn face_cutter(
+    plan: &opo_recipe::joins::WallPlan,
+    face: &opo_recipe::top_line::Face,
+    shape: &opo_recipe::MultiPolygon<f64>,
+    base: f64,
+    reach: f64,
+) -> Option<Body> {
+    let p0 = plan.path[0];
+    let u = opo_recipe::joins::point_at(&plan.path, 0.0).1;
+    let n = [-u[1], u[0]];
+    let mut b = [
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    ];
+    for poly in &shape.0 {
+        for c in poly.exterior().coords() {
+            let (dx, dy) = (c.x - p0[0], c.y - p0[1]);
+            let (s, t) = (dx * u[0] + dy * u[1], dx * n[0] + dy * n[1]);
+            b = [b[0].min(s), b[1].max(s), b[2].min(t), b[3].max(t)];
+        }
+    }
+    if !b.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    // A margin, so the faces of the cutter are not those of the wall.
+    let b = [b[0] - 0.5, b[1] + 0.5, b[2] - 0.5, b[3] + 0.5];
+    let world =
+        |s: f64, t: f64, z: f64| [p0[0] + u[0] * s + n[0] * t, p0[1] + u[1] * s + n[1] * t, z];
+    let z = |s: f64, t: f64| base + face.at(s, t);
+    let (z0, z1) = (z(b[0], b[2]), z(b[0], b[3]));
+    let ztop = [z(b[0], b[2]), z(b[0], b[3]), z(b[1], b[2]), z(b[1], b[3])]
+        .into_iter()
+        .fold(f64::MIN, f64::max)
+        .max(base + reach)
+        + 1.0;
+    // The section at the start of the wall, in the plane across it, pulled along the face.
+    let points = [
+        world(b[0], b[2], z0),
+        world(b[0], b[2], ztop),
+        world(b[0], b[3], ztop),
+        world(b[0], b[3], z1),
+    ];
+    let along = b[1] - b[0];
+    let rise = along * face.slope_along.to_radians().tan();
+    Some(Body::Extrusion {
+        outer: opo_recipe::exact::Loop::polygon(&points),
+        holes: Vec::new(),
+        direction: [u[0] * along, u[1] * along, rise],
+    })
+}
+
+/// `body` less `cutter`: a difference joins the cutter to those it has; a union of
+/// differences (the legs of a bent wall under its top line) is cut part by part.
+fn cut_from(body: Body, cutter: Body) -> Body {
+    match body {
+        Body::Difference { from, mut minus } => {
+            minus.push(cutter);
+            Body::Difference { from, minus }
+        }
+        Body::Union { of } if of.iter().any(|b| matches!(b, Body::Difference { .. })) => {
+            Body::Union {
+                of: of
+                    .into_iter()
+                    .map(|b| cut_from(b, cutter.clone()))
+                    .collect(),
+            }
+        }
+        other => Body::Difference {
+            from: Box::new(other),
+            minus: vec![cutter],
+        },
+    }
+}
+
+/// The parts of the plan, along the wall, where its top line is not above `level` (from the
+/// wall's base): strips across the wall to take from its layers when it is cut at that height.
+fn top_line_gaps(
+    plan: &opo_recipe::joins::WallPlan,
+    line: &opo_recipe::top_line::TopLine,
+    level: f64,
+    shape: &opo_recipe::MultiPolygon<f64>,
+) -> opo_recipe::MultiPolygon<f64> {
+    let (s0, s1, _) = shape_extent(plan, shape);
+    let above = line.above(level, s0, s1);
+    let mut gaps = Vec::new();
+    let mut at = s0;
+    for [a, b] in above.iter().copied().chain([[s1, s1]]) {
+        if a - at > 1e-9 {
+            gaps.push([at, a]);
+        }
+        at = b;
+    }
+    strips(plan, &gaps, shape)
+}
+
+/// The parts of the plan, along the wall, where its bottom line is above `level` (from the
+/// wall's base): a wall cut at that height is not there (proposal 0024).
+fn bottom_line_gaps(
+    plan: &opo_recipe::joins::WallPlan,
+    line: &opo_recipe::top_line::TopLine,
+    level: f64,
+    shape: &opo_recipe::MultiPolygon<f64>,
+) -> opo_recipe::MultiPolygon<f64> {
+    let (s0, s1, _) = shape_extent(plan, shape);
+    strips(plan, &line.above(level, s0, s1), shape)
+}
+
+/// The height of the top face above the wall's base at a point of the plan. The face is one
+/// plane, in the frame of the first leg of the path (proposal 0024).
+fn face_at_point(path: &[[f64; 2]], face: &opo_recipe::top_line::Face, at: [f64; 2]) -> f64 {
+    let p0 = path[0];
+    let u = opo_recipe::joins::point_at(path, 0.0).1;
+    let (dx, dy) = (at[0] - p0[0], at[1] - p0[1]);
+    face.at(dx * u[0] + dy * u[1], -dx * u[1] + dy * u[0])
+}
+
+/// The part of the plan where the top face is not above `level` (from the wall's base): a half
+/// plane, cut from the layers of a wall cut at that height (proposal 0024).
+fn face_gaps(
+    plan: &opo_recipe::joins::WallPlan,
+    face: &opo_recipe::top_line::Face,
+    level: f64,
+) -> opo_recipe::MultiPolygon<f64> {
+    let p0 = plan.path[0];
+    let u = opo_recipe::joins::point_at(&plan.path, 0.0).1;
+    let n = [-u[1], u[0]];
+    let big = 1e4;
+    let corners = [(-big, -big), (big, -big), (big, big), (-big, big)];
+    let f = |c: (f64, f64)| face.at(c.0, c.1) - level;
+    // Keep what is at or below the level (Sutherland-Hodgman against one half plane).
+    let mut out: Vec<(f64, f64)> = Vec::new();
+    for i in 0..4 {
+        let (a, b) = (corners[i], corners[(i + 1) % 4]);
+        let (fa, fb) = (f(a), f(b));
+        if fa <= 0.0 {
+            out.push(a);
+        }
+        if (fa <= 0.0) != (fb <= 0.0) {
+            let t = fa / (fa - fb);
+            out.push((a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t));
+        }
+    }
+    if out.len() < 3 {
+        return opo_recipe::MultiPolygon(Vec::new());
+    }
+    let mut ring: Vec<(f64, f64)> = out
+        .iter()
+        .map(|(s, t)| (p0[0] + u[0] * s + n[0] * t, p0[1] + u[1] * s + n[1] * t))
+        .collect();
+    ring.push(ring[0]);
+    opo_recipe::MultiPolygon(vec![opo_recipe::Polygon::new(
+        opo_recipe::LineString::from(ring),
+        vec![],
+    )])
+}
+
+/// The extent of a wall's plan shape along its path (first and last distance) and across it.
+fn shape_extent(
+    plan: &opo_recipe::joins::WallPlan,
+    shape: &opo_recipe::MultiPolygon<f64>,
+) -> (f64, f64, f64) {
+    let p0 = plan.path[0];
+    let u = opo_recipe::joins::point_at(&plan.path, 0.0).1;
+    let n = [-u[1], u[0]];
+    let (mut s0, mut s1, mut across) = (f64::INFINITY, f64::NEG_INFINITY, 0.0f64);
+    for poly in &shape.0 {
+        for c in poly.exterior().coords() {
+            let (dx, dy) = (c.x - p0[0], c.y - p0[1]);
+            let (s, t) = (dx * u[0] + dy * u[1], dx * n[0] + dy * n[1]);
+            s0 = s0.min(s);
+            s1 = s1.max(s);
+            across = across.max(t.abs());
+        }
+    }
+    (s0, s1, across)
+}
+
+/// Strips across the wall over the given ranges of distance along its path.
+fn strips(
+    plan: &opo_recipe::joins::WallPlan,
+    gaps: &[[f64; 2]],
+    shape: &opo_recipe::MultiPolygon<f64>,
+) -> opo_recipe::MultiPolygon<f64> {
+    let p0 = plan.path[0];
+    let u = opo_recipe::joins::point_at(&plan.path, 0.0).1;
+    let n = [-u[1], u[0]];
+    let (s0, s1, across) = shape_extent(plan, shape);
+    let world = |s: f64, t: f64| {
+        let q = [p0[0] + u[0] * s + n[0] * t, p0[1] + u[1] * s + n[1] * t];
+        (q[0], q[1])
+    };
+    let across = across + 1.0;
+    opo_recipe::MultiPolygon(
+        gaps.iter()
+            .map(|[a, b]| {
+                // A gap that reaches the end of the shape runs on past it, so no sliver stays.
+                let a = if (a - s0).abs() < 1e-12 { a - 1.0 } else { *a };
+                let b = if (b - s1).abs() < 1e-12 { b + 1.0 } else { *b };
+                opo_recipe::Polygon::new(
+                    opo_recipe::LineString::from(vec![
+                        world(a, -across),
+                        world(b, -across),
+                        world(b, across),
+                        world(a, across),
+                        world(a, -across),
+                    ]),
+                    vec![],
+                )
+            })
+            .collect(),
+    )
 }
 
 /// Join walls and place objects in them: walls are joined in plan (proposal 0006), each made
@@ -821,11 +1363,61 @@ pub fn build_scene_with_elements(
     joins: &[opo_recipe::joins::JoinOverride],
     whole: &[(usize, usize)],
 ) -> Result<Scene, Error> {
-    let plans = walls
+    let mut plans = walls
         .iter()
         .map(|w| opo_recipe::joins::WallPlan::from_evaluation(&w.ev))
         .collect::<Result<Vec<_>, _>>()
         .map_err(err)?;
+    // Top lines (proposal 0019). For the joins a wall with one is as high as its highest
+    // point.
+    let mut top_lines: Vec<Option<opo_recipe::top_line::TopLine>> = vec![None; walls.len()];
+    // Bottom lines and top faces (proposal 0024).
+    let mut bottom_lines: Vec<Option<opo_recipe::top_line::TopLine>> = vec![None; walls.len()];
+    let mut faces: Vec<Option<opo_recipe::top_line::Face>> = vec![None; walls.len()];
+    let mut notes: Vec<Vec<String>> = vec![Vec::new(); walls.len()];
+    for (i, w) in walls.iter().enumerate() {
+        // A corner radius that did not fit (proposal 0026).
+        if let Ok(v @ opo_feel::Value::Context(_)) = w.ev.eval("path") {
+            if let Ok((_, Some(r))) = opo_feel::curve::Curve::from_value_rounded(&v, false) {
+                notes[i].extend(r.notes());
+            }
+        }
+        let flat = plans[i].top - plans[i].bottom;
+        match opo_recipe::top_line::TopLine::from_evaluation(&w.ev, &plans[i]) {
+            Ok(Some(t)) if plans[i].bottom.is_finite() => {
+                plans[i].top = plans[i].bottom + t.max();
+                // The joins read a line along one straight segment; a bent wall joins as high
+                // as its highest point.
+                if plans[i].path.len() == 2 {
+                    plans[i].top_line = Some(t.clone());
+                }
+                top_lines[i] = Some(t);
+            }
+            Ok(_) => {}
+            Err(note) => notes[i].push(note),
+        }
+        if !plans[i].bottom.is_finite() {
+            continue;
+        }
+        match opo_recipe::top_line::TopLine::bottom_from_evaluation(&w.ev, &plans[i]) {
+            Ok(Some(b)) => {
+                let top = top_lines[i]
+                    .clone()
+                    .unwrap_or_else(|| opo_recipe::top_line::TopLine::flat(flat));
+                if b.rises_above(&top) {
+                    notes[i].push("the bottom line is above the top of the wall; the wall keeps its flat bottom".into());
+                } else {
+                    bottom_lines[i] = Some(b);
+                }
+            }
+            Ok(None) => {}
+            Err(note) => notes[i].push(note),
+        }
+        match opo_recipe::top_line::Face::from_evaluation(&w.ev, &plans[i]) {
+            Ok(f) => faces[i] = f,
+            Err(note) => notes[i].push(note),
+        }
+    }
     // Walls joined end to end where a wall runs along an arc (proposal 0013 §5): exact lines and
     // arcs. Any other meeting with a wall along an arc is refused. The other walls are joined
     // among themselves.
@@ -887,6 +1479,7 @@ pub fn build_scene_with_elements(
                 layers: Vec::new(),
                 cut: Vec::new(),
                 section: None,
+                notes: std::mem::take(&mut notes[wi]),
             });
             layer_areas.push(Vec::new());
             continue;
@@ -903,23 +1496,101 @@ pub fn build_scene_with_elements(
             .filter(|(_, _, shape)| !shape.0.is_empty())
             .map(|(lo, hi, shape)| extrude(shape, *lo, *hi))
             .collect::<Result<Vec<_>, _>>()?;
-        let body = match bodies.len() {
-            0 => extrude(&j.shape, bottom, top)?,
-            1 => bodies.pop().expect("one"),
+        let lined = top_lines[wi].is_some() || bottom_lines[wi].is_some();
+        let body = match (lined, bodies.len()) {
+            (true, _) => {
+                let pieces: Vec<_> = if j.pieces.is_empty() {
+                    vec![(bottom, plans[wi].top, j.shape.clone())]
+                } else {
+                    j.pieces.clone()
+                };
+                let line = top_lines[wi]
+                    .clone()
+                    .unwrap_or_else(|| opo_recipe::top_line::TopLine::flat(plans[wi].top - bottom));
+                if plans[wi].path.len() > 2 {
+                    bent_body(
+                        &plans[wi],
+                        &line,
+                        bottom_lines[wi].as_ref(),
+                        bottom,
+                        &pieces,
+                    )?
+                } else {
+                    top_line_body(
+                        &plans[wi],
+                        &line,
+                        bottom_lines[wi].as_ref(),
+                        bottom,
+                        &pieces,
+                    )?
+                }
+            }
+            (false, 0) => extrude(&j.shape, bottom, top)?,
+            (false, 1) => bodies.pop().expect("one"),
             _ => Body::Union { of: bodies },
+        };
+        // A top cut by a face (proposal 0024): the lower of the face and the top.
+        let body = match &faces[wi] {
+            Some(f) => match face_cutter(&plans[wi], f, &j.shape, bottom, plans[wi].top - bottom) {
+                Some(cutter) => cut_from(body, cutter),
+                None => body,
+            },
+            None => body,
         };
         scene_walls.push(SceneWall {
             body,
             layers: Vec::new(),
             cut: Vec::new(),
             section: None,
+            notes: std::mem::take(&mut notes[wi]),
         });
-        layer_areas.push(
-            j.layers
-                .iter()
-                .map(|(s, m, _)| (s.clone(), m.clone()))
-                .collect::<Vec<_>>(),
-        );
+        let mut areas: Vec<_> = j
+            .layers
+            .iter()
+            .map(|(s, m, _)| (s.clone(), m.clone()))
+            .collect();
+        // A plan cut at z shows the wall only where its top line is above z (proposal 0019), its
+        // bottom line below z and its top face above z (proposal 0024).
+        let level = opo_recipe::derive::cut_height(&w.ev) - bottom;
+        let mut cut_away = opo_recipe::MultiPolygon(Vec::new());
+        if let Some(t) = &top_lines[wi] {
+            if plans[wi].path.len() > 2 {
+                for (leg_plan, leg_line, shape) in legs_of(&plans[wi], t, &j.shape) {
+                    cut_away
+                        .0
+                        .extend(top_line_gaps(&leg_plan, &leg_line, level, &shape).0);
+                }
+            } else {
+                cut_away
+                    .0
+                    .extend(top_line_gaps(&plans[wi], t, level, &j.shape).0);
+            }
+        }
+        if let Some(b) = &bottom_lines[wi] {
+            if plans[wi].path.len() > 2 {
+                for (leg_plan, leg_line, shape) in legs_of(&plans[wi], b, &j.shape) {
+                    cut_away
+                        .0
+                        .extend(bottom_line_gaps(&leg_plan, &leg_line, level, &shape).0);
+                }
+            } else {
+                cut_away
+                    .0
+                    .extend(bottom_line_gaps(&plans[wi], b, level, &j.shape).0);
+            }
+        }
+        if let Some(f) = &faces[wi] {
+            cut_away.0.extend(face_gaps(&plans[wi], f, level).0);
+        }
+        if !cut_away.0.is_empty() {
+            for (a, _) in &mut areas {
+                for piece in &cut_away.0 {
+                    let piece = opo_recipe::MultiPolygon(vec![piece.clone()]);
+                    *a = opo_recipe::joins::difference_exact(a, &piece);
+                }
+            }
+        }
+        layer_areas.push(areas);
     }
     // Openings that layers may wrap round (proposal 0010): wall, footprint, origin and direction
     // of the wall there, and the range across the wall of the object's frame, if it has one
@@ -949,6 +1620,7 @@ pub fn build_scene_with_elements(
             ))
         })?;
         let host = wall.provides()?;
+        let at = p.distance(wall)?;
         let (wall_front, wall_back) = (
             plans[p.wall].left,
             plans[p.wall].left - plans[p.wall].thickness,
@@ -971,7 +1643,7 @@ pub fn build_scene_with_elements(
                             "an object without a void needs a width in a wall along an arc".into(),
                         )
                     })?;
-                Some(opo_recipe::chord::chord(curve, p.at, width).map_err(err)?)
+                Some(opo_recipe::chord::chord(curve, at, width).map_err(err)?)
             }
             None => None,
         };
@@ -982,7 +1654,7 @@ pub fn build_scene_with_elements(
         let seat = p.object.seat(&host) + p.offset;
         let (o, d) = match &chord {
             Some(c) => (c.middle, c.direction),
-            None => opo_recipe::joins::point_at(&plans[p.wall].path, p.at),
+            None => opo_recipe::joins::point_at(&plans[p.wall].path, at),
         };
         let place = move |q: [f64; 3]| {
             let y = q[1] + seat;
@@ -997,18 +1669,78 @@ pub fn build_scene_with_elements(
             Some(c) => opo_recipe::chord::extend_along_y(v, c.sagitta.abs() + 0.01).mapped(&place),
             None => v.mapped(&place),
         });
+        // An opening that reaches past the top line is cut off there (proposal 0019).
+        if let (Some(t), Some(void)) = (&top_lines[p.wall], &placed_void)
+            && chord.is_none()
+            && let Some((lo, hi)) = opo_recipe::chord::bounds(void)
+        {
+            let along = [lo[0], hi[0]]
+                .iter()
+                .flat_map(|x| [lo[1], hi[1]].map(|y| at + (x - o[0]) * d[0] + (y - o[1]) * d[1]))
+                .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), v| {
+                    (a.min(v), b.max(v))
+                });
+            let base = num(wall, "bottom")?;
+            let line = base + t.min_between(along.0, along.1);
+            if hi[2] > line + 1e-9 {
+                scene_walls[p.wall].notes.push(format!(
+                    "an opening between {:.3} m and {:.3} m along the wall reaches {:.3} m, past the top line ({:.3} m at its lowest there): it is cut off at the line",
+                    along.0, along.1, hi[2], line
+                ));
+            }
+        }
+        // An opening that reaches past the face, or below the bottom line, is cut off there
+        // (proposal 0024).
+        if (faces[p.wall].is_some() || bottom_lines[p.wall].is_some())
+            && chord.is_none()
+            && let Some(void) = &placed_void
+            && let Some((lo, hi)) = opo_recipe::chord::bounds(void)
+        {
+            let along = [lo[0], hi[0]]
+                .iter()
+                .flat_map(|x| [lo[1], hi[1]].map(|y| at + (x - o[0]) * d[0] + (y - o[1]) * d[1]))
+                .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), v| {
+                    (a.min(v), b.max(v))
+                });
+            let base = num(wall, "bottom")?;
+            if let Some(f) = &faces[p.wall] {
+                let (left, right) = (
+                    plans[p.wall].left,
+                    plans[p.wall].left - plans[p.wall].thickness,
+                );
+                let low = [along.0, along.1]
+                    .iter()
+                    .flat_map(|s| {
+                        let (pt, dir) = opo_recipe::joins::point_at(&plans[p.wall].path, *s);
+                        [left, right].map(|n| {
+                            let at = [pt[0] - dir[1] * n, pt[1] + dir[0] * n];
+                            base + face_at_point(&plans[p.wall].path, f, at)
+                        })
+                    })
+                    .fold(f64::INFINITY, f64::min);
+                if hi[2] > low + 1e-9 {
+                    scene_walls[p.wall].notes.push(format!(
+                        "an opening between {:.3} m and {:.3} m along the wall reaches {:.3} m, past the top face ({:.3} m at its lowest there): it is cut off at the face",
+                        along.0, along.1, hi[2], low
+                    ));
+                }
+            }
+            if let Some(b) = &bottom_lines[p.wall] {
+                let line = base + b.max_between(along.0, along.1);
+                if lo[2] < line - 1e-9 {
+                    scene_walls[p.wall].notes.push(format!(
+                        "an opening between {:.3} m and {:.3} m along the wall starts at {:.3} m, below the bottom line ({:.3} m at its highest there): it is cut off at the line",
+                        along.0, along.1, lo[2], line
+                    ));
+                }
+            }
+        }
         if let Some(void) = placed_void.clone() {
             let w = &mut scene_walls[p.wall];
-            w.body = match std::mem::replace(&mut w.body, Body::Union { of: Vec::new() }) {
-                Body::Difference { from, mut minus } => {
-                    minus.push(void);
-                    Body::Difference { from, minus }
-                }
-                b => Body::Difference {
-                    from: Box::new(b),
-                    minus: vec![void],
-                },
-            };
+            w.body = cut_from(
+                std::mem::replace(&mut w.body, Body::Union { of: Vec::new() }),
+                void,
+            );
             let h = opo_recipe::derive::cut_height(&wall.ev) - lift;
             if let Some(c) = &chord {
                 // The opening in the layer areas, if the void reaches the plan cut.
@@ -1084,7 +1816,7 @@ pub fn build_scene_with_elements(
                 [hi[0], hi[1]],
             ]
             .iter()
-            .map(|q| p.at + (q[0] - o[0]) * d[0] + (q[1] - o[1]) * d[1])
+            .map(|q| at + (q[0] - o[0]) * d[0] + (q[1] - o[1]) * d[1])
             .collect();
             // How far across the wall the void reaches (offsets from the path, to the left) and
             // its outline in the plane of the wall (an arched head is not a box).
@@ -1114,7 +1846,7 @@ pub fn build_scene_with_elements(
                     across: (!through).then_some(across),
                     outline: placed_void
                         .as_ref()
-                        .map(|v| opo_recipe::wrap::void_outline(v, o, d, p.at))
+                        .map(|v| opo_recipe::wrap::void_outline(v, o, d, at))
                         .unwrap_or_default(),
                 },
             ));
@@ -1267,6 +1999,14 @@ pub fn build_scene_with_elements(
                     let (l, r) = (plan.left - start, plan.left - start - thickness);
                     let profile = if curved_openings[i].is_empty() {
                         exact_layer(walls[i], k)?
+                    } else if curve.pieces.len() > 1 {
+                        // A chain of lines and arcs (proposal 0026): the exact layer less the
+                        // opening strips.
+                        opo_recipe::chord::strip_layer(
+                            exact_layer(walls[i], k)?,
+                            &curved_openings[i],
+                            plan.thickness + 0.05,
+                        )
                     } else {
                         opo_recipe::chord::arc_layer(curve, l, r, &curved_openings[i])
                             .map_err(err)?
@@ -1298,6 +2038,18 @@ pub fn build_scene_with_elements(
             thickness: plan.thickness,
             heights: [plan.bottom, plan.top],
             voids: std::mem::take(&mut section_voids[i]),
+            top_line: top_lines[i]
+                .as_ref()
+                .map(|t| t.points.clone())
+                .unwrap_or_default(),
+            bottom_line: bottom_lines[i]
+                .as_ref()
+                .map(|t| t.points.clone())
+                .unwrap_or_default(),
+            face: faces[i]
+                .as_ref()
+                .map(|f| [f.height, f.slope_along, f.slope_across]),
+            path: plan.path.clone(),
         });
         w.layers = areas
             .into_iter()

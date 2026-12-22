@@ -36,8 +36,23 @@
 //!   related by `IfcRelAggregates`; the element keeps the plan, its parts the solids. Only for
 //!   objects that stand on their own ([`Free`]).
 //!
-//! Not yet written: the other measured quantities (areas, lengths), the other attribute-level
-//! properties (lining and panel properties of doors and windows).
+//! - a wall's lengths and areas (`Length`, `GrossFootprintArea`, `NetFootprintArea`,
+//!   `GrossSideArea`, `NetSideArea`) and weights, from its solids and layers.
+//!
+//! - the lining and panel properties of doors and windows (`bsi::ifc::prop::Lining…`,
+//!   `Panel…`) as `IfcDoorLiningProperties`, `IfcDoorPanelProperties` and their window
+//!   counterparts.
+//!
+//! - objects other than walls: `GrossFootPrintArea` and `NetFootPrintArea` of an object with
+//!   one part that is a vertical extrusion; a free object without plan symbols gets the
+//!   outlines of its vertical extrusions as its `FootPrint`.
+//!
+//! - objects other than walls: the surface area of an object with one part that is an
+//!   extrusion (`OuterSurfaceArea`, `GrossSurfaceArea`, `NetSurfaceArea`, `TotalSurfaceArea`;
+//!   curved edges only when the extrusion is square to its profile), and `Length` of such an
+//!   object when the extrusion is square to its profile (not for an `IfcSlab`).
+//!
+//! Not written: areas of objects with several parts or with revolved or cut solids.
 //!
 //! The same scene, options and seed always give the same file: GlobalIds are derived from
 //! the seed and each entity's place in the scene.
@@ -393,11 +408,7 @@ pub fn write_all(
         let id = w.element(&path, wall, info, i, &pl, shape.as_deref())?;
         let net = sw.body.volume();
         let gross = solid.volume();
-        let measured = Measured {
-            gross_volume: Some(gross),
-            net_volume: Some(net),
-            ..Measured::default()
-        };
+        let measured = Measured::of_wall(wall, sw, solid, gross, net);
         w.psets(&path, wall, &id, &measured)?;
         w.material(&path, wall, &id, &[])?;
         contained[s].push(id.clone());
@@ -469,10 +480,15 @@ pub fn write_all(
         // An object that names a decomposition has its parts below it: the element keeps the
         // plan, its parts the solids.
         let groups = decompose(f.object, &parts);
+        // Without plan symbols the plan shows the solids' outlines as the `FootPrint`.
+        let mut plan = symbol_items(&symbols);
+        if plan.is_empty() {
+            plan = bodies.iter().flat_map(body_outlines).collect();
+        }
         let shape = if groups.is_empty() {
-            w.shape_with_plan(&body_ctx, &bodies, &symbol_items(&symbols))?
+            w.shape_with_plan(&body_ctx, &bodies, &plan)?
         } else {
-            w.shape_with_plan(&body_ctx, &[], &symbol_items(&symbols))?
+            w.shape_with_plan(&body_ctx, &[], &plan)?
         };
         let storey_pl = &storey_ids[f.storey].1;
         let pl = w.add(format!("IFCLOCALPLACEMENT({storey_pl},{wcs})"));
@@ -634,9 +650,9 @@ impl Writer {
         let mut items = Vec::new();
         let mut swept = true;
         for b in bodies {
-            if let Some((item, is_swept)) = self.solid(b)? {
-                items.push((item, is_swept));
-                swept &= is_swept;
+            if let Some((item, kind)) = self.solid(b)? {
+                swept &= kind == SolidKind::Swept;
+                items.push((item, kind));
             }
         }
         if items.is_empty() {
@@ -653,15 +669,19 @@ impl Writer {
         let (kind, refs): (&str, Vec<String>) = if swept {
             ("SweptSolid", items.into_iter().map(|(r, _)| r).collect())
         } else if items.len() == 1 {
-            ("CSG", items.into_iter().map(|(r, _)| r).collect())
+            let kind = match items[0].1 {
+                SolidKind::Brep => "AdvancedBrep",
+                _ => "CSG",
+            };
+            (kind, items.into_iter().map(|(r, _)| r).collect())
         } else {
             let refs = items
                 .into_iter()
-                .map(|(r, s)| {
-                    if s {
-                        r
-                    } else {
+                .map(|(r, k)| {
+                    if k == SolidKind::Csg {
                         self.add(format!("IFCCSGSOLID({r})"))
+                    } else {
+                        r
                     }
                 })
                 .collect();
@@ -678,14 +698,14 @@ impl Writer {
         ))))
     }
 
-    /// A solid: its reference and whether it is a plain extrusion; `None` for an empty union.
-    fn solid(&mut self, b: &Body) -> Result<Option<(String, bool)>, Error> {
+    /// A solid: its reference and what kind it is; `None` for an empty union.
+    fn solid(&mut self, b: &Body) -> Result<Option<(String, SolidKind)>, Error> {
         Ok(match b {
             Body::Extrusion {
                 outer,
                 holes,
                 direction,
-            } => Some((self.extrusion(outer, holes, *direction)?, true)),
+            } => Some((self.extrusion(outer, holes, *direction)?, SolidKind::Swept)),
             Body::Revolution {
                 outer,
                 holes,
@@ -700,40 +720,198 @@ impl Writer {
                         "a revolution with a rise has no IFC solid yet".into(),
                     ));
                 }
-                Some((self.revolution(outer, holes, *center, *axis, *angle)?, true))
+                Some((
+                    self.revolution(outer, holes, *center, *axis, *angle)?,
+                    SolidKind::Swept,
+                ))
             }
+            Body::Loft { sections } => Some((self.loft_brep(sections)?, SolidKind::Brep)),
             Body::Union { of } => {
                 let mut acc: Option<String> = None;
-                let mut swept = true;
+                let mut kind = SolidKind::Swept;
                 for x in of {
-                    if let Some((r, s)) = self.solid(x)? {
+                    if let Some((r, k)) = self.solid(x)? {
                         acc = Some(match acc {
                             None => {
-                                swept = s;
+                                kind = k;
                                 r
                             }
                             Some(a) => {
-                                swept = false;
+                                kind = SolidKind::Csg;
                                 self.add(format!("IFCBOOLEANRESULT(.UNION.,{a},{r})"))
                             }
                         });
                     }
                 }
-                acc.map(|a| (a, swept))
+                acc.map(|a| (a, kind))
             }
             Body::Difference { from, minus } => {
-                let Some((mut acc, mut swept)) = self.solid(from)? else {
+                let Some((mut acc, mut kind)) = self.solid(from)? else {
                     return Ok(None);
                 };
                 for x in minus {
                     if let Some((r, _)) = self.solid(x)? {
                         acc = self.add(format!("IFCBOOLEANRESULT(.DIFFERENCE.,{acc},{r})"));
-                        swept = false;
+                        kind = SolidKind::Csg;
                     }
                 }
-                Some((acc, swept))
+                Some((acc, kind))
             }
         })
+    }
+
+    /// A loft body (proposal 0027) as an `IfcAdvancedBrep`: flat faces on `IfcPlane`, twisted
+    /// ruled faces as `IfcBSplineSurfaceWithKnots` of degree 1 x 1, edges as `IfcLine`s. A
+    /// corner that lies on another face's edge splits that edge, and a face with no area is
+    /// left out, so the shell is closed where the sections meet along a shared line.
+    fn loft_brep(&mut self, sections: &[Vec<[f64; 3]>]) -> Result<String, Error> {
+        use opo_engine::{LoftFace, loft_faces};
+        const EPS: f64 = 1e-9;
+        // The faces as loops of corners, and for a twisted one its four corners.
+        struct F {
+            loop_: Vec<[f64; 3]>,
+            twisted: Option<[[f64; 3]; 4]>,
+        }
+        let mut faces = Vec::new();
+        for f in loft_faces(sections) {
+            let (corners, twisted): (Vec<[f64; 3]>, Option<[[f64; 3]; 4]>) = match f {
+                LoftFace::Cap(r) => (r, None),
+                LoftFace::Patch { corners, planar } => {
+                    (corners.to_vec(), (!planar).then_some(corners))
+                }
+            };
+            // Corners that repeat the one before (or the first) are dropped.
+            let mut l: Vec<[f64; 3]> = Vec::new();
+            for p in corners {
+                if l.last().is_none_or(|q| norm(sub(p, *q)) > EPS) {
+                    l.push(p);
+                }
+            }
+            while l.len() > 1 && norm(sub(l[0], l[l.len() - 1])) <= EPS {
+                l.pop();
+            }
+            if l.len() < 3 || norm(opo_engine::area_vector(&l)) < 1e-12 {
+                continue;
+            }
+            faces.push(F { loop_: l, twisted });
+        }
+        // The distinct corners.
+        let mut verts: Vec<[f64; 3]> = Vec::new();
+        let at = |p: [f64; 3], verts: &mut Vec<[f64; 3]>| -> usize {
+            verts
+                .iter()
+                .position(|q| norm(sub(p, *q)) <= EPS)
+                .unwrap_or_else(|| {
+                    verts.push(p);
+                    verts.len() - 1
+                })
+        };
+        let mut loops: Vec<Vec<usize>> = Vec::new();
+        for f in &faces {
+            let l = f.loop_.iter().map(|p| at(*p, &mut verts)).collect();
+            loops.push(l);
+        }
+        // Split every edge at the corners that lie strictly inside it.
+        for l in &mut loops {
+            let mut out = Vec::new();
+            for k in 0..l.len() {
+                let (a, b) = (l[k], l[(k + 1) % l.len()]);
+                out.push(a);
+                let (pa, pb) = (verts[a], verts[b]);
+                let d = sub(pb, pa);
+                let len2 = dot(d, d);
+                let mut inside: Vec<(f64, usize)> = verts
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, q)| {
+                        if i == a || i == b {
+                            return None;
+                        }
+                        let t = dot(sub(*q, pa), d) / len2;
+                        let off = norm(sub(*q, add(pa, scale(d, t))));
+                        (t > 0.0 && t < 1.0 && off <= EPS).then_some((t, i))
+                    })
+                    .collect();
+                inside.sort_by(|x, y| x.0.total_cmp(&y.0));
+                out.extend(inside.into_iter().map(|(_, i)| i));
+            }
+            *l = out;
+        }
+        // Points, vertices and edges, each made once.
+        let vertex: Vec<String> = verts
+            .clone()
+            .into_iter()
+            .map(|p| {
+                let pt = self.point3(p);
+                self.add(format!("IFCVERTEXPOINT({pt})"))
+            })
+            .collect();
+        let mut edges: std::collections::BTreeMap<(usize, usize), String> =
+            std::collections::BTreeMap::new();
+        let mut shell = Vec::new();
+        for (f, l) in faces.iter().zip(&loops) {
+            let mut oriented = Vec::new();
+            for k in 0..l.len() {
+                let (a, b) = (l[k], l[(k + 1) % l.len()]);
+                let key = (a.min(b), a.max(b));
+                let edge = match edges.get(&key) {
+                    Some(e) => e.clone(),
+                    None => {
+                        let (pa, pb) = (verts[key.0], verts[key.1]);
+                        let d = sub(pb, pa);
+                        let len = norm(d);
+                        let origin = self.point3(pa);
+                        let dir = self.direction(scale(d, 1.0 / len));
+                        let vector = self.add(format!("IFCVECTOR({dir},{})", real(len)));
+                        let line = self.add(format!("IFCLINE({origin},{vector})"));
+                        let e = self.add(format!(
+                            "IFCEDGECURVE({},{},{line},.T.)",
+                            vertex[key.0], vertex[key.1]
+                        ));
+                        edges.insert(key, e.clone());
+                        e
+                    }
+                };
+                let forward = if a == key.0 { ".T." } else { ".F." };
+                oriented.push(self.add(format!("IFCORIENTEDEDGE(*,*,{edge},{forward})")));
+            }
+            let edge_loop = self.add(format!("IFCEDGELOOP(({}))", oriented.join(",")));
+            let bound = self.add(format!("IFCFACEOUTERBOUND({edge_loop},.T.)"));
+            let surface = match f.twisted {
+                Some([p00, p10, p11, p01]) => {
+                    // Control points by (u along the section, v along the loft).
+                    let q: Vec<String> = [p00, p01, p10, p11]
+                        .into_iter()
+                        .map(|p| self.point3(p))
+                        .collect();
+                    self.add(format!(
+                        "IFCBSPLINESURFACEWITHKNOTS(1,1,(({},{}),({},{})),.UNSPECIFIED.,.F.,.F.,.F.,(2,2),(2,2),(0.,1.),(0.,1.),.UNSPECIFIED.)",
+                        q[0], q[1], q[2], q[3]
+                    ))
+                }
+                None => {
+                    let n = unit(opo_engine::area_vector(&f.loop_))
+                        .ok_or_else(|| Error("a loft face has no plane".into()))?;
+                    let o = f.loop_[0];
+                    let x = f
+                        .loop_
+                        .iter()
+                        .find_map(|p| {
+                            let e = sub(*p, o);
+                            unit(sub(e, scale(n, dot(e, n))))
+                        })
+                        .ok_or_else(|| Error("a loft face is a point".into()))?;
+                    let at = self.point3(o);
+                    let zd = self.direction(n);
+                    let xd = self.direction(x);
+                    let axes = self.add(format!("IFCAXIS2PLACEMENT3D({at},{zd},{xd})"));
+                    self.add(format!("IFCPLANE({axes})"))
+                }
+            };
+            shell.push(self.add(format!("IFCADVANCEDFACE(({bound}),{surface},.T.)")));
+        }
+        let closed = self.add(format!("IFCCLOSEDSHELL(({}))", shell.join(",")));
+        Ok(self.add(format!("IFCADVANCEDBREP({closed})")))
     }
 
     /// An extruded area solid: the loops placed in their own plane, pulled along `direction`.
@@ -1329,7 +1507,101 @@ impl Writer {
                 "IFCRELDEFINESBYPROPERTIES({gid},$,$,$,({element}),{pset})"
             ));
         }
+        self.lining_and_panel(path, ev, element);
         self.quantities(path, ev, element, measured)
+    }
+
+    /// The lining and panel properties of a door or window (`bsi::ifc::prop::Lining…`,
+    /// `Panel…` in `opo::ifc.properties`), each as one predefined property set
+    /// (`IfcDoorLiningProperties`, `IfcDoorPanelProperties`, `IfcWindowLiningProperties`,
+    /// `IfcWindowPanelProperties`) that defines the element. A set is written only when the
+    /// object gives at least one of its properties; the others stay unset (`$`).
+    fn lining_and_panel(&mut self, path: &str, ev: &Evaluated<'_>, element: &str) {
+        use AttrKind::{Enum, Length};
+        let door = match ev.object().definition().ifc.class.as_str() {
+            "IfcDoor" => true,
+            "IfcWindow" => false,
+            _ => return,
+        };
+        // Name, entity and attributes in IFC order; `None` is an attribute that is not a
+        // property (the shape aspect style).
+        type Fields = [(&'static str, Option<AttrKind>)];
+        let door_lining: &Fields = &[
+            ("LiningDepth", Some(Length)),
+            ("LiningThickness", Some(Length)),
+            ("ThresholdDepth", Some(Length)),
+            ("ThresholdThickness", Some(Length)),
+            ("TransomThickness", Some(Length)),
+            ("TransomOffset", Some(Length)),
+            ("LiningOffset", Some(Length)),
+            ("ThresholdOffset", Some(Length)),
+            ("CasingThickness", Some(Length)),
+            ("CasingDepth", Some(Length)),
+            ("ShapeAspectStyle", None),
+            ("LiningToPanelOffsetX", Some(Length)),
+            ("LiningToPanelOffsetY", Some(Length)),
+        ];
+        let door_panel: &Fields = &[
+            ("PanelDepth", Some(Length)),
+            ("PanelOperation", Some(Enum)),
+            ("PanelWidth", Some(Length)),
+            ("PanelPosition", Some(Enum)),
+            ("ShapeAspectStyle", None),
+        ];
+        let window_lining: &Fields = &[
+            ("LiningDepth", Some(Length)),
+            ("LiningThickness", Some(Length)),
+            ("TransomThickness", Some(Length)),
+            ("MullionThickness", Some(Length)),
+            ("FirstTransomOffset", Some(Length)),
+            ("SecondTransomOffset", Some(Length)),
+            ("FirstMullionOffset", Some(Length)),
+            ("SecondMullionOffset", Some(Length)),
+            ("ShapeAspectStyle", None),
+            ("LiningOffset", Some(Length)),
+            ("LiningToPanelOffsetX", Some(Length)),
+            ("LiningToPanelOffsetY", Some(Length)),
+        ];
+        let window_panel: &Fields = &[
+            ("OperationType", Some(Enum)),
+            ("PanelPosition", Some(Enum)),
+            ("FrameDepth", Some(Length)),
+            ("FrameThickness", Some(Length)),
+            ("ShapeAspectStyle", None),
+        ];
+        let sets: [(&str, &str, &Fields); 2] = if door {
+            [
+                ("Lining", "IFCDOORLININGPROPERTIES", door_lining),
+                ("Panel", "IFCDOORPANELPROPERTIES", door_panel),
+            ]
+        } else {
+            [
+                ("Lining", "IFCWINDOWLININGPROPERTIES", window_lining),
+                ("Panel", "IFCWINDOWPANELPROPERTIES", window_panel),
+            ]
+        };
+        for (name, entity, fields) in sets {
+            let values: Vec<String> = fields
+                .iter()
+                .map(|(n, kind)| match kind {
+                    Some(k) => self.attribute(ev, n, *k),
+                    None => "$".into(),
+                })
+                .collect();
+            if values.iter().all(|v| v == "$") {
+                continue;
+            }
+            let gid = self.gid(&format!("{path}/{name}"));
+            let set = self.add(format!(
+                "{entity}({gid},$,{},$,{})",
+                text(name),
+                values.join(",")
+            ));
+            let gid = self.gid(&format!("{path}/{name}/rel"));
+            self.add(format!(
+                "IFCRELDEFINESBYPROPERTIES({gid},$,$,$,({element}),{set})"
+            ));
+        }
     }
 
     /// The object's quantity sets (`opo::ifc.quantities`): each quantity of `values` that
@@ -1413,6 +1685,12 @@ struct Measured {
     net_volume: Option<f64>,
     gross_weight: Option<f64>,
     net_weight: Option<f64>,
+    length: Option<f64>,
+    gross_footprint_area: Option<f64>,
+    net_footprint_area: Option<f64>,
+    gross_side_area: Option<f64>,
+    net_side_area: Option<f64>,
+    surface_area: Option<f64>,
 }
 
 impl Measured {
@@ -1433,12 +1711,107 @@ impl Measured {
                 _ => None,
             };
         }
+        // The footprint is exact for one part only; the plan areas of several parts may
+        // overlap, and the sum would count the overlap twice.
+        let footprint = match parts {
+            [only] => footprint_area(&only.body),
+            _ => None,
+        };
         Measured {
             gross_volume: Some(volume),
             net_volume: Some(volume),
             gross_weight: weight,
             net_weight: weight,
+            gross_footprint_area: footprint,
+            net_footprint_area: footprint,
+            // Like the footprint, exact for one part only: the faces of several parts may
+            // touch or overlap.
+            surface_area: match parts {
+                [only] => only.body.surface_area(),
+                _ => None,
+            },
+            // The length of a linear element is its extrusion distance, when the profile is
+            // square to the direction. A slab's `Length` is not its thickness: not measured.
+            length: match parts {
+                [only]
+                    if !ev
+                        .object()
+                        .definition()
+                        .ifc
+                        .class
+                        .eq_ignore_ascii_case("IfcSlab") =>
+                {
+                    square_extrusion_length(&only.body)
+                }
+                _ => None,
+            },
+            ..Measured::default()
         }
+    }
+
+    /// A wall's quantities (`Qto_WallBaseQuantities`). The wall has the thickness of its
+    /// layers all along, so its side areas are its volumes over the thickness, and its length
+    /// is its footprint over the thickness (the length of its centre line). The footprint is
+    /// measured from the uncut solid when that is made of vertical extrusions; the net
+    /// footprint is the same unless an opening reaches the foot of the wall (then it is not
+    /// written). Weights are the layers' shares of the volumes times their densities, where
+    /// every layer's material has one. Anything that cannot be measured stays `None`.
+    fn of_wall(
+        ev: &Evaluated<'_>,
+        sw: &opo_engine::SceneWall,
+        solid: &Body,
+        gross: f64,
+        net: f64,
+    ) -> Measured {
+        let mut m = Measured {
+            gross_volume: Some(gross),
+            net_volume: Some(net),
+            ..Measured::default()
+        };
+        let Some(section) = &sw.section else {
+            return m;
+        };
+        let t = section.thickness;
+        if t <= 0.0 {
+            return m;
+        }
+        m.gross_side_area = Some(gross / t);
+        m.net_side_area = Some(net / t);
+        if let Some(foot) = footprint_area(solid) {
+            m.gross_footprint_area = Some(foot);
+            m.length = Some(foot / t);
+            let cutters: &[Body] = match &sw.body {
+                Body::Difference { minus, .. } => minus,
+                _ => &[],
+            };
+            let base = lowest(solid);
+            let clear = cutters
+                .iter()
+                .all(|c| matches!((lowest(c), base), (Some(lo), Some(b)) if lo > b + 1e-9));
+            if clear {
+                m.net_footprint_area = Some(foot);
+            }
+        }
+        let materials = &ev.object().definition().materials;
+        let mut share = Some((0.0, 0.0));
+        for (layer, key) in &section.layers {
+            let density = key
+                .as_ref()
+                .and_then(|k| materials.iter().flatten().find(|(m, _)| m == k))
+                .and_then(|(_, m)| m.density);
+            share = match (share, density) {
+                (Some((g, n)), Some(d)) => {
+                    let f = layer.thickness / t * d;
+                    Some((g + gross * f, n + net * f))
+                }
+                _ => None,
+            };
+        }
+        if let Some((g, n)) = share {
+            m.gross_weight = Some(g);
+            m.net_weight = Some(n);
+        }
+        m
     }
 
     /// A quantity by its IFC name, if it was measured.
@@ -1448,8 +1821,71 @@ impl Measured {
             "NetVolume" => self.net_volume,
             "GrossWeight" => self.gross_weight,
             "NetWeight" => self.net_weight,
+            "Length" => self.length,
+            "GrossFootprintArea" | "GrossFootPrintArea" => self.gross_footprint_area,
+            "NetFootprintArea" | "NetFootPrintArea" => self.net_footprint_area,
+            "GrossSideArea" => self.gross_side_area,
+            "NetSideArea" => self.net_side_area,
+            "OuterSurfaceArea" | "GrossSurfaceArea" | "NetSurfaceArea" | "TotalSurfaceArea" => {
+                self.surface_area
+            }
             _ => None,
         }
+    }
+}
+
+/// The distance of an extrusion whose direction is square to the plane of its profile, or
+/// `None` (any other body, or a slanted extrusion).
+fn square_extrusion_length(body: &Body) -> Option<f64> {
+    let Body::Extrusion {
+        outer,
+        direction: d,
+        ..
+    } = body
+    else {
+        return None;
+    };
+    let n = outer.vector_area();
+    let cross = [
+        n[1] * d[2] - n[2] * d[1],
+        n[2] * d[0] - n[0] * d[2],
+        n[0] * d[1] - n[1] * d[0],
+    ];
+    let norm = |a: [f64; 3]| (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
+    (norm(cross) <= 1e-9 * norm(n) * norm(*d)).then(|| norm(*d))
+}
+
+/// The area in plan of a solid made of vertical extrusions (its footprint), or `None`.
+fn footprint_area(body: &Body) -> Option<f64> {
+    match body {
+        Body::Extrusion {
+            outer,
+            holes,
+            direction,
+        } if direction[0].abs() < 1e-9 && direction[1].abs() < 1e-9 => {
+            let flat = |l: &Loop| l.vector_area()[2].abs();
+            Some(flat(outer) - holes.iter().map(flat).sum::<f64>())
+        }
+        Body::Union { of } => of.iter().map(footprint_area).sum(),
+        _ => None,
+    }
+}
+
+/// The lowest height of a solid made of extrusions (control points), or `None`.
+fn lowest(body: &Body) -> Option<f64> {
+    match body {
+        Body::Extrusion {
+            outer, direction, ..
+        } => outer
+            .0
+            .iter()
+            .flat_map(|c| &c.points)
+            .flat_map(|p| [p[2], p[2] + direction[2]])
+            .reduce(f64::min),
+        Body::Union { of } => of.iter().filter_map(lowest).reduce(f64::min),
+        Body::Difference { from, .. } => lowest(from),
+        Body::Revolution { .. } => None,
+        Body::Loft { sections } => sections.iter().flatten().map(|p| p[2]).reduce(f64::min),
     }
 }
 
@@ -1595,6 +2031,24 @@ fn outlines(p: &Profile) -> Vec<PlanItem> {
             .collect(),
         Profile::Union { of } => of.iter().flat_map(outlines).collect(),
         Profile::Difference { from, .. } => outlines(from),
+    }
+}
+
+/// The outlines seen from above of a solid made of vertical extrusions: the outer loop and
+/// the holes of each. A difference gives its first part's outlines. Other solids give none.
+fn body_outlines(b: &Body) -> Vec<PlanItem> {
+    match b {
+        Body::Extrusion {
+            outer,
+            holes,
+            direction,
+        } if direction[0].abs() < 1e-9 && direction[1].abs() < 1e-9 => std::iter::once(outer)
+            .chain(holes)
+            .map(|l| PlanItem::Outline(l.clone()))
+            .collect(),
+        Body::Union { of } => of.iter().flat_map(body_outlines).collect(),
+        Body::Difference { from, .. } => body_outlines(from),
+        _ => Vec::new(),
     }
 }
 
@@ -1804,6 +2258,17 @@ fn knot_runs(knots: &[f64]) -> (Vec<usize>, Vec<f64>) {
 }
 
 /// A STEP real: always with a decimal point, exponent in capitals.
+/// What kind of solid an IFC item is, which decides the representation type of the shape.
+#[derive(Clone, Copy, PartialEq)]
+enum SolidKind {
+    /// An extruded or revolved area solid.
+    Swept,
+    /// A boolean result.
+    Csg,
+    /// An advanced B-rep (a loft body).
+    Brep,
+}
+
 fn real(x: f64) -> String {
     let x = if x.abs() < 1e-12 { 0.0 } else { x };
     let s = format!("{x:?}");
@@ -1859,6 +2324,14 @@ pub fn global_id(seed: &str, path: &str) -> String {
 
 fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+fn norm(a: [f64; 3]) -> f64 {
+    dot(a, a).sqrt()
 }
 
 fn scale(a: [f64; 3], k: f64) -> [f64; 3] {
@@ -1933,6 +2406,103 @@ mod tests {
             let dir = std::path::PathBuf::from(dir);
             std::fs::write(dir.join("tube.ifc"), file_of(&[tube])).unwrap();
         }
+    }
+
+    /// The sections of a run of `n` winders (proposal 0027): a vertical rectangle of depth
+    /// `h` from the axis out to length `l`, turned by `turn` degrees and raised by `rise` at
+    /// each section.
+    fn winder_sections(n: usize, l: f64, turn: f64, rise: f64, h: f64) -> Vec<Vec<[f64; 3]>> {
+        (0..=n)
+            .map(|k| {
+                let (s, c) = (turn * k as f64).to_radians().sin_cos();
+                let z = rise * k as f64;
+                // Counter-clockwise seen along the loft.
+                vec![
+                    [0.0, 0.0, z + h],
+                    [l * c, l * s, z + h],
+                    [l * c, l * s, z],
+                    [0.0, 0.0, z],
+                ]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_step_that_ends_on_a_line_is_a_closed_advanced_brep_too() {
+        // The winder step of the library stair: the soffit's top face is its floor, and its
+        // last section is a line, so a face and a cap have no area and are left out.
+        let (s, c) = 30.0_f64.to_radians().sin_cos();
+        let mut sections = vec![
+            vec![
+                [1.0, 0.0, 0.0],
+                [1.0, 0.0, 0.2],
+                [0.0, 0.0, 0.2],
+                [0.0, 0.0, 0.0],
+            ],
+            vec![[c, s, 0.2], [c, s, 0.2], [0.0, 0.0, 0.2], [0.0, 0.0, 0.2]],
+        ];
+        if (Body::Loft {
+            sections: sections.clone(),
+        })
+        .volume()
+            < 0.0
+        {
+            sections.iter_mut().for_each(|r| r.reverse());
+        }
+        let step = Body::Loft { sections };
+        assert!((step.volume() - 0.025).abs() < 1e-12);
+        let f = file_of(std::slice::from_ref(&step));
+        let mut uses: std::collections::BTreeMap<String, (u32, u32)> = Default::default();
+        for line in f.lines().filter(|l| l.contains("IFCORIENTEDEDGE(*,*,")) {
+            let rest = line.split("IFCORIENTEDEDGE(*,*,").nth(1).unwrap();
+            let (edge, flag) = rest.split_once(',').unwrap();
+            let e = uses.entry(edge.to_string()).or_default();
+            if flag.starts_with(".T.") {
+                e.0 += 1;
+            } else {
+                e.1 += 1;
+            }
+        }
+        for (edge, (fwd, back)) in &uses {
+            assert_eq!((*fwd, *back), (1, 1), "edge {edge}");
+        }
+        assert_eq!(f.matches("IFCADVANCEDFACE(").count(), 4, "{f}");
+    }
+
+    #[test]
+    fn a_loft_body_is_an_advanced_brep_with_a_closed_shell() {
+        // Three sections that fan out from a shared vertical edge: twisted faces, and faces
+        // that collapse onto the axis.
+        let loft = Body::Loft {
+            sections: winder_sections(2, 1.2, 30.0, 0.2, 0.25),
+        };
+        assert!((loft.volume() - 0.18).abs() < 1e-12);
+        let f = file_of(std::slice::from_ref(&loft));
+        assert!(f.contains("IFCADVANCEDBREP(#"), "{f}");
+        assert!(f.contains("'AdvancedBrep'"));
+        assert!(f.contains("IFCBSPLINESURFACEWITHKNOTS(1,1,"));
+        assert!(f.contains("IFCPLANE(#"));
+        assert!(!f.contains("IFCTRIANGULATEDFACESET") && !f.contains("IFCFACETEDBREP"));
+        // Every edge curve is walked twice, once each way: the shell is closed.
+        let mut uses: std::collections::BTreeMap<String, (u32, u32)> = Default::default();
+        for line in f.lines().filter(|l| l.contains("IFCORIENTEDEDGE(*,*,")) {
+            let rest = line.split("IFCORIENTEDEDGE(*,*,").nth(1).unwrap();
+            let (edge, flag) = rest.split_once(',').unwrap();
+            let e = uses.entry(edge.to_string()).or_default();
+            if flag.starts_with(".T.") {
+                e.0 += 1;
+            } else {
+                e.1 += 1;
+            }
+        }
+        assert!(!uses.is_empty());
+        for (edge, (fwd, back)) in &uses {
+            assert_eq!((*fwd, *back), (1, 1), "edge {edge}");
+        }
+        // Beside an extrusion it is an item of a solid model, not wrapped as a CSG solid.
+        let block = Body::cuboid([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]);
+        let f = file_of(&[block, loft]);
+        assert!(f.contains("'SolidModel'") && !f.contains("IFCCSGSOLID("));
     }
 
     #[test]

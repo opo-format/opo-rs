@@ -19,6 +19,7 @@ mod builtins;
 pub mod curve;
 mod error;
 mod eval;
+pub mod fillet;
 mod layout;
 mod lexer;
 pub mod offset;

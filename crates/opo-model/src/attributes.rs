@@ -718,7 +718,16 @@ impl Op {
             Op::BoundaryCurves => (&["region"], &[]),
             Op::Text => (&["at", "value"], &["height"]),
             Op::Extrude => (&["profile", "from", "to"], &[]),
-            Op::Sweep => (&["profile", "path"], &["roll"]),
+            Op::Sweep => (
+                &["profile", "path"],
+                &[
+                    "roll",
+                    "start_cut",
+                    "end_cut",
+                    "start_cut_normal",
+                    "end_cut_normal",
+                ],
+            ),
             Op::Loft => (&["sections"], &[]),
             Op::Revolve => (
                 &["profile", "center", "axis", "angle"],
