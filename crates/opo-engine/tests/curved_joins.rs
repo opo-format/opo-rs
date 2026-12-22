@@ -512,3 +512,37 @@ fn the_outline_of_an_arc_and_a_straight_wall_joined_at_a_corner_has_no_point_bey
         assert!(points > 8, "case {i}: only {points} points");
     }
 }
+
+#[test]
+fn a_stem_meets_a_full_round_wall_the_same_on_every_side_of_it() {
+    // A circle is one arc of a full turn. A stem that ends on it 1.6 m off the radius, at about
+    // 18 degrees, was joined on one half of the circle only: on the other half the end was taken
+    // to be far from the ring and the wall was refused (or the stem lost). Ends from inside
+    // the core to outside the face, on the four sides and each way round, must all join and give
+    // the same areas.
+    let lib = Library::new(&fixtures());
+    let wall = load(&lib);
+    let ring = json!({"type": "path", "closed": true, "segments": [
+        {"arc": {"start": [5, 0], "end": [5, 0], "center": [0, 0], "ccw": true}}]});
+    for radius in [4.97_f64, 5.1] {
+        let along = (radius * radius - 1.6 * 1.6).sqrt();
+        let mut areas: Vec<(f64, f64)> = Vec::new();
+        // Four stems: left and right of the ring, above and below the diameter.
+        for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+            let stem = json!([[sx * along, sy * 1.6], [sx * 12.0, sy * 1.6]]);
+            let circle = wall_along(&lib, &wall, ring.clone());
+            let stem = wall_along(&lib, &wall, stem);
+            let scene = build_scene(&[&circle, &stem], &[], Lod::Medium)
+                .unwrap_or_else(|e| panic!("radius {radius}, side ({sx}, {sy}): {e}"));
+            areas.push((layer_area(&scene, 0), layer_area(&scene, 1)));
+        }
+        for (i, a) in areas.iter().enumerate() {
+            assert!(
+                (a.0 - areas[0].0).abs() < 1e-4 && (a.1 - areas[0].1).abs() < 1e-4,
+                "radius {radius}: side {i} gives {a:?}, side 0 gives {:?}",
+                areas[0]
+            );
+            assert!(a.1 > 1.0, "radius {radius}: the stem is lost ({a:?})");
+        }
+    }
+}
