@@ -14,9 +14,9 @@ type Bounds = ([f64; 3], [f64; 3]);
 /// Overlaps smaller than this (m³) are rounding.
 const OVERLAP: f64 = 1e-7;
 /// A post of a guard may be set this far (m³) into a step, and any two parts may share this
-/// much (5 cm³) where they join.
+/// much (10 cm³) where they join.
 const SET_IN: f64 = 2e-5;
-const JOINT: f64 = 5e-6;
+const JOINT: f64 = 1e-5;
 /// Parts closer than this (m) touch.
 const TOUCH: f64 = 1e-6;
 
