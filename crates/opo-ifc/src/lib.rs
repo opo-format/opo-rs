@@ -629,19 +629,43 @@ pub fn write_scene(
         }
         occurrences.push((p.object, id.clone()));
         if let Some(void) = &so.void {
-            let shape = w.shape(&body_ctx, std::slice::from_ref(void))?;
+            // An opening that is a union with a curved member (a round window and the notches
+            // for its sill boards) touches its notches along a line only. Readers that fuse
+            // the openings of a wall before cutting it drop such notches, so each member
+            // voids the wall by itself; the first, the opening proper, holds the object.
+            let members: Vec<&Body> = match void {
+                Body::Union { of }
+                    if of.len() > 1
+                        && of
+                            .iter()
+                            .any(|m| opo_recipe::convex::from_body(m).is_none()) =>
+                {
+                    of.iter().collect()
+                }
+                _ => vec![void],
+            };
             let opening_pl = w.add(format!("IFCLOCALPLACEMENT({storey_pl},{wcs})"));
-            let gid = w.gid(&format!("{path}/opening"));
-            let opening = w.add(format!(
-                "IFCOPENINGELEMENT({gid},$,'Opening',$,$,{opening_pl},{},$,.OPENING.)",
-                shape.as_deref().unwrap_or("$")
-            ));
-            let gid = w.gid(&format!("{path}/voids"));
-            w.add(format!(
-                "IFCRELVOIDSELEMENT({gid},$,$,$,{wall_id},{opening})"
-            ));
-            let gid = w.gid(&format!("{path}/fills"));
-            w.add(format!("IFCRELFILLSELEMENT({gid},$,$,$,{opening},{id})"));
+            for (n, member) in members.into_iter().enumerate() {
+                let shape = w.shape(&body_ctx, std::slice::from_ref(member))?;
+                let (key, rel) = if n == 0 {
+                    ("opening".to_string(), "voids".to_string())
+                } else {
+                    (format!("opening-{n}"), format!("voids-{n}"))
+                };
+                let gid = w.gid(&format!("{path}/{key}"));
+                let opening = w.add(format!(
+                    "IFCOPENINGELEMENT({gid},$,'Opening',$,$,{opening_pl},{},$,.OPENING.)",
+                    shape.as_deref().unwrap_or("$")
+                ));
+                let gid = w.gid(&format!("{path}/{rel}"));
+                w.add(format!(
+                    "IFCRELVOIDSELEMENT({gid},$,$,$,{wall_id},{opening})"
+                ));
+                if n == 0 {
+                    let gid = w.gid(&format!("{path}/fills"));
+                    w.add(format!("IFCRELFILLSELEMENT({gid},$,$,$,{opening},{id})"));
+                }
+            }
         }
     }
 
