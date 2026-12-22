@@ -28,7 +28,7 @@ Usage:
              [--in HOST_FOLDER [--at X] [--host-values JSON] [--host-inputs JSON]]
   opo scene SPEC.json [-o FILE.svg]
   opo exact SPEC.json [-o FILE.json|FILE.ifc]
-  opo audit BUILT_ROOT [OBJECT...]
+  opo audit [--plans] BUILT_ROOT [OBJECT...]
 
 Commands:
   check   Validate unpacked object folders (object.ifcx + layers/): schema, names,
@@ -1040,10 +1040,12 @@ fn coverage(args: &[String]) -> Result<bool, String> {
     Ok(cov.unknown.is_empty())
 }
 
-/// `opo audit BUILT_ROOT [OBJECT...]`: see [`audit::run`].
+/// `opo audit [--plans] BUILT_ROOT [OBJECT...]`: see [`audit::run`].
 fn audit(args: &[String]) -> Result<bool, String> {
+    let plans = args.iter().any(|a| a == "--plans");
+    let args: Vec<String> = args.iter().filter(|a| *a != "--plans").cloned().collect();
     let root = args.first().ok_or("audit needs the built library folder")?;
-    audit::run(Path::new(root), &args[1..])
+    audit::run(Path::new(root), &args[1..], plans)
 }
 
 fn main() -> ExitCode {

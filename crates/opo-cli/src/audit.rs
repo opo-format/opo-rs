@@ -206,8 +206,90 @@ fn check_parts(parts: &[Part], base: &Value) -> Vec<(bool, Value)> {
     out
 }
 
+/// The plan-view box (x, y) of points.
+fn xy_box(pts: impl Iterator<Item = [f64; 3]>) -> Option<[f64; 4]> {
+    let mut b = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
+    let mut any = false;
+    for p in pts {
+        any = true;
+        b[0] = b[0].min(p[0]);
+        b[1] = b[1].min(p[1]);
+        b[2] = b[2].max(p[0]);
+        b[3] = b[3].max(p[1]);
+    }
+    any.then_some(b)
+}
+
+fn curve_points(c: &opo_engine::NurbsCurve) -> Vec<[f64; 3]> {
+    let (t0, t1) = (c.knots[c.degree], c.knots[c.points.len()]);
+    (0..=16)
+        .map(|k| c.point_at(t0 + (t1 - t0) * k as f64 / 16.0))
+        .collect()
+}
+
+/// Where an object's plan reaches (x, y) at a level of detail: what is cut from the 3D and
+/// the symbols that are not swings or opening lines. `None` when there is no plan.
+fn plan_box(ev: &opo_engine::Evaluated, lod: Lod) -> Option<[f64; 4]> {
+    let mut pts: Vec<[f64; 3]> = Vec::new();
+    for part in ev.plan_cut(lod).ok()? {
+        if let Some((lo, hi)) = bounds(&part.body) {
+            pts.push(lo);
+            pts.push(hi);
+        }
+    }
+    for item in ev.plan_symbols(lod).ok()? {
+        if matches!(item.role.as_deref(), Some("swing" | "opening")) {
+            continue;
+        }
+        for c in &item.curves {
+            pts.extend(curve_points(c));
+        }
+        if let Some(area) = &item.area {
+            if let Some(mp) = area.to_polygons() {
+                for poly in &mp.0 {
+                    pts.extend(poly.exterior().coords().map(|c| [c.x, c.y, 0.0]));
+                }
+            }
+        }
+    }
+    xy_box(pts.into_iter())
+}
+
+/// The plan must reach as far as the 3D model does in x and y, and no further (1 cm).
+fn check_plan(
+    ev: &opo_engine::Evaluated,
+    parts: &[Part],
+    lod: Lod,
+    base: &Value,
+) -> Vec<(bool, Value)> {
+    let solids = parts.iter().filter(|p| p.kind() == "solid");
+    let model = xy_box(
+        solids
+            .filter_map(|p| bounds(&p.body))
+            .flat_map(|(a, b)| [a, b]),
+    );
+    let (Some(model), Some(plan)) = (model, plan_box(ev, lod)) else {
+        return Vec::new();
+    };
+    let off: Vec<f64> = (0..4).map(|i| plan[i] - model[i]).collect();
+    // plan min above model min, or plan max below model max: the plan stops short.
+    let short = off[0] > 0.01 || off[1] > 0.01 || -off[2] > 0.01 || -off[3] > 0.01;
+    let beyond = -off[0] > 0.01 || -off[1] > 0.01 || off[2] > 0.01 || off[3] > 0.01;
+    let mut out = Vec::new();
+    if short || beyond {
+        let mut f = base.clone();
+        f["kind"] = json!(if short { "plan-short" } else { "plan-beyond" });
+        f["model"] = json!(model);
+        f["plan"] = json!(plan);
+        out.push((false, f));
+    }
+    out
+}
+
 /// Audit the built objects under `root/library/objects` (all, or those named).
-pub fn run(root: &Path, only: &[String]) -> Result<bool, String> {
+/// With `plans`, also compare each plan with the 3D model (warnings only: a plan may show
+/// clearances, swings and simplified shapes on purpose).
+pub fn run(root: &Path, only: &[String], plans: bool) -> Result<bool, String> {
     let built = root.join("library/objects");
     let lib = Library::new(root);
     let mut ids: Vec<String> = std::fs::read_dir(&built)
@@ -249,7 +331,14 @@ pub fn run(root: &Path, only: &[String]) -> Result<bool, String> {
                 let mut b = base.clone();
                 b["lod"] = json!(label);
                 match ev.model(lod) {
-                    Ok(parts) => check_parts(&parts, &b).into_iter().for_each(&mut report),
+                    Ok(parts) => {
+                        if plans {
+                            check_plan(&ev, &parts, lod, &b)
+                                .into_iter()
+                                .for_each(&mut report);
+                        }
+                        check_parts(&parts, &b).into_iter().for_each(&mut report)
+                    }
                     Err(e) => {
                         b["kind"] = json!("model-error");
                         b["message"] = json!(e.to_string());
