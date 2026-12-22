@@ -5,8 +5,9 @@
 //!
 //! This first version handles elements made of vertical prisms: each layer is a plan region
 //! between two heights (walls, flat slabs, columns, beams along an axis…). Overlap is the plan
-//! intersection over the shared height, which is exact for such layers; sloped layers need 3D
-//! solids and are left for later.
+//! intersection over the shared height, which is exact for such layers. A sloped layer (a
+//! sloped slab, a roof) is held as convex solids ([`crate::convex`]), and so is any layer it
+//! cuts; such layers are cut, measured and drawn from their solids.
 
 use geo::{Area, BooleanOps, MultiPolygon};
 
@@ -168,13 +169,23 @@ pub enum DrawingCut {
 }
 
 impl CutLayer {
-    /// What is left of the layer where the plane cuts it, in the drawing's coordinates.
-    /// `None` when the layer is held as convex solids (a sloped layer or one cut by one):
-    /// drawing those is not done yet. A plan at the height where two pieces meet takes the
-    /// piece above.
-    pub fn drawn(&self, plane: DrawingCut) -> Option<MultiPolygon<f64>> {
-        if self.solids.is_some() {
-            return None;
+    /// What is left of the layer where the plane cuts it, in the drawing's coordinates. A
+    /// plan at the height where two pieces meet takes the piece above. A layer held as convex
+    /// solids (a sloped layer, or one cut by one) is drawn from where the plane cuts each
+    /// solid; there a plane on a face where two solids meet takes the solid on its far side
+    /// (greater x, y or z).
+    ///
+    /// Corners come back rounded to 10 nm. The polygon operations are good to about a
+    /// billionth of the size of what they join, so regions drawn one by one can miss each other
+    /// by a few nanometres; on a common grid the regions of one material meet exactly and
+    /// [`merge_by_material`] joins them with no sliver between.
+    pub fn drawn(&self, plane: DrawingCut) -> MultiPolygon<f64> {
+        snap(&self.drawn_exact(plane))
+    }
+
+    fn drawn_exact(&self, plane: DrawingCut) -> MultiPolygon<f64> {
+        if let Some(solids) = &self.solids {
+            return drawn_solids(solids, plane);
         }
         let mut out = MultiPolygon::<f64>(Vec::new());
         for (bottom, top, region) in &self.pieces {
@@ -215,8 +226,72 @@ impl CutLayer {
             };
             out = out.union(&part);
         }
-        Some(out)
+        out
     }
+}
+
+/// The grid drawn regions are rounded to, in metres (see [`CutLayer::drawn`]).
+const GRID: f64 = 1e-8;
+
+/// A region with its corners on the grid; corners that fall together become one, and rings
+/// left without area are dropped.
+fn snap(region: &MultiPolygon<f64>) -> MultiPolygon<f64> {
+    let ring = |r: &geo::LineString<f64>| {
+        let mut pts: Vec<geo::Coord<f64>> = Vec::new();
+        for c in &r.0 {
+            let c = geo::Coord {
+                x: (c.x / GRID).round() * GRID,
+                y: (c.y / GRID).round() * GRID,
+            };
+            if pts.last() != Some(&c) {
+                pts.push(c);
+            }
+        }
+        geo::LineString(pts)
+    };
+    let big =
+        |r: &geo::LineString<f64>| geo::Polygon::new(r.clone(), vec![]).unsigned_area() > 1e-12;
+    MultiPolygon(
+        region
+            .0
+            .iter()
+            .map(|p| {
+                geo::Polygon::new(
+                    ring(p.exterior()),
+                    p.interiors().iter().map(ring).filter(big).collect(),
+                )
+            })
+            .filter(|p| big(p.exterior()))
+            .collect(),
+    )
+}
+
+/// Where a plane cuts convex solids, in the drawing's coordinates: each solid's section is a
+/// convex polygon; the sections are joined.
+fn drawn_solids(solids: &[Convex], plane: DrawingCut) -> MultiPolygon<f64> {
+    use geo::ConvexHull;
+    let (n, c, across) = match plane {
+        DrawingCut::SectionX(c) => ([1.0, 0.0, 0.0], c, 1),
+        DrawingCut::SectionY(c) => ([0.0, 1.0, 0.0], c, 0),
+        DrawingCut::Plan(c) => ([0.0, 0.0, 1.0], c, 0),
+    };
+    let up = if matches!(plane, DrawingCut::Plan(_)) {
+        1
+    } else {
+        2
+    };
+    let to2 = |p: &[f64; 3]| geo::Point::new(p[across], p[up]);
+    let mut out = MultiPolygon::<f64>(Vec::new());
+    for s in solids {
+        let Some(pts) = s.section(n, c) else {
+            continue;
+        };
+        let hull = geo::MultiPoint::from(pts.iter().map(to2).collect::<Vec<_>>()).convex_hull();
+        if hull.unsigned_area() > 1e-12 {
+            out = out.union(&MultiPolygon(vec![hull]));
+        }
+    }
+    out
 }
 
 /// The extent of a region across the drawing: along y for a section `x = c`, else along x.
@@ -496,7 +571,7 @@ mod tests {
             .iter()
             .flatten()
             .zip(names)
-            .map(|(l, m)| (m, l.drawn(plane).unwrap()));
+            .map(|(l, m)| (m, l.drawn(plane)));
         let merged = merge_by_material(drawn);
         assert_eq!(merged.len(), 2);
         let concrete = &merged[1].1;
@@ -510,7 +585,7 @@ mod tests {
         // A plan above the slab shows only the wall.
         let plan: f64 = r[1]
             .iter()
-            .map(|l| l.drawn(DrawingCut::Plan(1.2)).unwrap().unsigned_area())
+            .map(|l| l.drawn(DrawingCut::Plan(1.2)).unsigned_area())
             .sum();
         assert_eq!(plan, 0.0);
     }
@@ -732,5 +807,79 @@ mod tests {
         // The slab loses the part inside the brick.
         near(&vols(&r, 1), &[0.032]);
         assert_eq!(r[0][0].beaten_by, vec![(1, 0)]);
+    }
+
+    /// The area each layer shows where `plane` cuts it.
+    fn drawn_areas(r: &[Vec<CutLayer>], plane: DrawingCut) -> Vec<f64> {
+        r.iter()
+            .flatten()
+            .map(|l| l.drawn(plane).unsigned_area())
+            .collect()
+    }
+
+    #[test]
+    fn the_solid_path_draws_what_the_prism_path_draws() {
+        let flat = cut(&[wall(), slab(-0.12)], &[]);
+        let solid = cut(&[solidified(wall()), solidified(slab(-0.12))], &[]);
+        assert!(solid.iter().flatten().all(|l| l.solids.is_some()));
+        for plane in [
+            DrawingCut::SectionX(2.0),
+            DrawingCut::SectionX(0.7),
+            DrawingCut::SectionY(-0.11),
+            DrawingCut::SectionY(0.05),
+            DrawingCut::SectionY(1.5),
+            DrawingCut::Plan(-0.03),
+            DrawingCut::Plan(1.0),
+        ] {
+            near(&drawn_areas(&solid, plane), &drawn_areas(&flat, plane));
+        }
+    }
+
+    #[test]
+    fn a_sloped_slab_is_drawn_in_section() {
+        use crate::exact::{Body, Loop};
+        // The steep slab of the test above (rising 10 m per m across the wall, 0.2 m thick
+        // up and down): at x = 2 the brick takes y from -0.1 to 0.1, and the slab keeps two
+        // slanted strips 0.02 wide and 0.2 high, 0.004 m2 each.
+        let body = Body::Extrusion {
+            outer: Loop::polygon(&[
+                [0.0, -0.12, -0.3],
+                [0.0, 0.12, 2.1],
+                [0.0, 0.12, 2.3],
+                [0.0, -0.12, -0.1],
+            ]),
+            holes: vec![],
+            direction: [4.0, 0.0, 0.0],
+        };
+        let slab = Element::new(
+            Kind::Slab,
+            vec![Layer {
+                region: rect([0.0, 4.0], [-0.12, 0.12]),
+                bottom: -0.3,
+                top: 2.3,
+                core: true,
+                solid: Some(crate::convex::from_body(&body).unwrap()),
+            }],
+        );
+        let r = cut(&[wall(), slab], &[]);
+        let s = r[1][0].drawn(DrawingCut::SectionX(2.0));
+        let mut areas: Vec<f64> = s.0.iter().map(|p| p.unsigned_area()).collect();
+        areas.sort_by(f64::total_cmp);
+        near(&areas, &[0.004, 0.004]);
+        // The plasters keep their whole height less what the slab takes: their volumes
+        // over the 4 m length.
+        let wall = drawn_areas(&r[..1], DrawingCut::SectionX(2.0));
+        near(
+            &wall,
+            &[(0.2608 - 0.01568) / 4.0, 0.652, (0.2608 - 0.016) / 4.0],
+        );
+        // A plan at z = 1 meets the slab where 10 (y + 0.12) - 0.3 <= 1 <= that + 0.2, so
+        // y from 0.0 to 0.01: a strip 4 m by 0.02 m, all inside the brick and so taken.
+        assert_eq!(r[1][0].drawn(DrawingCut::Plan(1.0)).unsigned_area(), 0.0);
+        // Away from the brick, at z = -0.2: y from -0.12 to -0.11, 4 x 0.01 left.
+        near(
+            &[r[1][0].drawn(DrawingCut::Plan(-0.2)).unsigned_area()],
+            &[0.04],
+        );
     }
 }

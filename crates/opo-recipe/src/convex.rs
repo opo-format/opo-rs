@@ -224,6 +224,38 @@ impl Convex {
         out
     }
 
+    /// Where the plane `n·p = c` cuts the solid: the corners of that flat convex polygon, in
+    /// no particular order. `None` when the solid has no volume on the far side of the plane
+    /// (`n·p > c`): a solid that only touches the plane from the near side is not cut, and
+    /// a face lying on the plane counts only for the solid beyond it, so two solids that meet
+    /// on the plane give one section, not two.
+    pub fn section(&self, n: V, c: f64) -> Option<Vec<V>> {
+        let tol = EPS * norm(n).max(1.0);
+        let side = |p: &V| dot(n, *p) - c;
+        if !self.points().any(|p| side(&p) > tol) {
+            return None;
+        }
+        let mut pts: Vec<V> = Vec::new();
+        let mut keep = |p: V| {
+            if !pts.iter().any(|q| norm(sub(*q, p)) < 1e-9) {
+                pts.push(p);
+            }
+        };
+        for f in &self.faces {
+            for i in 0..f.len() {
+                let (a, b) = (f[i], f[(i + 1) % f.len()]);
+                let (sa, sb) = (side(&a), side(&b));
+                if sa.abs() <= tol {
+                    keep(a);
+                }
+                if (sa < -tol && sb > tol) || (sa > tol && sb < -tol) {
+                    keep(add(a, scale(sub(b, a), sa / (sa - sb))));
+                }
+            }
+        }
+        (pts.len() >= 3).then_some(pts)
+    }
+
     /// The part of `self` inside `other`.
     pub fn meet(&self, other: &Convex) -> Option<Convex> {
         let mut s = self.clone();
@@ -356,6 +388,56 @@ mod tests {
             })
             .collect();
         assert!((vol(&left) - 8.0).abs() < 1e-9);
+    }
+
+    /// The area of a flat convex polygon given as unordered corners.
+    fn flat_area(pts: &[V], n: V) -> f64 {
+        let m = scale(
+            pts.iter().fold([0.0; 3], |a, p| add(a, *p)),
+            1.0 / pts.len() as f64,
+        );
+        let a = sub(pts[0], m);
+        let b = cross(scale(n, 1.0 / norm(n)), a);
+        let mut s = pts.to_vec();
+        s.sort_by(|p, q| {
+            let ang = |r: &V| dot(sub(*r, m), b).atan2(dot(sub(*r, m), a));
+            ang(p).total_cmp(&ang(q))
+        });
+        norm(face_normal(&s)) / 2.0
+    }
+
+    #[test]
+    fn a_plane_through_a_wedge_cuts_a_rectangle() {
+        // Right triangle prism: legs 2 along x and z, 1 deep along y. At x = 0.5 the section
+        // is 1.5 high and 1 deep.
+        let t = Convex::prism(
+            [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 0.0, 2.0]],
+            [0.0, 1.0, 0.0],
+        );
+        let s = t.section([1.0, 0.0, 0.0], 0.5).unwrap();
+        assert_eq!(s.len(), 4);
+        assert!((flat_area(&s, [1.0, 0.0, 0.0]) - 1.5).abs() < 1e-12);
+        // A slanted plane x + z = 1 cuts a rectangle sqrt(2) wide and 1 deep.
+        let s = t.section([1.0, 0.0, 1.0], 1.0).unwrap();
+        assert!((flat_area(&s, [1.0, 0.0, 1.0]) - 2f64.sqrt()).abs() < 1e-12);
+        // Planes outside it cut nothing.
+        assert!(t.section([1.0, 0.0, 0.0], 3.0).is_none());
+        assert!(t.section([1.0, 0.0, 0.0], -1.0).is_none());
+    }
+
+    #[test]
+    fn a_face_on_the_plane_belongs_to_the_solid_beyond_it() {
+        let a = &cube(0.0, 0.0, 0.0, 1.0);
+        let b = &cube(1.0, 0.0, 0.0, 1.0);
+        let n = [1.0, 0.0, 0.0];
+        let area = |v: &[Convex]| -> f64 {
+            v.iter()
+                .filter_map(|q| q.section(n, 1.0))
+                .map(|s| flat_area(&s, n))
+                .sum()
+        };
+        assert_eq!(area(a), 0.0);
+        assert!((area(b) - 1.0).abs() < 1e-12);
     }
 
     #[test]

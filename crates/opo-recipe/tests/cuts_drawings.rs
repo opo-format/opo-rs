@@ -5,7 +5,7 @@
 use std::path::PathBuf;
 
 use geo::{Area, BooleanOps, LineString, MultiPolygon, Polygon};
-use opo_recipe::cuts::{DrawingCut, Element, Kind, Layer, cut, merge_by_material};
+use opo_recipe::cuts::{DrawingCut, Element, Kind, Layer, cut, merge_by_material, region_solids};
 use serde_json::Value;
 
 fn spec_dir() -> PathBuf {
@@ -85,6 +85,17 @@ fn lines(regions: &[MultiPolygon<f64>]) -> f64 {
 
 #[test]
 fn cut_drawings_follow_the_conformance_cases() {
+    check_cases(false);
+}
+
+/// The same cases with every layer held as convex solids, the way sloped layers are: the
+/// drawings from the solids must match.
+#[test]
+fn cut_drawings_from_solids_follow_the_conformance_cases() {
+    check_cases(true);
+}
+
+fn check_cases(as_solids: bool) {
     let file = spec_dir().join("conformance/joins/cuts-drawings.json");
     let doc: Value = serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
     let rel = doc["tolerance_relative"].as_f64().unwrap();
@@ -92,7 +103,12 @@ fn cut_drawings_follow_the_conformance_cases() {
     for case in doc["cases"].as_array().unwrap() {
         let id = case["id"].as_str().unwrap();
         let given = case["elements"].as_array().unwrap();
-        let elements: Vec<Element> = given.iter().map(element).collect();
+        let mut elements: Vec<Element> = given.iter().map(element).collect();
+        if as_solids {
+            for l in elements.iter_mut().flat_map(|e| e.layers.iter_mut()) {
+                l.solid = Some(region_solids(&l.region, l.bottom, l.top));
+            }
+        }
         let whole: Vec<(usize, usize)> = case
             .get("whole")
             .and_then(Value::as_array)
@@ -120,12 +136,7 @@ fn cut_drawings_follow_the_conformance_cases() {
             layers
                 .iter()
                 .zip(e["layers"].as_array().unwrap())
-                .map(|(l, g)| {
-                    (
-                        g["material"].as_str().unwrap().to_string(),
-                        l.drawn(plane).expect("a layer of vertical prisms"),
-                    )
-                })
+                .map(|(l, g)| (g["material"].as_str().unwrap().to_string(), l.drawn(plane)))
         });
         let mut merged = merge_by_material(drawn);
         merged.retain(|(_, s)| s.unsigned_area() > 1e-12);
