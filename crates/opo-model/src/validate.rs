@@ -50,10 +50,19 @@ fn is_semver(s: &str) -> bool {
             .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
 }
 
-/// `(model|plan|rcp|elevation|section|axis)(.(low|medium|high))?`
+/// `(model|plan|plan_above|rcp|elevation|section|axis)(.(low|medium|high))?`
 fn is_representation_id(s: &str) -> bool {
     let (ctx, lod) = s.split_once('.').map_or((s, None), |(c, l)| (c, Some(l)));
-    ["model", "plan", "rcp", "elevation", "section", "axis"].contains(&ctx)
+    [
+        "model",
+        "plan",
+        "plan_above",
+        "rcp",
+        "elevation",
+        "section",
+        "axis",
+    ]
+    .contains(&ctx)
         && lod.is_none_or(|l| ["low", "medium", "high"].contains(&l))
 }
 

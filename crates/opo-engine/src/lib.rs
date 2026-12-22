@@ -362,6 +362,21 @@ pub struct DrawingItem {
     pub category: Option<PartCategory>,
 }
 
+/// What the plan of the floor an object arrives at draws (proposal 0057), from
+/// [`Evaluated::plan_above`]: the same four things as the plan of its own floor.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct PlanAbove {
+    /// The solids to cut or project (as [`Evaluated::plan_cut`]).
+    pub cut: Vec<Part>,
+    /// The height this plan is cut at, where it sets one (as [`Evaluated::plan_cut_height`]).
+    pub cut_height: Option<f64>,
+    /// Its symbols and areas (as [`Evaluated::plan_symbols`]).
+    pub symbols: Vec<DrawingItem>,
+    /// Its texts (as [`Evaluated::plan_texts`]).
+    pub texts: Vec<PlanText>,
+}
+
 /// A text an object draws in its plan (an arrow label such as `UP`), from
 /// [`Evaluated::plan_texts`].
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -629,7 +644,11 @@ impl Evaluated<'_> {
     /// at the view's cut height and draws [`Evaluated::plan_symbols`] over them; together they
     /// are OPO's plan. Empty when the plan is drawn, not derived from the 3D.
     pub fn plan_cut(&self, lod: Lod) -> Result<Vec<Part>, Error> {
-        let id = format!("plan.{}", lod_suffix(lod));
+        self.plan_cut_in("plan", lod)
+    }
+
+    fn plan_cut_in(&self, prefix: &str, lod: Lod) -> Result<Vec<Part>, Error> {
+        let id = format!("{prefix}.{}", lod_suffix(lod));
         let Some(rep) = self.object.def.representation(&id) else {
             return Ok(Vec::new());
         };
@@ -651,10 +670,35 @@ impl Evaluated<'_> {
     /// has one (proposal 0056), else the view's, which is `None` here so that the application
     /// uses its own `Context::cut_height`. Cut [`Evaluated::plan_cut`] at this height.
     pub fn plan_cut_height(&self, lod: Lod) -> Option<f64> {
-        let id = format!("plan.{}", lod_suffix(lod));
+        self.plan_cut_height_in("plan", lod)
+    }
+
+    fn plan_cut_height_in(&self, prefix: &str, lod: Lod) -> Option<f64> {
+        let id = format!("{prefix}.{}", lod_suffix(lod));
         let d = self.object.def.representation(&id)?.derive.as_ref()?;
         d.cut_height.as_ref()?;
         Some(opo_recipe::derive::plan_cut_height(&self.ev, d))
+    }
+
+    /// The plan of the floor this object arrives at (`plan_above`, proposal 0057): the object
+    /// seen from above at that floor, a stair going down. Gives the same things as the plan of
+    /// the object's own floor, for the same level of detail. An object with no `plan_above`
+    /// at that level of detail gives an error that names it, not an empty drawing. Only an
+    /// application that asks for it gets this drawing; [`Evaluated::plan_cut`] and the other
+    /// plan calls are not affected.
+    pub fn plan_above(&self, lod: Lod) -> Result<PlanAbove, Error> {
+        let id = format!("plan_above.{}", lod_suffix(lod));
+        if self.object.def.representation(&id).is_none() {
+            return Err(Error(format!(
+                "the object has no representation {id} (the plan of the floor it arrives at)"
+            )));
+        }
+        Ok(PlanAbove {
+            cut: self.plan_cut_in("plan_above", lod)?,
+            cut_height: self.plan_cut_height_in("plan_above", lod),
+            symbols: self.plan_symbols_in("plan_above", lod)?,
+            texts: self.plan_texts_in("plan_above", lod)?,
+        })
     }
 
     /// The opening this object cuts in its host, as one exact solid, or `None` if it cuts
@@ -690,7 +734,11 @@ impl Evaluated<'_> {
     /// door's swing, opening lines, its open leaf as a hatched area). Where the plan is derived
     /// from the 3D, the application cuts [`Evaluated::plan_cut`] for the rest (its live plans).
     pub fn plan_symbols(&self, lod: Lod) -> Result<Vec<DrawingItem>, Error> {
-        let id = format!("plan.{}", lod_suffix(lod));
+        self.plan_symbols_in("plan", lod)
+    }
+
+    fn plan_symbols_in(&self, prefix: &str, lod: Lod) -> Result<Vec<DrawingItem>, Error> {
+        let id = format!("{prefix}.{}", lod_suffix(lod));
         let Some(rep) = self.object.def.representation(&id) else {
             return Ok(Vec::new());
         };
@@ -742,7 +790,11 @@ impl Evaluated<'_> {
     /// plan's items. [`Evaluated::plan_symbols`] has the curves and areas of the same plan; the
     /// two together are everything the plan draws that is not cut from the 3D.
     pub fn plan_texts(&self, lod: Lod) -> Result<Vec<PlanText>, Error> {
-        let id = format!("plan.{}", lod_suffix(lod));
+        self.plan_texts_in("plan", lod)
+    }
+
+    fn plan_texts_in(&self, prefix: &str, lod: Lod) -> Result<Vec<PlanText>, Error> {
+        let id = format!("{prefix}.{}", lod_suffix(lod));
         let Some(rep) = self.object.def.representation(&id) else {
             return Ok(Vec::new());
         };
