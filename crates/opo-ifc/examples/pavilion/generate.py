@@ -27,7 +27,7 @@ walls.append({"folder":BRICK,"storey":0,"name":"Rotunda wall",
   "inputs":{"path":{"type":"path","closed":True,"segments":[{"arc":{"start":[CX+RF,CY],"end":[CX+RF,CY],"center":[CX,CY],"ccw":False}}]}},
   "values":{"is_external":True,"top_mode":"unconnected","unconnected_height":round(LOW_TOP-0.29,4)}})
 # the covered link gets side walls, each ending on the core line of the hall's east wall and of the round wall
-_dx=math.sqrt(5.3**2-1.6**2)
+_dx=math.sqrt(4.97**2-1.6**2)
 for nm,(a,b) in () if not os.environ.get("SIDEWALLS") else (("Link wall south",((CX-_dx,3.4),(15.0,3.4))),("Link wall north",((15.0,6.6),(CX-_dx,6.6)))):
     walls.append({"folder":BRICK,"storey":0,"name":nm,"inputs":{"path":[list(a),list(b)]},
       "values":{"is_external":True,"top_mode":"unconnected","unconnected_height":round(LOW_TOP-0.29,4)}})
