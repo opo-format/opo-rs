@@ -116,8 +116,17 @@ fn one_region(plane: Plane, what: &str, v: &Value) -> Result<Geometry, Error> {
         .into_iter()
         .map(|p| [p[0], p[1]])
         .collect();
-    if ring.len() > 1 && ring.first() == ring.last() {
-        ring.pop();
+    // Points that coincide to rounding (the end of an offset loop that misses its start by
+    // 1e-16) are one point: a ring with such a sliver edge is not valid, and making it valid
+    // can lose the whole ring.
+    ring.dedup_by(|a, b| (a[0] - b[0]).hypot(a[1] - b[1]) < 1e-9);
+    while ring.len() > 1 {
+        let (f, l) = (ring[0], ring[ring.len() - 1]);
+        if (f[0] - l[0]).hypot(f[1] - l[1]) < 1e-9 {
+            ring.pop();
+        } else {
+            break;
+        }
     }
     if ring.len() < 3 {
         return Err(Error::Op(format!(

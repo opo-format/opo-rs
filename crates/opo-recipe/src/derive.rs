@@ -296,6 +296,20 @@ pub fn visible_edges_below(solids: &[&Solid], h: f64) -> Vec<[[f64; 2]; 2]> {
     let Some(depth) = DepthMap::new(&tris) else {
         return vec![];
     };
+    // The cut itself is a face that hides what is behind it: the surfaces below the cut are
+    // seen from above through the cut's opening, so an edge inside the cut area (inside the
+    // material) is covered, though nothing in the mesh lies between it and the eye.
+    let cut_area = {
+        let mut all = MultiPolygon::<f64>(vec![]);
+        for s in solids {
+            all = all.union(&section(s, h - NUDGE));
+        }
+        all
+    };
+    let covered = |x: f64, y: f64| {
+        use geo::Contains;
+        cut_area.contains(&geo::Point::new(x, y))
+    };
     let tol = 1e-3 + 2.0 * depth.px;
     let mut out = Vec::new();
     for s in solids {
@@ -328,7 +342,7 @@ pub fn visible_edges_below(solids: &[&Solid], h: f64) -> Vec<[[f64; 2]; 2]> {
             let mut last = [a[0], a[1]];
             for k in 0..=n {
                 let p = at(k);
-                let seen = p[2] + tol >= depth.low(p[0], p[1]);
+                let seen = p[2] + tol >= depth.low(p[0], p[1]) && !covered(p[0], p[1]);
                 match (seen, run) {
                     (true, None) => run = Some([p[0], p[1]]),
                     (false, Some(r)) => {
@@ -346,6 +360,70 @@ pub fn visible_edges_below(solids: &[&Solid], h: f64) -> Vec<[[f64; 2]; 2]> {
     }
     out.retain(|[p, q]| (p[0] - q[0]).abs() + (p[1] - q[1]).abs() > 1e-6);
     out
+}
+
+/// Lines in plan, as pairs of end points.
+pub type Lines2 = Vec<[[f64; 2]; 2]>;
+
+/// Split 3D edges into the parts that are seen from above and the parts that are covered by
+/// `occluders` (their surfaces, seen from above), as 2D lines in plan: `(seen, covered)`. A part
+/// of an edge is covered where a surface of an occluder lies above it, so edges under a slab are
+/// covered and the same edges under a hole in it are not. Nothing is cut at a height; vertical
+/// edges (a point in plan) are left out. Use this to draw what lies under a floor in the
+/// `hidden` class instead of leaving it out.
+pub fn split_edges_by_cover(edges: &[[V3; 2]], occluders: &[&Solid]) -> (Lines2, Lines2) {
+    let mut tris = Vec::new();
+    for s in occluders {
+        for f in &s.faces {
+            tris.push([s.points[f[0]], s.points[f[1]], s.points[f[2]]]);
+        }
+    }
+    let Some(depth) = DepthMap::new(&tris) else {
+        let all = edges
+            .iter()
+            .filter(|[a, b]| (a[0] - b[0]).abs() + (a[1] - b[1]).abs() > 1e-6)
+            .map(|[a, b]| [[a[0], a[1]], [b[0], b[1]]])
+            .collect();
+        return (all, Vec::new());
+    };
+    let tol = 1e-3 + 2.0 * depth.px;
+    let (mut seen, mut covered) = (Vec::new(), Vec::new());
+    for &[a, b] in edges {
+        let len = ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt();
+        if len < 1e-6 {
+            continue;
+        }
+        let n = ((len / (depth.px * 0.5)).ceil() as usize).max(1);
+        // Runs of the edge of one kind: (is it seen, where it starts, where it has got to).
+        let mut run: Option<(bool, [f64; 2])> = None;
+        let mut last = [a[0], a[1]];
+        for k in 0..=n {
+            let t = k as f64 / n as f64;
+            let p = [
+                a[0] + t * (b[0] - a[0]),
+                a[1] + t * (b[1] - a[1]),
+                a[2] + t * (b[2] - a[2]),
+            ];
+            let here = p[2] + tol >= depth.low(p[0], p[1]);
+            match run {
+                Some((was, start)) if was != here => {
+                    let piece = [start, last];
+                    if was { &mut seen } else { &mut covered }.push(piece);
+                    run = Some((here, last));
+                }
+                None => run = Some((here, [p[0], p[1]])),
+                _ => {}
+            }
+            last = [p[0], p[1]];
+        }
+        if let Some((was, start)) = run {
+            if was { &mut seen } else { &mut covered }.push([start, last]);
+        }
+    }
+    let long = |[p, q]: &[[f64; 2]; 2]| (p[0] - q[0]).abs() + (p[1] - q[1]).abs() > 1e-6;
+    seen.retain(long);
+    covered.retain(long);
+    (seen, covered)
 }
 
 /// The view's cut height (`view.cut_height`, 1.2 m by default).
@@ -543,5 +621,62 @@ mod tests {
         );
         let no_cut = visible_edges_below(&[&small], 10.0);
         assert!(!no_cut.is_empty(), "alone, the small cube is seen");
+    }
+
+    #[test]
+    fn edges_under_a_slab_are_covered_and_those_under_a_hole_are_not() {
+        // A slab 0..4 square with its top at z 3 and a hole 1..2 square, and two edges below
+        // it: one under the slab (x 0.2..0.8) and one under the hole (x 1.2..1.8).
+        let (lo, hi, h1) = (0.0, 4.0, 3.0);
+        let mut pts = Vec::new();
+        let mut faces = Vec::new();
+        // Top and underside as two rings of triangles around the hole: a quad strip is enough.
+        let quad =
+            |pts: &mut Vec<[f64; 3]>, faces: &mut Vec<[usize; 3]>, a: [f64; 2], b: [f64; 2]| {
+                let base = pts.len();
+                for (x, y) in [(a[0], a[1]), (b[0], a[1]), (b[0], b[1]), (a[0], b[1])] {
+                    pts.push([x, y, h1]);
+                }
+                faces.push([base, base + 1, base + 2]);
+                faces.push([base, base + 2, base + 3]);
+            };
+        // The top face in four rectangles around the hole.
+        quad(&mut pts, &mut faces, [lo, lo], [hi, 1.0]);
+        quad(&mut pts, &mut faces, [lo, 2.0], [hi, hi]);
+        quad(&mut pts, &mut faces, [lo, 1.0], [1.0, 2.0]);
+        quad(&mut pts, &mut faces, [2.0, 1.0], [hi, 2.0]);
+        let slab = Solid { points: pts, faces };
+        let under_slab = [[0.2, 0.5, 0.0], [0.8, 0.5, 0.0]];
+        let under_hole = [[1.2, 1.5, 0.0], [1.8, 1.5, 0.0]];
+        let (seen, covered) = split_edges_by_cover(&[under_slab, under_hole], &[&slab]);
+        let length = |l: &[[[f64; 2]; 2]]| -> f64 {
+            l.iter()
+                .map(|[p, q]| ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2)).sqrt())
+                .sum()
+        };
+        assert!((length(&covered) - 0.6).abs() < 0.02, "covered {covered:?}");
+        assert!((length(&seen) - 0.6).abs() < 0.02, "seen {seen:?}");
+        assert!(covered.iter().all(|[p, _]| p[0] < 1.0), "{covered:?}");
+        assert!(seen.iter().all(|[p, _]| p[0] > 1.0), "{seen:?}");
+    }
+
+    #[test]
+    fn edges_inside_the_cut_are_covered_by_it() {
+        // A small cube inside a big one: the cut through the big one is a face between the eye
+        // and the small cube, so its edges are not drawn (they were, as the mesh below the cut
+        // has no face over the opening). Only the big cube's outline at the bottom is seen.
+        let big = cube(0.0, 0.0, 4.0);
+        let small = cube(1.0, 0.0, 1.0);
+        let lines = visible_edges_below(&[&big, &small], 2.0);
+        let total: f64 = lines
+            .iter()
+            .map(|[p, q]| ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2)).sqrt())
+            .sum();
+        assert!(
+            (total - 16.0).abs() < 0.05,
+            "the outline of a square of 4 m only: {total}"
+        );
+        // Alone, with no cut over it, the small cube is seen.
+        assert!(!visible_edges_below(&[&small], 2.0).is_empty());
     }
 }

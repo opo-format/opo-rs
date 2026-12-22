@@ -806,6 +806,8 @@ pub struct RecipeStep {
 pub enum Context {
     Model,
     Plan,
+    /// The plan of the floor the object arrives at (proposal 0057).
+    PlanAbove,
     Rcp,
     Elevation,
     Section,
@@ -985,7 +987,7 @@ impl DrawingView {
     /// The drawing view of a representation context; 3D and axis views have none.
     pub fn of(context: Context) -> Option<DrawingView> {
         match context {
-            Context::Plan | Context::Rcp => Some(DrawingView::Plan),
+            Context::Plan | Context::PlanAbove | Context::Rcp => Some(DrawingView::Plan),
             Context::Section | Context::Elevation => Some(DrawingView::SectionElevation),
             Context::Model | Context::Axis => None,
         }
