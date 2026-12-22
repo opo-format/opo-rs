@@ -1065,8 +1065,40 @@ pub fn model_svg(
     ev: &Evaluation,
     representation_id: &str,
 ) -> Result<String, Error> {
+    model_svg_side(def, ev, representation_id, Side::Front)
+}
+
+/// The side of an object a 3D view looks from. `Front` is the default camera; `Back` turns it
+/// half a turn about the vertical axis, to see what the front hides (for example a fixture on
+/// the far face of a host wall). Not part of the format; a preview option only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Side {
+    /// The default camera (azimuth −58°; elevation from the −y side).
+    #[default]
+    Front,
+    /// The camera turned 180° about the vertical axis.
+    Back,
+}
+
+impl Side {
+    /// Degrees to add to the default azimuth.
+    fn turn(self) -> f64 {
+        match self {
+            Side::Front => 0.0,
+            Side::Back => 180.0,
+        }
+    }
+}
+
+/// As [`model_svg`], seen from the given [`Side`].
+pub fn model_svg_side(
+    def: &TypeDefinition,
+    ev: &Evaluation,
+    representation_id: &str,
+    side: Side,
+) -> Result<String, Error> {
     let rep = representation(def, representation_id)?;
-    let (elev, azim) = (24f64.to_radians(), (-58f64).to_radians());
+    let (elev, azim) = (24f64.to_radians(), (-58f64 + side.turn()).to_radians());
     let eye: V3 = [elev.cos() * azim.cos(), elev.cos() * azim.sin(), elev.sin()];
     let right: V3 = [-azim.sin(), azim.cos(), 0.0];
     let up: V3 = [
@@ -1093,15 +1125,28 @@ pub fn elevation_svg(
     elevation_id: Option<&str>,
     scale: f64,
 ) -> Result<String, Error> {
+    elevation_svg_side(def, ev, model_id, elevation_id, scale, Side::Front)
+}
+
+/// As [`elevation_svg`], seen from the given [`Side`] (`Back` looks from the +y side; the 2D
+/// overlay is drawn for the front and is left out from the back).
+pub fn elevation_svg_side(
+    def: &TypeDefinition,
+    ev: &Evaluation,
+    model_id: &str,
+    elevation_id: Option<&str>,
+    scale: f64,
+    side: Side,
+) -> Result<String, Error> {
     let rep = representation(def, model_id)?;
-    let (tris, mut bounds) = view_triangles(
-        def,
-        ev,
-        rep,
-        [0.0, -1.0, 0.0],
-        [1.0, 0.0, 0.0],
-        [0.0, 0.0, 1.0],
-    )?;
+    let back = side == Side::Back;
+    let elevation_id = if back { None } else { elevation_id };
+    let (eye, right) = if back {
+        ([0.0, 1.0, 0.0], [-1.0, 0.0, 0.0])
+    } else {
+        ([0.0, -1.0, 0.0], [1.0, 0.0, 0.0])
+    };
+    let (tris, mut bounds) = view_triangles(def, ev, rep, eye, right, [0.0, 0.0, 1.0])?;
     let mut overlay = String::new();
     if let Some(id) = elevation_id {
         let (defs, body, b) = draw_2d(def, ev, representation(def, id)?, scale, true)?;
@@ -1231,6 +1276,36 @@ pub fn hosted_view_svg(
     view: HostedView,
     scale: f64,
 ) -> Result<String, Error> {
+    hosted_view_svg_side(
+        host_def,
+        host_ev,
+        layer_step,
+        hosted_def,
+        hosted_ev,
+        hosted_model,
+        x,
+        view,
+        scale,
+        Side::Front,
+    )
+}
+
+/// As [`hosted_view_svg`], with the camera of a model or elevation view turned to the given
+/// [`Side`] (relative to the default camera, or to the host's outside face in elevation). A
+/// section ignores it.
+#[allow(clippy::too_many_arguments)]
+pub fn hosted_view_svg_side(
+    host_def: &TypeDefinition,
+    host_ev: &Evaluation,
+    layer_step: &str,
+    hosted_def: &TypeDefinition,
+    hosted_ev: &Evaluation,
+    hosted_model: &str,
+    x: f64,
+    view: HostedView,
+    scale: f64,
+    side: Side,
+) -> Result<String, Error> {
     use opo_model::Lod;
     let lod = representation(hosted_def, hosted_model)?.lod;
     let table = opo_model::LodTable::default();
@@ -1278,7 +1353,7 @@ pub fn hosted_view_svg(
                 .map(|p| (p.solid.clone(), colour(p), glass(p)))
                 .collect();
             let (eye, right, up) = if view == HostedView::Model {
-                let (elev, azim) = (24f64.to_radians(), (-58f64).to_radians());
+                let (elev, azim) = (24f64.to_radians(), (-58f64 + side.turn()).to_radians());
                 (
                     [elev.cos() * azim.cos(), elev.cos() * azim.sin(), elev.sin()],
                     [-azim.sin(), azim.cos(), 0.0],
@@ -1291,7 +1366,8 @@ pub fn hosted_view_svg(
             } else {
                 let host = opo_recipe::host::provides(host_def, host_ev)
                     .map_err(|e| Error::Recipe(e.to_string()))?;
-                if host.get("exterior").and_then(|v| v.as_str()) == Some("back") {
+                let back = host.get("exterior").and_then(|v| v.as_str()) == Some("back");
+                if back != (side == Side::Back) {
                     ([0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0])
                 } else {
                     ([0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0])
