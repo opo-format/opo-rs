@@ -345,7 +345,23 @@ pub fn join_tees(
                 continue;
             }
             let reach = (plans[a].thickness + plans[b].thickness) / 2.0 + MEET;
-            if polylines_within(&plans[a].path, &plans[b].path, reach) {
+            // Walls that come near each other without touching are not refused: only walls whose
+            // plans overlap (where both are known) lie along each other in a way not supported.
+            let footprint = |i: usize| {
+                if joined[i].shape.0.is_empty() {
+                    // A wall along an arc that nothing has joined yet: its own plan, from its path.
+                    let mut own = plans[i].clone();
+                    own.curve = None;
+                    crate::joins::join(&[own])
+                        .pop()
+                        .map(|j| j.shape)
+                        .unwrap_or_else(empty)
+                } else {
+                    joined[i].shape.clone()
+                }
+            };
+            let overlap = footprint(a).intersection(&footprint(b)).unsigned_area();
+            if overlap > 1e-6 && polylines_within(&plans[a].path, &plans[b].path, reach) {
                 let (x, y) = if curved(a) { (a, b) } else { (b, a) };
                 return Err(Error::Op(format!(
                     "wall {x} runs along an arc and lies along wall {y} without crossing it or ending on it: not supported"

@@ -406,3 +406,22 @@ fn a_stem_that_ends_on_the_face_of_a_wall_or_inside_it_joins_as_a_t_when_one_wal
         check(&format!("stem on arc, r = {r}"), &arc, &stem);
     }
 }
+
+#[test]
+fn a_wall_that_ends_near_an_arc_wall_without_touching_it_is_not_refused() {
+    // The stem stops 0.05 m short of the arc wall's outer face: no join, no overlap.
+    let lib = Library::new(&fixtures());
+    let wall = load(&lib);
+    let arc = quarter(&lib, &wall, 4.0);
+    let (c, s) = (30f64.to_radians().cos(), 30f64.to_radians().sin());
+    let stem = wall_along(&lib, &wall, json!([[7.0 * c, 7.0 * s], [4.2 * c, 4.2 * s]]));
+    let scene = build_scene(&[&arc, &stem], &[], Lod::Medium).unwrap();
+    // Both walls are whole.
+    for (k, w) in scene.walls.iter().enumerate() {
+        let area: f64 = w.layers.iter().map(|l| l.0.area()).sum();
+        assert!(
+            (w.body.volume() - area * 3.0).abs() < 1e-6 * area,
+            "wall {k}"
+        );
+    }
+}

@@ -520,7 +520,10 @@ pub fn scene_plan_svg(
     // A wall along an arc that meets no other is drawn from its own path (as a polyline).
     for (i, j) in joined.iter_mut().enumerate() {
         if plans[i].curve.is_some() && arcs[i].is_none() && j.shape.0.is_empty() {
-            if let Some(own) = opo_recipe::joins::join(std::slice::from_ref(&plans[i])).pop() {
+            // From its polyline, which joins a closed path at its closing corner.
+            let mut own = plans[i].clone();
+            own.curve = None;
+            if let Some(own) = opo_recipe::joins::join(&[own]).pop() {
                 *j = own;
             }
         }
