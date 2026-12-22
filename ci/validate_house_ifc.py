@@ -31,6 +31,45 @@ def box(f_settings, e):
     return v.min(0), v.max(0)
 
 
+def slice_points(f_settings, e, axis, at):
+    """Points where the mesh of an element crosses the plane `axis` = `at` (0 x, 1 y, 2 z)."""
+    sh = ifcopenshell.geom.create_shape(f_settings, e)
+    v = np.array(sh.geometry.verts).reshape(-1, 3)
+    t = np.array(sh.geometry.faces).reshape(-1, 3)
+    pts = []
+    for tri in t:
+        for a, b in ((0, 1), (1, 2), (2, 0)):
+            p, q = v[tri[a]], v[tri[b]]
+            if (p[axis] - at) * (q[axis] - at) < 0:
+                pts.append(p + (at - p[axis]) / (q[axis] - p[axis]) * (q - p))
+            elif abs(p[axis] - at) < 1e-9:
+                pts.append(p)
+    return np.array(pts)
+
+
+def touching(f, st, by_name):
+    """Walls under the roof touch its underside: the gable walls all along their top, the eaves
+    walls where they are highest. A check on overlaps cannot see a wall that stops short."""
+    out = []
+    roof = by_name["Roof"]
+
+    def underside(y):
+        return slice_points(st, roof, 1, y)[:, 2].min()
+
+    for name in ("East wall", "West wall, first floor"):
+        for y in (0.6, 2.0, 3.5, 5.0, 6.2):
+            top = slice_points(st, by_name[name], 1, y)[:, 2].max()
+            if abs(top - underside(y)) > 0.002:
+                out.append(f"{name} at y={y} ends {underside(y) - top:.3f} m from the roof's underside")
+    for name in ("South wall", "North wall"):
+        pts = slice_points(st, by_name[name], 0, 2.0)
+        hi = pts[pts[:, 2].argmax()]
+        gap = underside(hi[1]) - hi[2]
+        if abs(gap) > 0.002:
+            out.append(f"{name} ends {gap:.3f} m from the roof's underside")
+    return out
+
+
 def circulation(f):
     """Things that must not come back: an open gap at the end of the curtain wall, a stair that
     starts against the glass, and an open stair side without a guard."""
@@ -45,6 +84,13 @@ def circulation(f):
     north = box(st, by_name["North wall"])[0][1]
     if cw_lo[1] - south > 0.002 or north - cw_hi[1] > 0.002:
         out.append(f"the curtain wall does not meet the walls at its ends: gaps {cw_lo[1] - south:.3f} and {north - cw_hi[1]:.3f} m")
+    # 1b. The glass frame reaches the ends of the walls beside it, also across (within 2 mm: the
+    # frame may reach into the wall's end, up to 5 cm).
+    for n in ("South wall", "North wall"):
+        end = slice_points(st, by_name[n], 2, 1.0)[:, 0].min()
+        if not -0.05 <= end - cw_hi[0] <= 0.002:
+            out.append(f"the curtain wall and the end of the {n.lower()} are {end - cw_hi[0]:.3f} m apart")
+    out += touching(f, st, by_name)
     # 2. At least the stair's own width is clear between the stair's first step and the glass.
     flight = [e for e in f.by_type("IfcStairFlight")][0]
     f_lo, f_hi = box(st, flight)

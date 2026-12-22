@@ -559,6 +559,45 @@ fn a_section_through_a_wall_and_a_slab_cuts_both() {
 }
 
 #[test]
+fn a_section_through_a_wall_under_a_top_line_reaches_the_line() {
+    let fixtures = spec_dir().join("conformance/fixtures");
+    let file = std::env::temp_dir().join(format!("opo-section-top-{}.json", std::process::id()));
+    // The wall is 3 m high flat and 4.5 m at the middle of its top line; the slab is far from it,
+    // so nothing cuts the wall. Its section at the middle must still be 4.5 m high.
+    let scene = serde_json::json!({
+        "root": fixtures,
+        "context": {"level_height": 3.0},
+        "walls": [{
+            "folder": "library/templates/IfcWall",
+            "inputs": {"path": [[0, 0], [4, 0]], "top_line": [[0, 3], [2, 4.5], [4, 3]]}
+        }],
+        "elements": [{
+            "folder": "library/templates/IfcSlab",
+            "values": {"elevation_offset": 0.0},
+            "inputs": {"boundary": [[10, 10], [14, 10], [14, 12], [10, 12]]}
+        }]
+    });
+    std::fs::write(&file, scene.to_string()).unwrap();
+    let out = opo()
+        .arg("section")
+        .arg(&file)
+        .args(["--axis", "x", "--at", "2"])
+        .output()
+        .unwrap();
+    std::fs::remove_file(&file).ok();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let svg = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        svg.contains("-4.5"),
+        "the wall stops short of its top line: {svg}"
+    );
+}
+
+#[test]
 fn two_equal_layers_side_by_side_keep_the_line_between_them_in_a_section() {
     // The hatch follows the layers as they are set up: double plasterboard is two layers, so two
     // areas with a line between them, in a wall and in a slab.
