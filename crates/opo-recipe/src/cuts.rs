@@ -334,6 +334,46 @@ pub fn merge_by_material<M: PartialEq + Clone>(
     merged
 }
 
+/// Merge cut regions by material, but never two layers of one element: the hatch follows the
+/// layers as they are set up, so double plasterboard keeps the line between its two layers
+/// (decision 0032). Each region is `(material, element, layer, shape)`. A region joins the first
+/// earlier group of its material that has no region of the same element in another layer, so
+/// the same layer of two joined walls, or the pieces of one roof layer, become one area, and
+/// two layers of one element never do. Groups come back in order of first appearance, each with
+/// the position of the element its first region came from.
+pub fn merge_by_layer<M: PartialEq + Clone>(
+    regions: impl IntoIterator<Item = (M, usize, usize, MultiPolygon<f64>)>,
+) -> Vec<(M, usize, MultiPolygon<f64>)> {
+    struct Group<M> {
+        material: M,
+        first: usize,
+        members: Vec<(usize, usize)>,
+        shape: MultiPolygon<f64>,
+    }
+    let mut groups: Vec<Group<M>> = Vec::new();
+    for (m, element, layer, shape) in regions {
+        let at = groups.iter().position(|g| {
+            g.material == m && g.members.iter().all(|&(e, l)| e != element || l == layer)
+        });
+        match at {
+            Some(i) => {
+                groups[i].shape = groups[i].shape.union(&shape);
+                groups[i].members.push((element, layer));
+            }
+            None => groups.push(Group {
+                material: m,
+                first: element,
+                members: vec![(element, layer)],
+                shape: MultiPolygon(Vec::new()).union(&shape),
+            }),
+        }
+    }
+    groups
+        .into_iter()
+        .map(|g| (g.material, g.first, g.shape))
+        .collect()
+}
+
 /// The drawn regions of layers that overlap (proposal 0023). `layers` are every cut layer of
 /// every element in the view, in the order the application lists them (an element's layers
 /// together, elements in listed order), each with its material, whether it is core, and its cut
