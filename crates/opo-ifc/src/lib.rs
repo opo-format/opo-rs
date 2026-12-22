@@ -12,7 +12,10 @@
 //!   (lines as polylines, arcs as rational B-splines), unions and differences become
 //!   `IfcBooleanResult`;
 //! - parameters in the type's parameter property set (`opo::ifc.parameter_pset`), and the
-//!   properties of `opo::ifc.property_sets` and `opo::ifc.properties`.
+//!   properties of `opo::ifc.property_sets` and `opo::ifc.properties`; a name in a property
+//!   set takes its value from `bsi::ifc::prop::<name>` in `opo::ifc.properties` first, then
+//!   from the parameter of that name, typed by the IFC templates when
+//!   [`Options::templates`] holds them (proposal 0022).
 //!
 //! - objects that stand on their own (slabs, columns, beams, stairs, railings…, see [`Free`]),
 //!   each as an element of its class with its model's solids;
@@ -59,6 +62,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::sync::Arc;
 
 use opo_engine::{
     Body, Context, DrawingItem, Evaluated, Loop, NurbsCurve, Part, Placement, Profile, build_scene,
@@ -153,6 +157,72 @@ impl From<opo_engine::Error> for Error {
     }
 }
 
+/// One property of an IFC property set template.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PropTemplate {
+    /// The template's kind (`P_SINGLEVALUE`, `P_ENUMERATEDVALUE`, …).
+    pub template: String,
+    /// The value's IFC type (`IfcPositiveLengthMeasure`, `IfcLabel`, …).
+    pub measure: Option<String>,
+    /// The values an enumerated property may take.
+    pub enumeration: Vec<String>,
+}
+
+/// IFC 4.3 property set templates per class: class → set → property → template, as read from
+/// the psets.json written by `opo ifc` (IFC data is not committed: see `just ifc`).
+#[derive(Debug, Clone, Default)]
+pub struct PsetTemplates {
+    by_class: BTreeMap<String, BTreeMap<String, BTreeMap<String, PropTemplate>>>,
+}
+
+impl PsetTemplates {
+    /// Read the table (`{class: [{name, props: [{name, template, measure, enum}]}]}`).
+    pub fn from_json(json: &Json) -> PsetTemplates {
+        let mut by_class = BTreeMap::new();
+        for (class, sets) in json.as_object().into_iter().flatten() {
+            let mut m = BTreeMap::new();
+            for s in sets.as_array().into_iter().flatten() {
+                let mut props = BTreeMap::new();
+                for p in s["props"].as_array().into_iter().flatten() {
+                    let Some(name) = p["name"].as_str() else {
+                        continue;
+                    };
+                    props.insert(
+                        name.to_string(),
+                        PropTemplate {
+                            template: p["template"].as_str().unwrap_or_default().into(),
+                            measure: p["measure"].as_str().map(String::from),
+                            enumeration: p["enum"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|v| v.as_str().map(String::from))
+                                .collect(),
+                        },
+                    );
+                }
+                m.insert(s["name"].as_str().unwrap_or_default().to_string(), props);
+            }
+            by_class.insert(class.clone(), m);
+        }
+        PsetTemplates { by_class }
+    }
+
+    /// Read the table from a file.
+    pub fn read(path: &std::path::Path) -> Result<PsetTemplates, Error> {
+        let text =
+            std::fs::read_to_string(path).map_err(|e| Error(format!("{}: {e}", path.display())))?;
+        let json: Json =
+            serde_json::from_str(&text).map_err(|e| Error(format!("{}: {e}", path.display())))?;
+        Ok(PsetTemplates::from_json(&json))
+    }
+
+    /// The template of one property of a set, for a class.
+    pub fn get(&self, class: &str, set: &str, prop: &str) -> Option<&PropTemplate> {
+        self.by_class.get(class)?.get(set)?.get(prop)
+    }
+}
+
 /// How a scene is written.
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -178,6 +248,10 @@ pub struct Options {
     pub seed: String,
     /// Time stamp for the file header (ISO 8601), empty for none.
     pub timestamp: String,
+    /// IFC 4.3 property set templates (the psets.json written by `opo ifc`), to type the
+    /// values of `opo::ifc.property_sets` (proposal 0022 §3). `None`: values are typed by the
+    /// parameter's kind, or by their JSON type.
+    pub templates: Option<Arc<PsetTemplates>>,
 }
 
 impl Default for Options {
@@ -192,6 +266,7 @@ impl Default for Options {
             lod: Lod::High,
             seed: "opo".into(),
             timestamp: String::new(),
+            templates: None,
         }
     }
 }
@@ -316,7 +391,7 @@ pub fn write_all(
         }
         scenes.push(build_scene(&here, &placed, options.lod)?);
     }
-    let mut w = Writer::new(&options.seed);
+    let mut w = Writer::new(&options.seed, options.templates.clone());
 
     // Project, units and contexts.
     let origin = w.add("IFCCARTESIANPOINT((0.,0.,0.))");
@@ -538,10 +613,12 @@ struct Writer {
     /// `IfcMaterial`s made so far, by name, and layer sets, by their key.
     materials: BTreeMap<String, String>,
     layer_sets: BTreeMap<String, String>,
+    /// IFC property set templates, to type property set values ([`Options::templates`]).
+    templates: Option<Arc<PsetTemplates>>,
 }
 
 impl Writer {
-    fn new(seed: &str) -> Writer {
+    fn new(seed: &str, templates: Option<Arc<PsetTemplates>>) -> Writer {
         Writer {
             lines: Vec::new(),
             seed: seed.into(),
@@ -549,6 +626,7 @@ impl Writer {
             plan: None,
             materials: BTreeMap::new(),
             layer_sets: BTreeMap::new(),
+            templates,
         }
     }
 
@@ -1547,18 +1625,24 @@ impl Writer {
             .into_iter()
             .map(|p| (p.name, p.kind))
             .collect();
-        let mut sets: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+        let mut sets: BTreeMap<String, BTreeMap<String, PropValue>> = BTreeMap::new();
         let by_kind = |ev: &Evaluated<'_>, name: &str, kind: &str| -> Option<String> {
             measure(kind, &ev.value(name).ok()?)
         };
         if let Some(set) = &def.ifc.parameter_pset {
             for (name, kind) in &kinds {
                 if let Some(v) = by_kind(ev, name, kind) {
-                    sets.entry(set.clone()).or_default().insert(name.clone(), v);
+                    sets.entry(set.clone())
+                        .or_default()
+                        .insert(name.clone(), PropValue::Single(v));
                 }
             }
         }
+        // `property_sets` (proposal 0022): each name's value is the expression at
+        // `bsi::ifc::prop::<name>` in `properties`, else the parameter of that name; a null
+        // value, or a name with neither source, is not written.
         if let Some(Json::Object(map)) = &def.ifc.property_sets {
+            let class = def.ifc.class.as_str();
             for (set, props) in map {
                 for prop in props
                     .as_array()
@@ -1566,15 +1650,30 @@ impl Writer {
                     .flatten()
                     .filter_map(Json::as_str)
                 {
+                    let key = format!("bsi::ifc::prop::{prop}");
+                    let value = match def.ifc.properties.as_ref().and_then(|p| p.get(&key)) {
+                        Some(expr) => feel(ev, expr),
+                        None if kinds.contains_key(prop) => ev.value(prop).ok(),
+                        None => None,
+                    };
+                    let Some(value) = value else { continue };
+                    let template = self
+                        .templates
+                        .as_deref()
+                        .and_then(|t| t.get(class, set, prop));
                     let kind = kinds.get(prop).map(String::as_str).unwrap_or("");
-                    if let Some(v) = by_kind(ev, prop, kind) {
+                    if let Some(v) = template
+                        .and_then(|t| typed(t, &value))
+                        .or_else(|| measure(kind, &value).map(PropValue::Single))
+                    {
                         sets.entry(set.clone()).or_default().insert(prop.into(), v);
                     }
                 }
             }
         }
         for (key, expr) in def.ifc.properties.iter().flatten() {
-            // `Pset.Prop`; attribute-level names (`bsi::ifc::prop::…`) are not written yet.
+            // `Pset.Prop`; attribute-level names (`bsi::ifc::prop::…`) are written as
+            // attributes, or through `property_sets`.
             let Some((set, prop)) = key.split_once('.') else {
                 continue;
             };
@@ -1582,14 +1681,23 @@ impl Writer {
                 continue;
             }
             if let Some(v) = feel(ev, expr).and_then(|v| measure("", &v)) {
-                sets.entry(set.into()).or_default().insert(prop.into(), v);
+                sets.entry(set.into())
+                    .or_default()
+                    .insert(prop.into(), PropValue::Single(v));
             }
         }
         for (set, props) in sets {
             let values: Vec<String> = props
                 .iter()
                 .map(|(name, v)| {
-                    self.add(format!("IFCPROPERTYSINGLEVALUE({},$,{v},$)", text(name)))
+                    self.add(match v {
+                        PropValue::Single(v) => {
+                            format!("IFCPROPERTYSINGLEVALUE({},$,{v},$)", text(name))
+                        }
+                        PropValue::Enumerated(v) => {
+                            format!("IFCPROPERTYENUMERATEDVALUE({},$,({v}),$)", text(name))
+                        }
+                    })
                 })
                 .collect();
             let gid = self.gid(&format!("{path}/pset/{set}"));
@@ -2313,6 +2421,53 @@ fn enum_value(ev: &Evaluated<'_>, e: &Json) -> Option<String> {
 }
 
 /// A property value as a typed IFC measure, by parameter kind (or by its JSON type).
+/// The value of a property: one value, or one value of an enumeration.
+enum PropValue {
+    Single(String),
+    Enumerated(String),
+}
+
+/// A value typed by its IFC property template (proposal 0022 §3): numbers as the template's
+/// measure (plane angles turned from degrees to radians), booleans, and strings as labels,
+/// identifiers or texts; a string of an enumerated property that is one of its values as an
+/// enumerated value. `None` when the template has no type, or the value does not fit it.
+fn typed(t: &PropTemplate, v: &Json) -> Option<PropValue> {
+    let m = t.measure.as_deref()?;
+    if !matches!(t.template.as_str(), "P_SINGLEVALUE" | "P_ENUMERATEDVALUE") {
+        return None;
+    }
+    let entity = m.to_ascii_uppercase();
+    let numeric =
+        m.ends_with("Measure") || matches!(m, "IfcInteger" | "IfcPositiveInteger" | "IfcReal");
+    let value = match v {
+        Json::Number(n) if matches!(m, "IfcInteger" | "IfcPositiveInteger") => {
+            format!("{entity}({})", n.as_f64()?.round() as i64)
+        }
+        Json::Number(n) if matches!(m, "IfcPlaneAngleMeasure" | "IfcPositivePlaneAngleMeasure") => {
+            // Angles are stored in degrees (decision 0005); the file's unit is the radian.
+            format!("{entity}({})", real(n.as_f64()?.to_radians()))
+        }
+        Json::Number(n) if numeric => format!("{entity}({})", real(n.as_f64()?)),
+        Json::Bool(b) if matches!(m, "IfcBoolean" | "IfcLogical") => {
+            format!("{entity}({})", if *b { ".T." } else { ".F." })
+        }
+        Json::String(s)
+            if matches!(
+                m,
+                "IfcLabel" | "IfcIdentifier" | "IfcText" | "IfcDate" | "IfcDateTime" | "IfcTime"
+            ) =>
+        {
+            let value = format!("{entity}({})", text(s));
+            if t.template == "P_ENUMERATEDVALUE" && t.enumeration.iter().any(|e| e == s) {
+                return Some(PropValue::Enumerated(value));
+            }
+            value
+        }
+        _ => return None,
+    };
+    Some(PropValue::Single(value))
+}
+
 fn measure(kind: &str, v: &Json) -> Option<String> {
     Some(match (kind, v) {
         (_, Json::Null) => return None,
@@ -2469,10 +2624,11 @@ fn unit(a: [f64; 3]) -> Option<[f64; 3]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     /// A file with one proxy element made of the given solids.
     fn file_of(bodies: &[Body]) -> String {
-        let mut w = Writer::new("test");
+        let mut w = Writer::new("test", None);
         let o = w.point3([0.0; 3]);
         let wcs = w.add(format!("IFCAXIS2PLACEMENT3D({o},$,$)"));
         let ctx = w.add(format!(
@@ -2641,9 +2797,51 @@ mod tests {
             "{f}"
         );
         assert!(f.contains("'SweptSolid'"));
-        let mut w = Writer::new("test");
+        let mut w = Writer::new("test", None);
         let e = w.shape("#1", &[rev(3.0)]).unwrap_err();
         assert!(e.0.contains("rise"), "{}", e.0);
+    }
+
+    #[test]
+    fn values_are_typed_by_their_template() {
+        let t = |template: &str, measure: &str, en: &[&str]| PropTemplate {
+            template: template.into(),
+            measure: Some(measure.into()),
+            enumeration: en.iter().map(|e| e.to_string()).collect(),
+        };
+        let single = |v: Option<PropValue>| match v {
+            Some(PropValue::Single(s)) => s,
+            _ => panic!("not a single value"),
+        };
+        let len = t("P_SINGLEVALUE", "IfcPositiveLengthMeasure", &[]);
+        assert_eq!(
+            single(typed(&len, &json!(0.115))),
+            "IFCPOSITIVELENGTHMEASURE(0.115)"
+        );
+        // Angles are stored in degrees and written in radians.
+        let angle = t("P_SINGLEVALUE", "IfcPlaneAngleMeasure", &[]);
+        assert_eq!(
+            single(typed(&angle, &json!(180))),
+            format!("IFCPLANEANGLEMEASURE({})", real(std::f64::consts::PI))
+        );
+        let flag = t("P_SINGLEVALUE", "IfcBoolean", &[]);
+        assert_eq!(single(typed(&flag, &json!(false))), "IFCBOOLEAN(.F.)");
+        let op = t("P_ENUMERATEDVALUE", "IfcLabel", &["SWINGING", "SLIDING"]);
+        assert!(matches!(
+            typed(&op, &json!("SWINGING")),
+            Some(PropValue::Enumerated(v)) if v == "IFCLABEL('SWINGING')"
+        ));
+        // Not one of the enumeration's values: a plain label.
+        assert_eq!(
+            single(typed(&op, &json!("ROTATING"))),
+            "IFCLABEL('ROTATING')"
+        );
+        // A value that does not fit the type, or a template that is not a single value, is
+        // left to the parameter's kind.
+        assert!(typed(&len, &json!("wide")).is_none());
+        assert!(typed(&flag, &json!(1)).is_none());
+        assert!(typed(&t("P_LISTVALUE", "IfcBoolean", &[]), &json!(true)).is_none());
+        assert!(typed(&len, &Json::Null).is_none());
     }
 
     #[test]

@@ -76,7 +76,8 @@ Commands:
           bottom and \"offset\" across it, in metres), plus an optional storey and plan cut:
           {\"context\": {\"level_elevation\": M, \"level_height\": M, \"cut_height\": M}}
           (default: a 3 m storey at 0, cut at 1.2 m). With -o FILE.ifc, write the scene as
-          an IFC 4.3 file instead (walls, openings and objects, exact solids, property sets).
+          an IFC 4.3 file instead (walls, openings and objects, exact solids, property sets);
+          --ifc FILE (psets.json) types property set values by the IFC templates.
 
 Options:
   --root DIR   Folder that object ids 'opo-format.org/<path>' resolve under (default: .)
@@ -84,7 +85,8 @@ Options:
                (default: the folder relative to --root)
   -o PATH      Output file or folder
   --ifc FILE   IFC 4.3 property template table (psets.json written by 'opo ifc'); without
-               it the IFC name check is skipped
+               it 'check' skips the IFC name check and 'exact' types property set values
+               by the parameter's kind
   -h, --help   Show this help
 ";
 
@@ -517,11 +519,12 @@ fn walls(args: &[String]) -> Result<bool, String> {
 
 /// `opo exact SPEC.json [-o FILE]`: a scene's exact geometry as JSON.
 fn exact(args: &[String]) -> Result<bool, String> {
-    let (mut spec, mut out) = (None::<PathBuf>, None::<PathBuf>);
+    let (mut spec, mut out, mut ifc) = (None::<PathBuf>, None::<PathBuf>, None::<PathBuf>);
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "-o" => out = Some(it.next().ok_or("-o needs a file")?.into()),
+            "--ifc" => ifc = Some(it.next().ok_or("--ifc needs a file")?.into()),
             s if s.starts_with('-') => return Err(format!("unknown option {s}")),
             s if spec.is_none() => spec = Some(s.into()),
             s => return Err(format!("unexpected argument {s}")),
@@ -637,9 +640,16 @@ fn exact(args: &[String]) -> Result<bool, String> {
         .as_ref()
         .is_some_and(|f| f.extension().is_some_and(|x| x.eq_ignore_ascii_case("ifc")))
     {
+        let templates = match &ifc {
+            Some(f) => Some(std::sync::Arc::new(
+                opo_ifc::PsetTemplates::read(f).map_err(|e| e.to_string())?,
+            )),
+            None => None,
+        };
         let options = opo_ifc::Options {
             context,
             lod,
+            templates,
             ..Default::default()
         };
         opo_ifc::write(&wall_refs, &placements, &options).map_err(|e| e.to_string())?
