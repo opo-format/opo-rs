@@ -18,7 +18,7 @@ pub use opo_recipe::cuts;
 mod elements;
 pub use elements::{CutPart, SceneElement, merge_by_material};
 use opo_recipe::exact::Exact;
-pub use opo_recipe::exact::{Body, Loop, NurbsCurve, Profile};
+pub use opo_recipe::exact::{Body, LoftFace, Loop, NurbsCurve, Profile, area_vector, loft_faces};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as Json};
 

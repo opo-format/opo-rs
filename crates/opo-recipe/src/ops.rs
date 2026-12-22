@@ -897,9 +897,19 @@ fn difference_solids(a: &Value, b: &Value) -> Result<Value, Error> {
         let Some(Exact::Body { body: from }) = &ga.exact else {
             return Err(refuse("the solid has no exact form"));
         };
+        if has_loft_body(from) {
+            return Err(refuse(
+                "a loft body (proposal 0027) is not cut: it may be used in a union, not as the body of a difference",
+            ));
+        }
         let mut cutters = Vec::new();
         for g in &touching {
             match &g.exact {
+                Some(Exact::Body { body }) if has_loft_body(body) => {
+                    return Err(refuse(
+                        "a loft body (proposal 0027) is not a cutter: it may be used in a union, not in a difference",
+                    ));
+                }
                 Some(Exact::Body { body }) => cutters.push(body.clone()),
                 _ => return Err(refuse("the cutter has no exact form")),
             }
@@ -932,6 +942,16 @@ fn difference_solids(a: &Value, b: &Value) -> Result<Value, Error> {
         });
     }
     Ok(list_value(out))
+}
+
+/// Whether a body is, or contains, a loft body.
+fn has_loft_body(b: &Body) -> bool {
+    match b {
+        Body::Loft { .. } => true,
+        Body::Union { of } => of.iter().any(has_loft_body),
+        Body::Difference { from, minus } => has_loft_body(from) || minus.iter().any(has_loft_body),
+        _ => false,
+    }
 }
 
 /// The convex pieces of what is left of a difference, as one mesh (the pieces are closed
@@ -1311,6 +1331,11 @@ fn loft(sections: &[Vec<V3>]) -> Result<Value, Error> {
     }
     let ns = rings.len();
     let cap = |r: &[V3]| -> Result<Vec<[usize; 3]>, Error> {
+        // A section with no area (a line, as at the end of a step that meets its soffit) has
+        // no cap to triangulate.
+        if norm(newell(r)) < 1e-12 {
+            return Ok(Vec::new());
+        }
         let n = unit(newell(r));
         let u = unit(if n[2].abs() < 0.9 {
             cross([0.0, 0.0, 1.0], n)
@@ -1362,11 +1387,35 @@ fn loft(sections: &[Vec<V3>]) -> Result<Value, Error> {
             faces.push([a, b + m, a + m]);
         }
     }
-    let exact = prism(&rings).map(|body| Exact::Body { body });
+    let body = match prism(&rings) {
+        Some(body) => body,
+        None => loft_body(&rings)?,
+    };
+    let exact = Some(Exact::Body { body });
     let points = rings.concat();
     Ok(list_value(vec![
         Geometry::new(Shape::Solid(Solid::new(points, faces))).with_exact(exact),
     ]))
+}
+
+/// The loft body of closed sections (proposal 0027): its caps, the first and last sections,
+/// must be flat. The sections are turned so they run counter-clockwise seen along the loft,
+/// which is the way the volume is positive.
+fn loft_body(rings: &[Vec<V3>]) -> Result<Body, Error> {
+    for (name, r) in [("first", &rings[0]), ("last", &rings[rings.len() - 1])] {
+        if !crate::exact::is_flat(r, 1e-9) {
+            return Err(Error::Op(format!(
+                "loft: the {name} section is not flat (within 1e-9 m), so it cannot be a cap of the exact loft body"
+            )));
+        }
+    }
+    let mut sections = rings.to_vec();
+    if crate::exact::loft_volume(&sections) < 0.0 {
+        for r in &mut sections {
+            r.reverse();
+        }
+    }
+    Ok(Body::Loft { sections })
 }
 
 /// The Newell normal of a ring of points: square to it, its length twice the ring's area.
@@ -1707,6 +1756,169 @@ mod tests {
         assert_eq!(display(&V::String("UP".into())), "UP");
     }
 
+    /// The sections of `n` winders (proposal 0027), in the order the recipe writes them: a
+    /// vertical rectangle `h` deep from the axis out to `l`, turned `turn` degrees and raised
+    /// `rise` at each section.
+    fn winder_sections(n: usize, l: f64, turn: f64, rise: f64, h: f64) -> V {
+        V::List(
+            (0..=n)
+                .map(|k| {
+                    let (s, c) = (turn * k as f64).to_radians().sin_cos();
+                    let z = rise * k as f64;
+                    V::List(vec![
+                        pt(&[0.0, 0.0, z]),
+                        pt(&[l * c, l * s, z]),
+                        pt(&[l * c, l * s, z + h]),
+                        pt(&[0.0, 0.0, z + h]),
+                    ])
+                })
+                .collect(),
+        )
+    }
+
+    fn body_of(v: &V) -> Body {
+        match &flatten(v).unwrap()[0].exact {
+            Some(Exact::Body { body }) => body.clone(),
+            other => panic!("an exact solid, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_twisted_loft_is_an_exact_loft_body_with_its_closed_form_volume() {
+        // Each wedge is a plan triangle (0.5 l^2 sin turn) times the depth, whatever the rise.
+        for (n, rise) in [(1, 0.2), (2, 0.2), (3, 0.5), (2, 0.0)] {
+            let s = apply(
+                Op::Loft,
+                Plane::Xy,
+                &[winder_sections(n, 1.5, 40.0, rise, 0.3)],
+            )
+            .unwrap();
+            let want = n as f64 * 0.5 * 0.3 * 1.5 * 1.5 * 40.0_f64.to_radians().sin();
+            let body = body_of(&s);
+            assert!(matches!(body, Body::Loft { .. }), "{body:?}");
+            assert!(
+                (body.volume() - want).abs() < 1e-12,
+                "{n}: {}",
+                body.volume()
+            );
+            // Its exact volume does not depend on the way the sections are listed.
+            let Body::Loft { sections } = &body else {
+                unreachable!()
+            };
+            let back = Body::Loft {
+                sections: sections
+                    .iter()
+                    .rev()
+                    .map(|r| r.iter().rev().copied().collect())
+                    .collect(),
+            };
+            assert!((back.volume().abs() - want).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn a_loft_body_has_planar_and_twisted_faces() {
+        use crate::exact::{LoftFace, loft_faces};
+        let s = apply(
+            Op::Loft,
+            Plane::Xy,
+            &[winder_sections(2, 1.2, 30.0, 0.2, 0.25)],
+        )
+        .unwrap();
+        let Body::Loft { sections } = body_of(&s) else {
+            panic!("a loft body")
+        };
+        let faces = loft_faces(&sections);
+        let twisted = faces
+            .iter()
+            .filter(|f| matches!(f, LoftFace::Patch { planar: false, .. }))
+            .count();
+        assert_eq!((faces.len(), twisted), (10, 4));
+    }
+
+    #[test]
+    fn a_step_over_a_twisted_soffit_is_a_loft_body_that_ends_on_a_line() {
+        // A winder step of 0.2 m rise on a wedge of 1 m at 30 degrees: from a vertical
+        // rectangle on the first winder line, rising 0.2 m, to the line of the next one,
+        // where the top and the soffit meet (the last section is a line, flat and with no area).
+        let (s, c) = 30.0_f64.to_radians().sin_cos();
+        // (A section must not end on its first point, which would be taken as a closing point.)
+        let first = V::List(vec![
+            pt(&[1.0, 0.0, 0.0]),
+            pt(&[1.0, 0.0, 0.2]),
+            pt(&[0.0, 0.0, 0.2]),
+            pt(&[0.0, 0.0, 0.0]),
+        ]);
+        let last = V::List(vec![
+            pt(&[c, s, 0.2]),
+            pt(&[c, s, 0.2]),
+            pt(&[0.0, 0.0, 0.2]),
+            pt(&[0.0, 0.0, 0.2]),
+        ]);
+        let g = apply(Op::Loft, Plane::Xy, &[V::List(vec![first, last])]).unwrap();
+        let body = body_of(&g);
+        // The wedge in plan (0.5 x 1 x 1 x sin 30 = 0.25 m2) between the soffit, which rises
+        // linearly with the turn, and the tread at 0.2 m: the mean depth is 0.1 m.
+        assert!(matches!(body, Body::Loft { .. }));
+        assert!(
+            (body.volume() - 0.25 * 0.1).abs() < 1e-12,
+            "{}",
+            body.volume()
+        );
+        assert!(volume(&g).is_finite());
+    }
+
+    #[test]
+    fn a_loft_whose_caps_are_not_flat_is_refused() {
+        let mut sections = winder_sections(2, 1.0, 30.0, 0.2, 0.25);
+        // Move one corner of the last section out of its plane.
+        let V::List(list) = &mut sections else {
+            unreachable!()
+        };
+        let V::List(last) = &mut list[2] else {
+            unreachable!()
+        };
+        last[2] = pt(&[0.5 + 0.8660254 * 1.0, 0.5 * 1.0, 0.65]);
+        let e = apply(Op::Loft, Plane::Xy, &[sections.clone()])
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("last section is not flat"), "{e}");
+        // The same corner in a middle section is fine: only the caps must be flat.
+        let V::List(list) = &mut sections else {
+            unreachable!()
+        };
+        list.swap(1, 2);
+        assert!(apply(Op::Loft, Plane::Xy, &[sections]).is_ok());
+    }
+
+    #[test]
+    fn a_loft_body_is_not_cut_and_does_not_cut() {
+        let s = apply(
+            Op::Loft,
+            Plane::Xy,
+            &[winder_sections(2, 1.2, 30.0, 0.2, 0.25)],
+        )
+        .unwrap();
+        let b = apply(
+            Op::Box,
+            Plane::Xy,
+            &[pt(&[0.1, 0.01, 0.01]), pt(&[0.4, 0.2, 0.1])],
+        )
+        .unwrap();
+        for e in [cut(&s, &b), cut(&b, &s)] {
+            let e = e.unwrap_err().to_string();
+            assert!(e.contains("difference") && e.contains("loft body"), "{e}");
+        }
+        // A cutter that does not touch it leaves it as it is.
+        let far = apply(
+            Op::Box,
+            Plane::Xy,
+            &[pt(&[5.0, 5.0, 5.0]), pt(&[6.0, 6.0, 6.0])],
+        )
+        .unwrap();
+        assert!(cut(&s, &far).is_ok());
+    }
+
     #[test]
     fn loft_through_sections() {
         let sq = |dx: f64, z: f64| {
@@ -1773,7 +1985,10 @@ mod tests {
         )
         .unwrap();
         assert!((volume(&s) - 2.0).abs() < 1e-9, "{}", volume(&s));
-        assert!(flatten(&s).unwrap()[0].exact.is_none());
+        // Three flat sections: an exact loft body of the same volume (proposal 0027).
+        let body = body_of(&s);
+        assert!(matches!(body, Body::Loft { .. }), "{body:?}");
+        assert!((body.volume() - 2.0).abs() < 1e-9, "{}", body.volume());
         assert!(apply(Op::Loft, Plane::Xy, &[V::List(vec![sq(0.0, 0.0)])]).is_err());
     }
 
