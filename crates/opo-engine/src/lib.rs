@@ -16,6 +16,7 @@ use std::path::Path;
 use opo_model::{Lod, PartCategory, TypeDefinition};
 pub use opo_recipe::cuts;
 mod elements;
+mod shaped;
 pub use elements::{CutPart, SceneElement, merge_by_material};
 use opo_recipe::exact::Exact;
 pub use opo_recipe::exact::{Body, LoftFace, Loop, NurbsCurve, Profile, area_vector, loft_faces};
@@ -2215,6 +2216,7 @@ pub fn build_scene_with_elements(
             others,
             lod,
             whole,
+            (&top_lines, &bottom_lines, &faces),
         )?
     };
     // Each layer's volume, gross and net (proposal 0021), where the joins are the same at every
@@ -2287,6 +2289,38 @@ fn exact_layer(w: &Evaluated<'_>, index: usize) -> Result<Profile, Error> {
     }
 }
 
+/// The top lines, bottom lines and top faces of the walls of a scene, in the walls' order.
+type WallShapes<'a> = (
+    &'a [Option<opo_recipe::top_line::TopLine>],
+    &'a [Option<opo_recipe::top_line::TopLine>],
+    &'a [Option<opo_recipe::top_line::Face>],
+);
+
+/// One layer of a shaped wall (a top line, a bottom line, a top face) as an exact solid: its plan
+/// region between the wall's base and flat top, under the line and the face.
+fn shaped_layer_body(
+    sh: &shaped::WallShape<'_>,
+    region: &opo_recipe::MultiPolygon<f64>,
+) -> Result<Body, Error> {
+    let pieces = [(sh.base, sh.top, region.clone())];
+    let body = match (sh.line, sh.under) {
+        (None, None) => Profile::polygons(region)
+            .extruded(opo_recipe::Plane::Xy, sh.base, sh.top)
+            .ok_or_else(|| Error("a wall could not be extruded".into()))?,
+        (line, under) => {
+            let flat = opo_recipe::top_line::TopLine::flat(sh.top - sh.base);
+            top_line_body(sh.plan, line.unwrap_or(&flat), under, sh.base, &pieces)?
+        }
+    };
+    Ok(match sh.face {
+        Some(f) => match face_cutter(sh.plan, f, region, sh.base, sh.top - sh.base) {
+            Some(cutter) => cut_from(body, cutter),
+            None => body,
+        },
+        None => body,
+    })
+}
+
 /// Cut the walls and the other elements against each other (proposal 0011): fill each wall's
 /// cut layers, take what a wall lost from its solid, and return the other elements.
 #[allow(clippy::too_many_arguments)]
@@ -2299,6 +2333,7 @@ fn cut_elements(
     others: &[&Evaluated<'_>],
     lod: Lod,
     whole: &[(usize, usize)],
+    shapes: WallShapes<'_>,
 ) -> Result<Vec<SceneElement>, Error> {
     let heights = |w: &Evaluated<'_>| -> Result<(f64, f64), Error> {
         let n = |k: &str| {
@@ -2316,7 +2351,28 @@ fn cut_elements(
         all.push(if plan.curve.is_some() {
             cuts::Element::new(cuts::Kind::Other, Vec::new())
         } else {
-            cuts::Element::from_wall(j, bottom, top)
+            let mut element = cuts::Element::from_wall(j, bottom, top);
+            // A wall under a top line or a face, or over a bottom line, cuts the others as the
+            // solid it is (proposals 0019 and 0024), not as a prism to its flat height.
+            let shape = shaped::WallShape {
+                plan,
+                line: shapes.0[spans.len() - 1].as_ref(),
+                under: shapes.1[spans.len() - 1].as_ref(),
+                face: shapes.2[spans.len() - 1].as_ref(),
+                base: bottom,
+                top: plan.top,
+            };
+            if shape.is_shaped() {
+                for layer in &mut element.layers {
+                    layer.solid = Some(
+                        cuts::region_solids(&layer.region, bottom, top)
+                            .iter()
+                            .flat_map(|c| shape.trim(c))
+                            .collect(),
+                    );
+                }
+            }
+            element
         });
     }
     let reads = others
@@ -2338,6 +2394,17 @@ fn cut_elements(
         if plans[i].curve.is_some() {
             continue;
         }
+        // A wall under a top line or a face, or over a bottom line, is trimmed to its own shape
+        // after the cuts (proposals 0019 and 0024).
+        let shape = shaped::WallShape {
+            plan: &plans[i],
+            line: shapes.0[i].as_ref(),
+            under: shapes.1[i].as_ref(),
+            face: shapes.2[i].as_ref(),
+            base: spans[i].0,
+            top: plans[i].top,
+        };
+        let shape = shape.is_shaped().then_some(shape);
         let mut minus = Vec::new();
         for (k, ((layer, c), (region, material, _))) in all[i]
             .layers
@@ -2357,15 +2424,20 @@ fn cut_elements(
                     }
                 }
                 let was = elements::with_voids(&elements::whole(layer), &void_boxes[i]);
-                let from = elements::solid(&was);
+                let from = match &shape {
+                    Some(sh) => shaped_layer_body(sh, &layer.region)?,
+                    None => elements::solid(&was),
+                };
                 let mut cut_layer = c.clone();
                 cut_layer.volume = left.iter().map(Convex::volume).sum();
+                let left_for_section = left.clone();
                 cut_layer.solids = Some(left);
                 sw.cut.push(CutPart {
                     material: material.clone(),
                     body: elements::difference(&from, &c.beaten_by, &body_of),
                     volume: cut_layer.volume,
                     footprint: elements::footprint_of(&cut_layer),
+                    trimmed: shape.is_some().then(|| left_for_section.clone()),
                 });
                 let _ = k;
                 continue;
@@ -2378,6 +2450,7 @@ fn cut_elements(
                 body: elements::solid(&now),
                 volume: elements::volume(&now),
                 footprint: elements::footprint(&now),
+                trimmed: None,
             });
         }
         if !minus.is_empty() {

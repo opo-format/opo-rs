@@ -178,6 +178,11 @@ impl Convex {
     }
 
     /// The part with `n·p <= c`, if it has volume.
+    pub fn clipped(&self, n: V, c: f64) -> Option<Convex> {
+        self.clip(n, c)
+    }
+
+    /// The part with `n·p <= c`, if it has volume.
     fn clip(&self, n: V, c: f64) -> Option<Convex> {
         let mut faces: Vec<Vec<V>> = Vec::new();
         let mut on: Vec<V> = Vec::new();
