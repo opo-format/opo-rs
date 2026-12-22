@@ -1099,8 +1099,6 @@ pub(crate) fn call(name: &str, args: &[Value]) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     #[test]
     fn a_polyline_has_its_vector_area_without_integration() {
         let loop_of = |w: f64| Spline {
