@@ -491,6 +491,8 @@ impl Names<'_> {
 fn names(def: &TypeDefinition, errs: &mut Vec<String>) {
     let mut known: HashSet<String> = def.parameters.iter().map(|p| p.name.clone()).collect();
     known.extend(def.slots.iter().flatten().map(|s| s.name.clone()));
+    // Named constants of the type node (proposal 0042).
+    known.extend(def.values.iter().flat_map(|v| v.keys().cloned()));
     // The inputs an object accepts through its interface (they may be null).
     known.extend(def.interface.iter().flat_map(|i| i.inputs.iter().cloned()));
     known.extend(CONTEXT_ROOTS.iter().map(|s| s.to_string()));
@@ -995,6 +997,33 @@ mod tests {
         let mut c = vec![[1.0, 2.0, 3.1], [0.0, 0.0, 0.0]];
         assert!(!same_points(&mut a, &mut c));
         assert!(!same_points(&mut a, &mut vec![[0.0, 0.0, 0.0]]));
+    }
+
+    #[test]
+    fn constants_are_known_names() {
+        let spec = std::env::var_os("OPO_SPEC_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../opo-spec")
+            });
+        let dir = spec.join("conformance/fixtures/library/templates/IfcOpeningElement");
+        let mut def = load_type(&dir).unwrap();
+        def.rules
+            .get_or_insert_with(Default::default)
+            .derived
+            .get_or_insert_with(Vec::new)
+            .push(opo_model::Derived {
+                name: "pitched".into(),
+                expr: serde_json::from_value(json!("tube_pitch * 2")).unwrap(),
+                note: None,
+            });
+        let mut errs = Vec::new();
+        names(&def, &mut errs);
+        assert!(errs.iter().any(|e| e.contains("tube_pitch")), "{errs:?}");
+        def.values = Some(json!({"tube_pitch": 0.046}).as_object().unwrap().clone());
+        let mut errs = Vec::new();
+        names(&def, &mut errs);
+        assert!(!errs.iter().any(|e| e.contains("tube_pitch")), "{errs:?}");
     }
 
     #[test]
