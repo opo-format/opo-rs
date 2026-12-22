@@ -6,6 +6,10 @@ The rules for what is listed and when it may break are in [BREAKING-CHANGES.md](
 
 For a longer walk through a move, see [upgrading-the-engine.md](https://github.com/opo-format/opo/blob/main/docs/applications/upgrading-the-engine.md) in the standard.
 
+## Unreleased
+
+- `opo check` now warns when an object passes a value or input to a nested object (an `instance` step or call, or `reported`) that the nested object does not declare, and suggests the closest declared name. `opo_recipe::Evaluation` has a new field `warnings` (filled by `run`); end a struct literal with `warnings: Vec::new()`.
+
 ## 0.4.0 (breaking)
 
 ### Breaking for applications

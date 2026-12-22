@@ -102,7 +102,8 @@ pub struct Report {
     /// they block a stable release (decision 0017).
     pub to_verify: Vec<String>,
     /// Warnings that do not make the object invalid: a name of `opo::ifc.property_sets` with
-    /// no source, or with a key and a parameter whose values differ (proposal 0022).
+    /// no source, or with a key and a parameter whose values differ (proposal 0022); and a
+    /// nested object given a value or input it does not declare.
     pub warnings: Vec<String>,
 }
 
@@ -807,6 +808,11 @@ fn evaluation(
             for m in missing {
                 r.errors
                     .push(format!("{label}: material {m} not in opo::materials"));
+            }
+        }
+        for w in &ev.warnings {
+            if !r.warnings.contains(w) {
+                r.warnings.push(w.clone());
             }
         }
         if label == "default" {
