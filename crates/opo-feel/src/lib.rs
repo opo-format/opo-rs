@@ -24,6 +24,7 @@ mod layout;
 mod lexer;
 pub mod offset;
 mod parser;
+pub mod roof;
 mod value;
 
 pub use builtins::is_builtin;

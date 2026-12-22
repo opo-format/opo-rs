@@ -4,13 +4,15 @@
 use crate::Error;
 use crate::value::{EPSILON, Value};
 
-const NAMES: [&str; 43] = [
+const NAMES: [&str; 45] = [
     "layout",
     "component_for",
     "cells_with_component",
     "runs",
     "pieces",
     "support_runs",
+    "roof_planes",
+    "roof_planes_problem",
     "mm",
     "cm",
     "m",
@@ -174,6 +176,17 @@ pub(crate) fn call(name: &str, args: &[Value]) -> Result<Value, Error> {
         "support_runs" => {
             arity(name, args, |n| n == 1)?;
             expand(&args[0], "supports", "runs", "part")
+        }
+        // The slopes of a hip roof over any polygon (proposal 0034):
+        // `roof_planes(boundary, slopes, options)`. `null` when there is no roof;
+        // `roof_planes_problem` with the same arguments says why (and is `null` when there is one).
+        "roof_planes" | "roof_planes_problem" => {
+            arity(name, args, |n| n == 2 || n == 3)?;
+            match (name, crate::roof::call(args)) {
+                ("roof_planes", Ok(r)) => crate::roof::to_value(&r),
+                ("roof_planes_problem", Err(e)) => Value::String(e),
+                _ => Value::Null,
+            }
         }
         // Every piece of every cell of a grid that is not empty or subdivided, with the data of its cell:
         // `pieces(g)`. A piece replaces the cell's `outline`, `panel_outline`, `insets` and
@@ -460,6 +473,34 @@ mod tests {
         assert_eq!(ev("sublist([1, 2, 3], 5)"), ev("[]"));
         assert_eq!(ev("sublist([1, 2, 3], -9, 1)"), ev("[1]"));
         assert_eq!(ev("sublist([1, 2, 3], 2, 9)"), ev("[2, 3]"));
+    }
+
+    #[test]
+    fn roof_planes_reads_a_boundary_slopes_and_options() {
+        let b = "[[0, 0], [10, 0], [10, 6], [0, 6]]";
+        assert_eq!(ev(&format!("count(roof_planes({b}, 30).slopes)")), ev("4"));
+        assert_eq!(
+            ev(&format!("roof_planes({b}, 30).ridges[1].length")),
+            ev("4")
+        );
+        assert_eq!(
+            ev(&format!("count(roof_planes({b}, [30, 90, 30, 90]).gables)")),
+            ev("2")
+        );
+        assert_eq!(
+            ev(&format!("roof_planes({b}, 30, {{cut_height: 1}}).top.z")),
+            ev("1")
+        );
+        assert_eq!(ev(&format!("roof_planes({b}, 30).top")), Value::Null);
+        // No roof: null, and the problem says why.
+        assert_eq!(ev(&format!("roof_planes({b}, 120)")), Value::Null);
+        assert_eq!(ev(&format!("roof_planes({b}, [30, 30])")), Value::Null);
+        assert_eq!(ev(&format!("roof_planes_problem({b}, 30)")), Value::Null);
+        assert!(matches!(
+            ev(&format!("roof_planes_problem({b}, 120)")),
+            Value::String(s) if s.contains("120")
+        ));
+        assert_eq!(ev("roof_planes(1, 30)"), Value::Null);
     }
 
     #[test]
