@@ -151,16 +151,24 @@ fn check_parts(parts: &[Part], base: &Value) -> Vec<(bool, Value)> {
                 // Hardware (hinges, handles, spindles) is set into the part it is fixed to, a
                 // guard's post is set into the step it stands on, and the joints of small
                 // fittings touch: those are warnings, not errors.
-                let is = |p: &Part, n: &str| p.part.as_deref() == Some(n);
                 let fitting = |p: &Part| {
                     p.part
                         .as_deref()
                         .is_some_and(|n| n == "Hardware" || n.starts_with("Handle"))
                 };
+                // Parts that are fixed into what they hang on: a guard post, a hinge, a
+                // bracket, a valve.
+                let set_into = |p: &Part| {
+                    p.part.as_deref().is_some_and(|n| {
+                        ["Railing", "Hinge", "Bracket", "Valve"]
+                            .iter()
+                            .any(|k| n.starts_with(k))
+                    })
+                };
                 let (pa, pb) = (solids[a].0, solids[b].0);
                 let set_in = fitting(pa)
                     || fitting(pb)
-                    || ((is(pa, "Railing") || is(pb, "Railing")) && v <= SET_IN)
+                    || ((set_into(pa) || set_into(pb)) && v <= SET_IN)
                     || v <= JOINT;
                 let kind = if set_in { "set-in-overlap" } else { "overlap" };
                 out.push((!set_in, add(kind, f)));
