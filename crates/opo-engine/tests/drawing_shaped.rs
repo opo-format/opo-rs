@@ -145,3 +145,58 @@ fn a_bent_wall_is_drawn_as_high_as_its_line_on_each_leg() {
     near(drawn(&w, DrawingCut::SectionX(1.75)), 0.2 * 2.5);
     near(drawn(&w, DrawingCut::SectionY(1.75)), 0.2 * 3.5);
 }
+
+#[test]
+fn a_gable_wall_on_a_slab_is_cut_by_its_true_shape_in_the_scene() {
+    use opo_engine::build_scene_with_elements;
+    let (lib, o) = load();
+    let so = lib
+        .load(&spec().join("conformance/fixtures/library/templates/IfcSlab"))
+        .unwrap();
+    // Plaster 0.02 (finish) and block 0.2 (core), 6 m along x, its base 0.26 m below the
+    // storey, under a gable 3 m high at the ends and 4.5 m in the middle (above the base).
+    let w = wall(
+        &lib,
+        &o,
+        json!({
+            "layers": [
+                {"material": "plaster", "thickness": 0.02, "function": "finish"},
+                {"material": "concrete_block", "thickness": 0.2, "function": "structure", "core": true},
+            ],
+            "base_offset": -0.26,
+        }),
+        json!({"path": [[0, 0], [6, 0]], "top_line": [[0, 3], [3, 4.5], [6, 3]]}),
+    );
+    // A slab under all of it, its top at the storey: screed 0.06 over concrete 0.2 (core).
+    let s = so
+        .evaluate_in(
+            &lib,
+            &object(&json!({
+                "layers": [
+                    {"material": "screed", "thickness": 0.06, "function": "finish"},
+                    {"material": "concrete", "thickness": 0.2, "function": "structure", "core": true},
+                ],
+                "elevation_offset": 0.0,
+            })),
+            &object(&json!({"boundary": [[-1, -1], [7, -1], [7, 1], [-1, 1]]})),
+            None,
+            &Context::default(),
+        )
+        .unwrap();
+    let scene = build_scene_with_elements(&[&w], &[], &[&s], Lod::Medium, &[], &[]).unwrap();
+    let v: Vec<f64> = scene.walls[0].cut.iter().map(|p| p.volume).collect();
+    // The gable in elevation is 6 x 3 + 6 x 1.5 / 2 = 22.5 m²; the slab's concrete takes the
+    // plaster at the foot, 6 m by 0.02 m by 0.2 m; the block, a core, keeps all.
+    near(v[0], 0.02 * 22.5 - 6.0 * 0.02 * 0.2);
+    near(v[1], 0.2 * 22.5);
+    // The wall's solid loses the same.
+    near(
+        scene.walls[0].body.exact_volume().unwrap(),
+        0.22 * 22.5 - 6.0 * 0.02 * 0.2,
+    );
+    // The slab loses the block where the wall stands on it, 6 m by 0.2 m through both its
+    // layers, and keeps the rest.
+    let slab: Vec<f64> = scene.elements[0].layers.iter().map(|p| p.volume).collect();
+    near(slab[0], 8.0 * 2.0 * 0.06 - 6.0 * 0.2 * 0.06);
+    near(slab[1], 8.0 * 2.0 * 0.2 - 6.0 * 0.2 * 0.2);
+}

@@ -1533,6 +1533,54 @@ pub fn scene_drawing(
     Ok(out)
 }
 
+/// Where two plan regions overlap, keeping their own corners.
+fn meet(
+    a: &opo_recipe::MultiPolygon<f64>,
+    b: &opo_recipe::MultiPolygon<f64>,
+) -> opo_recipe::MultiPolygon<f64> {
+    let outside = opo_recipe::joins::difference_exact(a, b);
+    opo_recipe::joins::difference_exact(a, &outside)
+}
+
+/// The exact solid of one layer of a wall under a top line or a top face, or over a bottom line,
+/// built as the wall's own solid is: `region` is the layer's plan area. `None` for an empty
+/// region.
+fn shaped_layer_body(
+    plan: &opo_recipe::joins::WallPlan,
+    top_line: Option<&opo_recipe::top_line::TopLine>,
+    bottom_line: Option<&opo_recipe::top_line::TopLine>,
+    face: Option<&opo_recipe::top_line::Face>,
+    region: &opo_recipe::MultiPolygon<f64>,
+) -> Result<Option<Body>, Error> {
+    if region.0.is_empty() {
+        return Ok(None);
+    }
+    let bottom = plan.bottom;
+    let body = if top_line.is_some() || bottom_line.is_some() {
+        let pieces = vec![(bottom, plan.top, region.clone())];
+        let line = top_line
+            .cloned()
+            .unwrap_or_else(|| opo_recipe::top_line::TopLine::flat(plan.top - bottom));
+        if plan.path.len() > 2 {
+            bent_body(plan, &line, bottom_line, bottom, &pieces)?
+        } else {
+            top_line_body(plan, &line, bottom_line, bottom, &pieces)?
+        }
+    } else {
+        match elements::extruded(region, bottom, plan.top) {
+            Some(b) => b,
+            None => return Ok(None),
+        }
+    };
+    Ok(Some(match face {
+        Some(f) => match face_cutter(plan, f, region, bottom, plan.top - bottom) {
+            Some(cutter) => cut_from(body, cutter),
+            None => body,
+        },
+        None => body,
+    }))
+}
+
 /// Places a point of a wall's own section or plan in a drawing.
 type ToDrawing = Box<dyn Fn([f64; 2]) -> [f64; 2]>;
 
@@ -2435,12 +2483,9 @@ fn cut_elements(
         let i = all.len();
         all.push(if plan.curve.is_some() {
             cuts::Element::new(cuts::Kind::Other, Vec::new())
-        } else if drawn.is_some()
-            && (top_lines[i].is_some() || bottom_lines[i].is_some() || faces[i].is_some())
-        {
-            // For a drawing, a wall under a top line or a top face, or over a bottom line, is
-            // cut by its true shape. The scene's own results keep the flat wall for now: a wall
-            // held as solids loses nothing from its body here (see the branch for solids below).
+        } else if top_lines[i].is_some() || bottom_lines[i].is_some() || faces[i].is_some() {
+            // A wall under a top line or a top face, or over a bottom line, is cut by its true
+            // shape (proposals 0019, 0024).
             cuts::Element::from_shaped_wall(
                 j,
                 &cuts::WallShape {
@@ -2464,9 +2509,36 @@ fn cut_elements(
         .collect::<Result<Vec<_>, _>>()?;
     all.extend(reads.iter().map(|r| r.element.clone()));
     let result = cuts::cut(&all, whole);
+    // The exact solid of each layer of a wall under a top line or a top face, or over a bottom
+    // line, before the cuts.
+    let mut shaped: Vec<Option<Vec<Option<Body>>>> = Vec::new();
+    for (i, (plan, j)) in plans.iter().zip(joined).enumerate() {
+        let lined = top_lines[i].is_some() || bottom_lines[i].is_some() || faces[i].is_some();
+        shaped.push(if plan.curve.is_none() && lined {
+            Some(
+                j.layers
+                    .iter()
+                    .map(|(region, _, _)| {
+                        shaped_layer_body(
+                            plan,
+                            top_lines[i].as_ref(),
+                            bottom_lines[i].as_ref(),
+                            faces[i].as_ref(),
+                            region,
+                        )
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
+            )
+        } else {
+            None
+        });
+    }
     // The original solid of a layer, by (element, layer), for the layers that cut it.
     let body_of = |(e, l): (usize, usize)| -> Option<Body> {
         if e < walls.len() {
+            if let Some(bodies) = &shaped[e] {
+                return bodies.get(l).cloned().flatten();
+            }
             let layer = all[e].layers.get(l)?;
             elements::extruded(&layer.region, layer.bottom, layer.top)
         } else {
@@ -2505,8 +2577,44 @@ fn cut_elements(
                 // Beaten by a sloped or leaning layer: the layer's solids, less the openings.
                 use opo_recipe::convex::Convex;
                 let left: Vec<Convex> = without_voids(solids.clone(), &void_boxes[i]);
-                let was = elements::with_voids(&elements::whole(layer), &void_boxes[i]);
-                let from = elements::solid(&was);
+                let from = match shaped[i].as_ref().and_then(|b| b.get(k).cloned().flatten()) {
+                    // The layer's exact solid less the openings, each as the part of its box
+                    // over the layer.
+                    Some(b) => {
+                        let voids: Vec<Body> = void_boxes[i]
+                            .iter()
+                            .filter_map(|(foot, a, z)| {
+                                elements::extruded(&meet(&layer.region, foot), *a, *z)
+                            })
+                            .collect();
+                        if voids.is_empty() {
+                            b
+                        } else {
+                            Body::Difference {
+                                from: Box::new(b),
+                                minus: voids,
+                            }
+                        }
+                    }
+                    None => elements::solid(&elements::with_voids(
+                        &elements::whole(layer),
+                        &void_boxes[i],
+                    )),
+                };
+                // What a flat layer took from this one is taken from the wall's solid too: the
+                // cutting layer's prism over this layer's plan region and heights.
+                for &(e, l) in &c.beaten_by {
+                    let Some(by) = all.get(e).and_then(|x| x.layers.get(l)) else {
+                        continue;
+                    };
+                    if by.solid.is_some() {
+                        continue;
+                    }
+                    let (lo, hi) = (by.bottom.max(layer.bottom), by.top.min(layer.top));
+                    if hi > lo {
+                        minus.extend(elements::extruded(&meet(&layer.region, &by.region), lo, hi));
+                    }
+                }
                 let mut cut_layer = c.clone();
                 cut_layer.volume = left.iter().map(Convex::volume).sum();
                 cut_layer.solids = Some(left);
