@@ -1370,9 +1370,10 @@ pub fn build_scene_with_elements(
 #[derive(Debug, Clone, PartialEq)]
 pub struct DrawnRegion {
     /// The element it belongs to, as a position in the list of all elements: the walls first,
-    /// then the other elements, in the order given.
+    /// then the other elements, then the hosted objects, each in the order given.
     pub element: usize,
-    /// The layer of that element, in the order of its model (a wall's front to back).
+    /// The layer of that element, in the order of its model (a wall's front to back), or for
+    /// a hosted object the part, in the order of its model.
     pub layer: usize,
     /// The layer's material key.
     pub material: Option<String>,
@@ -1397,7 +1398,12 @@ pub struct DrawnRegion {
 /// (`view.cut_height`) draws a wall whose layers wrap from its layers in plan
 /// ([`SceneWall::layers`]), wrapped round the sides of its openings. What the other elements
 /// took from such a wall is then taken out of it. Elsewhere layers are cut square at
-/// openings, and an opening is taken out as the box round it. A wall along an arc is drawn from its plan as joined, flat between
+/// openings, and an opening is taken out as the box round it.
+///
+/// In a section, the hosted objects (doors, windows) are drawn too: each part of the object's
+/// model (at `lod`) that the plane cuts, with the part's material. A part whose solid is not
+/// made of straight-edged extrusions (a curved or subtracted solid) is left out. A plan draws
+/// no hosted objects; their plan symbols are drawn by `opo scene`. A wall along an arc is drawn from its plan as joined, flat between
 /// its bottom and top, and an element whose layers are not straight-edged solids (an arc) is
 /// left out.
 #[allow(clippy::too_many_arguments)]
@@ -1494,6 +1500,32 @@ pub fn scene_drawing(
                     material,
                     region,
                 });
+            }
+        }
+    }
+    // The hosted objects in a section: each part that the plane cuts.
+    if !matches!(plane, cuts::DrawingCut::Plan(_)) {
+        let first = walls.len() + others.len();
+        for (k, o) in scene.objects.iter().enumerate() {
+            for (l, part) in o.parts.iter().enumerate() {
+                let Some(solids) = opo_recipe::convex::from_body(&part.body) else {
+                    continue;
+                };
+                let cut = cuts::CutLayer {
+                    pieces: Vec::new(),
+                    volume: 0.0,
+                    solids: Some(solids),
+                    beaten_by: Vec::new(),
+                };
+                let region = cut.drawn(plane);
+                if !region.0.is_empty() {
+                    out.push(DrawnRegion {
+                        element: first + k,
+                        layer: l,
+                        material: part.material.clone(),
+                        region,
+                    });
+                }
             }
         }
     }

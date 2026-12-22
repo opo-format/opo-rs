@@ -87,7 +87,8 @@ Commands:
           taken out, and regions of one material merged with no line between them.
           SPEC.json as for 'exact' (\"lod\" and \"scale\" as for 'scene'). --cut x=C or
           y=C draws a section on that plane, z=C a plan at that height above the storey
-          (default: a plan at the context's cut height).
+          (default: a plan at the context's cut height). A section also cuts the doors and
+          windows placed in the walls.
 
 Options:
   --root DIR   Folder that object ids 'opo-format.org/<path>' resolve under (default: .)
@@ -776,6 +777,8 @@ fn draw(args: &[String]) -> Result<bool, String> {
             .walls
             .iter()
             .chain(s.others)
+            .copied()
+            .chain(s.objects.iter().map(|p| p.object))
             .map(|e| e.object().definition())
             .collect();
         let cut: Vec<_> = regions

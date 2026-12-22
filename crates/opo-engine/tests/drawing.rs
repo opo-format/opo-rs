@@ -332,3 +332,62 @@ fn a_plan_at_the_cut_height_wraps_round_the_sides_of_an_opening() {
         near(*a, *b);
     }
 }
+
+#[test]
+fn a_section_through_a_door_draws_its_parts() {
+    use opo_engine::build_scene;
+    let lib = Library::new(&fixtures());
+    let wo = template(&lib, "IfcWall");
+    let w = wo
+        .evaluate(
+            &lib,
+            &Map::new(),
+            &map(json!({"path": [[0, 0], [4, 0]]})),
+            None,
+        )
+        .unwrap();
+    let door = lib
+        .load(&fixtures().join("examples/door/single-swing-door"))
+        .unwrap();
+    let d = door
+        .evaluate(&lib, &Map::new(), &Map::new(), Some(&w.provides().unwrap()))
+        .unwrap();
+    let place = [Placement::new(&d, 0, 1.5)];
+    // Where the door's parts are along the wall.
+    let scene = build_scene(&[&w], &place, Lod::Medium).unwrap();
+    let [mut lo, mut hi] = [f64::MAX, f64::MIN];
+    let mut cut_parts = 0;
+    for p in &scene.objects[0].parts {
+        if let Some(solids) = opo_recipe::convex::from_body(&p.body) {
+            cut_parts += 1;
+            for s in &solids {
+                let [a, b] = s.bounds();
+                lo = lo.min(a[0]);
+                hi = hi.max(b[0]);
+            }
+        }
+    }
+    assert!(
+        cut_parts > 0 && lo < hi,
+        "the door has straight-edged parts"
+    );
+    let draw = |plane| scene_drawing(&[&w], &place, &[], Lod::Medium, &[], &[], plane).unwrap();
+    // Through the middle of the door: its parts are drawn after the wall's layers, as element
+    // 1, inside the wall's height.
+    let middle = draw(DrawingCut::SectionX((lo + hi) / 2.0));
+    let door_regions: Vec<_> = middle.iter().filter(|r| r.element == 1).collect();
+    assert!(!door_regions.is_empty());
+    for r in &door_regions {
+        for p in &r.region.0 {
+            for c in p.exterior().coords() {
+                assert!(c.y > -1e-9 && c.y < 3.0 + 1e-9, "{c:?}");
+            }
+        }
+    }
+    assert!(middle.iter().all(|r| r.element <= 1));
+    // Beside the door, and in a plan, no part of it is drawn.
+    let beside = draw(DrawingCut::SectionX(hi + 0.3));
+    assert!(beside.iter().all(|r| r.element == 0));
+    let plan = draw(DrawingCut::Plan(1.2));
+    assert!(plan.iter().all(|r| r.element == 0));
+}
