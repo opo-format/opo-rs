@@ -56,7 +56,7 @@ jobs:
       - name: "Build the library with this opo"
         run: |
           cargo build --release -p opo-cli
-          cargo build --release -p opo-ifc --example library_ifc --example building_ifc
+          cargo build --release -p opo-ifc --example library_ifc --example building_ifc --example house_ifc
           cd library
           OPO=$GITHUB_WORKSPACE/target/release/opo just build
       - name: "Write every object as IFC"
@@ -72,3 +72,5 @@ jobs:
           .venv/bin/python -I ci/validate_library_ifc.py ifc-run.log ifc-out
           target/release/examples/building_ifc library/build building.ifc
           .venv/bin/python -I ci/validate_building_ifc.py building.ifc
+          target/release/examples/house_ifc library/build house.ifc
+          .venv/bin/python -I ci/validate_house_ifc.py house.ifc
