@@ -130,11 +130,24 @@ fn a_walls_lengths_and_areas_come_from_its_solid() {
         v[0]
     };
 
+    // The template spells the footprint areas as IFC does (`Footprint`); older copies of the
+    // fixture used `FootPrint`, so both are read.
+    let foot = |f: &str, name: &str| {
+        let mut v = quantity(f, "IFCQUANTITYAREA", name);
+        v.extend(quantity(
+            f,
+            "IFCQUANTITYAREA",
+            &name.replace("Footprint", "FootPrint"),
+        ));
+        v
+    };
+
     // Without an opening: 5 m long, 3 m high, 0.2 m thick.
     let f = opo_ifc::write_all(&walls, &[], &[], &opts).unwrap();
     assert!((one(&f, "IFCQUANTITYLENGTH", "Length") - 5.0).abs() < 1e-9);
-    assert!((one(&f, "IFCQUANTITYAREA", "GrossFootPrintArea") - 1.0).abs() < 1e-9);
-    assert!((one(&f, "IFCQUANTITYAREA", "NetFootPrintArea") - 1.0).abs() < 1e-9);
+    assert!((foot(&f, "GrossFootprintArea")[0] - 1.0).abs() < 1e-9);
+    assert_eq!(foot(&f, "GrossFootprintArea").len(), 1);
+    assert!((foot(&f, "NetFootprintArea")[0] - 1.0).abs() < 1e-9);
     assert!((one(&f, "IFCQUANTITYAREA", "GrossSideArea") - 15.0).abs() < 1e-9);
     assert!((one(&f, "IFCQUANTITYAREA", "NetSideArea") - 15.0).abs() < 1e-9);
     assert!((one(&f, "IFCQUANTITYWEIGHT", "GrossWeight") - 7500.0).abs() < 1e-6);
@@ -147,7 +160,7 @@ fn a_walls_lengths_and_areas_come_from_its_solid() {
     assert!((one(&f, "IFCQUANTITYAREA", "GrossSideArea") - 15.0).abs() < 1e-9);
     let net_side = one(&f, "IFCQUANTITYAREA", "NetSideArea");
     assert!(net_side < 15.0 - 1.0 && net_side > 10.0, "{net_side}");
-    assert!(quantity(&f, "IFCQUANTITYAREA", "NetFootPrintArea").is_empty());
+    assert!(foot(&f, "NetFootprintArea").is_empty());
     let net_weight = one(&f, "IFCQUANTITYWEIGHT", "NetWeight");
     assert!((net_weight - net_side * 0.2 * 2500.0).abs() < 1e-6);
 }
