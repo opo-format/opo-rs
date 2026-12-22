@@ -776,7 +776,8 @@ impl Body {
     /// straight edges: it takes out its cross-section square to its direction times the
     /// thickness of the body square to its faces over the cosine between the two (a hole of
     /// area *A* cut straight down through a slab of thickness *t* sloped at *α* takes out
-    /// *A·t/cos α*). Several cutters are taken not to overlap each other when one is curved.
+    /// *A·t/cos α*). Cutters may share space: a curved one takes out only what the straight ones
+    /// left, by the share of its faceted form still in the body.
     /// Any other pair is refused with the reason.
     pub fn exact_volume(&self) -> Result<f64, String> {
         let Body::Difference { from, minus } = self else {
@@ -788,18 +789,6 @@ impl Body {
             minus: first,
         } = &**from
         {
-            // Only a curved cutter is measured apart from the others, and then each takes its
-            // volume out whole: cutters that share space would be counted twice. Straight-edged
-            // cutters are taken one after the other and need no such care.
-            let curved = |b: &Body| crate::convex::from_body(b).is_none();
-            if (first.iter().any(curved) || minus.iter().any(curved))
-                && cutters_overlap(first, minus)
-            {
-                return Err(
-                    "a body cut twice by cutters that share space, one of them curved, is not measured exactly"
-                        .to_string(),
-                );
-            }
             let mut all = first.clone();
             all.extend(minus.iter().cloned());
             return Body::Difference {
@@ -870,8 +859,56 @@ impl Body {
             left = next;
         }
         let mut v: f64 = left.iter().map(crate::convex::Convex::volume).sum();
+        // The cutters cut the body into `left`, so a curved cutter that meets one of them takes
+        // out only what is still there: its whole volume (taken right through the body, which
+        // is checked) times the share of its faceted form that `left` holds. Each curved cutter
+        // is taken out of `left` in turn, so two curved cutters do not count their overlap twice.
+        let many = curved.len() > 1;
         for m in curved {
-            v -= through_or_cylinder(from, &pieces, m)?;
+            let whole = through_or_cylinder(from, &pieces, m)?;
+            let Some(parts) = crate::convex::from_body(&m.faceted(96)) else {
+                return Err("a cutter with curved edges is measured only in one extrusion".into());
+            };
+            let meets = |held: &[crate::convex::Convex]| -> f64 {
+                let mut sum = 0.0;
+                for c in &parts {
+                    let cb = c.bounds();
+                    for p in held {
+                        if boxes_apart(&p.bounds(), &cb) {
+                            continue;
+                        }
+                        if let Some(x) = p.meet(c) {
+                            sum += x.volume();
+                        }
+                    }
+                }
+                sum
+            };
+            let all = meets(&pieces);
+            let kept = meets(&left);
+            if all > 0.0 {
+                v -= whole * (kept / all).min(1.0);
+            }
+            if many {
+                let mut next = Vec::with_capacity(left.len() + 8);
+                for p in left {
+                    let mut rest = vec![p];
+                    for c in &parts {
+                        let cb = c.bounds();
+                        let mut again = Vec::with_capacity(rest.len() + 4);
+                        for q in rest {
+                            if boxes_apart(&q.bounds(), &cb) {
+                                again.push(q);
+                            } else {
+                                again.extend(q.minus(c));
+                            }
+                        }
+                        rest = again;
+                    }
+                    next.extend(rest);
+                }
+                left = next;
+            }
         }
         Ok(v)
     }
@@ -1607,42 +1644,6 @@ fn curved_prism_minus_boxes(from: &Body, minus: &[Body]) -> Option<f64> {
     Some(from.volume() - taken)
 }
 
-/// Whether any cutter of `a` shares space with any cutter of `b`: found on the straight-edged
-/// approximation of curved cutters where it can be made, else by the boxes around them (a box
-/// is a yes where the cutters might meet, so a refusal is never wrong, only early).
-fn cutters_overlap(a: &[Body], b: &[Body]) -> bool {
-    let pieces = |x: &Body| crate::convex::from_body(&x.faceted(24));
-    for x in a {
-        for y in b {
-            match (pieces(x), pieces(y)) {
-                (Some(px), Some(py)) => {
-                    for p in &px {
-                        for c in &py {
-                            let left: f64 =
-                                p.minus(c).iter().map(crate::convex::Convex::volume).sum();
-                            if p.volume() - left > 1e-9 {
-                                return true;
-                            }
-                        }
-                    }
-                }
-                _ => {
-                    if let (Some((lo1, hi1)), Some((lo2, hi2))) =
-                        (crate::chord::bounds(x), crate::chord::bounds(y))
-                    {
-                        if (0..3).all(|k| lo1[k] < hi2[k] - 1e-9 && lo2[k] < hi1[k] - 1e-9) {
-                            return true;
-                        }
-                    } else {
-                        return true;
-                    }
-                }
-            }
-        }
-    }
-    false
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1668,6 +1669,35 @@ mod tests {
         };
         assert!(slanted.surface_area().is_none());
         assert!(Body::Union { of: vec![b] }.surface_area().is_none());
+    }
+
+    #[test]
+    fn a_round_hole_over_the_crossing_of_two_slots_loses_only_what_is_left() {
+        // A 6 x 4 x 0.015 m tile layer with two 3 mm slots crossing at (3, 2), and a round
+        // hole of radius 0.1 m over the crossing. The joints hold no tile, so the hole takes
+        // out the circle less the two strips (each a circle segment band) added back once.
+        let tile = Body::cuboid([0.0, 0.0, 0.0], [6.0, 4.0, 0.015]);
+        let slot_x = Body::cuboid([-0.1, 1.9985, -0.1], [6.1, 2.0015, 0.2]);
+        let slot_y = Body::cuboid([2.9985, -0.1, -0.1], [3.0015, 4.1, 0.2]);
+        let hole = Body::Extrusion {
+            outer: Loop::circle([3.0, 2.0], 0.1, -0.05),
+            holes: vec![],
+            direction: [0.0, 0.0, 0.1],
+        };
+        let cut = Body::Difference {
+            from: Box::new(Body::Difference {
+                from: Box::new(tile),
+                minus: vec![slot_x, slot_y],
+            }),
+            minus: vec![hole],
+        };
+        let (r, h) = (0.1_f64, 0.0015_f64);
+        let band = 2.0 * (h * (r * r - h * h).sqrt() + r * r * (h / r).asin());
+        let area = std::f64::consts::PI * r * r - (2.0 * band - 4.0 * h * h);
+        let slots = 6.0 * 0.003 * 0.015 + 4.0 * 0.003 * 0.015 - 0.003 * 0.003 * 0.015;
+        let want = 6.0 * 4.0 * 0.015 - slots - area * 0.015;
+        let v = cut.exact_volume().unwrap();
+        assert!((v - want).abs() < 1e-8, "{v} {want}");
     }
 
     #[test]
