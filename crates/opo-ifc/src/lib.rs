@@ -3072,13 +3072,21 @@ fn measure(kind: &str, v: &Json) -> Option<String> {
 
 /// A value typed by the IFC property template of its set where the writer knows it
 /// (proposal 0022 §3): the lining and panel sets of a door. Otherwise by the JSON type.
+///
+/// The types are those of the IFC 4.3 templates: thicknesses that may be 0 (a door with no
+/// threshold, a lining or transom of no thickness) are `IfcNonNegativeLengthMeasure`, the
+/// other lengths `IfcPositiveLengthMeasure`, which cannot hold 0.
 fn template_measure(set: &str, name: &str, v: &Json) -> Option<String> {
     let number = v.as_f64();
     match (set, name, number) {
         (
             "Pset_DoorLiningProperties",
-            "LiningDepth" | "LiningThickness" | "ThresholdDepth" | "ThresholdThickness"
-            | "CasingThickness" | "CasingDepth" | "TransomThickness",
+            "LiningThickness" | "ThresholdThickness" | "TransomThickness",
+            Some(x),
+        ) => Some(format!("IFCNONNEGATIVELENGTHMEASURE({})", real(x))),
+        (
+            "Pset_DoorLiningProperties",
+            "LiningDepth" | "ThresholdDepth" | "CasingThickness" | "CasingDepth",
             Some(x),
         )
         | ("Pset_DoorPanelProperties", "PanelDepth", Some(x)) => {
