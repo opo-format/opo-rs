@@ -47,8 +47,12 @@
 //!   one part that is a vertical extrusion; a free object without plan symbols gets the
 //!   outlines of its vertical extrusions as its `FootPrint`.
 //!
-//! Not yet written: other areas and lengths of objects other than walls (surface areas,
-//! `Length`).
+//! - objects other than walls: the surface area of an object with one part that is an
+//!   extrusion (`OuterSurfaceArea`, `GrossSurfaceArea`, `NetSurfaceArea`, `TotalSurfaceArea`;
+//!   curved edges only when the extrusion is square to its profile), and `Length` of such an
+//!   object when the extrusion is square to its profile (not for an `IfcSlab`).
+//!
+//! Not written: areas of objects with several parts or with revolved or cut solids.
 //!
 //! The same scene, options and seed always give the same file: GlobalIds are derived from
 //! the seed and each entity's place in the scene.
@@ -1524,6 +1528,7 @@ struct Measured {
     net_footprint_area: Option<f64>,
     gross_side_area: Option<f64>,
     net_side_area: Option<f64>,
+    surface_area: Option<f64>,
 }
 
 impl Measured {
@@ -1557,6 +1562,27 @@ impl Measured {
             net_weight: weight,
             gross_footprint_area: footprint,
             net_footprint_area: footprint,
+            // Like the footprint, exact for one part only: the faces of several parts may
+            // touch or overlap.
+            surface_area: match parts {
+                [only] => only.body.surface_area(),
+                _ => None,
+            },
+            // The length of a linear element is its extrusion distance, when the profile is
+            // square to the direction. A slab's `Length` is not its thickness: not measured.
+            length: match parts {
+                [only]
+                    if !ev
+                        .object()
+                        .definition()
+                        .ifc
+                        .class
+                        .eq_ignore_ascii_case("IfcSlab") =>
+                {
+                    square_extrusion_length(&only.body)
+                }
+                _ => None,
+            },
             ..Measured::default()
         }
     }
@@ -1638,9 +1664,33 @@ impl Measured {
             "NetFootPrintArea" => self.net_footprint_area,
             "GrossSideArea" => self.gross_side_area,
             "NetSideArea" => self.net_side_area,
+            "OuterSurfaceArea" | "GrossSurfaceArea" | "NetSurfaceArea" | "TotalSurfaceArea" => {
+                self.surface_area
+            }
             _ => None,
         }
     }
+}
+
+/// The distance of an extrusion whose direction is square to the plane of its profile, or
+/// `None` (any other body, or a slanted extrusion).
+fn square_extrusion_length(body: &Body) -> Option<f64> {
+    let Body::Extrusion {
+        outer,
+        direction: d,
+        ..
+    } = body
+    else {
+        return None;
+    };
+    let n = outer.vector_area();
+    let cross = [
+        n[1] * d[2] - n[2] * d[1],
+        n[2] * d[0] - n[0] * d[2],
+        n[0] * d[1] - n[1] * d[0],
+    ];
+    let norm = |a: [f64; 3]| (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
+    (norm(cross) <= 1e-9 * norm(n) * norm(*d)).then(|| norm(*d))
 }
 
 /// The area in plan of a solid made of vertical extrusions (its footprint), or `None`.
