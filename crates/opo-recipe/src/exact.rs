@@ -801,12 +801,52 @@ impl Body {
             Body::Union { of } => of.iter().map(Body::volume).sum(),
             // Not measurable exactly (curved edges): the straight-edged body with 512 chords
             // to a curve, within a few parts in a million, else the plain difference.
-            Body::Difference { from, minus } => self.exact_volume().unwrap_or_else(|_| {
-                self.faceted(512)
-                    .exact_volume()
-                    .unwrap_or_else(|_| from.volume() - minus.iter().map(Body::volume).sum::<f64>())
-            }),
+            Body::Difference { from, minus } => {
+                self.try_volume().map(|m| m.value).unwrap_or_else(|why| {
+                    if std::env::var_os("OPO_VOLUME_REPORT").is_some() {
+                        eprintln!("opo: volume not measured exactly: {why}");
+                    }
+                    // For a caller that has nowhere to say "not measured" (use `try_volume` where
+                    // there is): the plain difference, kept between nothing and the body cut from
+                    // (cutters that share space are counted twice there), never a negative volume.
+                    let whole = from.volume();
+                    (whole - minus.iter().map(Body::volume).sum::<f64>()).clamp(0.0, whole.max(0.0))
+                })
+            }
         }
+    }
+
+    /// The volume and how well it is known: [`Body::exact_volume`] where that can be done (no
+    /// tolerance), else the straight-edged form with 512, then 128, then 48 chords to a curve,
+    /// each within a fixed number of cutting steps (so the answer is the same on every machine),
+    /// with the tolerance of the chords. `Err` with the reason when none could be measured: the
+    /// volume is then *not measured*, and a quantity list must leave it empty (opo-rs#385).
+    pub fn try_volume(&self) -> Result<MeasuredVolume, String> {
+        let Body::Difference { .. } = self else {
+            return Ok(MeasuredVolume {
+                value: self.volume(),
+                tolerance: 0.0,
+            });
+        };
+        let why = match self.exact_volume() {
+            Ok(value) => {
+                return Ok(MeasuredVolume {
+                    value,
+                    tolerance: 0.0,
+                });
+            }
+            Err(why) => why,
+        };
+        // Relative errors of straight chords for a curve (about (pi / n)^2 / 6 of a circle's
+        // area, rounded up).
+        for (chords, tolerance) in [(512, 1e-5), (128, 2e-4), (48, 2e-3)] {
+            if let Some(value) =
+                with_work_limit(WORK_PER_FORM, || self.faceted(chords).exact_volume())
+            {
+                return Ok(MeasuredVolume { value, tolerance });
+            }
+        }
+        Err(why)
     }
 
     /// Whether this is a face (a surface with no volume, proposal 0033) or a union of faces
@@ -1030,8 +1070,10 @@ impl Body {
             for p in left {
                 if boxes_apart(&p.bounds(), &cb) {
                     next.push(p);
-                } else {
+                } else if spend_work() {
                     next.extend(p.minus(c));
+                } else {
+                    return Err("measuring took too many steps".to_string());
                 }
             }
             left = next;
@@ -1563,6 +1605,56 @@ fn through_or_cylinder(
     })
 }
 
+/// The cutting steps allowed to each chord form in [`Body::try_volume`].
+const WORK_PER_FORM: u64 = 300_000;
+
+/// A volume with how well it is known.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MeasuredVolume {
+    /// The volume, in cubic metres.
+    pub value: f64,
+    /// The relative error it may have: 0 for an exact volume, else that of the straight chords
+    /// the curves were measured with.
+    pub tolerance: f64,
+}
+
+thread_local! {
+    /// How many cutting steps are left to the measuring started by [`with_work_limit`], if one
+    /// is running. Counted in steps, not seconds, so the answer is the same on every machine.
+    static WORK: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Count one cutting step against the limit of [`with_work_limit`]; `false` once it is spent.
+fn spend_work() -> bool {
+    WORK.with(|w| match w.get() {
+        None => true,
+        Some(0) => false,
+        Some(n) => {
+            w.set(Some(n - 1));
+            true
+        }
+    })
+}
+
+/// Whether the limit of [`with_work_limit`] has been spent.
+fn out_of_work() -> bool {
+    WORK.with(|w| w.get() == Some(0))
+}
+
+/// Run `measure` with at most `steps` cutting steps: `Some(volume)` if it finished inside the
+/// limit and measured, `None` if it was refused or the steps ran out.
+fn with_work_limit(steps: u64, measure: impl FnOnce() -> Result<f64, String>) -> Option<f64> {
+    let before = WORK.with(|w| w.get());
+    WORK.with(|w| w.set(Some(before.map_or(steps, |b| b.min(steps)))));
+    let result = measure();
+    let spent = out_of_work();
+    WORK.with(|w| w.set(before));
+    if spent {
+        return None;
+    }
+    result.ok()
+}
+
 /// The convex pieces of a body of straight edges, a difference included: the pieces of what it
 /// is cut from, each cut by every piece of every cutter. `None` when any part has curved
 /// edges or is not a plain extrusion (see [`crate::convex::from_body`]).
@@ -1577,8 +1669,10 @@ fn convex_pieces(body: &Body) -> Option<Vec<crate::convex::Convex>> {
                     for p in left {
                         if boxes_apart(&p.bounds(), &cb) {
                             next.push(p);
-                        } else {
+                        } else if spend_work() {
                             next.extend(p.minus(&c));
+                        } else {
+                            return None;
                         }
                     }
                     left = next;
