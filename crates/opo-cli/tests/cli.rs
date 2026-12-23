@@ -497,9 +497,16 @@ fn exact_scene_with_an_object_in_a_slab() {
         "{}",
         j["elements"][0]["body"]
     );
-    // IFC is not written for elements yet, and says so.
-    assert!(!ifc.status.success());
-    assert!(String::from_utf8_lossy(&ifc.stderr).contains("not written to IFC yet"));
+    // IFC holds the slab whole, the opening the terminal cuts, and the terminal that fills it.
+    assert!(
+        ifc.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ifc.stderr)
+    );
+    let ifc = std::fs::read_to_string(file.with_extension("ifc")).unwrap();
+    assert_eq!(ifc.matches("=IFCOPENINGELEMENT(").count(), 1);
+    assert_eq!(ifc.matches("=IFCRELVOIDSELEMENT(").count(), 1);
+    assert_eq!(ifc.matches("=IFCRELFILLSELEMENT(").count(), 1);
 }
 
 #[test]

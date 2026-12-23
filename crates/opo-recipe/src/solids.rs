@@ -15,9 +15,13 @@
 //! - **Layer solids** follow the subtracts only. An added solid is not a layer.
 //!
 //! Supported: bodies and solids made of extrusions of flat loops of straight edges (with holes),
-//! and unions and differences of them. An inline solid that is a revolution, a loft body, a face
-//! or has curved edges is refused, with the reason and its position in the list; so is a solid
-//! that is not closed. A refused entry is left out: the body is as it was before it. When the
+//! and unions and differences of them; and the right circular cylinder (a circle pulled along
+//! its axis, as `opo exact` writes a round bar) as an inline solid, where the engine can measure
+//! the result exactly: a round hole that passes right through the body and its layers, or a
+//! round bar that does not overlap the body (see [`strict_volume`]). Drawings and meshes show a
+//! cylinder as chords ([`CHORDS`]); its exact solid and every volume stay exact. An inline solid
+//! that is a revolution, a loft body, a face or has any other curved edge is refused, with the
+//! reason and its position in the list; so is a solid that is not closed. A refused entry is left out: the body is as it was before it. When the
 //! body of the object cannot be handled (curved edges, for example) every entry is refused.
 //! Nothing ever stands in as a mesh (decision 0029).
 
@@ -41,6 +45,8 @@ const TOUCH: f64 = 1e-10;
 const CLOSED: f64 = 1e-6;
 /// Largest distance of a corner from the plane of its loop, in metres.
 const FLAT: f64 = 1e-7;
+/// Chords of a circle in a drawing or a mesh (never in a measure).
+pub const CHORDS: usize = 64;
 
 /// What an entry does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -194,6 +200,14 @@ fn validate(body: &Body) -> Result<(), String> {
             if direction.iter().any(|x| !x.is_finite()) {
                 return Err("the extrusion direction is not a number".into());
             }
+            if outer
+                .0
+                .iter()
+                .chain(holes.iter().flat_map(|h| h.0.iter()))
+                .any(|c| !(c.degree == 1 && c.points.len() == 2))
+            {
+                return cylinder(outer, holes, direction).map(|_| ());
+            }
             let mut corners: Vec<V> = Vec::new();
             for (what, l) in
                 std::iter::once(("outer", outer)).chain(holes.iter().map(|h| ("hole", h)))
@@ -248,6 +262,69 @@ fn validate(body: &Body) -> Result<(), String> {
     }
 }
 
+/// The corners of a right circular cylinder as `CHORDS` chords, and the direction it is pulled
+/// along; the reason in words if the solid is not a right circular cylinder (as `opo exact`
+/// writes a round bar: a circle pulled along its axis).
+fn cylinder(
+    outer: &crate::exact::Loop,
+    holes: &[crate::exact::Loop],
+    direction: &V,
+) -> Result<(Vec<V>, V), String> {
+    let c = crate::exact::right_cylinder(outer, holes, direction)?;
+    Ok((c.ring(CHORDS, false), *direction))
+}
+
+/// Whether a solid has a round part (a cylinder, which the list keeps exact and draws as chords).
+fn has_round(body: &Body) -> bool {
+    match body {
+        Body::Extrusion { outer, holes, .. } => outer
+            .0
+            .iter()
+            .chain(holes.iter().flat_map(|h| h.0.iter()))
+            .any(|c| !(c.degree == 1 && c.points.len() == 2)),
+        Body::Union { of } => of.iter().any(has_round),
+        Body::Difference { from, minus } => has_round(from) || minus.iter().any(has_round),
+        _ => false,
+    }
+}
+
+/// The volume of a solid, or why it cannot be measured exactly. A union adds its parts; a
+/// difference is measured by [`Body::exact_volume`], which refuses a round cutter that does not
+/// pass right through the body, and cutters that share space when one of them is round. Unlike
+/// [`Body::volume`] it never falls back to an approximation.
+pub fn strict_volume(body: &Body) -> Result<f64, String> {
+    match body {
+        Body::Union { of } => of.iter().map(strict_volume).sum(),
+        Body::Difference { minus, .. } => {
+            // A round cutter is measured by itself (its length inside the body): it must not
+            // share space with another cutter, or that space would be taken twice.
+            let mut cutters: Vec<&Body> = Vec::new();
+            let mut stack: Vec<&Body> = minus.iter().collect();
+            while let Some(m) = stack.pop() {
+                match m {
+                    Body::Union { of } => stack.extend(of.iter()),
+                    other => cutters.push(other),
+                }
+            }
+            for (i, r) in cutters.iter().enumerate().filter(|(_, c)| has_round(c)) {
+                let rp = pieces(r)?;
+                for (j, o) in cutters.iter().enumerate().filter(|(j, _)| *j != i) {
+                    let _ = j;
+                    if overlap(&rp, &pieces(o)?) {
+                        return Err(
+                            "a round solid that shares space with another cutter is not \
+                                    measured exactly"
+                                .into(),
+                        );
+                    }
+                }
+            }
+            body.exact_volume()
+        }
+        other => Ok(other.volume()),
+    }
+}
+
 /// A loop of straight edges that closes on itself.
 fn check_loop(what: &str, curves: &[crate::exact::NurbsCurve]) -> Result<(), String> {
     for (i, c) in curves.iter().enumerate() {
@@ -291,11 +368,27 @@ fn check_loop(what: &str, curves: &[crate::exact::NurbsCurve]) -> Result<(), Str
 /// reason is in words when the solid has curved edges or is not a solid of those kinds.
 pub fn pieces(body: &Body) -> Result<Vec<Convex>, String> {
     match body {
-        Body::Extrusion { .. } => crate::convex::from_body(body).ok_or_else(|| {
-            "it has curved edges or an outline that is not flat; only extrusions of flat loops \
-             of straight edges can be added to or subtracted from"
-                .to_string()
-        }),
+        Body::Extrusion {
+            outer,
+            holes,
+            direction,
+        } => {
+            if let Some(p) = crate::convex::from_body(body) {
+                return Ok(p);
+            }
+            // A right circular cylinder, as chords: one convex piece.
+            if has_round(body) {
+                let (ring, d) = cylinder(outer, holes, direction)?;
+                return crate::convex::Convex::polygon_prism(&ring, d)
+                    .map(|c| vec![c])
+                    .ok_or_else(|| "the round solid has no volume".to_string());
+            }
+            Err(
+                "it has an outline that is not flat; only extrusions of flat loops of straight \
+                 edges, and right circular cylinders, can be added to or subtracted from"
+                    .to_string(),
+            )
+        }
         Body::Union { of } => {
             let mut all = Vec::new();
             for b in of {
@@ -795,7 +888,12 @@ fn read_parts(geometry: &Steps, steps: &[String]) -> Result<Vec<Part>, (String, 
 /// from. An entry that does nothing (a subtract that misses, an add inside the body) is left out
 /// without a word; one that cannot be used, or that would not leave one closed solid, is
 /// reported in `warnings` and left out.
-fn select(entries: Vec<Entry>, mut result: Vec<Convex>, warnings: &mut Vec<String>) -> Vec<Work> {
+fn select(
+    entries: Vec<Entry>,
+    mut result: Vec<Convex>,
+    parts: &[(Body, Vec<Convex>)],
+    warnings: &mut Vec<String>,
+) -> Vec<Work> {
     let mut work: Vec<Work> = Vec::new();
     for entry in entries {
         let ps = match pieces(&entry.solid) {
@@ -826,6 +924,29 @@ fn select(entries: Vec<Entry>, mut result: Vec<Convex>, warnings: &mut Vec<Strin
                 r
             }
         };
+        // A round solid is kept exact (decision 0029), and only if the result can be measured
+        // exactly with it. Every part the entries work on is tried, with the entries so far
+        // (before the faces are closed: that is the dearer work, and a refused entry skips it).
+        let round = work.iter().any(|w| has_round(&w.entry.solid)) || has_round(&entry.solid);
+        if round {
+            let trial = Work {
+                entry: entry.clone(),
+                pieces: ps.clone(),
+            };
+            work.push(trial);
+            let measured = measurable(parts, &work);
+            work.pop();
+            if let Err(why) = measured {
+                warnings.push(format!(
+                    "solids: entry {} ({}): with the round solid the result cannot be measured \
+                     exactly ({why}); a round solid is supported where the length of the bar inside \
+                     the body changes in a straight line across its circle; the entry is left out",
+                    entry.position,
+                    entry.op.word()
+                ));
+                continue;
+            }
+        }
         if next.is_empty() || boundary(&next).is_none() {
             warnings.push(format!(
                 "solids: entry {} ({}): the result would not be one closed solid (nothing would \
@@ -835,10 +956,20 @@ fn select(entries: Vec<Entry>, mut result: Vec<Convex>, warnings: &mut Vec<Strin
             ));
             continue;
         }
-        result = next;
         work.push(Work { entry, pieces: ps });
+        result = next;
     }
     work
+}
+
+/// Whether every part the entries work on is measured exactly with them (see [`strict_volume`]).
+fn measurable(parts: &[(Body, Vec<Convex>)], work: &[Work]) -> Result<(), String> {
+    for (body, pieces) in parts {
+        if let Some((exact, _)) = rebuild_one(body, pieces, work, true) {
+            strict_volume(&exact)?;
+        }
+    }
+    Ok(())
 }
 
 /// What a list did to a body: the entries that had an effect, for [`apply_to_body`] and
@@ -873,6 +1004,24 @@ impl Worked {
         rebuild_one(&body, pieces, &self.0, gains).map(|(_, p)| p)
     }
 
+    /// Whether an added solid reaches into any of `cutters` (openings cut from the wall before the
+    /// list). Decided from the boxes round the solids: a cutter whose box cannot be found counts as
+    /// reached. Used by the IFC writer, whose openings void the whole wall, added solids too.
+    pub fn adds_reach_into(&self, cutters: &[Body]) -> bool {
+        let boxes: Vec<Option<[V; 2]>> = cutters.iter().map(control_box).collect();
+        self.0.iter().filter(|w| w.entry.op == Op::Add).any(|w| {
+            let Some(mine) = control_box(&w.entry.solid) else {
+                return true;
+            };
+            boxes.iter().any(|b| match b {
+                None => true,
+                Some(b) => {
+                    (0..3).all(|k| mine[0][k] < b[1][k] - 1e-9 && b[0][k] < mine[1][k] - 1e-9)
+                }
+            })
+        })
+    }
+
     /// The volume the list adds to the core layer: each added solid less the entries after it.
     pub fn added_volume(&self) -> f64 {
         add_terms(&self.0).iter().map(Body::volume).sum()
@@ -886,6 +1035,37 @@ impl Worked {
             .map(|w| (w.entry.op, w.pieces.clone()))
             .collect()
     }
+}
+
+/// The box round a solid's control points (and those moved along an extrusion's direction), or
+/// `None` for a solid of a kind that has no such box here.
+fn control_box(body: &Body) -> Option<[V; 2]> {
+    fn grow(b: &Body, lo: &mut V, hi: &mut V) -> Option<()> {
+        match b {
+            Body::Extrusion {
+                outer,
+                holes,
+                direction,
+            } => {
+                for c in outer.0.iter().chain(holes.iter().flat_map(|h| h.0.iter())) {
+                    for p in &c.points {
+                        let q = add(*p, *direction);
+                        for k in 0..3 {
+                            lo[k] = lo[k].min(p[k]).min(q[k]);
+                            hi[k] = hi[k].max(p[k]).max(q[k]);
+                        }
+                    }
+                }
+                Some(())
+            }
+            Body::Union { of } => of.iter().try_for_each(|x| grow(x, lo, hi)),
+            Body::Difference { from, .. } => grow(from, lo, hi),
+            _ => None,
+        }
+    }
+    let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+    grow(body, &mut lo, &mut hi)?;
+    (lo[0] <= hi[0]).then_some([lo, hi])
 }
 
 /// Where a vertical plane cuts the pieces of an entry, as a region of `(height, offset)`: the
@@ -952,7 +1132,12 @@ pub fn apply_to_body(
             return None;
         }
     };
-    let work = select(entries, base.clone(), warnings);
+    let work = select(
+        entries,
+        base.clone(),
+        &[(body.clone(), base.clone())],
+        warnings,
+    );
     if work.is_empty() {
         return None;
     }
@@ -1310,9 +1495,20 @@ pub(crate) fn apply(
             return;
         }
     };
+    // The layer solids partition the body, so what is measured exactly for the body must be for
+    // them too: they are read before the entries are chosen.
+    let layers = read_parts(geometry, &layer_steps);
+    let mut parts: Vec<(Body, Vec<Convex>)> = bodies
+        .iter()
+        .map(|b| (b.body.clone(), b.pieces.clone()))
+        .collect();
+    if let Ok(ls) = &layers {
+        parts.extend(ls.iter().map(|l| (l.body.clone(), l.pieces.clone())));
+    }
     let work = select(
         entries,
         bodies.iter().flat_map(|b| b.pieces.clone()).collect(),
+        &parts,
         warnings,
     );
     if work.is_empty() {
@@ -1322,7 +1518,7 @@ pub(crate) fn apply(
     put_back(geometry, &body_steps, rebuilt);
     // The layer solids partition the body: they lose what the entries take and what an add
     // covers, and the core layer gains what is added, so hatches and quantities agree.
-    match read_parts(geometry, &layer_steps) {
+    match layers {
         Ok(layers) if !layers.is_empty() => {
             let core = match env.get("core_index") {
                 Some(Value::Number(n)) => Some(*n as usize),
@@ -1420,12 +1616,35 @@ mod tests {
 
     #[test]
     fn solids_that_are_not_supported_are_refused_with_the_reason() {
-        let circle = Body::Extrusion {
-            outer: Loop::circle([0.0, 0.0], 1.0, 0.0),
+        // An arch (a half circle closed by a line) has a curved edge and is not a cylinder.
+        let arch = Body::Extrusion {
+            outer: Loop(vec![
+                crate::exact::NurbsCurve::arc([0.0, 0.0], 1.0, 0.0, std::f64::consts::PI, 0.0),
+                crate::exact::NurbsCurve {
+                    degree: 1,
+                    knots: vec![0.0, 0.0, 2.0, 2.0],
+                    points: vec![[-1.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+                    weights: vec![1.0, 1.0],
+                },
+            ]),
             holes: vec![],
             direction: [0.0, 0.0, 1.0],
         };
-        assert!(validate(&circle).unwrap_err().contains("curved"));
+        assert!(validate(&arch).unwrap_err().contains("not a circle"));
+        // A circle pulled along a slant is not a right cylinder.
+        let slanted = Body::Extrusion {
+            outer: Loop::circle([0.0, 0.0], 1.0, 0.0),
+            holes: vec![],
+            direction: [0.5, 0.0, 1.0],
+        };
+        assert!(validate(&slanted).unwrap_err().contains("right cylinder"));
+        // A circle with a hole in it.
+        let ring = Body::Extrusion {
+            outer: Loop::circle([0.0, 0.0], 1.0, 0.0),
+            holes: vec![Loop::circle([0.0, 0.0], 0.5, 0.0).reversed()],
+            direction: [0.0, 0.0, 1.0],
+        };
+        assert!(validate(&ring).unwrap_err().contains("holes"));
         let face = Body::Face {
             outer: Loop::polygon(&[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0]]),
             holes: vec![],
@@ -1519,36 +1738,6 @@ mod tests {
     }
 
     #[test]
-    fn debug_open_edges() {
-        let wall = pieces(&cuboid([0.0, 0.0, -0.26], [6.0, 4.0, 0.0])).unwrap();
-        let niche = pieces(&cuboid([1.0, 1.0, -0.16], [2.0, 2.0, 0.1])).unwrap();
-        let left = take_away(wall, &niche);
-        eprintln!("pieces {}", left.len());
-        for p in &left {
-            eprintln!("  piece {:?} vol {}", p.bounds(), p.volume());
-        }
-        let s = mesh_of(&left).unwrap();
-        let mut edges: HashMap<(usize, usize), i32> = HashMap::new();
-        for f in &s.faces {
-            for i in 0..3 {
-                let (a, b) = (f[i], f[(i + 1) % 3]);
-                *edges.entry((a, b)).or_insert(0) += 1;
-            }
-        }
-        for (&(a, b), &n) in &edges {
-            if n != 1 || edges.get(&(b, a)) != Some(&1) {
-                eprintln!(
-                    "open {:?}->{:?} n={n} rev={:?}",
-                    s.points[a],
-                    s.points[b],
-                    edges.get(&(b, a))
-                );
-            }
-        }
-        eprintln!("vol {} want {}", s.volume(), volume(&left));
-    }
-
-    #[test]
     fn a_vertical_section_is_in_height_and_offset_to_the_left() {
         // A box 2 m along x, y from -0.1 to 0.3, 3 m high, cut across the direction +x at x = 1:
         // the offset is the distance to the left (+y), the first coordinate the height.
@@ -1585,5 +1774,86 @@ mod tests {
         assert!((lo + 0.3).abs() < 1e-9);
         // A plane that misses the box gives nothing.
         assert!(vertical_section(&b, [5.0, 0.0], [1.0, 0.0]).0.is_empty());
+    }
+
+    fn bar(c: [f64; 3], r: f64, d: V) -> Body {
+        Body::cylinder(c, add(c, d), r).unwrap()
+    }
+
+    #[test]
+    fn a_round_bar_is_accepted_and_drawn_as_one_convex_piece() {
+        let b = bar([1.0, -1.0, 1.5], 0.05, [0.0, 2.0, 0.0]);
+        assert!(validate(&b).is_ok());
+        let p = pieces(&b).unwrap();
+        assert_eq!(p.len(), 1);
+        // The chords are inside the circle: a little less than pi r^2 x 2, within 2e-3 (64 chords).
+        let exact = std::f64::consts::PI * 0.05 * 0.05 * 2.0;
+        assert!(volume(&p) < exact && volume(&p) > exact * (1.0 - 2e-3));
+    }
+
+    #[test]
+    fn a_pipe_through_a_wall_is_measured_exactly() {
+        let wall = cuboid([0.0, -0.115, 0.0], [5.0, 0.115, 3.0]);
+        let pipe = bar([2.5, -1.0, 1.5], 0.05, [0.0, 2.0, 0.0]);
+        let cut = Body::Difference {
+            from: Box::new(wall),
+            minus: vec![pipe],
+        };
+        let want = 5.0 * 3.0 * 0.23 - std::f64::consts::PI * 0.05 * 0.05 * 0.23;
+        assert!((strict_volume(&cut).unwrap() - want).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_blind_pipe_is_measured_exactly_too() {
+        let wall = cuboid([0.0, -0.115, 0.0], [5.0, 0.115, 3.0]);
+        // From beyond the front face to 0.1 m into the wall: the length inside is 0.1 + ... = 0.215 - 0.115.
+        let pipe = bar([2.5, 0.2, 1.5], 0.05, [0.0, -0.2, 0.0]);
+        let cut = Body::Difference {
+            from: Box::new(wall),
+            minus: vec![pipe],
+        };
+        // Axis from y = 0.2 to y = 0: inside the wall from 0.115 to 0.
+        let want = 5.0 * 3.0 * 0.23 - std::f64::consts::PI * 0.05 * 0.05 * 0.115;
+        assert!((strict_volume(&cut).unwrap() - want).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_pipe_that_meets_the_end_of_the_wall_is_refused_with_the_entry_number() {
+        let wall = cuboid([0.0, -0.115, 0.0], [5.0, 0.115, 3.0]);
+        let base = pieces(&wall).unwrap();
+        let entries = |op: Op, solid: Body| {
+            vec![Entry {
+                position: 3,
+                op,
+                solid,
+            }]
+        };
+        let mut warnings = Vec::new();
+        // Half in the wall, half past its end: the bar's length inside changes across its width.
+        let edge = bar([0.02, -1.0, 1.5], 0.05, [0.0, 2.0, 0.0]);
+        let work = select(
+            entries(Op::Subtract, edge),
+            base.clone(),
+            &[(wall.clone(), base.clone())],
+            &mut warnings,
+        );
+        assert!(work.is_empty());
+        assert!(
+            warnings[0].starts_with("solids: entry 3 (subtract): ")
+                && warnings[0].contains("exactly")
+                && warnings[0].ends_with("the entry is left out"),
+            "{warnings:?}"
+        );
+        // Through it, clear of the ends: kept.
+        let mut warnings = Vec::new();
+        let through = bar([2.5, -1.0, 1.5], 0.05, [0.0, 2.0, 0.0]);
+        let work = select(
+            entries(Op::Subtract, through),
+            base.clone(),
+            &[(wall.clone(), base.clone())],
+            &mut warnings,
+        );
+        assert_eq!(work.len(), 1);
+        assert!(warnings.is_empty(), "{warnings:?}");
     }
 }

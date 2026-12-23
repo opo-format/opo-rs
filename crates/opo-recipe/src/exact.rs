@@ -1056,6 +1056,221 @@ impl Body {
     }
 }
 
+/// A right circular cylinder as `opo exact` writes a round bar: its circle, the direction it is
+/// pulled along (and so its length), and its radius.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Cylinder {
+    /// The centre of the circle the bar starts from.
+    pub center: [f64; 3],
+    /// The direction the circle is pulled along: the axis, with the length of the bar.
+    pub axis: [f64; 3],
+    /// The radius.
+    pub radius: f64,
+}
+
+impl Cylinder {
+    /// The corners of a regular polygon of `n` sides round the circle at its start, counter-
+    /// clockwise about the axis: inscribed (corners on the circle), or circumscribed (the
+    /// sides touch the circle, so the polygon holds the whole circle).
+    pub fn ring(&self, n: usize, circumscribed: bool) -> Vec<[f64; 3]> {
+        let len = |a: [f64; 3]| (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
+        let k = {
+            let l = len(self.axis);
+            [self.axis[0] / l, self.axis[1] / l, self.axis[2] / l]
+        };
+        let helper = if k[2].abs() < 0.9 {
+            [0.0, 0.0, 1.0]
+        } else {
+            [1.0, 0.0, 0.0]
+        };
+        let cross = |a: [f64; 3], b: [f64; 3]| {
+            [
+                a[1] * b[2] - a[2] * b[1],
+                a[2] * b[0] - a[0] * b[2],
+                a[0] * b[1] - a[1] * b[0],
+            ]
+        };
+        let e1 = cross(helper, k);
+        let l1 = len(e1);
+        let e1 = [e1[0] / l1, e1[1] / l1, e1[2] / l1];
+        let e2 = cross(k, e1);
+        let step = std::f64::consts::TAU / n as f64;
+        let (r, phase) = if circumscribed {
+            (self.radius / (step / 2.0).cos(), step / 2.0)
+        } else {
+            (self.radius, 0.0)
+        };
+        (0..n)
+            .map(|i| {
+                let t = phase + step * i as f64;
+                let (c, s) = (r * t.cos(), r * t.sin());
+                [
+                    self.center[0] + c * e1[0] + s * e2[0],
+                    self.center[1] + c * e1[1] + s * e2[1],
+                    self.center[2] + c * e1[2] + s * e2[2],
+                ]
+            })
+            .collect()
+    }
+
+    /// The area of the circle.
+    pub fn area(&self) -> f64 {
+        std::f64::consts::PI * self.radius * self.radius
+    }
+}
+
+/// The right circular cylinder an extrusion is (a loop that is one circle, a curve or arcs end
+/// to end, pulled along its axis), or why it is not one.
+pub fn right_cylinder(
+    outer: &Loop,
+    holes: &[Loop],
+    direction: &[f64; 3],
+) -> Result<Cylinder, String> {
+    const NOT: &str = "only a right circular cylinder (a circle pulled along its axis) is supported \
+                       as a solid with curved edges in a list";
+    type V = [f64; 3];
+    let sub = |a: V, b: V| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let dot = |a: V, b: V| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let cross = |a: V, b: V| {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
+    let len = |a: V| dot(a, a).sqrt();
+    let scale = |a: V, k: f64| [a[0] * k, a[1] * k, a[2] * k];
+    let add = |a: V, b: V| [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+    if !holes.is_empty() {
+        return Err(format!("a round solid with holes is not supported: {NOT}"));
+    }
+    if outer.0.is_empty()
+        || outer.0.iter().any(|c| {
+            c.points.iter().flatten().any(|x| !x.is_finite())
+                || c.weights.len() != c.points.len()
+                || c.degree == 0
+                || c.points.len() <= c.degree
+                || c.knots.len() != c.points.len() + c.degree + 1
+        })
+    {
+        return Err("the outline has a curve that is not well formed".into());
+    }
+    let per = (96 / outer.0.len()).max(8);
+    let mut pts: Vec<V> = Vec::new();
+    for c in &outer.0 {
+        let (t0, t1) = (c.knots[c.degree], c.knots[c.points.len()]);
+        for k in 0..per {
+            pts.push(c.point_at(t0 + (t1 - t0) * k as f64 / per as f64));
+        }
+    }
+    for (i, c) in outer.0.iter().enumerate() {
+        let next = &outer.0[(i + 1) % outer.0.len()];
+        let end = c.point_at(c.knots[c.points.len()]);
+        let gap = len(sub(end, next.point_at(next.knots[next.degree])));
+        if gap > 1e-6 {
+            return Err(format!(
+                "the outline is not closed: curve {} ends {gap:.6} m from where curve {} starts",
+                i + 1,
+                (i + 1) % outer.0.len() + 1
+            ));
+        }
+    }
+    // The circle through three points, and every other point on it.
+    let (a, b, c) = (pts[0], pts[pts.len() / 3], pts[2 * pts.len() / 3]);
+    let (ab, ac) = (sub(b, a), sub(c, a));
+    let n = cross(ab, ac);
+    let nn = dot(n, n);
+    if nn < 1e-18 {
+        return Err(format!("the outline is not a circle: {NOT}"));
+    }
+    let center = add(
+        a,
+        scale(
+            add(
+                scale(cross(n, ab), -dot(ac, ac)),
+                scale(cross(n, ac), dot(ab, ab)),
+            ),
+            -1.0 / (2.0 * nn),
+        ),
+    );
+    let r = len(sub(a, center));
+    let unit = scale(n, 1.0 / nn.sqrt());
+    if r < 1e-9
+        || pts.iter().any(|p| {
+            (len(sub(*p, center)) - r).abs() > 1e-9 * r.max(1.0)
+                || dot(sub(*p, center), unit).abs() > 1e-7
+        })
+    {
+        return Err(format!("the outline is not a circle: {NOT}"));
+    }
+    let along = dot(*direction, unit);
+    let across = len(sub(*direction, scale(unit, along)));
+    if along.abs() < 1e-9 || across > 1e-9 * len(*direction).max(1e-9) {
+        return Err(format!(
+            "the solid is not a right cylinder (its direction is not square to the circle): {NOT}"
+        ));
+    }
+    Ok(Cylinder {
+        center,
+        axis: *direction,
+        radius: r,
+    })
+}
+
+/// The volume a right circular cylinder takes out of a solid made of the convex `pieces` (that
+/// do not overlap each other), exactly: the area of its circle times the length of its axis
+/// inside the solid, which is right when the length of a line parallel to the axis inside the
+/// solid changes in a straight line across the circle (it enters and leaves through one plane
+/// each, the ends of the bar included). That is checked on the polygon that holds the circle:
+/// the volume of the bar's polygon inside the solid must be its area times that length, else the
+/// cylinder is refused. The bar need not pass right through: a blind hole is measured too.
+pub fn cylinder_inside_volume(
+    pieces: &[crate::convex::Convex],
+    cylinder: &Cylinder,
+) -> Result<f64, String> {
+    let ring = cylinder.ring(96, true);
+    let Some(prism) = crate::convex::Convex::polygon_prism(&ring, cylinder.axis) else {
+        return Err("the round solid has no volume".into());
+    };
+    let inside: f64 = pieces
+        .iter()
+        .filter_map(|p| p.meet(&prism))
+        .map(|m| m.volume())
+        .sum();
+    let axis_len =
+        (cylinder.axis[0].powi(2) + cylinder.axis[1].powi(2) + cylinder.axis[2].powi(2)).sqrt();
+    // The ranges of the axis inside the pieces, joined: the axis may run along a face two
+    // pieces share (the diagonal of a triangulated floor), and then both claim it.
+    let mut ranges: Vec<[f64; 2]> = pieces
+        .iter()
+        .filter_map(|p| p.chord(cylinder.center, cylinder.axis))
+        .collect();
+    ranges.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    let mut length = 0.0;
+    let mut reach = f64::NEG_INFINITY;
+    for [a, b] in ranges {
+        let a = a.max(reach);
+        if b > a {
+            length += (b - a) * axis_len;
+        }
+        reach = reach.max(b);
+    }
+    // The area of the polygon: n r_c^2 sin(2 pi / n) / 2.
+    let n = ring.len() as f64;
+    let rc = cylinder.radius / (std::f64::consts::PI / n).cos();
+    let poly_area = n * rc * rc * (std::f64::consts::TAU / n).sin() / 2.0;
+    let want = poly_area * length;
+    if (inside - want).abs() > 1e-9 * want.abs().max(1e-3) {
+        return Err(
+            "a round solid is measured exactly only where the length of the bar inside the body \
+             changes in a straight line across its circle (it must not meet an edge of the body, \
+             of an opening or of another cutter within its width)"
+                .into(),
+        );
+    }
+    Ok(cylinder.area() * length)
+}
+
 /// The volume a cutter with curved edges takes out of `from` (one extrusion of straight
 /// edges, `pieces` its convex parts) when it passes right through it: see
 /// [`Body::exact_volume`]. Refused when the cutter is not a plain extrusion or does not pass
@@ -1111,6 +1326,29 @@ fn through_volume(
         return Err("a cutter with curved edges does not pass right through the body".into());
     }
     Ok(through(cutter))
+}
+
+/// [`through_volume`], and for a right circular cylinder that does not pass through the caps of
+/// the body (a pipe through a wall's faces, a blind hole) [`cylinder_inside_volume`].
+fn through_or_cylinder(
+    from: &Body,
+    pieces: &[crate::convex::Convex],
+    cutter: &Body,
+) -> Result<f64, String> {
+    through_volume(from, pieces, cutter).or_else(|why| {
+        let Body::Extrusion {
+            outer,
+            holes,
+            direction,
+        } = cutter
+        else {
+            return Err(why);
+        };
+        match right_cylinder(outer, holes, direction) {
+            Ok(c) => cylinder_inside_volume(pieces, &c),
+            Err(_) => Err(why),
+        }
+    })
 }
 
 /// Whether two boxes `[lowest, highest]` do not share volume.
@@ -1383,7 +1621,7 @@ fn curved_cut_volume(
     if matches!(cutter, Body::Revolution { .. }) {
         return crate::arc_cut::revolution_inside_volume(cutter, pieces);
     }
-    through_volume(from, pieces, cutter)
+    through_or_cylinder(from, pieces, cutter)
 }
 
 fn cutters_overlap(a: &[Body], b: &[Body]) -> bool {

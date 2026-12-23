@@ -806,6 +806,8 @@ pub struct RecipeStep {
 pub enum Context {
     Model,
     Plan,
+    /// The plan of the floor the object arrives at (proposal 0057).
+    PlanAbove,
     Rcp,
     Elevation,
     Section,
@@ -985,7 +987,7 @@ impl DrawingView {
     /// The drawing view of a representation context; 3D and axis views have none.
     pub fn of(context: Context) -> Option<DrawingView> {
         match context {
-            Context::Plan | Context::Rcp => Some(DrawingView::Plan),
+            Context::Plan | Context::PlanAbove | Context::Rcp => Some(DrawingView::Plan),
             Context::Section | Context::Elevation => Some(DrawingView::SectionElevation),
             Context::Model | Context::Axis => None,
         }
@@ -1105,11 +1107,10 @@ pub struct Derive {
     /// A project override wins over them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lod_exceptions: Option<std::collections::BTreeMap<PartCategory, Visibility>>,
-    /// Items of the source representation (their `geometry` ids) that a derived plan draws in
-    /// full as seen from above, in the overhead class, and never cuts or clips at the cut
-    /// height (proposal 0055).
+    /// A FEEL expression for the height, in metres, at which this plan is cut, instead of the
+    /// view's `view.cut_height` (proposal 0056).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub overhead_items: Option<Vec<String>>,
+    pub cut_height: Option<String>,
 }
 
 /// Derivation methods.

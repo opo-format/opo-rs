@@ -362,6 +362,21 @@ pub struct DrawingItem {
     pub category: Option<PartCategory>,
 }
 
+/// What the plan of the floor an object arrives at draws (proposal 0057), from
+/// [`Evaluated::plan_above`]: the same four things as the plan of its own floor.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct PlanAbove {
+    /// The solids to cut or project (as [`Evaluated::plan_cut`]).
+    pub cut: Vec<Part>,
+    /// The height this plan is cut at, where it sets one (as [`Evaluated::plan_cut_height`]).
+    pub cut_height: Option<f64>,
+    /// Its symbols and areas (as [`Evaluated::plan_symbols`]).
+    pub symbols: Vec<DrawingItem>,
+    /// Its texts (as [`Evaluated::plan_texts`]).
+    pub texts: Vec<PlanText>,
+}
+
 /// A text an object draws in its plan (an arrow label such as `UP`), from
 /// [`Evaluated::plan_texts`].
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -629,7 +644,11 @@ impl Evaluated<'_> {
     /// at the view's cut height and draws [`Evaluated::plan_symbols`] over them; together they
     /// are OPO's plan. Empty when the plan is drawn, not derived from the 3D.
     pub fn plan_cut(&self, lod: Lod) -> Result<Vec<Part>, Error> {
-        let id = format!("plan.{}", lod_suffix(lod));
+        self.plan_cut_in("plan", lod)
+    }
+
+    fn plan_cut_in(&self, prefix: &str, lod: Lod) -> Result<Vec<Part>, Error> {
+        let id = format!("{prefix}.{}", lod_suffix(lod));
         let Some(rep) = self.object.def.representation(&id) else {
             return Ok(Vec::new());
         };
@@ -647,28 +666,39 @@ impl Evaluated<'_> {
         self.parts(&d.from, items, true)
     }
 
-    /// The parts a plan at a level of detail draws in full as seen from above, in the overhead
-    /// class, and does not cut or clip at the cut height: the items named in the plan's
-    /// `derive.overhead_items` (proposal 0055). An application draws every visible edge of
-    /// these from above in the overhead class, over [`Evaluated::plan_cut`]'s cut. Empty when
-    /// the plan names none, so a plan without the setting is drawn as before.
-    pub fn plan_overhead(&self, lod: Lod) -> Result<Vec<Part>, Error> {
-        let id = format!("plan.{}", lod_suffix(lod));
-        let Some(rep) = self.object.def.representation(&id) else {
-            return Ok(Vec::new());
-        };
-        let Some(d) = &rep.derive else {
-            return Ok(Vec::new());
-        };
-        let table = opo_model::LodTable::default();
-        let items = opo_recipe::derive::overhead_items(
-            &self.object.def,
-            d,
-            opo_model::DrawingView::of(rep.context),
-            &table,
-        )
-        .map_err(err)?;
-        self.parts(&d.from, items, true)
+    /// The height a plan at a level of detail is cut at: its own `derive.cut_height` where it
+    /// has one (proposal 0056), else the view's, which is `None` here so that the application
+    /// uses its own `Context::cut_height`. Cut [`Evaluated::plan_cut`] at this height.
+    pub fn plan_cut_height(&self, lod: Lod) -> Option<f64> {
+        self.plan_cut_height_in("plan", lod)
+    }
+
+    fn plan_cut_height_in(&self, prefix: &str, lod: Lod) -> Option<f64> {
+        let id = format!("{prefix}.{}", lod_suffix(lod));
+        let d = self.object.def.representation(&id)?.derive.as_ref()?;
+        d.cut_height.as_ref()?;
+        Some(opo_recipe::derive::plan_cut_height(&self.ev, d))
+    }
+
+    /// The plan of the floor this object arrives at (`plan_above`, proposal 0057): the object
+    /// seen from above at that floor, a stair going down. Gives the same things as the plan of
+    /// the object's own floor, for the same level of detail. An object with no `plan_above`
+    /// at that level of detail gives an error that names it, not an empty drawing. Only an
+    /// application that asks for it gets this drawing; [`Evaluated::plan_cut`] and the other
+    /// plan calls are not affected.
+    pub fn plan_above(&self, lod: Lod) -> Result<PlanAbove, Error> {
+        let id = format!("plan_above.{}", lod_suffix(lod));
+        if self.object.def.representation(&id).is_none() {
+            return Err(Error(format!(
+                "the object has no representation {id} (the plan of the floor it arrives at)"
+            )));
+        }
+        Ok(PlanAbove {
+            cut: self.plan_cut_in("plan_above", lod)?,
+            cut_height: self.plan_cut_height_in("plan_above", lod),
+            symbols: self.plan_symbols_in("plan_above", lod)?,
+            texts: self.plan_texts_in("plan_above", lod)?,
+        })
     }
 
     /// The opening this object cuts in its host, as one exact solid, or `None` if it cuts
@@ -704,7 +734,11 @@ impl Evaluated<'_> {
     /// door's swing, opening lines, its open leaf as a hatched area). Where the plan is derived
     /// from the 3D, the application cuts [`Evaluated::plan_cut`] for the rest (its live plans).
     pub fn plan_symbols(&self, lod: Lod) -> Result<Vec<DrawingItem>, Error> {
-        let id = format!("plan.{}", lod_suffix(lod));
+        self.plan_symbols_in("plan", lod)
+    }
+
+    fn plan_symbols_in(&self, prefix: &str, lod: Lod) -> Result<Vec<DrawingItem>, Error> {
+        let id = format!("{prefix}.{}", lod_suffix(lod));
         let Some(rep) = self.object.def.representation(&id) else {
             return Ok(Vec::new());
         };
@@ -756,7 +790,11 @@ impl Evaluated<'_> {
     /// plan's items. [`Evaluated::plan_symbols`] has the curves and areas of the same plan; the
     /// two together are everything the plan draws that is not cut from the 3D.
     pub fn plan_texts(&self, lod: Lod) -> Result<Vec<PlanText>, Error> {
-        let id = format!("plan.{}", lod_suffix(lod));
+        self.plan_texts_in("plan", lod)
+    }
+
+    fn plan_texts_in(&self, prefix: &str, lod: Lod) -> Result<Vec<PlanText>, Error> {
+        let id = format!("{prefix}.{}", lod_suffix(lod));
         let Some(rep) = self.object.def.representation(&id) else {
             return Ok(Vec::new());
         };
@@ -867,6 +905,14 @@ pub struct SceneWall {
     /// elements (proposal 0021, weights by layer). Empty when it is not measured exactly: a
     /// wall along an arc, or one whose joins differ with height.
     pub layer_volumes: Vec<[f64; 2]>,
+    /// For a wall with a list of added and subtracted solids (proposal 0047): the wall's solid as
+    /// an IFC file holds it, which is the solid before its openings (they are elements of their
+    /// own) with the list applied. `None` for a wall without an effective list: the file holds
+    /// the solid of `body` before its openings, as always.
+    pub listed: Option<Body>,
+    /// Why `listed` cannot be written to IFC exactly, if so (an added solid that reaches into an
+    /// opening: the opening of an IFC file voids the whole wall, the added solid too).
+    pub listed_refusal: Option<String>,
 }
 
 /// The layers of a wall and its voids, as a vertical section across the wall needs them
@@ -1780,6 +1826,8 @@ pub fn build_scene_with_areas(
                 section: None,
                 notes: std::mem::take(&mut notes[wi]),
                 layer_volumes: Vec::new(),
+                listed: None,
+                listed_refusal: None,
             });
             layer_areas.push(Vec::new());
             continue;
@@ -1850,6 +1898,8 @@ pub fn build_scene_with_areas(
             section: None,
             notes: std::mem::take(&mut notes[wi]),
             layer_volumes: Vec::new(),
+            listed: None,
+            listed_refusal: None,
         });
         let mut areas: Vec<_> = j
             .layers
@@ -2446,10 +2496,25 @@ pub fn build_scene_with_areas(
             Body::Difference { minus, .. } => minus.clone(),
             _ => Vec::new(),
         };
+        // The solid of an IFC file: before the openings, with the list.
+        let leaf = match &sw.body {
+            Body::Difference { from, .. } => from.as_ref().clone(),
+            b => b.clone(),
+        };
+        let kept = entries.clone();
         if let Some((body, worked)) =
             opo_recipe::solids::apply_to_body(entries, &sw.body, &mut problems)
         {
             sw.body = body;
+            sw.listed = opo_recipe::solids::apply_to_body(kept, &leaf, &mut Vec::new())
+                .map(|(b, _)| b)
+                .or(Some(leaf));
+            if worked.adds_reach_into(&before) {
+                sw.listed_refusal = Some(
+                    "an added solid reaches into an opening of the wall; an IFC opening voids the                      whole wall, so the file cannot hold the wall as the engine builds it"
+                        .into(),
+                );
+            }
             let z = opo_recipe::derive::cut_height(&walls[i].ev);
             let core = walls[i]
                 .value("core_index")
@@ -2515,7 +2580,17 @@ pub fn build_scene_with_areas(
                         part.trimmed = Some(now);
                     }
                 } else if let Some((body, now)) = worked.apply_to_solid(&part.body, gains) {
-                    part.volume = body.volume();
+                    // The volume is exact, or the layer is left as it was and the wall says so.
+                    match opo_recipe::solids::strict_volume(&body) {
+                        Ok(v) => part.volume = v,
+                        Err(why) => {
+                            problems.push(format!(
+                                "solids: a layer of the wall cut by other elements could not be \
+                                 measured exactly with the list ({why}); it is as before the list"
+                            ));
+                            continue;
+                        }
+                    }
                     part.body = body;
                     part.footprint = footprint_of_pieces(&now);
                     // A section is drawn from the straight-edged pieces: a solid that is a
@@ -2580,12 +2655,24 @@ pub fn build_scene_with_areas(
             };
             let mut net = left.volume();
             // The list (proposal 0047): the layer loses every entry that overlaps it, and the
-            // core layer (or the only one) gains what is added, as the wall's solid does.
+            // core layer (or the only one) gains what is added, as the wall's solid does. The
+            // volume is exact, or the layers are not measured (the list says why in the notes).
             if let Some((worked, _)) = &lists[i] {
                 let gains = core.is_none() || core == Some(k + 1);
                 if let Some((body, _)) = worked.apply_to_solid(&left, gains) {
                     left = body;
-                    net = left.volume();
+                    match opo_recipe::solids::strict_volume(&left) {
+                        Ok(v) => net = v,
+                        Err(why) => {
+                            sw.notes.push(format!(
+                                "solids: the volume of each layer is not given: layer {} cannot be \
+                                 measured exactly with the list ({why})",
+                                k + 1
+                            ));
+                            volumes.clear();
+                            break;
+                        }
+                    }
                 } else if gains && worked.adds() {
                     net = left.volume() + worked.added_volume();
                 }

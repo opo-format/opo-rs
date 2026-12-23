@@ -1,0 +1,640 @@
+//! `opo scene --view plan|ceiling`: a scene with slabs, coverings and objects placed in them,
+//! drawn as a plan sheet (proposal 0049).
+//!
+//! The floor plan and the reflected ceiling plan of one scene lie exactly over each other: the
+//! reader looks up at the ceiling as if it were see-through from above, so every object is at
+//! the same x and the same y on both sheets and nothing is mirrored. Both sheets get one frame
+//! (the extent of everything drawn on either), so they also have the same scale and origin.
+//!
+//! The ceiling sheet cuts the scene just below the ceiling's underside. It draws walls cut
+//! there with their layer hatches, the ceiling's own grid as outlines (never a hatch), the
+//! outline of every object placed in the ceiling and the hole it cuts, a line across each
+//! opening of a wall (the head of a door or window below the cut), and, on request, the beams
+//! above the ceiling dashed. Door swings and furniture are not drawn.
+
+use std::path::PathBuf;
+
+use opo_engine::{
+    AreaPlacement, Context, Evaluated, Library, Object, Placement, Scene, build_scene_with_areas,
+};
+use opo_model::LineClass;
+use opo_recipe::joins::{difference_exact, union_exact};
+use opo_recipe::{LineString, MultiPolygon, Polygon};
+use opo_render::{PlanSheet, SheetLayer, SheetLines};
+use serde_json::Value;
+
+type V = serde_json::Map<String, Value>;
+
+/// How far below the ceiling's underside the ceiling sheet is cut, when the cut is not given.
+const BELOW_UNDERSIDE: f64 = 0.001;
+/// Chords of a full circle when a curve is drawn as a polyline.
+const SAMPLES: usize = 48;
+
+/// What `opo scene` was asked besides the spec.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Options {
+    /// `--view ceiling`: the reflected ceiling plan.
+    pub ceiling: bool,
+    /// `--cut-height M`: where the sheet is cut, above the storey.
+    pub cut_height: Option<f64>,
+    /// `--beams`: draw the beams above the ceiling, dashed.
+    pub beams: bool,
+}
+
+/// Whether the spec has slabs, coverings or objects placed in them, which only this drawing
+/// knows.
+pub(crate) fn wants_sheet(spec: &Value, o: &Options) -> bool {
+    o.ceiling
+        || spec
+            .get("elements")
+            .and_then(Value::as_array)
+            .is_some_and(|e| !e.is_empty())
+        || spec
+            .get("objects")
+            .and_then(Value::as_array)
+            .is_some_and(|l| l.iter().any(|o| o.get("element").is_some()))
+}
+
+fn obj(v: Option<&Value>) -> V {
+    match v {
+        Some(Value::Object(m)) => m.clone(),
+        _ => V::new(),
+    }
+}
+
+fn class_of(name: Option<&str>) -> LineClass {
+    match name {
+        Some("cut") => LineClass::Cut,
+        Some("hidden") => LineClass::Hidden,
+        Some("overhead") => LineClass::Overhead,
+        Some("annotation") => LineClass::Annotation,
+        _ => LineClass::Projected,
+    }
+}
+
+/// A curve as a polyline in plan.
+fn polyline(c: &opo_recipe::exact::NurbsCurve) -> Vec<[f64; 2]> {
+    if c.degree <= 1 {
+        return c.points.iter().map(|p| [p[0], p[1]]).collect();
+    }
+    let (lo, hi) = (c.knots[c.degree], c.knots[c.points.len()]);
+    (0..=SAMPLES)
+        .map(|i| {
+            let p = c.point_at(lo + (hi - lo) * i as f64 / SAMPLES as f64);
+            [p[0], p[1]]
+        })
+        .collect()
+}
+
+/// The rings of a shape as closed polylines.
+fn rings(shape: &MultiPolygon<f64>) -> Vec<Vec<[f64; 2]>> {
+    shape
+        .iter()
+        .flat_map(|p| std::iter::once(p.exterior()).chain(p.interiors()))
+        .map(|r| r.coords().map(|c| [c.x, c.y]).collect())
+        .collect()
+}
+
+fn polygon(points: &[[f64; 2]]) -> MultiPolygon<f64> {
+    let mut ring: Vec<(f64, f64)> = points.iter().map(|p| (p[0], p[1])).collect();
+    if let Some(first) = ring.first().copied() {
+        ring.push(first);
+    }
+    MultiPolygon(vec![Polygon::new(LineString::from(ring), vec![])])
+}
+
+/// The convex hull of points in plan, counter-clockwise.
+fn hull(mut pts: Vec<[f64; 2]>) -> Vec<[f64; 2]> {
+    pts.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
+    pts.dedup_by(|a, b| (a[0] - b[0]).abs() < 1e-9 && (a[1] - b[1]).abs() < 1e-9);
+    if pts.len() < 3 {
+        return pts;
+    }
+    let cross = |o: [f64; 2], a: [f64; 2], b: [f64; 2]| {
+        (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+    };
+    let mut out: Vec<[f64; 2]> = Vec::new();
+    for pass in 0..2 {
+        let start = out.len();
+        let iter: Vec<[f64; 2]> = if pass == 0 {
+            pts.clone()
+        } else {
+            pts.iter().rev().copied().collect()
+        };
+        for p in iter {
+            while out.len() >= start + 2
+                && cross(out[out.len() - 2], out[out.len() - 1], p) <= 1e-12
+            {
+                out.pop();
+            }
+            out.push(p);
+        }
+        out.pop();
+    }
+    out
+}
+
+/// The solids of a body as straight-edged convex pieces (curves as chords).
+fn pieces(body: &opo_recipe::exact::Body) -> Vec<opo_recipe::convex::Convex> {
+    opo_recipe::convex::from_body(body)
+        .or_else(|| opo_recipe::convex::from_body(&body.faceted(SAMPLES)))
+        .unwrap_or_default()
+}
+
+/// What a body covers in plan, seen from below: the part of it at or above `from` (all of it
+/// when `None`).
+fn footprint(body: &opo_recipe::exact::Body, from: Option<f64>) -> MultiPolygon<f64> {
+    let mut out = MultiPolygon(Vec::new());
+    for piece in pieces(body) {
+        let piece = match from {
+            Some(z) => match piece.clipped([0.0, 0.0, -1.0], -z) {
+                Some(p) => p,
+                None => continue,
+            },
+            None => piece,
+        };
+        let h = hull(piece.points().map(|p| [p[0], p[1]]).collect());
+        if h.len() >= 3 {
+            out = union_exact(&out, &polygon(&h));
+        }
+    }
+    out
+}
+
+/// A line across an opening: along its length, through the middle of its width.
+fn head_line(opening: &MultiPolygon<f64>) -> Option<Vec<[f64; 2]>> {
+    let pts: Vec<[f64; 2]> = opening
+        .iter()
+        .flat_map(|p| p.exterior().coords().map(|c| [c.x, c.y]))
+        .collect();
+    let h = hull(pts);
+    if h.len() < 3 {
+        return None;
+    }
+    // The longest edge gives the direction along the opening.
+    let (mut best, mut d) = (0.0, [1.0, 0.0]);
+    for i in 0..h.len() {
+        let (a, b) = (h[i], h[(i + 1) % h.len()]);
+        let len = (b[0] - a[0]).hypot(b[1] - a[1]);
+        if len > best {
+            best = len;
+            d = [(b[0] - a[0]) / len, (b[1] - a[1]) / len];
+        }
+    }
+    let along = |p: &[f64; 2]| p[0] * d[0] + p[1] * d[1];
+    let across = |p: &[f64; 2]| -p[0] * d[1] + p[1] * d[0];
+    let (a0, a1) = h.iter().fold((f64::MAX, f64::MIN), |(lo, hi), p| {
+        (lo.min(along(p)), hi.max(along(p)))
+    });
+    let (c0, c1) = h.iter().fold((f64::MAX, f64::MIN), |(lo, hi), p| {
+        (lo.min(across(p)), hi.max(across(p)))
+    });
+    let c = (c0 + c1) / 2.0;
+    let at = |a: f64| [a * d[0] - c * d[1], a * d[1] + c * d[0]];
+    Some(vec![at(a0), at(a1)])
+}
+
+fn extend(extent: &mut Option<[[f64; 2]; 2]>, p: [f64; 2]) {
+    let e = extent.get_or_insert([p, p]);
+    for i in 0..2 {
+        e[0][i] = e[0][i].min(p[i]);
+        e[1][i] = e[1][i].max(p[i]);
+    }
+}
+
+/// The class of an element, by its IFC class.
+#[derive(PartialEq, Clone, Copy)]
+enum Kind {
+    /// A slab, covering or roof: the ceiling (or the floor above, seen from below).
+    Ceiling,
+    /// A beam or member: drawn only when asked, dashed.
+    Beam,
+    /// Anything else (a column…): cut by the plane.
+    Cut,
+}
+
+fn kind_of(class: &str) -> Kind {
+    match class {
+        "IfcSlab" | "IfcCovering" | "IfcRoof" | "IfcPlate" => Kind::Ceiling,
+        "IfcBeam" | "IfcMember" => Kind::Beam,
+        _ => Kind::Cut,
+    }
+}
+
+fn evaluate<'a>(
+    lib: &Library,
+    types: &'a [Object],
+    specs: &[Value],
+    context: &Context,
+) -> Result<Vec<Evaluated<'a>>, String> {
+    types
+        .iter()
+        .zip(specs)
+        .map(|(t, s)| {
+            t.evaluate_in(
+                lib,
+                &obj(s.get("values")),
+                &obj(s.get("inputs")),
+                None,
+                context,
+            )
+            .map_err(|e| e.to_string())
+        })
+        .collect()
+}
+
+/// Draw the sheet of the scene in `spec`: its floor plan, or with `o.ceiling` its reflected
+/// ceiling plan. Returns the SVG.
+pub(crate) fn scene_sheet(spec: &Value, o: &Options) -> Result<String, String> {
+    let root = PathBuf::from(spec.get("root").and_then(Value::as_str).unwrap_or("."));
+    let lib = Library::new(&root);
+    let lod = match spec.get("lod").and_then(Value::as_str).unwrap_or("medium") {
+        "low" => opo_model::Lod::Low,
+        "high" => opo_model::Lod::High,
+        _ => opo_model::Lod::Medium,
+    };
+    let scale = spec.get("scale").and_then(Value::as_f64).unwrap_or(50.0);
+    let mut context: Context = match spec.get("context") {
+        Some(c) => serde_json::from_value(c.clone()).map_err(|e| format!("context: {e}"))?,
+        None => Context::default(),
+    };
+    let list = |k: &str| {
+        spec.get(k)
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    };
+    let folder = |w: &Value| -> Result<PathBuf, String> {
+        Ok(root.join(
+            w.get("folder")
+                .and_then(Value::as_str)
+                .ok_or("each entry needs a folder")?,
+        ))
+    };
+    let load = |l: &[Value]| -> Result<Vec<Object>, String> {
+        l.iter()
+            .map(|w| lib.load(&folder(w)?).map_err(|e| e.to_string()))
+            .collect()
+    };
+    let (area_specs, wall_object_specs): (Vec<_>, Vec<_>) = list("objects")
+        .into_iter()
+        .partition(|o| o.get("element").is_some());
+    let element_specs = list("elements");
+    let element_types = load(&element_specs)?;
+    let elements = evaluate(&lib, &element_types, &element_specs, &context)?;
+    // Where the sheet is cut. The ceiling sheet: just below the lowest underside among the
+    // ceilings of the scene, unless given.
+    let class_of_element = |e: &Evaluated<'_>| kind_of(&e.object().definition().ifc.class);
+    let cut = if o.ceiling {
+        match o.cut_height {
+            Some(c) => c,
+            None => {
+                let lowest = elements
+                    .iter()
+                    .filter(|e| class_of_element(e) == Kind::Ceiling)
+                    .filter_map(|e| e.provides().ok()?.get("bottom")?.as_f64())
+                    .fold(f64::INFINITY, f64::min);
+                if !lowest.is_finite() {
+                    return Err(
+                        "no ceiling in the scene gives its underside: add a ceiling element \
+                         or give --cut-height"
+                            .into(),
+                    );
+                }
+                lowest - BELOW_UNDERSIDE
+            }
+        }
+    } else {
+        o.cut_height.unwrap_or(context.cut_height)
+    };
+    context.cut_height = cut;
+    let wall_specs = list("walls");
+    let wall_types = load(&wall_specs)?;
+    let walls = evaluate(&lib, &wall_types, &wall_specs, &context)?;
+    // Objects placed in walls (doors, windows).
+    let wall_object_types = load(&wall_object_specs)?;
+    let mut wall_objects = Vec::new();
+    let mut wall_at = Vec::new();
+    for (s, t) in wall_object_specs.iter().zip(&wall_object_types) {
+        let wall = s
+            .get("wall")
+            .and_then(Value::as_u64)
+            .ok_or("each object needs a wall")? as usize;
+        let host = walls
+            .get(wall)
+            .ok_or_else(|| format!("an object names wall {wall}, which is not in the scene"))?
+            .provides()
+            .map_err(|e| e.to_string())?;
+        wall_objects.push(
+            t.evaluate_in(
+                &lib,
+                &obj(s.get("values")),
+                &obj(s.get("inputs")),
+                Some(&host),
+                &context,
+            )
+            .map_err(|e| e.to_string())?,
+        );
+        let f = |k: &str| s.get(k).and_then(Value::as_f64).unwrap_or(0.0);
+        let from = match s.get("from").and_then(Value::as_str) {
+            None | Some("start") => opo_engine::Anchor::Start,
+            Some("end") => opo_engine::Anchor::End,
+            Some("vertex") => opo_engine::Anchor::Vertex(
+                s.get("vertex")
+                    .and_then(Value::as_u64)
+                    .ok_or("an object placed `from: vertex` needs `vertex`")?
+                    as usize,
+            ),
+            Some(other) => return Err(format!("`from` is start, end or vertex, not `{other}`")),
+        };
+        wall_at.push((wall, f("at"), f("height"), f("offset"), from));
+    }
+    let placements: Vec<_> = wall_objects
+        .iter()
+        .zip(&wall_at)
+        .map(|(e, (wall, at, height, offset, from))| {
+            Placement::new(e, *wall, *at)
+                .with_from(*from)
+                .with_height(*height)
+                .with_offset(*offset)
+        })
+        .collect();
+    // Objects placed in slabs and coverings (proposal 0048).
+    let area_types = load(&area_specs)?;
+    let mut area_objects = Vec::new();
+    let mut area_at = Vec::new();
+    for (s, t) in area_specs.iter().zip(&area_types) {
+        let element =
+            s.get("element")
+                .and_then(Value::as_u64)
+                .ok_or("`element` is the position of the host in `elements`")? as usize;
+        let host = elements
+            .get(element)
+            .ok_or_else(|| format!("an object names element {element}, which is not in the scene"))?
+            .provides()
+            .map_err(|e| e.to_string())?;
+        area_objects.push(
+            t.evaluate_in(
+                &lib,
+                &obj(s.get("values")),
+                &obj(s.get("inputs")),
+                Some(&host),
+                &context,
+            )
+            .map_err(|e| e.to_string())?,
+        );
+        let at = match s.get("at").and_then(Value::as_array).map(Vec::as_slice) {
+            Some([x, y]) => [x.as_f64().unwrap_or(0.0), y.as_f64().unwrap_or(0.0)],
+            None => [0.0, 0.0],
+            _ => return Err("an object in an element has `at` as [x, y]".into()),
+        };
+        let angle = s.get("angle").and_then(Value::as_f64).unwrap_or(0.0);
+        area_at.push((element, at, angle));
+    }
+    let area_placements: Vec<_> = area_objects
+        .iter()
+        .zip(&area_at)
+        .map(|(e, (element, at, angle))| AreaPlacement::new(e, *element, *at).with_angle(*angle))
+        .collect();
+    let wall_refs: Vec<_> = walls.iter().collect();
+    let element_refs: Vec<_> = elements.iter().collect();
+    let scene = build_scene_with_areas(
+        &wall_refs,
+        &placements,
+        &element_refs,
+        &area_placements,
+        lod,
+        &[],
+        &[],
+    )
+    .map_err(|e| e.to_string())?;
+    let hosts: Vec<usize> = area_at.iter().map(|(e, _, _)| *e).collect();
+    let sheet = Drawn::new(&scene, &walls, &elements, &hosts, lod, cut, o)?;
+    Ok(sheet.svg(o.ceiling, scale))
+}
+
+/// Everything the scene draws on either sheet.
+struct Drawn<'a> {
+    layers: Vec<SheetLayer<'a>>,
+    /// What only the ceiling sheet draws: the ceiling's grid, the holes, the heads, the beams.
+    ceiling: Vec<SheetLines>,
+    /// The objects placed in ceilings, as lines of their own class.
+    objects: Vec<SheetLines>,
+    extent: Option<[[f64; 2]; 2]>,
+}
+
+impl<'a> Drawn<'a> {
+    fn new(
+        scene: &Scene,
+        walls: &'a [Evaluated<'a>],
+        elements: &'a [Evaluated<'a>],
+        hosts: &[usize],
+        lod: opo_model::Lod,
+        cut: f64,
+        o: &Options,
+    ) -> Result<Drawn<'a>, String> {
+        let mut layers = Vec::new();
+        let mut ceiling = Vec::new();
+        let mut objects = Vec::new();
+        let mut extent = None;
+        // Walls, cut at the height of the sheet with their layer hatches.
+        for (wi, (w, ev)) in scene.walls.iter().zip(walls).enumerate() {
+            for (li, (profile, material)) in w.layers.iter().enumerate() {
+                let Some(shape) = profile.to_polygons().filter(|s| !s.0.is_empty()) else {
+                    continue;
+                };
+                layers.push(SheetLayer {
+                    shape,
+                    def: ev.object().definition(),
+                    material: material.clone(),
+                    element: wi,
+                    layer: li,
+                });
+            }
+        }
+        let n_wall_objects = scene.objects.len() - hosts.len();
+        // Where each area object is: its hole in its host.
+        let mut holes: Vec<(usize, MultiPolygon<f64>)> = Vec::new();
+        for (k, so) in scene.objects[n_wall_objects..].iter().enumerate() {
+            if let Some(v) = &so.void {
+                let shape = footprint(v, None);
+                if !shape.0.is_empty() {
+                    holes.push((hosts[k], shape));
+                }
+            }
+        }
+        // The other elements of the scene.
+        for (ei, (e, ev)) in scene.elements.iter().zip(elements).enumerate() {
+            match kind_of(&e.class) {
+                Kind::Ceiling => {
+                    let mut drawn: Vec<(LineClass, Vec<Vec<[f64; 2]>>)> = Vec::new();
+                    let hole_union = holes
+                        .iter()
+                        .filter(|(h, _)| *h == ei)
+                        .fold(MultiPolygon(Vec::new()), |a, (_, s)| union_exact(&a, s));
+                    let symbols = ev.plan_symbols(lod).map_err(|e| e.to_string())?;
+                    for item in &symbols {
+                        let class = class_of(item.class.as_deref());
+                        let mut lines: Vec<Vec<[f64; 2]>> =
+                            item.curves.iter().map(polyline).collect();
+                        if let Some(area) = item.area.as_ref().and_then(|a| a.to_polygons()) {
+                            // The hole cuts the grid: its lines end at the hole.
+                            let area = if hole_union.0.is_empty() {
+                                area
+                            } else {
+                                difference_exact(&area, &hole_union)
+                            };
+                            lines.extend(rings(&area));
+                        }
+                        drawn.push((class, lines));
+                    }
+                    if drawn.iter().all(|(_, l)| l.is_empty()) {
+                        // No plan of its own: the outline of what is left of its layers.
+                        let mut all = MultiPolygon(Vec::new());
+                        for l in &e.layers {
+                            if let Some(s) = l.footprint.to_polygons() {
+                                all = union_exact(&all, &s);
+                            }
+                        }
+                        drawn.push((LineClass::Projected, rings(&all)));
+                    }
+                    for (class, polylines) in drawn {
+                        for l in &polylines {
+                            l.iter().for_each(|p| extend(&mut extent, *p));
+                        }
+                        ceiling.push(SheetLines {
+                            group: Some(format!("ceiling-{ei}")),
+                            class,
+                            polylines,
+                        });
+                    }
+                }
+                Kind::Beam => {
+                    let shape = footprint(&e.body, None);
+                    if o.beams {
+                        ceiling.push(SheetLines {
+                            group: Some(format!("beam-{ei}")),
+                            class: LineClass::Overhead,
+                            polylines: rings(&shape),
+                        });
+                    }
+                }
+                Kind::Cut => {
+                    // Cut by the plane: what the solids cover at that height, hatched.
+                    for part in &e.layers {
+                        let mut shape = MultiPolygon(Vec::new());
+                        let solids = part.trimmed.clone().unwrap_or_else(|| pieces(&part.body));
+                        for s in solids {
+                            let Some(mut c) = s.section([0.0, 0.0, 1.0], cut) else {
+                                continue;
+                            };
+                            let (cx, cy) = (
+                                c.iter().map(|p| p[0]).sum::<f64>() / c.len() as f64,
+                                c.iter().map(|p| p[1]).sum::<f64>() / c.len() as f64,
+                            );
+                            c.sort_by(|a, b| {
+                                (a[1] - cy)
+                                    .atan2(a[0] - cx)
+                                    .total_cmp(&(b[1] - cy).atan2(b[0] - cx))
+                            });
+                            let ring: Vec<[f64; 2]> = c.iter().map(|p| [p[0], p[1]]).collect();
+                            shape = union_exact(&shape, &polygon(&ring));
+                        }
+                        if !shape.0.is_empty() {
+                            layers.push(SheetLayer {
+                                shape,
+                                def: ev.object().definition(),
+                                material: part.material.clone(),
+                                element: walls.len() + ei,
+                                layer: part.layer,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        // The holes in the ceiling.
+        for (k, (_, shape)) in holes.iter().enumerate() {
+            ceiling.push(SheetLines {
+                group: Some(format!("hole-{k}")),
+                class: LineClass::Projected,
+                polylines: rings(shape),
+            });
+        }
+        // The objects placed in ceilings, by their own plan symbols, or where they have none by
+        // their outline seen from below.
+        for (k, so) in scene.objects[n_wall_objects..].iter().enumerate() {
+            let mut groups: Vec<(LineClass, Vec<Vec<[f64; 2]>>)> = Vec::new();
+            for s in &so.symbols {
+                let mut lines: Vec<Vec<[f64; 2]>> = s.curves.iter().map(polyline).collect();
+                if let Some(a) = s.area.as_ref().and_then(|a| a.to_polygons()) {
+                    lines.extend(rings(&a));
+                }
+                groups.push((class_of(s.class.as_deref()), lines));
+            }
+            if groups.iter().all(|(_, l)| l.is_empty()) {
+                let mut all = MultiPolygon(Vec::new());
+                for p in &so.parts {
+                    all = union_exact(&all, &footprint(&p.body, Some(cut)));
+                }
+                groups = vec![(LineClass::Projected, rings(&all))];
+            }
+            for (class, polylines) in groups {
+                polylines
+                    .iter()
+                    .flatten()
+                    .for_each(|p| extend(&mut extent, *p));
+                objects.push(SheetLines {
+                    group: Some(format!("object-{k}")),
+                    class,
+                    polylines,
+                });
+            }
+        }
+        // The heads of the openings of walls: a line across each.
+        for (j, so) in scene.objects[..n_wall_objects].iter().enumerate() {
+            if let Some(v) = &so.void
+                && let Some(line) = head_line(&footprint(v, None))
+            {
+                ceiling.push(SheetLines {
+                    group: Some(format!("head-{j}")),
+                    class: LineClass::Hidden,
+                    polylines: vec![line],
+                });
+            }
+        }
+        for l in &layers {
+            for p in rings(&l.shape).iter().flatten() {
+                extend(&mut extent, *p);
+            }
+        }
+        Ok(Drawn {
+            layers,
+            ceiling,
+            objects,
+            extent,
+        })
+    }
+
+    fn svg(self, ceiling: bool, scale: f64) -> String {
+        let mut lines = Vec::new();
+        if ceiling {
+            lines.extend(self.ceiling);
+            lines.extend(self.objects);
+        } else {
+            // On the floor plan the ceiling is above the cut: what is placed in it shows dashed.
+            lines.extend(self.objects.into_iter().map(|mut l| {
+                l.class = LineClass::Overhead;
+                l
+            }));
+        }
+        opo_render::plan_sheet_svg(
+            &PlanSheet {
+                layers: self.layers,
+                lines,
+                extent: self.extent,
+            },
+            scale,
+        )
+    }
+}

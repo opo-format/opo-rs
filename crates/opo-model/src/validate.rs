@@ -50,10 +50,19 @@ fn is_semver(s: &str) -> bool {
             .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
 }
 
-/// `(model|plan|rcp|elevation|section|axis)(.(low|medium|high))?`
+/// `(model|plan|plan_above|rcp|elevation|section|axis)(.(low|medium|high))?`
 fn is_representation_id(s: &str) -> bool {
     let (ctx, lod) = s.split_once('.').map_or((s, None), |(c, l)| (c, Some(l)));
-    ["model", "plan", "rcp", "elevation", "section", "axis"].contains(&ctx)
+    [
+        "model",
+        "plan",
+        "plan_above",
+        "rcp",
+        "elevation",
+        "section",
+        "axis",
+    ]
+    .contains(&ctx)
         && lod.is_none_or(|l| ["low", "medium", "high"].contains(&l))
 }
 
@@ -252,28 +261,6 @@ impl TypeDefinition {
                     issue(at.clone(), "a derived representation needs derive".into())
                 }
                 _ => {}
-            }
-            if let Some(d) = &r.derive {
-                // A name in `overhead_items` must be an item of the representation derived from
-                // (proposal 0055); a name that matches none is reported.
-                let from = self.representation(&d.from);
-                for name in d.overhead_items.iter().flatten() {
-                    let found = from.is_some_and(|f| {
-                        f.items
-                            .iter()
-                            .flatten()
-                            .any(|i| i.geometry.as_str() == name.as_str())
-                    });
-                    if !found {
-                        issue(
-                            at.clone(),
-                            format!(
-                                "overhead_items names '{name}', which is no item of '{}'",
-                                d.from
-                            ),
-                        );
-                    }
-                }
             }
             for it in r.items.iter().chain(r.overlay.iter()).flatten() {
                 if !steps.contains(it.geometry.as_str()) {

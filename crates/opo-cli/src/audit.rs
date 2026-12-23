@@ -107,7 +107,10 @@ fn pieces(b: &Body) -> Option<Vec<Convex>> {
         }
         // A surface has no volume.
         Body::Face { .. } => Some(Vec::new()),
-        Body::Revolution { .. } => revolution_pieces(b).and_then(|p| checked(b, p)),
+        // Tight turns need finer steps than wide ones to stay within the volume check.
+        Body::Revolution { .. } => [5.0, 2.0, 1.0]
+            .iter()
+            .find_map(|d| revolution_pieces_by(b, *d).and_then(|p| checked(b, p))),
         Body::Loft { sections } => [1, 4, 16, 64]
             .iter()
             .find_map(|k| loft_pieces(sections, *k).and_then(|p| checked(b, p))),
@@ -127,6 +130,11 @@ fn checked(b: &Body, p: Vec<Convex>) -> Option<Vec<Convex>> {
 /// carried through a step of at most 5°, as the hull of its two positions (the surface is
 /// within a few mm³ of the true one for bodies the size of a stair).
 pub(crate) fn revolution_pieces(b: &Body) -> Option<Vec<Convex>> {
+    revolution_pieces_by(b, 5.0)
+}
+
+/// As [`revolution_pieces`], with steps of at most `step` degrees.
+fn revolution_pieces_by(b: &Body, step: f64) -> Option<Vec<Convex>> {
     let Body::Revolution {
         outer,
         holes,
@@ -148,7 +156,7 @@ pub(crate) fn revolution_pieces(b: &Body) -> Option<Vec<Convex>> {
         .flat_map(|c| c.points.iter().copied())
         .collect();
     let tris = convex::flat_triangles(&pts)?;
-    let steps = ((angle.abs() / 5.0).ceil() as usize).max(2);
+    let steps = ((angle.abs() / step).ceil() as usize).max(2);
     let a = {
         let l = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
         [axis[0] / l, axis[1] / l, axis[2] / l]
@@ -625,6 +633,219 @@ fn render_path_removed(
         .map(|p| p.solid.volume())
         .sum();
     Ok(plain_volume - host)
+}
+
+/// A curtain wall meeting walls and the floor slab, as in the example house: a curtain wall
+/// on the west side between the south and north walls, on the ground slab (its base is 30 mm
+/// above the slab). No curtain
+/// part may share space with a wall or the slab. (Its ends and foot stand 25 mm and 30 mm clear
+/// of the walls and the slab in the example, so touching is not asked.)
+fn curtain_scene(lib: &Library, built: &Path, report: &mut impl FnMut((bool, Value))) {
+    let (Ok(wall_t), Ok(curtain_t), Ok(slab_t)) = (
+        lib.load(&built.join("wall-brick-cavity")),
+        lib.load(&built.join("curtain-wall-stick")),
+        lib.load(&built.join("../templates/IfcSlab")),
+    ) else {
+        return;
+    };
+    let none = Map::new();
+    let ctx = opo_engine::Context::default();
+    let wall = |path: Value| {
+        let inputs = json!({ "path": path });
+        wall_t.evaluate_in(
+            lib,
+            &Map::from_iter([("is_external".to_string(), json!(true))]),
+            inputs.as_object().unwrap_or(&none),
+            None,
+            &ctx,
+        )
+    };
+    let (south, north) = match (
+        wall(json!([[9.813, 0.187], [0.187, 0.187]])),
+        wall(json!([[0.187, 6.813], [9.813, 6.813]])),
+    ) {
+        (Ok(e), Ok(w)) => (e, w),
+        (Err(e), _) | (_, Err(e)) => {
+            report((
+                false,
+                json!({"kind": "scene-wall-error", "scene": "curtain-wall", "message": e.to_string()}),
+            ));
+            return;
+        }
+    };
+    let curtain_in =
+        json!({"surface": {"baseline": [[0.151, 0.25], [0.151, 6.75]], "base": 0.03, "top": 2.68}});
+    let curtain = match curtain_t.evaluate_in(
+        lib,
+        &none,
+        curtain_in.as_object().unwrap_or(&none),
+        None,
+        &ctx,
+    ) {
+        Ok(c) => c,
+        Err(e) => {
+            report((
+                true,
+                json!({"kind": "scene-evaluate-error", "scene": "curtain-wall", "id": "curtain-wall-stick", "message": e.to_string()}),
+            ));
+            return;
+        }
+    };
+    let foot = json!({"boundary": [[0, 0], [10, 0], [10, 7], [0, 7]]});
+    let slab = slab_t.evaluate_in(lib, &none, foot.as_object().unwrap_or(&none), None, &ctx);
+    let refs: Vec<&opo_engine::Evaluated> = vec![&south, &north];
+    let Ok(scene) = build_scene(&refs, &[], Lod::High) else {
+        return;
+    };
+    let Ok(parts) = curtain.model(Lod::High) else {
+        return;
+    };
+    let solids: Vec<&Part> = parts.iter().filter(|p| p.kind() == "solid").collect();
+    let slab_parts = slab
+        .as_ref()
+        .ok()
+        .and_then(|s| s.model(Lod::High).ok())
+        .unwrap_or_default();
+    let slab_solids: Vec<&Part> = slab_parts.iter().filter(|p| p.kind() == "solid").collect();
+    let neighbours: Vec<(&str, &Body)> = vec![
+        ("south wall", &scene.walls[0].body),
+        ("north wall", &scene.walls[1].body),
+    ];
+    for (what, body) in &neighbours {
+        for p in &solids {
+            match shared(body, &p.body) {
+                Some(v) if v > OVERLAP => report((
+                    true,
+                    json!({"kind": "curtain-in-neighbour", "scene": "curtain-wall", "with": what, "part": name(p), "m3": v}),
+                )),
+                Some(_) => {}
+                None => report((
+                    true,
+                    json!({"kind": "unmeasured", "scene": "curtain-wall", "with": what, "part": name(p)}),
+                )),
+            }
+        }
+    }
+    for sp in &slab_solids {
+        for p in &solids {
+            match shared(&sp.body, &p.body) {
+                Some(v) if v > OVERLAP => report((
+                    true,
+                    json!({"kind": "curtain-in-slab", "scene": "curtain-wall", "part": name(p), "m3": v}),
+                )),
+                Some(_) => {}
+                None => report((
+                    true,
+                    json!({"kind": "unmeasured", "scene": "curtain-wall", "with": "slab", "part": name(p)}),
+                )),
+            }
+        }
+    }
+}
+
+/// A stair with its railings between two floors of a 3 m storey: the upper floor is a slab
+/// whose top is at 3 m, with an opening the size of the stair's plan (the application's job;
+/// the stair only names it). No part of the stair, railings included, may share space with the
+/// slab outside that opening, or with a wall standing 5 cm clear of the stair's sides.
+fn stair_scene(lib: &Library, built: &Path, report: &mut impl FnMut((bool, Value))) {
+    let Ok(slab_t) = lib.load(&built.join("../templates/IfcSlab")) else {
+        return;
+    };
+    let none = Map::new();
+    let ctx = |z: f64| opo_engine::Context {
+        level_elevation: z,
+        ..Default::default()
+    };
+    for id in [
+        "stair-straight",
+        "stair-l-shaped",
+        "stair-u-shaped",
+        "stair-curved",
+        "stair-spiral",
+        "stair-walkline",
+    ] {
+        let Ok(stair_t) = lib.load(&built.join(id)) else {
+            continue;
+        };
+        let stair = match stair_t.evaluate_in(lib, &none, &none, None, &ctx(0.0)) {
+            Ok(e) => e,
+            Err(e) => {
+                report((
+                    false,
+                    json!({"kind": "scene-stair-error", "scene": "stair-slab", "id": id, "message": e.to_string()}),
+                ));
+                continue;
+            }
+        };
+        let Ok(parts) = stair.model(Lod::High) else {
+            continue;
+        };
+        let solids: Vec<&Part> = parts.iter().filter(|p| p.kind() == "solid").collect();
+        let is_railing = |p: &Part| {
+            let n = name(p).to_lowercase();
+            n.contains("rail") || n.contains("baluster") || n.contains("post")
+        };
+        // The opening: the plan box of the stair without its railings.
+        let mut lo = [f64::MAX; 2];
+        let mut hi = [f64::MIN; 2];
+        for p in solids.iter().filter(|p| !is_railing(p)) {
+            if let Some((a, b)) = bounds(&p.body) {
+                for k in 0..2 {
+                    lo[k] = lo[k].min(a[k]);
+                    hi[k] = hi[k].max(b[k]);
+                }
+            }
+        }
+        if lo[0] > hi[0] {
+            continue;
+        }
+        let m = 1.5;
+        let boundary = json!([
+            [lo[0] - m, lo[1] - m],
+            [hi[0] + m, lo[1] - m],
+            [hi[0] + m, hi[1] + m],
+            [lo[0] - m, hi[1] + m]
+        ]);
+        let hole = json!([
+            [lo[0], lo[1]],
+            [hi[0], lo[1]],
+            [hi[0], hi[1]],
+            [lo[0], hi[1]]
+        ]);
+        let inputs = json!({ "boundary": boundary, "holes": [hole] });
+        let slab = match slab_t.evaluate_in(
+            lib,
+            &none,
+            inputs.as_object().unwrap_or(&none),
+            None,
+            &ctx(3.0),
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                report((
+                    false,
+                    json!({"kind": "scene-slab-error", "scene": "stair-slab", "id": id, "message": e.to_string()}),
+                ));
+                continue;
+            }
+        };
+        let slab_parts = slab.model(Lod::High).unwrap_or_default();
+        for sp in slab_parts.iter().filter(|p| p.kind() == "solid") {
+            for p in &solids {
+                match shared(&sp.body, &p.body) {
+                    Some(v) if v > OVERLAP => report((
+                        true,
+                        json!({"kind": "stair-in-slab", "scene": "stair-slab", "id": id, "part": name(p), "m3": v}),
+                    )),
+                    Some(_) => {}
+                    None => report((
+                        true,
+                        json!({"kind": "unmeasured", "scene": "stair-slab", "id": id, "part": name(p)}),
+                    )),
+                }
+            }
+        }
+    }
 }
 
 /// A house's first storey under a pitched roof, as in the example house: the walls end on the
@@ -1289,6 +1510,8 @@ pub fn run(
             .collect();
         scenes(&lib, &built, &hosted, &mut report);
         roof_scene(&lib, &built, &mut report);
+        curtain_scene(&lib, &built, &mut report);
+        stair_scene(&lib, &built, &mut report);
         println!(
             "audited {} hosted objects in scenes: {errors} errors, {warnings} warnings",
             hosted.len()
