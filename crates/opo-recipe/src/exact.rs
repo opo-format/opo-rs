@@ -793,12 +793,37 @@ impl Body {
             Body::Union { of } => of.iter().map(Body::volume).sum(),
             // Not measurable exactly (curved edges): the straight-edged body with 512 chords
             // to a curve, within a few parts in a million, else the plain difference.
-            Body::Difference { from, minus } => self.exact_volume().unwrap_or_else(|_| {
-                self.faceted(512)
-                    .exact_volume()
-                    .unwrap_or_else(|_| from.volume() - minus.iter().map(Body::volume).sum::<f64>())
+            Body::Difference { from, minus } => self.try_volume().unwrap_or_else(|why| {
+                if std::env::var_os("OPO_VOLUME_REPORT").is_some() {
+                    eprintln!("opo: volume not measured exactly: {why}");
+                }
+                // The plain difference, kept between nothing and the body cut from (cutters that
+                // share space are counted twice there): a bound, and never a negative volume.
+                let whole = from.volume();
+                (whole - minus.iter().map(Body::volume).sum::<f64>()).clamp(0.0, whole.max(0.0))
             }),
         }
+    }
+
+    /// The volume, measured exactly where that can be done: [`Body::exact_volume`], else the
+    /// straight-edged form with 512, then 128, then 48 chords to a curve (a few parts in a
+    /// million, then in ten thousand, then in a thousand), each given two seconds. `Err` with
+    /// the reason when none could be measured: [`Body::volume`] then gives a bound that is
+    /// never negative, and says so only when `OPO_VOLUME_REPORT` is set (opo-rs#385).
+    pub fn try_volume(&self) -> Result<f64, String> {
+        let Body::Difference { .. } = self else {
+            return Ok(self.volume());
+        };
+        let why = match self.exact_volume() {
+            Ok(v) => return Ok(v),
+            Err(why) => why,
+        };
+        for chords in [512, 128, 48] {
+            if let Some(v) = with_time_limit(2.0, || self.faceted(chords).exact_volume()) {
+                return Ok(v);
+            }
+        }
+        Err(why)
     }
 
     /// Whether this is a face (a surface with no volume, proposal 0033) or a union of faces
@@ -1016,6 +1041,9 @@ impl Body {
             return Ok(v);
         }
         for c in groups.iter().flatten() {
+            if out_of_time() {
+                return Err("measuring took too long".to_string());
+            }
             // Pieces that do not reach this slice are kept as they are.
             let cb = c.bounds();
             let mut next = Vec::with_capacity(left.len() + 8);
@@ -1537,6 +1565,33 @@ fn through_or_cylinder(
     })
 }
 
+thread_local! {
+    /// When the measuring started by [`with_time_limit`] must be over, if one is running.
+    static DEADLINE: std::cell::Cell<Option<std::time::Instant>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Whether the time limit of [`with_time_limit`] has passed.
+fn out_of_time() -> bool {
+    DEADLINE.with(|d| d.get().is_some_and(|t| std::time::Instant::now() > t))
+}
+
+/// Run `measure` with `seconds` to finish: `Some(volume)` if it did within the time and
+/// measured, `None` if it was refused or ran out of time (the slow loops of
+/// [`Body::exact_volume`] give up when the time is over). Nested calls keep the nearest limit.
+fn with_time_limit(seconds: f64, measure: impl FnOnce() -> Result<f64, String>) -> Option<f64> {
+    let before = DEADLINE.with(|d| d.get());
+    let mine = std::time::Instant::now() + std::time::Duration::from_secs_f64(seconds);
+    DEADLINE.with(|d| d.set(Some(before.map_or(mine, |b| b.min(mine)))));
+    let result = measure();
+    let late = out_of_time();
+    DEADLINE.with(|d| d.set(before));
+    if late {
+        return None;
+    }
+    result.ok()
+}
+
 /// The convex pieces of a body of straight edges, a difference included: the pieces of what it
 /// is cut from, each cut by every piece of every cutter. `None` when any part has curved
 /// edges or is not a plain extrusion (see [`crate::convex::from_body`]).
@@ -1546,6 +1601,9 @@ fn convex_pieces(body: &Body) -> Option<Vec<crate::convex::Convex>> {
             let mut left = convex_pieces(from)?;
             for m in minus {
                 for c in convex_pieces(m)? {
+                    if out_of_time() {
+                        return None;
+                    }
                     let cb = c.bounds();
                     let mut next = Vec::with_capacity(left.len() + 4);
                     for p in left {
