@@ -1144,6 +1144,7 @@ pub fn write_scene_with_areas(
             plan = bodies.iter().flat_map(body_outlines).collect();
         }
         let shape = w.shape_with_plan(&body_ctx, &bodies, &plan)?;
+        w.aspects(&body_ctx, shape.as_deref(), &so.parts);
         let storey_pl = &storey_ids[f.storey].1;
         let pl = w.add(format!("IFCLOCALPLACEMENT({storey_pl},{wcs})"));
         let path = element_path("area", i, &a.info);
