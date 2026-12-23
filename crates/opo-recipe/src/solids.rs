@@ -787,22 +787,49 @@ fn mesh_of(pieces: &[Convex]) -> Option<Solid> {
     // way round.
     let area2 = |t: &[V; 3]| len(cross(sub(t[1], t[0]), sub(t[2], t[0])));
     tris.retain(|t| area2(t) > 1e-12);
+    // A triangle that no corner lies on stays as it is in every later pass (the corners do not
+    // change), so only the triangles made by a split are looked at again.
+    let mut settled: Vec<bool> = vec![false; tris.len()];
+    let mut passes = 0;
     loop {
+        passes += 1;
+        if passes > MAX_SPLIT_PASSES {
+            // Corners a few micrometres apart along one edge can make the splitting go round in
+            // circles; the faces are then not closed, and the entry is refused.
+            break;
+        }
         let mut split = false;
         let mut next: Vec<[V; 3]> = Vec::with_capacity(tris.len());
-        for t in &tris {
+        let mut next_settled: Vec<bool> = Vec::with_capacity(tris.len());
+        for (t, &was_settled) in tris.iter().zip(&settled) {
+            if was_settled {
+                next.push(*t);
+                next_settled.push(true);
+                continue;
+            }
             let mut done = false;
             for e in 0..3 {
                 let (a, b, c) = (t[e], t[(e + 1) % 3], t[(e + 2) % 3]);
                 let ab = sub(b, a);
                 let l2 = dot(ab, ab);
+                let (lo, hi): (V, V) = (
+                    [0, 1, 2].map(|i| a[i].min(b[i]) - 5e-7),
+                    [0, 1, 2].map(|i| a[i].max(b[i]) + 5e-7),
+                );
                 let found = corners.iter().copied().find(|p| {
+                    if (0..3).any(|i| p[i] < lo[i] || p[i] > hi[i]) {
+                        return false;
+                    }
                     let k = dot(sub(*p, a), ab) / l2;
                     k > 1e-9 && k < 1.0 - 1e-9 && len(sub(*p, add(a, scale(ab, k)))) < 5e-7
                 });
                 if let Some(m) = found {
-                    next.push([a, m, c]);
-                    next.push([m, b, c]);
+                    for child in [[a, m, c], [m, b, c]] {
+                        if area2(&child) > 1e-12 {
+                            next.push(child);
+                            next_settled.push(false);
+                        }
+                    }
                     done = true;
                     break;
                 }
@@ -811,10 +838,11 @@ fn mesh_of(pieces: &[Convex]) -> Option<Solid> {
                 split = true;
             } else {
                 next.push(*t);
+                next_settled.push(true);
             }
         }
         tris = next;
-        tris.retain(|t| area2(t) > 1e-12);
+        settled = next_settled;
         if !split {
             break;
         }
@@ -841,6 +869,9 @@ struct Weld {
     pts: Vec<V>,
     cells: HashMap<(i64, i64, i64), Vec<usize>>,
 }
+
+/// The most passes of splitting triangle edges at corners that lie on them.
+const MAX_SPLIT_PASSES: usize = 500;
 
 /// Corners closer than this, in metres, are the same corner.
 const WELD: f64 = 5e-7;
