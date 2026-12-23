@@ -343,3 +343,38 @@ fn a_section_through_a_window_cuts_the_wall_above_and_below() {
         "the wall above and under the window is not cut: {at_the_window} areas, {away} away from it"
     );
 }
+
+/// A stair cut along its flight is one area in one material: no line between the waist and the
+/// steps, also where a step's corner lies on the middle of the edge of the next piece.
+#[test]
+fn a_stair_section_is_one_area_with_no_line_between_its_steps() {
+    let Some(build) = library_build() else {
+        return;
+    };
+    let file = std::env::temp_dir().join(format!("opo-stair-sec-{}.json", std::process::id()));
+    let spec = json!({
+        "root": build,
+        "objects": [{"folder": "library/objects/stair-straight", "at": [1.0, 0.9], "angle": 90.0}],
+    });
+    std::fs::write(&file, spec.to_string()).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_opo"))
+        .arg("section")
+        .arg(&file)
+        .args(["--axis", "x", "--at", "1.0"])
+        .output()
+        .unwrap();
+    std::fs::remove_file(&file).ok();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let svg = String::from_utf8(out.stdout).unwrap();
+    // The outline of the cut (the heavy stroke) is one closed ring.
+    let rings: usize = svg
+        .split("<path ")
+        .filter(|p| p.contains("stroke-width=\"0.0175\""))
+        .map(|p| p.split("stroke-width").next().unwrap().matches('Z').count())
+        .sum();
+    assert_eq!(rings, 1, "the stair's cut is {rings} areas, not one");
+}

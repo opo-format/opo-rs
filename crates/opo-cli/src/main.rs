@@ -678,6 +678,80 @@ fn walls(args: &[String]) -> Result<bool, String> {
 /// (x, z)): curved edges as small chords, a revolution as small straight pieces, a union as the
 /// union of its members and a difference as the first body less the others' sections. `None`
 /// when some part cannot be made of straight-edged solids, so that nothing is left out unseen.
+/// The parts of one object cut by a plane, joined by material. Pieces of one solid meet along
+/// edges that differ in the last digits, and a corner of one piece often lies on the middle of
+/// the edge of the next (the wedge above a step on the slope of the waist); both are put right
+/// before the union, so no line is drawn between the pieces (proposal 0011).
+fn join_by_material(
+    parts: Vec<(Option<String>, opo_recipe::MultiPolygon<f64>)>,
+) -> Vec<(Option<String>, opo_recipe::MultiPolygon<f64>)> {
+    const NEAR: f64 = 3e-6;
+    let mut groups: Vec<(Option<String>, Vec<opo_recipe::MultiPolygon<f64>>)> = Vec::new();
+    for (m, shape) in parts {
+        match groups.iter_mut().find(|g| g.0 == m) {
+            Some(g) => g.1.push(shape),
+            None => groups.push((m, vec![shape])),
+        }
+    }
+    groups
+        .into_iter()
+        .map(|(m, shapes)| {
+            let corners: Vec<(f64, f64)> = shapes
+                .iter()
+                .flat_map(|s| s.0.iter())
+                .flat_map(|p| std::iter::once(p.exterior()).chain(p.interiors()))
+                .flat_map(|r| r.0.iter().map(|c| (c.x, c.y)))
+                .collect();
+            // Every corner that lies on an edge of a ring (within NEAR) becomes a corner of it.
+            let noded = |r: &opo_recipe::LineString<f64>| {
+                let mut out: Vec<(f64, f64)> = Vec::new();
+                for w in r.0.windows(2) {
+                    let (a, b) = ((w[0].x, w[0].y), (w[1].x, w[1].y));
+                    out.push(a);
+                    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+                    let len2 = dx * dx + dy * dy;
+                    if len2 < 1e-18 {
+                        continue;
+                    }
+                    let mut on: Vec<(f64, (f64, f64))> = corners
+                        .iter()
+                        .filter_map(|&q| {
+                            let t = ((q.0 - a.0) * dx + (q.1 - a.1) * dy) / len2;
+                            let (px, py) = (a.0 + t * dx, a.1 + t * dy);
+                            let ends = (q.0 - a.0).hypot(q.1 - a.1) <= NEAR
+                                || (q.0 - b.0).hypot(q.1 - b.1) <= NEAR;
+                            (t > 0.0 && t < 1.0 && !ends && (q.0 - px).hypot(q.1 - py) <= NEAR)
+                                .then_some((t, q))
+                        })
+                        .collect();
+                    on.sort_by(|x, y| x.0.total_cmp(&y.0));
+                    out.extend(on.into_iter().map(|(_, q)| q));
+                }
+                if let Some(l) = r.0.last() {
+                    out.push((l.x, l.y));
+                }
+                opo_recipe::LineString::from(out)
+            };
+            let noded_shapes: Vec<opo_recipe::MultiPolygon<f64>> = shapes
+                .iter()
+                .map(|s| {
+                    opo_recipe::MultiPolygon(
+                        s.0.iter()
+                            .map(|p| {
+                                opo_recipe::Polygon::new(
+                                    noded(p.exterior()),
+                                    p.interiors().iter().map(noded).collect(),
+                                )
+                            })
+                            .collect(),
+                    )
+                })
+                .collect();
+            (m, opo_recipe::cuts::union_welded(noded_shapes.iter()))
+        })
+        .collect()
+}
+
 fn body_section(
     body: &opo_recipe::exact::Body,
     n: [f64; 3],
@@ -939,6 +1013,8 @@ fn scene_section(args: &[String]) -> Result<bool, String> {
         layer: usize,
         volume: f64,
         pieces: Result<Vec<opo_recipe::convex::Convex>, String>,
+        // The solid itself, for the layers whose pieces cannot be made (cut by the exact section).
+        body: Option<opo_recipe::exact::Body>,
         def: &'a opo_model::TypeDefinition,
     }
     // Curved edges are drawn as small chords (a drawing, not a measure: volumes stay exact).
@@ -1026,6 +1102,7 @@ fn scene_section(args: &[String]) -> Result<bool, String> {
                     layer: k,
                     volume: 1.0,
                     pieces,
+                    body: None,
                     def: ev.object().definition(),
                 });
             }
@@ -1038,6 +1115,7 @@ fn scene_section(args: &[String]) -> Result<bool, String> {
                 layer: p.layer,
                 volume: p.volume,
                 pieces: pieces_of(p),
+                body: Some(p.body.clone()),
                 def: ev.object().definition(),
             });
         }
@@ -1053,6 +1131,7 @@ fn scene_section(args: &[String]) -> Result<bool, String> {
                 layer: p.layer,
                 volume: p.volume,
                 pieces: pieces_of(p),
+                body: Some(p.body.clone()),
                 def: ev.object().definition(),
             });
         }
@@ -1073,6 +1152,19 @@ fn scene_section(args: &[String]) -> Result<bool, String> {
         let pieces = match part.pieces {
             Ok(p) => p,
             Err(why) => {
+                // The exact section of the solid, as for an object: no pieces, but the plane's
+                // cut through it is the same.
+                if let Some(shape) = part
+                    .body
+                    .as_ref()
+                    .and_then(|b| body_section(b, n, c, axis == 'x'))
+                {
+                    if !shape.0.is_empty() {
+                        cut.push((part.material.clone(), listed, part.layer, shape));
+                        defs.insert(listed, def);
+                    }
+                    continue;
+                }
                 eprintln!(
                     "a {} layer is left out of the section: {why}",
                     part.material.as_deref().unwrap_or("?")
@@ -1166,6 +1258,9 @@ fn scene_section(args: &[String]) -> Result<bool, String> {
                 q[2],
             ]
         };
+        // Parts of one object in the same material are one area, as in a wall: no line between
+        // the waist and the steps of a stair (proposal 0011).
+        let mut cut_parts: Vec<(Option<String>, opo_recipe::MultiPolygon<f64>)> = Vec::new();
         for part in ev.model(lod).map_err(|e| e.to_string())? {
             let body = part.body.mapped(&flat);
             let Some(shape) = body_section(&body, n, c, axis == 'x') else {
@@ -1178,18 +1273,22 @@ fn scene_section(args: &[String]) -> Result<bool, String> {
                 continue;
             };
             if !shape.0.is_empty() {
-                free_regions.push(opo_render::SectionRegion::new(
-                    shape,
-                    ev.object().definition(),
-                    part.material.clone(),
-                ));
+                cut_parts.push((part.material.clone(), shape));
             }
+        }
+        for (material, shape) in join_by_material(cut_parts) {
+            free_regions.push(opo_render::SectionRegion::new(
+                shape,
+                ev.object().definition(),
+                material,
+            ));
         }
     }
     regions.extend(free_regions);
     // What the plane cuts of the objects in walls, hatched by their own materials.
     let mut every_body: Vec<opo_recipe::exact::Body> = Vec::new();
     for (so, ev) in scene.objects.iter().zip(&hosted_evaluated) {
+        let mut cut_parts: Vec<(Option<String>, opo_recipe::MultiPolygon<f64>)> = Vec::new();
         for part in &so.parts {
             every_body.push(part.body.clone());
             let Some(shape) = body_section(&part.body, n, c, axis == 'x') else {
@@ -1200,12 +1299,15 @@ fn scene_section(args: &[String]) -> Result<bool, String> {
                 continue;
             };
             if !shape.0.is_empty() {
-                regions.push(opo_render::SectionRegion::new(
-                    shape,
-                    ev.object().definition(),
-                    part.material.clone(),
-                ));
+                cut_parts.push((part.material.clone(), shape));
             }
+        }
+        for (material, shape) in join_by_material(cut_parts) {
+            regions.push(opo_render::SectionRegion::new(
+                shape,
+                ev.object().definition(),
+                material,
+            ));
         }
     }
     // What lies beyond the cut, in thin lines with the hidden ones removed: every wall, slab and
