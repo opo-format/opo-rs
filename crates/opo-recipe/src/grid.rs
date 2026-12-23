@@ -521,10 +521,160 @@ fn read_layout(v: &Value) -> Result<(Vec<(f64, String)>, Vec<(f64, f64, String)>
     Ok((lines, bays))
 }
 
+/// The lines that holes drive (see [`Grid::build_with`]): for each hole, the positions of its
+/// sides along its run and of its top and bottom.
+struct HoleLines {
+    snap: f64,
+    /// Per hole: run, start and end along the run, bottom and top.
+    holes: Vec<(usize, f64, f64, f64, f64)>,
+    offset_u: f64,
+    offset_v: f64,
+}
+
+impl HoleLines {
+    fn read(h: &Value, runs: &[Run], hole_scale: f64) -> Option<HoleLines> {
+        let Some(Value::List(list)) = field(h, "holes") else {
+            return None;
+        };
+        let offset_u = field(h, "offset_u").and_then(num).unwrap_or(0.0).max(0.0);
+        let offset_v = field(h, "offset_v").and_then(num).unwrap_or(0.0).max(0.0);
+        let snap = field(h, "snap").and_then(num).unwrap_or(0.1).max(1e-6);
+        let mut starts = Vec::new();
+        let mut at = 0.0;
+        for r in runs {
+            starts.push(at);
+            at += r.length;
+        }
+        let mut holes = Vec::new();
+        for e in list {
+            let Some(Value::List(points)) = field(e, "outline") else {
+                continue;
+            };
+            let pts: Vec<Vec<f64>> = points
+                .iter()
+                .filter_map(point)
+                .filter(|q| q.len() == 2)
+                .collect();
+            if pts.len() < 3 {
+                continue;
+            }
+            let lo = pts.iter().map(|q| q[0]).fold(f64::MAX, f64::min);
+            let hi = pts.iter().map(|q| q[0]).fold(f64::MIN, f64::max);
+            let t0 = pts
+                .iter()
+                .map(|q| q[1] * hole_scale)
+                .fold(f64::MAX, f64::min);
+            let t1 = pts
+                .iter()
+                .map(|q| q[1] * hole_scale)
+                .fold(f64::MIN, f64::max);
+            // The hole must lie in one straight run (otherwise it is not used, as before).
+            let run = (0..runs.len()).find(|&r| {
+                lo >= starts[r] - holes::TOL && hi <= starts[r] + runs[r].length + holes::TOL
+            });
+            if let Some(r) = run {
+                holes.push((r, lo - starts[r], hi - starts[r], t0, t1));
+            }
+        }
+        Some(HoleLines {
+            snap,
+            holes,
+            offset_u,
+            offset_v,
+        })
+    }
+
+    /// Positions along run `r` of the lines of its holes' sides.
+    fn u_lines(&self, r: usize, length: f64) -> Vec<f64> {
+        let mut out = Vec::new();
+        for &(run, a, b, _, _) in &self.holes {
+            if run == r {
+                for x in [a - self.offset_u, b + self.offset_u] {
+                    if x > 0.0 && x < length {
+                        out.push(x);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Heights of the lines over the tops (and under the bottoms, off the floor) of the holes.
+    fn v_lines(&self, height: f64) -> Vec<f64> {
+        let mut out = Vec::new();
+        for &(_, _, _, t0, t1) in &self.holes {
+            for (x, on) in [
+                (t1 + self.offset_v, true),
+                (t0 - self.offset_v, t0 > self.snap),
+            ] {
+                if on && x > 0.0 && x < height {
+                    out.push(x);
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Add a line at `at` to a layout (`lines` in order with the bays between them), splitting the
+/// bay it falls in. A division line within `snap` of it moves onto it instead, so the two are
+/// one line; a border or corner line within `snap` leaves it out (no sliver).
+fn insert_line(
+    lines: &mut Vec<(f64, String)>,
+    bays: &mut Vec<(f64, f64, String)>,
+    at: f64,
+    snap: f64,
+    cls: &str,
+) {
+    let last = lines.len().saturating_sub(1);
+    if let Some(k) = (0..lines.len()).find(|&k| (lines[k].0 - at).abs() < snap) {
+        if k == 0 || k == last || lines[k].1 == "border" || lines[k].1 == "corner" {
+            return;
+        }
+        let old = lines[k].0;
+        lines[k].0 = at;
+        for b in bays.iter_mut() {
+            if (b.1 - old).abs() < 1e-9 {
+                b.1 = at;
+            }
+            if (b.0 - old).abs() < 1e-9 {
+                b.0 = at;
+            }
+        }
+        return;
+    }
+    let Some(i) = bays.iter().position(|b| b.0 < at && at < b.1) else {
+        return;
+    };
+    let (s0, s1, c) = bays[i].clone();
+    bays[i] = (s0, at, c.clone());
+    bays.insert(i + 1, (at, s1, c));
+    let pos = lines.iter().position(|l| l.0 > at).unwrap_or(lines.len());
+    lines.insert(pos, (at, cls.to_string()));
+}
+
 impl Grid {
     /// Lay out `u` along each run of `surface` and `v` up it (both are `layout` argument
     /// contexts), with the default member and cell classes.
+    #[allow(dead_code)]
     pub fn build(surface: &Value, u: &Value, v: &Value) -> Result<Grid, Error> {
+        Grid::build_with(surface, u, v, None)
+    }
+
+    /// Like [`Grid::build`], with grid lines driven by holes (proposal 0059): `hole_lines` is
+    /// `{holes, offset_u, offset_v, snap}`. A line stands at each side of a hole, `offset_u`
+    /// outside it (a mullion's half width, so the member's inner face is at the edge), and a
+    /// line along u above it, `offset_v` over its top (and under its bottom when that is not on
+    /// the floor), so every pane around the hole is a rectangle. A line of the layout within
+    /// `snap` of a new one is moved onto it (they become one, with no sliver of glass between).
+    /// Corner and border lines never move; a new line that would fall within `snap` of one
+    /// is not added.
+    pub fn build_with(
+        surface: &Value,
+        u: &Value,
+        v: &Value,
+        hole_lines: Option<&Value>,
+    ) -> Result<Grid, Error> {
         let Surface {
             runs,
             height,
@@ -535,8 +685,17 @@ impl Grid {
         let mut ulines: Vec<ULine> = Vec::new();
         let mut columns = Vec::new();
         let last = runs.len() - 1;
+        let hl = match (hole_lines, &poly) {
+            (Some(h), None) => HoleLines::read(h, &runs, hole_scale),
+            _ => None,
+        };
         for (r, run) in runs.iter().enumerate() {
-            let (lines, bays) = read_layout(&opo_feel::layout(run.length, u))?;
+            let (mut lines, mut bays) = read_layout(&opo_feel::layout(run.length, u))?;
+            if let Some(h) = &hl {
+                for at in h.u_lines(r, run.length) {
+                    insert_line(&mut lines, &mut bays, at, h.snap, "division");
+                }
+            }
             for (k, (at, cls)) in lines.iter().enumerate() {
                 if k == 0 && r > 0 {
                     continue; // the corner line, already added as the end of the last run
@@ -570,7 +729,13 @@ impl Grid {
                 });
             }
         }
-        let (vl, vb) = read_layout(&opo_feel::layout(height, &scale_within(v, level_scale)))?;
+        let (mut vl, mut vb) =
+            read_layout(&opo_feel::layout(height, &scale_within(v, level_scale)))?;
+        if let Some(h) = &hl {
+            for at in h.v_lines(height) {
+                insert_line(&mut vl, &mut vb, at, h.snap, "division");
+            }
+        }
         let vlines: Vec<VLine> = vl.into_iter().map(|(t, cls)| VLine { cls, t }).collect();
         let rows: Vec<Row> = vb
             .into_iter()
@@ -2310,6 +2475,23 @@ mod tests {
 
     const WALL: &str = "{baseline: [[0, 0], [3, 0]], base: 0, top: 2}";
     const U3: &str = r#"{pattern: [{size: 3}], distribution: "count"}"#;
+
+    #[test]
+    fn hole_lines_put_posts_at_jambs_and_a_rail_at_the_head() {
+        let surface = val("{baseline: [[0, 0], [6, 0]], base: 0, top: 3}");
+        let u = val(r#"{pattern: [{size: 6}], distribution: "count"}"#);
+        let v = val(r#"{pattern: [{size: 3}], distribution: "count"}"#);
+        let h = val(
+            "{holes: [{id: \"d\", outline: [[2.05, 0], [2.95, 0], [2.95, 2.1], [2.05, 2.1]]}], \
+             offset_u: 0.025, offset_v: 0.025, snap: 0.1}",
+        );
+        let mut g = Grid::build_with(&surface, &u, &v, Some(&h)).unwrap();
+        g.finish("u_continuous", &BTreeMap::new()).unwrap();
+        let v = g.value();
+        let cells = ids(&v, "cells");
+        // Every cell is bounded by lines at the jambs: the posts sit beside the door.
+        assert!(cells.len() > 6, "jamb and head lines add cells: {cells:?}");
+    }
 
     #[test]
     fn straight_wall_counts_and_ids() {

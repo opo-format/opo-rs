@@ -648,7 +648,15 @@ impl Runner<'_> {
         let surface = senv.eval(need("surface")?, &at("surface"))?;
         let u = senv.eval(need("u")?, &at("u"))?;
         let v = senv.eval(need("v")?, &at("v"))?;
-        let mut g = crate::grid::Grid::build(&surface, &u, &v)
+        // Grid lines driven by holes (proposal 0059): `hole_lines` is a context, or null for none.
+        let hole_lines = match arg("hole_lines") {
+            Some(a) => match senv.eval(a, &at("hole_lines"))? {
+                Value::Null => None,
+                v => Some(v),
+            },
+            None => None,
+        };
+        let mut g = crate::grid::Grid::build_with(&surface, &u, &v, hole_lines.as_ref())
             .map_err(|e| Error::Op(format!("{}: {e}", at(""))))?;
         // Class rules are FEEL expressions over `segment` and `cell`, evaluated per member.
         if let Some(Json::Object(rules)) = arg("classes") {

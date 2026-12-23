@@ -96,6 +96,7 @@ pub fn resolve(j: &mut Value) -> Result<(), String> {
                 &context,
             )
             .map_err(|e| e.to_string())?;
+        say(&name, &ev);
         let u = o.get("at").and_then(Value::as_f64).ok_or_else(|| {
             format!("{name}: `at` is the distance along the curtain wall's baseline")
         })?;
@@ -170,6 +171,17 @@ pub fn resolve(j: &mut Value) -> Result<(), String> {
             .entry("holes")
             .or_insert_with(|| json!([]));
         holes.as_array_mut().ok_or("`holes` is a list")?.push(hole);
+        // A hosted object puts grid lines at its sides and head, unless the scene says not (so
+        // every pane is a rectangle).
+        let element = j["elements"][k]
+            .as_object_mut()
+            .ok_or("an element is an object")?;
+        let values = element
+            .entry("values")
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+            .ok_or("values is an object")?;
+        values.entry("lines_at_holes").or_insert(json!(true));
         let o = j["objects"][oi]
             .as_object_mut()
             .ok_or("an object is an object")?;
@@ -178,6 +190,25 @@ pub fn resolve(j: &mut Value) -> Result<(), String> {
         o.insert("element".into(), json!(k));
         o.insert("at".into(), json!(at));
         o.insert("angle".into(), json!(angle));
+    }
+    // What the curtain walls say about their holes (a fire stop that runs on behind one).
+    let mut hosts: Vec<usize> = seen.iter().map(|(k, _, _)| *k).collect();
+    hosts.sort_unstable();
+    hosts.dedup();
+    for k in hosts {
+        let spec = j["elements"][k].clone();
+        let folder = spec.get("folder").and_then(Value::as_str).unwrap_or("?");
+        let t = lib.load(&root.join(folder)).map_err(|e| e.to_string())?;
+        let ev = t
+            .evaluate_in(
+                &lib,
+                &obj(spec.get("values")),
+                &obj(spec.get("inputs")),
+                None,
+                &context,
+            )
+            .map_err(|e| e.to_string())?;
+        say(folder, &ev);
     }
     Ok(())
 }
@@ -192,4 +223,25 @@ fn overlap(a: &[[f64; 2]], b: &[[f64; 2]]) -> bool {
         )])
     };
     poly(a).intersection(&poly(b)).unsigned_area() > 1e-6
+}
+
+/// What an evaluated object says about itself on standard error: its warnings and every check
+/// of its rules that does not hold (the frame deeper than the wall, a fire stop behind a hole).
+fn say(name: &str, ev: &opo_engine::Evaluated<'_>) {
+    for w in ev.warnings() {
+        eprintln!("warning: {name}: {w}");
+    }
+    for c in ev.object().definition().checks() {
+        if matches!(ev.value(&c.expr), Ok(Value::Bool(false))) {
+            eprintln!(
+                "{}: {name}: {}",
+                if matches!(c.severity, opo_model::Severity::Error) {
+                    "error"
+                } else {
+                    "warning"
+                },
+                c.message
+            );
+        }
+    }
 }
