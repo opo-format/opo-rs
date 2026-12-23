@@ -96,6 +96,8 @@ n=72; ri=RF-0.063
 cp=[[round(CX+ri*math.cos(2*math.pi*k/n),4),round(CY+ri*math.sin(2*math.pi*k/n),4)] for k in range(n)]
 free.append({"folder":"library/objects/covering-suspended-ceiling","storey":0,"level":0.0,"name":"Rotunda ceiling",
   "inputs":{"boundary":cp},"values":{"height":3.0,"soffit_height":LOW_TOP-0.29}})
+CEIL=len(free)-1
+area_hosted=[]
 rooms=[{"name":"G01","long_name":"Hall","storey":0,"outline":pts(inner),"holes":[lift_hole]},
  {"name":"G02","long_name":"Rotunda","storey":0,"outline":cp},
  {"name":"F01","long_name":"Gallery","storey":1,"outline":pts(gal.difference(box(3.55,7.55,5.65,11))),"holes":[circ]}]
@@ -132,6 +134,12 @@ if THETA:
     for rr in rooms:
         rr["outline"]=Rg(rr["outline"])
         if "holes" in rr: rr["holes"]=[Rg(h) for h in rr["holes"]]
+# Objects in the rotunda's suspended ceiling (proposal 0048): a downlight, a diffuser and a
+# concealed sprinkler, placed in the rotated plan like the ceiling itself.
+for nm,fo,xy,vals in (("Rotunda downlight","light-fixture",(21.0,5.0),{"kind":"downlight"}),
+                      ("Rotunda diffuser","air-terminal",(24.0,5.0),{"kind":"diffuser"}),
+                      ("Rotunda sprinkler","fire-sprinkler-head",(22.5,7.5),{"kind":"concealed"})):
+    area_hosted.append({"folder":"library/objects/"+fo,"name":nm,"host":CEIL,"at":R2(list(xy)) if THETA else list(xy),"values":vals})
 json.dump({"name":"Pavilion","storeys":[{"name":"Ground","elevation":0.0},{"name":"Gallery","elevation":G}],
-           "walls":walls,"hosted":hosted,"free":free,"rooms":rooms},open(os.path.join(os.path.dirname(os.path.abspath(__file__)),'pavilion.json'),'w'),indent=1)
+           "walls":walls,"hosted":hosted,"free":free,"area_hosted":area_hosted,"rooms":rooms},open(os.path.join(os.path.dirname(os.path.abspath(__file__)),'pavilion.json'),'w'),indent=1)
 print("walls",len(walls),"hosted",len(hosted),"free",len(free))

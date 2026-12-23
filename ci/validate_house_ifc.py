@@ -128,7 +128,7 @@ def main(path):
         counts[e.is_a()] = counts.get(e.is_a(), 0) + 1
     for cls, n in [("IfcWall", 8), ("IfcDoor", 6), ("IfcWindow", 10), ("IfcSlab", 2), ("IfcRoof", 1),
                    ("IfcStair", 1), ("IfcCurtainWall", 1), ("IfcSanitaryTerminal", 3), ("IfcFurniture", 4),
-                   ("IfcSpace", 6), ("IfcOpeningElement", 16)]:
+                   ("IfcSpace", 6), ("IfcOpeningElement", 19)]:
         if counts.get(cls) != n:
             problems.append(f"{cls}: {counts.get(cls)} written, {n} expected")
     # Every element is in one storey or is part of another element, never both.

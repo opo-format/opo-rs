@@ -19,3 +19,7 @@ Known faults, reported to the threads that own them (not hidden by this example)
   refused ("lies along") after opo-rs#314. Set SIDEWALLS=1 for generate.py to try it.
 - A wall under a conical (rounded-corner) roof cannot be cut to the cone, only to a flat top.
 - Arched and round openings are slow to build (about 5 s for this building).
+
+## Ceiling objects and ceiling plan
+
+The rotunda's suspended ceiling holds a downlight, a square diffuser and a concealed sprinkler (`area_hosted` in `pavilion.json`, proposal 0048). Each is an element that fills an opening in the ceiling. The ceiling plan: `python3 ../ceiling_spec.py pavilion.json 0 LIBRARY_BUILD spec.json`, then `opo scene spec.json --view ceiling -o ceiling.svg`.

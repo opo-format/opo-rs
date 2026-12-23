@@ -225,50 +225,6 @@
     "top_mode": "unconnected",
     "unconnected_height": 3.61
    }
-  },
-  {
-   "folder": "library/objects/wall-brick-cavity",
-   "storey": 0,
-   "name": "Link wall south",
-   "inputs": {
-    "path": [
-     [
-      17.75113,
-      6.84644
-     ],
-     [
-      15.12508,
-      5.89063
-     ]
-    ]
-   },
-   "values": {
-    "is_external": true,
-    "top_mode": "unconnected",
-    "unconnected_height": 3.61
-   }
-  },
-  {
-   "folder": "library/objects/wall-brick-cavity",
-   "storey": 0,
-   "name": "Link wall north",
-   "inputs": {
-    "path": [
-     [
-      14.03062,
-      8.89765
-     ],
-     [
-      16.65667,
-      9.85345
-     ]
-    ]
-   },
-   "values": {
-    "is_external": true,
-    "top_mode": "unconnected",
-    "unconnected_height": 3.61
-   }
   }
  ],
  "hosted": [
@@ -2341,6 +2297,44 @@
    "values": {
     "height": 3.0,
     "soffit_height": 3.61
+   }
+  }
+ ],
+ "area_hosted": [
+  {
+   "folder": "library/objects/light-fixture",
+   "name": "Rotunda downlight",
+   "host": 15,
+   "at": [
+    20.216,
+    9.44626
+   ],
+   "values": {
+    "kind": "downlight"
+   }
+  },
+  {
+   "folder": "library/objects/air-terminal",
+   "name": "Rotunda diffuser",
+   "host": 15,
+   "at": [
+    23.03508,
+    10.47232
+   ],
+   "values": {
+    "kind": "diffuser"
+   }
+  },
+  {
+   "folder": "library/objects/fire-sprinkler-head",
+   "name": "Rotunda sprinkler",
+   "host": 15,
+   "at": [
+    20.77049,
+    12.30852
+   ],
+   "values": {
+    "kind": "concealed"
    }
   }
  ],
