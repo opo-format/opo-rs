@@ -34,6 +34,7 @@ Usage:
   opo fingerprint BUILT_ROOT [-o FILE.json] [OBJECT...]
   opo changes BEFORE.json AFTER.json [-o FILE.md]
   opo audit [--plans] [--sizes] [--scenes] [--known FILE] BUILT_ROOT [OBJECT...]
+  opo audit --floor SPEC.json
 
 Commands:
   check   Validate unpacked object folders (object.ifcx + layers/): schema, names,
@@ -1611,6 +1612,10 @@ fn audit(args: &[String]) -> Result<bool, String> {
             .collect(),
         None => args,
     };
+    if let Some(i) = args.iter().position(|a| a == "--floor") {
+        let spec = args.get(i + 1).ok_or("--floor needs a scene SPEC.json")?;
+        return audit::floor(Path::new(spec));
+    }
     let root = args.first().ok_or("audit needs the built library folder")?;
     audit::run(
         Path::new(root),
