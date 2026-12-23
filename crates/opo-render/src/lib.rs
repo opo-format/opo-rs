@@ -67,6 +67,14 @@ fn pen(class: Option<LineClass>, role: Option<&str>) -> Pen {
             colour: DASHED,
         };
     }
+    if role == Some("jamb") {
+        // The sides of an opening seen over a hatch: dashed, and dark enough to read there.
+        return Pen {
+            width: 0.25,
+            dash: &[2.0, 1.0],
+            colour: "#000000",
+        };
+    }
     if role == Some("clearance") {
         return Pen {
             width: 0.13,
