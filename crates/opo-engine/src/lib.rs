@@ -3689,3 +3689,32 @@ mod nothing_tests {
         assert!(!is_nothing(&solid));
     }
 }
+
+#[cfg(test)]
+mod cut_by_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_top_surface_is_raised_by_the_difference_of_the_storeys() {
+        let top = json!([[0.0, 0.0, 3.0, 4.0, 0.0, 3.0, 4.0, 2.0, 4.0]]);
+        let got = shifted_top_surface(&top, 2.5).unwrap();
+        assert_eq!(
+            got,
+            vec![json!([0.0, 0.0, 5.5, 4.0, 0.0, 5.5, 4.0, 2.0, 6.5])]
+        );
+    }
+
+    #[test]
+    fn what_is_not_a_top_surface_says_so() {
+        for bad in [
+            json!(null),
+            json!([]),
+            json!([[1.0, 2.0]]),
+            json!([["a", 1, 2]]),
+        ] {
+            let why = shifted_top_surface(&bad, 0.0).unwrap_err();
+            assert!(why.contains("top surface"), "{why}");
+        }
+    }
+}
