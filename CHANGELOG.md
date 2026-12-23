@@ -8,6 +8,13 @@ For a longer walk through a move, see [upgrading-the-engine.md](https://github.c
 
 ## Unreleased
 
+### Breaking for applications (next release, 0.6.0)
+
+- `opo_recipe::Input` is now `#[non_exhaustive]`, so that a field for a new kind of input can be added. You can no longer write it out in full, and `..Input::default()` after a field list does not work either. **Do:** `Input::new().with_values(..).with_inputs(..).with_context(..)` (each is optional; `Input::default()` still works).
+- `opo_recipe::Evaluation` is now `#[non_exhaustive]`. You only get one from `run`, so reading it is not affected. **Do:** if you wrote one out in full (as in the 0.5.0 note), build it with `run` instead; fields can still be read.
+- `opo_recipe::joins::JoinOverride` is now `#[non_exhaustive]`. **Do:** `JoinOverride::new(wall, end, kind)`. `JoinKind` and `WallEnd` stay open to exhaustive `match` on purpose: a fifth join kind is unlikely, and a catch-all arm would only hide a mistake.
+- `opo_engine::Part` is now `#[non_exhaustive]`. The engine builds it and you read it. **Do:** where you built one, `Part::new(body)` with `.with_material()`, `.with_part()`, `.with_category()`; fields can still be read and assigned.
+
 - `opo-ifc` (not the engine) names the solids of an object's parts: where an element has two or more named parts (a door's frame, leaf, glazing), each part is an `IfcShapeAspect` with the name of its material constituent and a representation of its own that lists the solids already in the element's one `Body`. The `Body` is unchanged; nothing is written twice; no colours. Same in IFC 4 and IFC 4.3. `ci/check_shape_aspects.py` checks the link on a written file.
 - The plan of the floor an object arrives at (proposal 0057): a representation may have the context `plan_above` (ids `plan_above.low|medium|high`). `Evaluated::plan_above(lod)` gives its cut parts, cut height, symbols and texts as `PlanAbove`, and an error that names the missing representation where the object has none; `plan_cut` and the other plan calls are not affected. `opo_model::Context` has a new variant `PlanAbove`: an exhaustive `match` on it needs a new arm; `opo render --representation plan_above.medium` draws it.
 - `opo-ifc` writes the void of an object placed in a slab, covering or roof (proposal 0048) as an `IfcOpeningElement` that voids the host and that the object fills, the way a door does in a wall: new `AreaHosted` and `write_scene_with_areas` (`write_scene` is unchanged). The host's `NetVolume` and `NetArea` lose what the void takes (a pocket takes volume only). `opo scene … -o file.ifc` now writes scenes with elements and objects in them instead of refusing. Nothing changes for a scene without such objects.

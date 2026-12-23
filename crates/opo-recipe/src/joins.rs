@@ -264,6 +264,7 @@ pub enum WallEnd {
 
 /// The application's choice of [`JoinKind`] for one wall end (proposal 0009).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct JoinOverride {
     /// The wall's position in the list given to [`join_with`].
     pub wall: usize,
@@ -271,6 +272,13 @@ pub struct JoinOverride {
     pub end: WallEnd,
     /// How the walls meet there.
     pub kind: JoinKind,
+}
+
+impl JoinOverride {
+    /// The choice of `kind` for the `end` of the wall at position `wall`.
+    pub fn new(wall: usize, end: WallEnd, kind: JoinKind) -> Self {
+        JoinOverride { wall, end, kind }
+    }
 }
 
 impl JoinKind {
@@ -310,7 +318,7 @@ pub fn with_saved_joins(saved: &[[JoinKind; 2]], overrides: &[JoinOverride]) -> 
             if kind != JoinKind::Automatic
                 && !overrides.iter().any(|o| o.wall == wall && o.end == end)
             {
-                out.push(JoinOverride { wall, end, kind });
+                out.push(JoinOverride::new(wall, end, kind));
             }
         }
     }

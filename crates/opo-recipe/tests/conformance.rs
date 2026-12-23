@@ -436,11 +436,10 @@ fn object_cases() {
         let fname = fx.file_name().unwrap().to_string_lossy().into_owned();
         for case in file["cases"].as_array().unwrap() {
             total += 1;
-            let input = Input {
-                values: obj(case.get("values")),
-                inputs: obj(case.get("inputs")),
-                context: obj(case.get("context")),
-            };
+            let input = Input::new()
+                .with_values(obj(case.get("values")))
+                .with_inputs(obj(case.get("inputs")))
+                .with_context(obj(case.get("context")));
             let mut problems = Vec::new();
             // A case may say the input is refused: `error: true`, or `error` as a text the message
             // contains.

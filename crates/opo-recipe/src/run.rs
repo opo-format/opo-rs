@@ -27,6 +27,7 @@ impl Resolver for NoNesting {
 
 /// What to run an object with.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct Input {
     /// Parameter values on top of the defaults.
     pub values: Map<String, Json>,
@@ -37,8 +38,37 @@ pub struct Input {
     pub context: Map<String, Json>,
 }
 
+impl Input {
+    /// An input that changes nothing: the defaults of the object.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set the parameter values.
+    #[must_use]
+    pub fn with_values(mut self, values: Map<String, Json>) -> Self {
+        self.values = values;
+        self
+    }
+
+    /// Set the drawn inputs (slots).
+    #[must_use]
+    pub fn with_inputs(mut self, inputs: Map<String, Json>) -> Self {
+        self.inputs = inputs;
+        self
+    }
+
+    /// Set the context (host, level, view, rule set, flip).
+    #[must_use]
+    pub fn with_context(mut self, context: Map<String, Json>) -> Self {
+        self.context = context;
+        self
+    }
+}
+
 /// The result of running an object.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Evaluation {
     /// Parameters, slots, context and derived values.
     pub env: Scope,

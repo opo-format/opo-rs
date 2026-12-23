@@ -240,11 +240,10 @@ impl Object {
             "view".into(),
             serde_json::json!({ "cut_height": context.cut_height }),
         );
-        let input = opo_recipe::Input {
-            values: values.clone(),
-            inputs: inputs.clone(),
-            context: ctx,
-        };
+        let input = opo_recipe::Input::new()
+            .with_values(values.clone())
+            .with_inputs(inputs.clone())
+            .with_context(ctx);
         let ev = opo_recipe::run(&self.def, &input, &library.resolver).map_err(err)?;
         Ok(Evaluated { object: self, ev })
     }
@@ -252,6 +251,7 @@ impl Object {
 
 /// One solid of an object's model, or one face (proposal 0033).
 #[derive(Debug, Clone, PartialEq, Serialize)]
+#[non_exhaustive]
 pub struct Part {
     /// The exact solid, or the exact face.
     pub body: Body,
@@ -264,6 +264,37 @@ pub struct Part {
 }
 
 impl Part {
+    /// A part with the solid or face `body`, and no material, name or category.
+    pub fn new(body: Body) -> Self {
+        Part {
+            body,
+            material: None,
+            part: None,
+            category: None,
+        }
+    }
+
+    /// Set the material key.
+    #[must_use]
+    pub fn with_material(mut self, material: impl Into<String>) -> Self {
+        self.material = Some(material.into());
+        self
+    }
+
+    /// Set the part name.
+    #[must_use]
+    pub fn with_part(mut self, part: impl Into<String>) -> Self {
+        self.part = Some(part.into());
+        self
+    }
+
+    /// Set the part category.
+    #[must_use]
+    pub fn with_category(mut self, category: PartCategory) -> Self {
+        self.category = Some(category);
+        self
+    }
+
     /// What the part is (proposal 0033): `"face"` for a flat surface with no thickness,
     /// `"solid"` for everything else.
     pub fn kind(&self) -> &'static str {

@@ -364,11 +364,9 @@ fn render(args: &[String]) -> Result<bool, String> {
             },
         }
     };
-    let mut input = opo_recipe::Input {
-        values: json_map(values, "--values")?,
-        inputs: json_map(inputs, "--inputs")?,
-        ..Default::default()
-    };
+    let mut input = opo_recipe::Input::new()
+        .with_values(json_map(values, "--values")?)
+        .with_inputs(json_map(inputs, "--inputs")?);
     let def = opo_check::load_type(&folder)?;
     let resolver = DirResolver {
         prefix: "opo-format.org/".into(),
@@ -377,11 +375,9 @@ fn render(args: &[String]) -> Result<bool, String> {
     // In a host (proposal 0004): run the host, pass its values to the object, draw both.
     if let Some(hf) = host {
         let hdef = opo_check::load_type(&hf)?;
-        let hin = opo_recipe::Input {
-            values: json_map(host_values, "--host-values")?,
-            inputs: json_map(host_inputs, "--host-inputs")?,
-            ..Default::default()
-        };
+        let hin = opo_recipe::Input::new()
+            .with_values(json_map(host_values, "--host-values")?)
+            .with_inputs(json_map(host_inputs, "--host-inputs")?);
         let hev = opo_recipe::run(&hdef, &hin, &resolver).map_err(|e| e.to_string())?;
         let provided = opo_recipe::host::provides(&hdef, &hev).map_err(|e| e.to_string())?;
         input.context = opo_recipe::host::hosted_context(&provided);
@@ -588,11 +584,9 @@ fn walls(args: &[String]) -> Result<bool, String> {
             .and_then(|v| v.as_str())
             .ok_or("each wall needs a folder")?;
         let def = opo_check::load_type(&root.join(folder))?;
-        let input = opo_recipe::Input {
-            values: obj(w.get("values")),
-            inputs: obj(w.get("inputs")),
-            ..Default::default()
-        };
+        let input = opo_recipe::Input::new()
+            .with_values(obj(w.get("values")))
+            .with_inputs(obj(w.get("inputs")));
         let ev = opo_recipe::run(&def, &input, &resolver).map_err(|e| e.to_string())?;
         loaded.push((def, ev));
     }
@@ -618,11 +612,12 @@ fn walls(args: &[String]) -> Result<bool, String> {
         let provided = opo_recipe::host::provides(wdef, wev).map_err(|e| e.to_string())?;
         let def = opo_check::load_type(&root.join(folder))?;
         let values = obj(o.get("values"));
-        let input = opo_recipe::Input {
-            context: opo_recipe::host::hosted_context_for(&def, &values, &provided),
-            values,
-            inputs: obj(o.get("inputs")),
-        };
+        let input = opo_recipe::Input::new()
+            .with_context(opo_recipe::host::hosted_context_for(
+                &def, &values, &provided,
+            ))
+            .with_values(values)
+            .with_inputs(obj(o.get("inputs")));
         let ev = opo_recipe::run(&def, &input, &resolver).map_err(|e| e.to_string())?;
         let at = o.get("at").and_then(|v| v.as_f64()).unwrap_or(0.0);
         hosted.push((def, ev, wall, at));

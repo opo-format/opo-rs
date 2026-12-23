@@ -525,11 +525,7 @@ fn the_application_chooses_how_walls_meet() {
         .unwrap();
     let scene = |kind: Option<JoinKind>| {
         let o: Vec<JoinOverride> = kind
-            .map(|kind| JoinOverride {
-                wall: 1,
-                end: WallEnd::Start,
-                kind,
-            })
+            .map(|kind| JoinOverride::new(1, WallEnd::Start, kind))
             .into_iter()
             .collect();
         build_scene_with_joins(&[&a, &b], &[], Lod::Medium, &o).unwrap()
@@ -568,13 +564,7 @@ fn a_join_saved_on_the_wall_is_read_as_an_override() {
             .unwrap()
     };
     let (plain, butt, none_kind) = (with(None), with(Some("butt")), with(Some("none")));
-    let o = |kind| {
-        [JoinOverride {
-            wall: 1,
-            end: WallEnd::Start,
-            kind,
-        }]
-    };
+    let o = |kind| [JoinOverride::new(1, WallEnd::Start, kind)];
     let scene = |b, joins: &[JoinOverride]| {
         build_scene_with_joins(&[&a, b], &[], Lod::Medium, joins).unwrap()
     };
@@ -722,11 +712,7 @@ fn a_wall_end_that_meets_another_wall_does_not_wrap() {
             .evaluate(&lib, &none, &path(json!([[0, 0], [0, 4]])), None)
             .unwrap();
         let o: Vec<JoinOverride> = kind
-            .map(|kind| JoinOverride {
-                wall: 1,
-                end: WallEnd::Start,
-                kind,
-            })
+            .map(|kind| JoinOverride::new(1, WallEnd::Start, kind))
             .into_iter()
             .collect();
         let s = build_scene_with_joins(&[&a, &b], &[], Lod::Medium, &o).unwrap();
@@ -1189,11 +1175,11 @@ fn an_arc_and_a_straight_wall_meet_at_an_l_without_gap_or_overlap() {
         &[&arc, &line],
         &[],
         Lod::Medium,
-        &[opo_recipe::joins::JoinOverride {
-            wall: 0,
-            end: opo_recipe::joins::WallEnd::Start,
-            kind: opo_recipe::joins::JoinKind::None,
-        }],
+        &[opo_recipe::joins::JoinOverride::new(
+            0,
+            opo_recipe::joins::WallEnd::Start,
+            opo_recipe::joins::JoinKind::None,
+        )],
     )
     .unwrap();
     assert!((layer_area(&unjoined, 0) - 1.884956).abs() < 1e-6);

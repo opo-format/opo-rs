@@ -248,10 +248,7 @@ fn plain_ifc_values(
     if keys.is_empty() {
         return Ok(out);
     }
-    let input = Input {
-        values: values.clone(),
-        ..Input::default()
-    };
+    let input = Input::new().with_values(values.clone());
     let ev = run(def, &input, resolver).map_err(|e| Error::Recipe(e.to_string()))?;
     for (k, expr) in keys {
         let v = match expr {
