@@ -146,8 +146,33 @@ pub fn feature_edges(s: &Solid, angle: f64) -> Vec<[V3; 2]> {
     let mut out: Vec<[V3; 2]> = edges
         .into_values()
         .filter(|(_, _, ns)| {
-            ns.len() != 2
-                || ns[0][0] * ns[1][0] + ns[0][1] * ns[1][1] + ns[0][2] * ns[1][2] < cos_max
+            let dot = |u: &[f64; 3], v: &[f64; 3]| u[0] * v[0] + u[1] * v[1] + u[2] * v[2];
+            // Two faces turned back to back on one plane are a zero-thickness wall inside the
+            // solid (a seam where two parts meet): they cancel and the edge is not shown.
+            let mut left: Vec<[f64; 3]> = ns.clone();
+            let mut cancelled = false;
+            'cancel: loop {
+                for i in 0..left.len() {
+                    for j in i + 1..left.len() {
+                        if dot(&left[i], &left[j]) < -cos_max {
+                            left.swap_remove(j);
+                            left.swap_remove(i);
+                            cancelled = true;
+                            continue 'cancel;
+                        }
+                    }
+                }
+                break;
+            }
+            if cancelled {
+                // What remains: two faces that bend, or any other count, is an edge.
+                return match left.len() {
+                    0 => false,
+                    2 => dot(&left[0], &left[1]) < cos_max,
+                    _ => true,
+                };
+            }
+            ns.len() != 2 || dot(&ns[0], &ns[1]) < cos_max
         })
         .map(|(a, b, _)| [a, b])
         .collect();
@@ -612,6 +637,30 @@ pub fn drawn_items<'a>(
 mod tests {
     use super::*;
     use geo::Area;
+
+    #[test]
+    fn a_seam_inside_a_flat_face_is_not_a_feature_edge() {
+        // A square sheet of two triangles with a zero-thickness wall standing on its diagonal
+        // (two faces back to back): the diagonal is not an edge of the shape.
+        let s = Solid {
+            points: vec![
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [1.0, 1.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.5, 0.5, 1.0],
+            ],
+            faces: vec![[0, 1, 2], [0, 2, 3], [0, 2, 4], [2, 0, 4]],
+        };
+        let edges = feature_edges(&s, 20.0);
+        let diagonal = |e: &[[f64; 3]; 2]| {
+            e.iter().any(|p| p[0] == 0.0 && p[1] == 0.0)
+                && e.iter().any(|p| p[0] == 1.0 && p[1] == 1.0)
+        };
+        assert!(!edges.iter().any(diagonal), "{edges:?}");
+        // The sheet's own border is still there.
+        assert!(edges.iter().any(|e| e.iter().all(|p| p[1] == 0.0)));
+    }
 
     fn cube(x0: f64, z0: f64, size: f64) -> Solid {
         let p = |x: f64, y: f64, z: f64| [x0 + x * size, x0 + y * size, z0 + z * size];
