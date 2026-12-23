@@ -157,16 +157,20 @@ fn the_openings_stay_elements_of_their_own_and_the_list_is_in_the_wall() {
 }
 
 #[test]
-fn an_added_solid_that_reaches_into_an_opening_is_refused_not_approximated() {
-    // A block 0.4 x 0.1 x 3 on the front face at x 3.3 to 3.7, over the door (3.05 to 3.95): an
-    // IFC opening voids the whole wall, the block too, so the file cannot hold the wall as the
-    // engine builds it (the block stays in the opening, proposal 0047).
+fn an_added_solid_over_an_opening_is_cut_through_its_whole_depth_in_the_file() {
+    // A block 0.4 x 0.1 x 3 on the front face at x 3.3 to 3.7, over the door (3.05 to 3.95, 2.1 m
+    // high; proposal 0058). It stands wholly proud of the wall, and the opening goes through the
+    // whole depth of the block: 0.4 x 0.1 x 2.1 = 0.084 of it is cut, 0.036 is left over the door.
+    // The opening element voids the rest of the wall: 3.45 + 0.036 = 3.486 gross, less the door's
+    // 0.4347 net. Without the door the whole block is in the wall (3.57).
     let block = serde_json::to_value(Body::cuboid([3.3, 0.115, 0.0], [3.7, 0.215, 3.0])).unwrap();
     let solids = json!([{"op": "add", "solid": block}]);
     for schema in BOTH {
-        let err = write(&solids, Some(3.5), schema).unwrap_err().to_string();
-        assert!(err.contains("reaches into an opening"), "{err}");
-        // Without the door the same list is written.
-        assert!(write(&solids, None, schema).is_ok());
+        let f = write(&solids, Some(3.5), schema).unwrap();
+        assert_eq!(count(&f, "=IFCOPENINGELEMENT("), 1);
+        assert!((quantity(&f, "GrossVolume") - 3.486).abs() < 1e-9);
+        assert!((quantity(&f, "NetVolume") - (3.486 - 0.4347)).abs() < 1e-9);
+        let f = write(&solids, None, schema).unwrap();
+        assert!((quantity(&f, "GrossVolume") - 3.57).abs() < 1e-9);
     }
 }
