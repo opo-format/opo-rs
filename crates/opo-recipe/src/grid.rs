@@ -529,6 +529,9 @@ struct HoleLines {
     holes: Vec<(usize, f64, f64, f64, f64)>,
     offset_u: f64,
     offset_v: f64,
+    /// Whether a division line inside a hole's width stays (it stands on a head rail); when not,
+    /// it is left out so that the pane over the hole is one piece.
+    keep_inside: bool,
 }
 
 impl HoleLines {
@@ -539,6 +542,7 @@ impl HoleLines {
         let offset_u = field(h, "offset_u").and_then(num).unwrap_or(0.0).max(0.0);
         let offset_v = field(h, "offset_v").and_then(num).unwrap_or(0.0).max(0.0);
         let snap = field(h, "snap").and_then(num).unwrap_or(0.1).max(1e-6);
+        let keep_inside = !matches!(field(h, "keep_inside"), Some(Value::Bool(false)));
         let mut starts = Vec::new();
         let mut at = 0.0;
         for r in runs {
@@ -581,7 +585,21 @@ impl HoleLines {
             holes,
             offset_u,
             offset_v,
+            keep_inside,
         })
+    }
+
+    /// Positions along run `r` of the division lines to leave out: those strictly inside the
+    /// width of a hole, when there is no head rail for them to stand on.
+    fn dropped(&self, r: usize) -> Vec<(f64, f64)> {
+        if self.keep_inside {
+            return Vec::new();
+        }
+        self.holes
+            .iter()
+            .filter(|h| h.0 == r)
+            .map(|h| (h.1, h.2))
+            .collect()
     }
 
     /// Positions along run `r` of the lines of its holes' sides.
@@ -613,6 +631,31 @@ impl HoleLines {
             }
         }
         out
+    }
+}
+
+/// Remove the division lines strictly inside `(a, b)` from a layout, joining the bays on both
+/// sides of each. Border and corner lines (the first and last) stay.
+fn remove_lines_inside(
+    lines: &mut Vec<(f64, String)>,
+    bays: &mut Vec<(f64, f64, String)>,
+    a: f64,
+    b: f64,
+) {
+    let mut k = 1;
+    while k + 1 < lines.len() {
+        let x = lines[k].0;
+        if x > a + 1e-9 && x < b - 1e-9 && lines[k].1 != "corner" && lines[k].1 != "border" {
+            lines.remove(k);
+            if let Some(i) = bays.iter().position(|q| (q.1 - x).abs() < 1e-9) {
+                if i + 1 < bays.len() {
+                    let next = bays.remove(i + 1);
+                    bays[i].1 = next.1;
+                }
+            }
+        } else {
+            k += 1;
+        }
     }
 }
 
@@ -692,6 +735,9 @@ impl Grid {
         for (r, run) in runs.iter().enumerate() {
             let (mut lines, mut bays) = read_layout(&opo_feel::layout(run.length, u))?;
             if let Some(h) = &hl {
+                for (a, b) in h.dropped(r) {
+                    remove_lines_inside(&mut lines, &mut bays, a, b);
+                }
                 for at in h.u_lines(r, run.length) {
                     insert_line(&mut lines, &mut bays, at, h.snap, "division");
                 }
@@ -2475,6 +2521,24 @@ mod tests {
 
     const WALL: &str = "{baseline: [[0, 0], [3, 0]], base: 0, top: 2}";
     const U3: &str = r#"{pattern: [{size: 3}], distribution: "count"}"#;
+
+    #[test]
+    fn a_line_inside_a_hole_is_left_out_without_a_head_rail() {
+        let surface = val("{baseline: [[0, 0], [6, 0]], base: 0, top: 3}");
+        let u = val(r#"{pattern: [{size: 6}], distribution: "count"}"#);
+        let v = val(r#"{pattern: [{size: 3}], distribution: "count"}"#);
+        let cells = |keep: &str| {
+            let h = val(&format!(
+                "{{holes: [{{id: \"d\", outline: [[2.5, 0], [3.5, 0], [3.5, 2.1], [2.5, 2.1]]}}], \
+                 offset_u: 0, offset_v: 0, snap: 0.1, keep_inside: {keep}}}"
+            ));
+            let mut g = Grid::build_with(&surface, &u, &v, Some(&h)).unwrap();
+            g.finish("u_continuous", &BTreeMap::new()).unwrap();
+            ids(&g.value(), "cells").len()
+        };
+        // Lines at 3 (inside the hole) is dropped: one column fewer above and beside the door.
+        assert!(cells("false") < cells("true"));
+    }
 
     #[test]
     fn hole_lines_put_posts_at_jambs_and_a_rail_at_the_head() {
