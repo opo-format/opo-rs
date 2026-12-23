@@ -8,8 +8,9 @@ For a longer walk through a move, see [upgrading-the-engine.md](https://github.c
 
 ## 0.6.0 (breaking)
 
-Upgrade from 0.5.0 straight to this version: the move is described, with before and after lines, in [upgrading-the-engine.md](https://github.com/opo-format/opo/blob/main/docs/applications/upgrading-the-engine.md). Results, file formats and drawings do not change.
+Upgrade from 0.5.0 straight to this version: the move is described, with before and after lines, in [upgrading-the-engine.md](https://github.com/opo-format/opo/blob/main/docs/applications/upgrading-the-engine.md). Some results and drawings do change, because this release also holds the fixes made since 0.5.0; they are listed below under "Visible changes since 0.5.0".
 
+- `opo ifc-objects BUILT_ROOT -o OUT_DIR [--schema ifc4x3|ifc4] [--variants] [--free] [ID...]` (CLI only, no API change) writes every built library object as IFC with the engine's volume beside it, so a library can test its objects against the IFC writer with the `opo` it pins. It replaces the `library_ifc` example, which is removed.
 `opo section` now cuts free objects (furniture, fittings: `objects` entries with `at` [x, y] and `angle`, no `wall`), hatched by their own materials. Curved edges, revolutions, unions and differences are drawn too (17 library objects had parts missing before); a part that still cannot be drawn is named on stderr.
 - New recipe step `polyhedron(faces)` and `Body::Polyhedron { faces }` (`#[non_exhaustive]`, so a `match` with a catch-all still compiles): a closed solid of flat faces, each a counter-clockwise loop seen from outside (proposal 0060, opo-rs#369). `opo_recipe::exact::polyhedron_check` refuses a shell that is open, not flat or inward, and `polyhedron_volume` gives the exact volume. It is written to IFC as an `IfcFacetedBrep`. First slice: it is not the body or the cutter of a `difference`. **Do:** build it with your kernel's solid from faces, and sew each loop as given.
 - `opo scene --view above` draws only what an object shows of itself from above: its own underside edges (a stringer or a landing seen through the treads) are hidden, and smooth round parts such as handrails show by their outline. Before, every edge of the object was drawn.
@@ -17,6 +18,16 @@ Upgrade from 0.5.0 straight to this version: the move is described, with before 
 - A wedge of a cone in a wall's `solids` list (proposal 0047, stage 4) may now share space with the straight cuts of the wall (the top face or top line under a roof, the openings): the shared space is taken once and the volume is exact. Before, the entry was refused ("shares space with another cutter"), so a wall with a top face could not take the cone wedge. Nothing changes for files that did not use a wedge.
 - Curtain wall members that run into a sloping edge of a face (a gable under a pitched roof) end at the inside face of the boundary member in the library's stick curtain wall (library `curtain-wall-mullion` 0.3.0 passes the end cuts; before, they were cut square and shared up to 65 cm3 with the sloping member). At a ridge, where two sloping edges meet, the member stops square, far enough back to clear both faces (`opo_recipe::grid`: its `trim` is longer than before). Existing curtain walls on faces with sloping edges change in these members; walls with straight edges do not. A face's edges are the middle lines of the boundary members, so the face is set in half a member from the roof, floor and walls.
 - A wall's `solids` list takes a cone wedge (a revolution of a convex profile) as a subtract (proposal 0047, stage 4): exact volume and IFC, drawn as 64 steps to a turn. Before it was refused.
+
+### Visible changes since 0.5.0 (results, not the API)
+
+- Walls: a corner between a curved and a straight wall ends where the two faces cross (#334); a wall whose path comes back to its start joins at the closing corner (#329); a round wall joined by side walls is arcs and lines again, in drawings and IFC (#367); openings in curved walls are cut along the chord in plan (#346).
+- Doors and windows on curved walls: casings and sill boards follow the wall's faces (#372, #385, #387).
+- Volumes: a round hole over another cut (#361) and a cutter that is itself a difference (#388) now remove only what they hold, so those volumes change to the right number.
+- Drawings: the cut face hides the edges behind it (#351); edges on a cut's outline are not covered (#358); one outline where same-material parts touch in a section (#370); smooth round parts, such as rails and balusters, are drawn by their outline (#380).
+- Sections: `opo section` draws free objects and curved, hollow and joined parts, and says what it leaves out (#393, #396, #401).
+- IFC: round walls as arcs (#367); IfcSpace keeps all its attributes (#409).
+- Added solids in a wall are cut with their host (proposal 0058, #379, breaking in effect).
 
 ### Breaking for applications (next release, 0.6.0)
 
