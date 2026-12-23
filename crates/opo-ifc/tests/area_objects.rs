@@ -76,11 +76,9 @@ fn written_with(through: bool, schema: opo_ifc::Schema, at: [f64; 2]) -> String 
         .unwrap();
     let free = [Free::new(&slab, [0.0, 0.0])];
     let areas = [AreaHosted::new(&t, 0, at)];
-    let options = opo_ifc::Options {
-        schema,
-        lod: opo_model::Lod::Medium,
-        ..Default::default()
-    };
+    let options = opo_ifc::Options::new()
+        .with_schema(schema)
+        .with_lod(opo_model::Lod::Medium);
     let f = opo_ifc::write_scene_with_areas(&[], &[], &free, &[], &areas, &options).unwrap();
     if let Some(dir) = std::env::var_os("OPO_IFC_OUT") {
         std::fs::write(

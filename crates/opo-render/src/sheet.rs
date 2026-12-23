@@ -38,6 +38,9 @@ pub struct SheetLines {
     pub group: Option<String>,
     /// How the lines are drawn: cut, projected, hidden, overhead…
     pub class: LineClass,
+    /// The role of the lines (`opening` for the dashed lines of a swing, `jamb` for the
+    /// dashed lines at the sides of an opening), which changes their pen, if any.
+    pub role: Option<String>,
     /// The lines in world coordinates, in metres. A closed outline repeats its first point.
     pub polylines: Vec<Vec<[f64; 2]>>,
 }
@@ -45,9 +48,12 @@ pub struct SheetLines {
 /// A plan sheet (see the module).
 #[derive(Debug, Clone, Default)]
 pub struct PlanSheet<'a> {
-    /// The cut layers, drawn first.
+    /// Lines drawn first, under the cut layers: what a wall in front of them hides (the grid
+    /// of a ceiling runs under the walls, not over their hatch).
+    pub under: Vec<SheetLines>,
+    /// The cut layers.
     pub layers: Vec<SheetLayer<'a>>,
-    /// The lines, drawn over them in the order given.
+    /// The lines, drawn over the layers in the order given.
     pub lines: Vec<SheetLines>,
     /// The extent of the sheet as `[min, max]` in metres, in addition to what is drawn: two
     /// sheets of one scene given the same extent have the same frame, so one lies over the
@@ -68,6 +74,7 @@ pub fn plan_sheet_svg(sheet: &PlanSheet<'_>, scale: f64) -> String {
         pen(Some(LineClass::Projected), None),
     );
     let mut clip = 7000usize;
+    draw_lines(&sheet.under, scale, &mut body, &mut bounds);
     if !sheet.layers.is_empty() {
         // The outline of all of it from the layers, so no seam shows where two meet.
         let all = opo_recipe::cuts::union_welded(sheet.layers.iter().map(|l| &l.shape));
@@ -105,14 +112,25 @@ pub fn plan_sheet_svg(sheet: &PlanSheet<'_>, scale: f64) -> String {
             &mut bounds,
         );
     }
-    for group in &sheet.lines {
+    draw_lines(&sheet.lines, scale, &mut body, &mut bounds);
+    let mut out = String::new();
+    if !defs.is_empty() {
+        writeln!(out, "<defs>\n{defs}</defs>").unwrap();
+    }
+    out.push_str(&body);
+    svg_document(bounds, &out, true)
+}
+
+/// Lines by their class, one SVG group for each that has a name.
+fn draw_lines(lines: &[SheetLines], scale: f64, body: &mut String, bounds: &mut Bounds) {
+    for group in lines {
         if group.polylines.iter().all(|l| l.len() < 2) {
             continue;
         }
         if let Some(name) = &group.group {
             writeln!(body, "<g class=\"{name}\">").unwrap();
         }
-        let p = pen(Some(group.class), None);
+        let p = pen(Some(group.class), group.role.as_deref());
         for line in group.polylines.iter().filter(|l| l.len() >= 2) {
             line.iter().for_each(|q| bounds.add(*q));
             if p.dash.is_empty() {
@@ -128,17 +146,11 @@ pub fn plan_sheet_svg(sheet: &PlanSheet<'_>, scale: f64) -> String {
                 )
                 .unwrap();
             } else {
-                dashed_polyline(line, &p, scale, &mut body);
+                dashed_polyline(line, &p, scale, body);
             }
         }
         if group.group.is_some() {
             body.push_str("</g>\n");
         }
     }
-    let mut out = String::new();
-    if !defs.is_empty() {
-        writeln!(out, "<defs>\n{defs}</defs>").unwrap();
-    }
-    out.push_str(&body);
-    svg_document(bounds, &out, true)
 }

@@ -32,6 +32,6 @@ The person who raises the version (see [RELEASING.md](RELEASING.md)) renames "Un
 
 A breaking change needs a major version. Public structs and enums that may grow are `#[non_exhaustive]`.
 
-## Open question for the maintainer
+## Types that may grow
 
-Whether to mark `Scene`, `SceneWall`, `Placement` and `Body` `#[non_exhaustive]` now (while 0.x). It is itself a breaking change, so it is not made here. See issue #233, point 2.
+The types applications read (`Scene`, `SceneWall`, `Placement`, `Body` and others, 0.4.0) and the types applications build for the IFC writer and the plan and section drawings (`opo_ifc::Info`, `Room`, `Options`, `Free`, `Wall`, `Hosted`, `Storey`, `Property`, `opo_engine::Context`, `opo_render::PlacedObject`, `SectionRegion`) are `#[non_exhaustive]`. A type of that kind has a constructor and `with_*` methods; add them in the same pull request as the type.

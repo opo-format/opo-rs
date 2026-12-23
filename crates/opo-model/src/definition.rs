@@ -33,6 +33,7 @@ pub const ATTRIBUTE_NAMES: [&str; 21] = [
 
 /// An attribute that does not match its schema.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct ModelError {
     /// The attribute name, e.g. `opo::parameters`.
     pub attribute: String,
@@ -51,6 +52,7 @@ impl std::error::Error for ModelError {}
 /// The `opo::` definition carried by a type node (spec §5.1): everything needed to evaluate
 /// the object.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct TypeDefinition {
     /// `opo::object`.
     pub object: Object,

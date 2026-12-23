@@ -93,6 +93,7 @@ impl Library {
 /// measured from the storey.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
+#[non_exhaustive]
 pub struct Context {
     /// Elevation of the storey (`level.elevation`), in metres.
     pub level_elevation: f64,
@@ -111,6 +112,32 @@ impl Default for Context {
             level_height: 3.0,
             cut_height: 1.2,
         }
+    }
+}
+
+impl Context {
+    /// The default context: a 3 m storey at elevation 0, cut at 1.2 m (same as
+    /// [`Context::default`]).
+    pub fn new() -> Context {
+        Context::default()
+    }
+
+    /// The same context at another elevation of the storey, in metres.
+    pub fn with_level_elevation(mut self, metres: f64) -> Context {
+        self.level_elevation = metres;
+        self
+    }
+
+    /// The same context with another storey height, in metres.
+    pub fn with_level_height(mut self, metres: f64) -> Context {
+        self.level_height = metres;
+        self
+    }
+
+    /// The same context with another height of the plan cut above the storey, in metres.
+    pub fn with_cut_height(mut self, metres: f64) -> Context {
+        self.cut_height = metres;
+        self
     }
 }
 
@@ -737,6 +764,14 @@ impl Evaluated<'_> {
         self.plan_symbols_in("plan", lod)
     }
 
+    /// The symbols and areas of the object's reflected ceiling plan at a level of detail
+    /// (proposal 0049): the items of its `rcp.<lod>` representation, in the object's own
+    /// coordinates. Empty where the object has none; the application then draws what it
+    /// draws for an object without a ceiling symbol (its outline seen from below).
+    pub fn rcp_symbols(&self, lod: Lod) -> Result<Vec<DrawingItem>, Error> {
+        self.plan_symbols_in("rcp", lod)
+    }
+
     fn plan_symbols_in(&self, prefix: &str, lod: Lod) -> Result<Vec<DrawingItem>, Error> {
         let id = format!("{prefix}.{}", lod_suffix(lod));
         let Some(rep) = self.object.def.representation(&id) else {
@@ -762,10 +797,7 @@ impl Evaluated<'_> {
                 };
                 let material = match (&area, &item.hatch) {
                     (Some(_), Some(h)) => {
-                        let probe = opo_model::RepresentationItem {
-                            material: Some(h.clone()),
-                            ..item.clone()
-                        };
+                        let probe = item.clone().with_material(h.clone());
                         material_key(&probe, &self.ev, &g)?
                     }
                     _ => None,

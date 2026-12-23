@@ -63,14 +63,9 @@ fn count(f: &str, entity: &str) -> usize {
 
 #[test]
 fn a_room_is_written_with_its_walls_doors_and_openings() {
-    let options = opo_ifc::Options {
-        context: Context {
-            level_elevation: 3.0,
-            ..Context::default()
-        },
-        lod: Lod::High,
-        ..Default::default()
-    };
+    let options = opo_ifc::Options::new()
+        .with_context(Context::new().with_level_elevation(3.0))
+        .with_lod(Lod::High);
     let (f, again) = room(&options);
     assert_eq!(f, again, "the same scene gives the same file");
     if let Some(dir) = std::env::var_os("OPO_IFC_OUT") {
@@ -128,11 +123,7 @@ fn a_room_is_written_with_its_walls_doors_and_openings() {
     unique.dedup();
     assert!(ids.len() > 20 && unique.len() == ids.len(), "{ids:?}");
     // Another seed, other ids, the same geometry.
-    let other = room(&opo_ifc::Options {
-        seed: "another project".into(),
-        ..options.clone()
-    })
-    .0;
+    let other = room(&options.clone().with_seed("another project")).0;
     assert_ne!(f, other);
     assert_eq!(f.lines().count(), other.lines().count());
 }
@@ -171,10 +162,7 @@ fn a_door_has_its_overall_size_and_operation_type() {
 #[test]
 fn an_ifc4_file_holds_the_same_content_as_the_ifc43_file() {
     let (f43, _) = room(&opo_ifc::Options::default());
-    let (f4, _) = room(&opo_ifc::Options {
-        schema: opo_ifc::Schema::Ifc4,
-        ..Default::default()
-    });
+    let (f4, _) = room(&opo_ifc::Options::new().with_schema(opo_ifc::Schema::Ifc4));
     assert!(f43.contains("FILE_SCHEMA(('IFC4X3_ADD2'));"));
     assert!(f4.contains("FILE_SCHEMA(('IFC4'));"));
     assert_eq!(

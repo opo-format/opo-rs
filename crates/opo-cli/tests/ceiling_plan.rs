@@ -227,15 +227,19 @@ fn a_tile_grid_ceiling_with_a_light_a_diffuser_and_a_sprinkler_lies_over_the_flo
         json!({"folder": "library/objects/air-terminal", "element": 0, "at": [4.8, 1.5], "angle": 30}),
         json!({"folder": "library/objects/air-terminal", "element": 0, "at": [2.4, 3.3],
                "values": {"kind": "linear_slot"}}),
-        json!({"folder": "library/objects/fire-sprinkler-head", "element": 0, "at": [5.1, 3.0]}),
+        // The sprinkler is in the middle of a tile (the grid lines are at x = 0.3 + 0.6 k and
+        // y = 0.5 + 0.6 k).
+        json!({"folder": "library/objects/fire-sprinkler-head", "element": 0, "at": [5.4, 3.2]}),
     ];
+    // The ceiling fills the room: its boundary is the inner faces of the walls (the block wall
+    // is 0.216 m thick, on its path).
     let mut spec = room(
         &build,
         "library/objects/wall-block",
         json!({
             "folder": "library/objects/covering-suspended-ceiling",
             "values": {"height": 2.7},
-            "inputs": {"boundary": [[0.2, 0.2], [5.8, 0.2], [5.8, 3.8], [0.2, 3.8]]}
+            "inputs": {"boundary": [[0.108, 0.108], [5.892, 0.108], [5.892, 3.892], [0.108, 3.892]]}
         }),
         objects,
     );
@@ -254,7 +258,7 @@ fn a_tile_grid_ceiling_with_a_light_a_diffuser_and_a_sprinkler_lies_over_the_flo
     no_door["objects"].as_array_mut().unwrap().pop();
     let walls_only = draw("lib-w", &no_door, &["--view", "plan"]);
     assert_eq!(areas(&ceiling), areas(&walls_only));
-    let wanted = [[1.5, 1.2], [3.0, 2.7], [4.8, 1.5], [2.4, 3.3], [5.1, 3.0]];
+    let wanted = [[1.5, 1.2], [3.0, 2.7], [4.8, 1.5], [2.4, 3.3], [5.4, 3.2]];
     for (k, want) in wanted.into_iter().enumerate() {
         let name = format!("object-{k}");
         let (c, f) = (group_points(&ceiling, &name), group_points(&floor, &name));
@@ -270,8 +274,42 @@ fn a_tile_grid_ceiling_with_a_light_a_diffuser_and_a_sprinkler_lies_over_the_flo
     }
     assert!(group_points(&ceiling, "ceiling-0").len() > 100);
     assert!(group_points(&floor, "ceiling-0").is_empty());
-    assert!(!group_points(&ceiling, "head-0").is_empty());
+    // The sides of the door's opening show on the ceiling sheet: two dashed lines across the
+    // wall (the door is in the south wall, so they are vertical), as far apart as the opening
+    // is wide, each as long as the wall is thick.
+    let head = group_points(&ceiling, "head-0");
+    assert_eq!(head.len(), 4, "{head:?}");
+    assert!((head[0][0] - head[1][0]).abs() < 1e-6 && (head[2][0] - head[3][0]).abs() < 1e-6);
+    assert!((head[0][1] - head[1][1]).abs() > 0.2, "across the wall");
+    assert!(
+        (head[0][0] - head[2][0]).abs() > 0.7,
+        "the width of the door"
+    );
+    assert!(ceiling.contains("<g class=\"head-0\">"));
     assert!(group_points(&floor, "head-0").is_empty());
+    // The ceiling fills the room, wall face to wall face.
+    let trim = group_points(&ceiling, "ceiling-0");
+    let (lo, hi) = (
+        [0, 1].map(|i| trim.iter().map(|p| p[i]).fold(f64::MAX, f64::min)),
+        [0, 1].map(|i| trim.iter().map(|p| p[i]).fold(f64::MIN, f64::max)),
+    );
+    close([lo[0], -hi[1]], [0.108, 0.108], "the ceiling's near corner");
+    close([hi[0], -lo[1]], [5.892, 3.892], "the ceiling's far corner");
+    // The walls are drawn over the grid: it runs under the cut stub, not over its hatch.
+    let first_grid = ceiling.find("<g class=\"ceiling-0\">").unwrap();
+    let body = ceiling.find("</defs>").unwrap_or(0);
+    assert!(first_grid < body + ceiling[body..].find("<path").unwrap());
+    // The floor plan shows the door: its swing and the parts the plane cuts; the ceiling
+    // sheet shows no swing.
+    assert!(
+        !group_points(&floor, "wall-object-0").is_empty(),
+        "the swing"
+    );
+    assert!(group_points(&ceiling, "wall-object-0").is_empty());
+    assert!(
+        floor.matches("<path").count() > walls_only.matches("<path").count(),
+        "the leaf and frame are cut"
+    );
 }
 
 #[test]
@@ -293,4 +331,35 @@ fn a_beam_above_the_ceiling_shows_dashed_only_when_asked() {
     // Along the beam's path (y = 2), whatever its width, and dashed.
     close(middle(&beam), [3.0, 2.0], "the beam");
     assert!(with.contains("stroke-dasharray"));
+}
+
+#[test]
+fn an_object_with_a_reflected_plan_draws_it_in_the_ceiling_view() {
+    // The sprinkler head of the library has `rcp.*` symbols (a circle with a cross): the
+    // ceiling sheet draws them, circle included, and the floor plan keeps its own symbols.
+    let Some(build) = library_build() else { return };
+    let sprinkler = build.join("library/objects/fire-sprinkler-head");
+    let Ok(text) = std::fs::read_to_string(sprinkler.join("object.ifcx")) else {
+        return;
+    };
+    if !text.contains("rcp.medium") {
+        return;
+    }
+    let spec = room(
+        &build,
+        "library/objects/wall-block",
+        json!({
+            "folder": "library/objects/covering-suspended-ceiling",
+            "values": {"height": 2.7},
+            "inputs": {"boundary": [[0.108, 0.108], [5.892, 0.108], [5.892, 3.892], [0.108, 3.892]]}
+        }),
+        vec![
+            json!({"folder": "library/objects/fire-sprinkler-head", "element": 0, "at": [2.1, 1.7]}),
+        ],
+    );
+    let ceiling = draw("rcp-sprinkler", &spec, &["--view", "ceiling"]);
+    let pts = group_points(&ceiling, "object-0");
+    // A circle is drawn as many short chords: more points than a cross and a box have.
+    assert!(pts.len() > 16, "no circle drawn: {} points", pts.len());
+    close(middle(&pts), [2.1, 1.7], "sprinkler");
 }

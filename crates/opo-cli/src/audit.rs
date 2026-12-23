@@ -743,6 +743,85 @@ fn curtain_scene(lib: &Library, built: &Path, report: &mut impl FnMut((bool, Val
     }
 }
 
+/// A curtain wall that turns a corner (and one set at an angle) on its own: no part of it may
+/// share space with another part of it, or with the slab it stands on. The straight run is
+/// checked with the default audit; here the members, panels and corner posts meet at the turn.
+fn curtain_corner_scene(lib: &Library, built: &Path, report: &mut impl FnMut((bool, Value))) {
+    let (Ok(curtain_t), Ok(slab_t)) = (
+        lib.load(&built.join("curtain-wall-stick")),
+        lib.load(&built.join("../templates/IfcSlab")),
+    ) else {
+        return;
+    };
+    let none = Map::new();
+    let ctx = opo_engine::Context::default();
+    let slab = slab_t.evaluate_in(
+        lib,
+        &none,
+        json!({ "boundary": [[-1, -1], [9, -1], [9, 8], [-1, 8]] })
+            .as_object()
+            .unwrap_or(&none),
+        None,
+        &ctx,
+    );
+    let slab_parts = slab
+        .as_ref()
+        .ok()
+        .and_then(|s| s.model(Lod::High).ok())
+        .unwrap_or_default();
+    let slab_solids: Vec<&Part> = slab_parts.iter().filter(|p| p.kind() == "solid").collect();
+    let runs = [
+        (
+            "right-angle corner",
+            json!([[0.5, 0.5], [0.5, 5.0], [4.0, 5.0]]),
+        ),
+        (
+            "two corners",
+            json!([[0.5, 0.5], [0.5, 5.0], [4.0, 5.0], [4.0, 1.0]]),
+        ),
+        ("obtuse corner", json!([[0.5, 0.5], [2.0, 4.0], [6.0, 5.0]])),
+        ("acute corner", json!([[0.5, 0.5], [4.0, 4.0], [0.5, 5.0]])),
+    ];
+    for (what, baseline) in runs {
+        let inputs = json!({"surface": {"baseline": baseline, "base": 0.03, "top": 2.68}});
+        let curtain = match curtain_t.evaluate_in(
+            lib,
+            &none,
+            inputs.as_object().unwrap_or(&none),
+            None,
+            &ctx,
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                report((
+                    false,
+                    json!({"kind": "scene-curtain-error", "scene": "curtain-corner", "run": what, "message": e.to_string()}),
+                ));
+                continue;
+            }
+        };
+        let Ok(parts) = curtain.model(Lod::High) else {
+            continue;
+        };
+        let base = json!({"scene": "curtain-corner", "run": what});
+        for (is_error, f) in check_parts(&parts, &base) {
+            report((is_error, f));
+        }
+        for sp in &slab_solids {
+            for p in parts.iter().filter(|p| p.kind() == "solid") {
+                if let Some(v) = shared(&sp.body, &p.body) {
+                    if v > OVERLAP {
+                        report((
+                            true,
+                            json!({"kind": "curtain-in-slab", "scene": "curtain-corner", "run": what, "part": name(p), "m3": v}),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// A stair with its railings between two floors of a 3 m storey: the upper floor is a slab
 /// whose top is at 3 m, with an opening the size of the stair's plan (the application's job;
 /// the stair only names it). No part of the stair, railings included, may share space with the
@@ -752,10 +831,7 @@ fn stair_scene(lib: &Library, built: &Path, report: &mut impl FnMut((bool, Value
         return;
     };
     let none = Map::new();
-    let ctx = |z: f64| opo_engine::Context {
-        level_elevation: z,
-        ..Default::default()
-    };
+    let ctx = |z: f64| opo_engine::Context::new().with_level_elevation(z);
     for id in [
         "stair-straight",
         "stair-l-shaped",
@@ -861,10 +937,7 @@ fn roof_scene(lib: &Library, built: &Path, report: &mut impl FnMut((bool, Value)
         return;
     };
     let none = Map::new();
-    let ctx = |z: f64| opo_engine::Context {
-        level_elevation: z,
-        ..Default::default()
-    };
+    let ctx = |z: f64| opo_engine::Context::new().with_level_elevation(z);
     let outline = json!([
         [-OVERHANG, -OVERHANG],
         [10.0 + OVERHANG, -OVERHANG],
@@ -1512,6 +1585,7 @@ pub fn run(
         roof_scene(&lib, &built, &mut report);
         curtain_scene(&lib, &built, &mut report);
         stair_scene(&lib, &built, &mut report);
+        curtain_corner_scene(&lib, &built, &mut report);
         println!(
             "audited {} hosted objects in scenes: {errors} errors, {warnings} warnings",
             hosted.len()
