@@ -508,7 +508,19 @@ pub fn join_tees(
             *layer = prune(layer.difference(&lost).union(&gained));
         }
         if let Some(a) = arcs[i].as_mut() {
-            a.outline = Profile::polygons(&j.shape);
+            // The arcs the polygon work cut at are arcs again (about the centre of each arc of
+            // the walls), so that a full round wall does not come out of a join as thousands
+            // of short lines.
+            let circles: Vec<P2> = geos
+                .iter()
+                .flatten()
+                .flat_map(|g| g.segs.iter())
+                .filter_map(|sg| match *sg {
+                    Seg::Arc { c, .. } => Some(c),
+                    Seg::Line { .. } => None,
+                })
+                .collect();
+            a.outline = Profile::polygons_on_arcs(&j.shape, &circles);
             a.layers = j
                 .layers
                 .iter()
@@ -516,7 +528,7 @@ pub fn join_tees(
                     if l.0.is_empty() {
                         Profile::Union { of: Vec::new() }
                     } else {
-                        Profile::polygons(l)
+                        Profile::polygons_on_arcs(l, &circles)
                     }
                 })
                 .collect();
