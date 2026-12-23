@@ -824,7 +824,13 @@ mod tests {
             minus: vec![cutter],
         };
         let t = std::time::Instant::now();
-        assert!(scribe(&board, &c, [0.0, 0.0], (4.885, 5.115), (-0.1, 2.3)).is_some());
+        // It is cut by the ring (a second cutter), not left as it was.
+        let Some(Body::Difference { minus, .. }) =
+            scribe(&board, &c, [0.0, 0.0], (4.885, 5.115), (-0.1, 2.3))
+        else {
+            panic!("an arched casing is not scribed to the wall");
+        };
+        assert!(!minus.is_empty());
         assert!(t.elapsed().as_secs_f64() < 1.0, "{:?}", t.elapsed());
     }
 
