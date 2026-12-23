@@ -61,10 +61,7 @@ fn rebaked_templates_keep_their_nodes_and_pass_the_check() {
         root: spec.clone(),
     };
     let ifc = IfcTemplates::read(&ifc_psets()).unwrap();
-    let opts = Options {
-        resolver: &resolver,
-        ifc: Some(&ifc),
-    };
+    let opts = Options::new(&resolver).with_ifc(&ifc);
     let mut problems = Vec::new();
     for e in std::fs::read_dir(spec.join("library/templates")).unwrap() {
         let src = e.unwrap().path();
@@ -109,10 +106,7 @@ fn rebaking_the_door_fixes_its_stale_meshes() {
         prefix: "opo-format.org/".into(),
         root: spec.clone(),
     };
-    let opts = Options {
-        resolver: &resolver,
-        ifc: None,
-    };
+    let opts = Options::new(&resolver);
     let src = spec.join("examples/door/single-swing-door");
     let before = check_dir(&src, &opts);
     let dst = temp("door");
