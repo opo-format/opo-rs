@@ -445,10 +445,7 @@ fn the_lines_beyond_a_section_are_those_of_the_wall_as_one_solid() {
     let wev = run(&wall, &win, &opo_recipe::NoNesting).unwrap();
     let host = opo_recipe::host::provides(&wall, &wev).unwrap();
     let door = load_type(&spec.join("examples/door/single-swing-door")).unwrap();
-    let din = Input {
-        context: opo_recipe::host::hosted_context(&host),
-        ..Input::default()
-    };
+    let din = Input::new().with_context(opo_recipe::host::hosted_context(&host));
     let dev = run(&door, &din, &resolver).unwrap();
     let section = |step: &str| {
         let svg = opo_render::hosted_view_svg(
