@@ -15,7 +15,8 @@
 use std::path::PathBuf;
 
 use opo_engine::{
-    AreaPlacement, Context, Evaluated, Library, Object, Placement, Scene, build_scene_with_areas,
+    AreaPlacement, Context, Evaluated, Library, Object, Placement, Scene, SceneInput,
+    build_scene_with,
 };
 use opo_model::LineClass;
 use opo_recipe::joins::{difference_exact, union_exact};
@@ -518,14 +519,12 @@ pub(crate) fn scene_sheet(spec: &Value, o: &Options) -> Result<String, String> {
         .collect();
     let wall_refs: Vec<_> = walls.iter().collect();
     let element_refs: Vec<_> = elements.iter().collect();
-    let scene = build_scene_with_areas(
-        &wall_refs,
-        &placements,
-        &element_refs,
-        &area_placements,
-        lod,
-        &[],
-        &[],
+    let scene = build_scene_with(
+        &SceneInput::new(lod)
+            .with_walls(&wall_refs)
+            .with_objects(&placements)
+            .with_others(&element_refs)
+            .with_area_objects(&area_placements),
     )
     .map_err(|e| e.to_string())?;
     let hosts: Vec<usize> = area_at.iter().map(|(e, _, _)| *e).collect();

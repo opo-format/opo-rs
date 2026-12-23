@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use opo_engine::{AreaPlacement, Evaluated, Library, Object, Scene, build_scene_with_areas};
+use opo_engine::{AreaPlacement, Evaluated, Library, Object, Scene, SceneInput, build_scene_with};
 use opo_model::Lod;
 use serde_json::{Map, Value, json};
 
@@ -60,7 +60,12 @@ fn terminal<'a>(
 }
 
 fn scene(host: &Evaluated, placed: &[AreaPlacement]) -> Scene {
-    build_scene_with_areas(&[], &[], &[host], placed, Lod::Medium, &[], &[]).unwrap()
+    build_scene_with(
+        &SceneInput::new(Lod::Medium)
+            .with_others(&[host])
+            .with_area_objects(placed),
+    )
+    .unwrap()
 }
 
 const GROSS: f64 = 6.0 * 4.0 * 0.26;
@@ -233,7 +238,7 @@ fn an_object_that_does_not_name_the_ceiling_cuts_nothing() {
     let s = scene(&slab, &[]);
     near(s.elements[0].body.volume(), GROSS);
     assert!(s.objects.is_empty());
-    let with = build_scene_with_areas(&[], &[], &[&slab], &[], Lod::Medium, &[], &[]).unwrap();
+    let with = build_scene_with(&SceneInput::new(Lod::Medium).with_others(&[&slab])).unwrap();
     assert_eq!(with.elements, s.elements);
     drop(free);
 }
@@ -277,14 +282,10 @@ fn an_object_names_a_host_that_exists() {
     );
     let slab = ceiling(&lib, &so);
     let t = terminal(&lib, &to, json!({}), Some(&slab));
-    let e = build_scene_with_areas(
-        &[],
-        &[],
-        &[&slab],
-        &[AreaPlacement::new(&t, 3, [0.0, 0.0])],
-        Lod::Medium,
-        &[],
-        &[],
+    let e = build_scene_with(
+        &SceneInput::new(Lod::Medium)
+            .with_others(&[&slab])
+            .with_area_objects(&[AreaPlacement::new(&t, 3, [0.0, 0.0])]),
     )
     .unwrap_err();
     assert!(e.to_string().contains("element 3"), "{e}");

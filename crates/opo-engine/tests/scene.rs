@@ -509,7 +509,7 @@ fn a_round_slab_keeps_its_arcs_in_the_exact_solids() {
 
 #[test]
 fn the_application_chooses_how_walls_meet() {
-    use opo_engine::build_scene_with_joins;
+    use opo_engine::{SceneInput, build_scene_with};
     use opo_recipe::joins::{JoinKind, JoinOverride, WallEnd};
     let lib = Library::new(&fixtures());
     let wall = lib
@@ -527,7 +527,12 @@ fn the_application_chooses_how_walls_meet() {
             .map(|kind| JoinOverride::new(1, WallEnd::Start, kind))
             .into_iter()
             .collect();
-        build_scene_with_joins(&[&a, &b], &[], Lod::Medium, &o).unwrap()
+        build_scene_with(
+            &SceneInput::new(Lod::Medium)
+                .with_walls(&[&a, &b])
+                .with_joins(&o),
+        )
+        .unwrap()
     };
     let automatic = scene(None);
     assert_eq!(automatic, build_scene(&[&a, &b], &[], Lod::Medium).unwrap());
@@ -544,7 +549,7 @@ fn the_application_chooses_how_walls_meet() {
 fn a_join_saved_on_the_wall_is_read_as_an_override() {
     // Proposal 0046: `join_start` on a wall is the same as an override on that wall end, and
     // an override in the call replaces it.
-    use opo_engine::build_scene_with_joins;
+    use opo_engine::{SceneInput, build_scene_with};
     use opo_recipe::joins::{JoinKind, JoinOverride, WallEnd};
     let lib = Library::new(&fixtures());
     let wall = lib
@@ -565,7 +570,12 @@ fn a_join_saved_on_the_wall_is_read_as_an_override() {
     let (plain, butt, none_kind) = (with(None), with(Some("butt")), with(Some("none")));
     let o = |kind| [JoinOverride::new(1, WallEnd::Start, kind)];
     let scene = |b, joins: &[JoinOverride]| {
-        build_scene_with_joins(&[&a, b], &[], Lod::Medium, joins).unwrap()
+        build_scene_with(
+            &SceneInput::new(Lod::Medium)
+                .with_walls(&[&a, b])
+                .with_joins(joins),
+        )
+        .unwrap()
     };
     assert_eq!(
         scene(&butt, &[]),
@@ -684,7 +694,7 @@ fn a_front_finish_wraps_round_an_opening() {
 
 #[test]
 fn a_wall_end_that_meets_another_wall_does_not_wrap() {
-    use opo_engine::build_scene_with_joins;
+    use opo_engine::{SceneInput, build_scene_with};
     use opo_recipe::joins::{JoinKind, JoinOverride, WallEnd};
     let lib = Library::new(&fixtures());
     let wall = lib
@@ -714,7 +724,12 @@ fn a_wall_end_that_meets_another_wall_does_not_wrap() {
             .map(|kind| JoinOverride::new(1, WallEnd::Start, kind))
             .into_iter()
             .collect();
-        let s = build_scene_with_joins(&[&a, &b], &[], Lod::Medium, &o).unwrap();
+        let s = build_scene_with(
+            &SceneInput::new(Lod::Medium)
+                .with_walls(&[&a, &b])
+                .with_joins(&o),
+        )
+        .unwrap();
         area(&s.walls[0].layers[0].0)
     };
     for kind in [
@@ -1170,15 +1185,14 @@ fn an_arc_and_a_straight_wall_meet_at_an_l_without_gap_or_overlap() {
     };
     assert_eq!(outer.0.iter().filter(|c| c.degree == 2).count(), 2);
     // `none`: not joined, each wall keeps its square end.
-    let unjoined = opo_engine::build_scene_with_joins(
-        &[&arc, &line],
-        &[],
-        Lod::Medium,
-        &[opo_recipe::joins::JoinOverride::new(
-            0,
-            opo_recipe::joins::WallEnd::Start,
-            opo_recipe::joins::JoinKind::None,
-        )],
+    let unjoined = opo_engine::build_scene_with(
+        &opo_engine::SceneInput::new(Lod::Medium)
+            .with_walls(&[&arc, &line])
+            .with_joins(&[opo_recipe::joins::JoinOverride::new(
+                0,
+                opo_recipe::joins::WallEnd::Start,
+                opo_recipe::joins::JoinKind::None,
+            )]),
     )
     .unwrap();
     assert!((layer_area(&unjoined, 0) - 1.884956).abs() < 1e-6);

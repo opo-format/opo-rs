@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use opo_engine::{Evaluated, Library, Object, build_scene_with_elements};
+use opo_engine::{Evaluated, Library, Object, SceneInput, build_scene_with};
 use opo_model::Lod;
 use serde_json::{Map, Value, json};
 
@@ -94,7 +94,7 @@ fn layers_of_a_slab_are_read_from_role_layer_and_the_model_is_one_solid() {
     assert_eq!(b.model(Lod::Medium).unwrap().len(), 1, "one solid");
     assert_eq!(b.layer_parts(Lod::Medium).unwrap().len(), 2);
     let run = |e: &opo_engine::Evaluated| {
-        build_scene_with_elements(&[], &[], &[e], Lod::Medium, &[], &[]).unwrap()
+        build_scene_with(&SceneInput::new(Lod::Medium).with_others(&[e])).unwrap()
     };
     let (ra, rb) = (run(&a), run(&b));
     let vol = |r: &opo_engine::Scene| -> Vec<f64> {
