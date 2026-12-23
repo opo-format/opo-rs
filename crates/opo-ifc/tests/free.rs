@@ -73,14 +73,8 @@ fn written_with(options: opo_ifc::Options, column_info: Info) -> String {
         .unwrap();
     let free: Vec<Free<'_, '_>> = vec![
         Free::new(&slab, [0.0, 0.0]),
-        Free {
-            info: column_info,
-            ..Free::new(&column, [1.0, 1.0])
-        },
-        Free {
-            rotation: 90.0,
-            ..Free::new(&stair, [2.0, 0.5])
-        },
+        Free::new(&column, [1.0, 1.0]).with_info(column_info),
+        Free::new(&stair, [2.0, 0.5]).with_rotation(90.0),
     ];
     let walls: Vec<opo_ifc::Wall<'_, '_>> = Vec::new();
     opo_ifc::write_all(&walls, &[], &free, &options).unwrap()
@@ -115,18 +109,13 @@ fn free_objects_are_written_the_same_every_time() {
 
 #[test]
 fn names_descriptions_and_tags_come_from_the_application() {
-    let options = opo_ifc::Options {
-        site: "Plot 12".into(),
-        building: "House \u{c4}".into(),
-        ..Default::default()
-    };
-    let info = Info {
-        name: Some("C1".into()),
-        description: Some("Concrete column, grid B/2".into()),
-        tag: Some("17".into()),
-        key: None,
-        ..Info::default()
-    };
+    let options = opo_ifc::Options::new()
+        .with_site("Plot 12")
+        .with_building("House \u{c4}");
+    let info = Info::new()
+        .with_name("C1")
+        .with_description("Concrete column, grid B/2")
+        .with_tag("17");
     let f = written_with(options, info);
     let column = f
         .lines()
@@ -150,10 +139,7 @@ fn a_name_does_not_change_the_global_id() {
         let line = f.lines().find(|l| l.contains("=IFCCOLUMN(")).unwrap();
         line.split('\'').nth(1).unwrap().to_string()
     };
-    let named = Info {
-        name: Some("C1".into()),
-        ..Info::default()
-    };
+    let named = Info::new().with_name("C1");
     assert_eq!(
         id(&written()),
         id(&written_with(opo_ifc::Options::default(), named))
@@ -258,23 +244,18 @@ fn a_column_gets_its_surface_area_and_length() {
 #[test]
 fn properties_the_application_adds_are_in_property_sets() {
     use opo_ifc::{Property, PropertyValue};
-    let prop = |set: &str, name: &str, value| Property {
-        set: set.into(),
-        name: name.into(),
-        value,
-    };
-    let info = Info {
-        properties: vec![
-            prop("Project", "Supplier", PropertyValue::Text("Acme".into())),
-            prop("Project", "Cover", PropertyValue::Length(0.035)),
-            prop("Project", "Rake", PropertyValue::Angle(180.0)),
-            prop("Project", "Count", PropertyValue::Integer(4)),
-            prop("Project", "Ratio", PropertyValue::Real(0.5)),
-            prop("Project", "Precast", PropertyValue::Bool(true)),
-            prop("Other", "Note", PropertyValue::Text("x".into())),
-        ],
-        ..Info::default()
-    };
+    let prop = |set: &str, name: &str, value| Property::new(set, name, value);
+    let info = [
+        prop("Project", "Supplier", PropertyValue::Text("Acme".into())),
+        prop("Project", "Cover", PropertyValue::Length(0.035)),
+        prop("Project", "Rake", PropertyValue::Angle(180.0)),
+        prop("Project", "Count", PropertyValue::Integer(4)),
+        prop("Project", "Ratio", PropertyValue::Real(0.5)),
+        prop("Project", "Precast", PropertyValue::Bool(true)),
+        prop("Other", "Note", PropertyValue::Text("x".into())),
+    ]
+    .into_iter()
+    .fold(Info::new(), |info, p| info.with_property(p));
     let f = written_with(opo_ifc::Options::default(), info);
     for want in [
         "IFCPROPERTYSINGLEVALUE('Supplier',$,IFCLABEL('Acme'),$)",

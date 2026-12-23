@@ -625,12 +625,7 @@ fn walls(args: &[String]) -> Result<bool, String> {
     let refs: Vec<_> = loaded.iter().map(|(d, e)| (d, e)).collect();
     let placed: Vec<_> = hosted
         .iter()
-        .map(|(def, ev, wall, at)| opo_render::PlacedObject {
-            def,
-            ev,
-            wall: *wall,
-            at: *at,
-        })
+        .map(|(def, ev, wall, at)| opo_render::PlacedObject::new(def, ev, *wall, *at))
         .collect();
     let svg = opo_render::scene_plan_svg(&refs, &placed, lod, scale).map_err(|e| e.to_string())?;
     match out {
@@ -909,11 +904,11 @@ fn scene_section(args: &[String]) -> Result<bool, String> {
     // One area for each layer, joined with the same material of other elements, never with
     // another layer of its own element (decision 0032).
     for (material, element, shape) in opo_recipe::cuts::merge_by_layer(cut) {
-        regions.push(opo_render::SectionRegion {
+        regions.push(opo_render::SectionRegion::new(
             shape,
-            def: defs[&element],
+            defs[&element],
             material,
-        });
+        ));
     }
     let svg = opo_render::regions_section_svg(&regions, lod == opo_model::Lod::Low, scale);
     match out {
@@ -1115,12 +1110,10 @@ fn exact(args: &[String]) -> Result<bool, String> {
         .as_ref()
         .is_some_and(|f| f.extension().is_some_and(|x| x.eq_ignore_ascii_case("ifc")))
     {
-        let options = opo_ifc::Options {
-            schema,
-            context,
-            lod,
-            ..Default::default()
-        };
+        let options = opo_ifc::Options::new()
+            .with_schema(schema)
+            .with_context(context)
+            .with_lod(lod);
         // The elements stand where they are drawn; an object in one is written with the
         // opening it cuts (proposal 0048).
         let walls: Vec<_> = wall_refs.iter().map(|w| opo_ifc::Wall::new(w)).collect();

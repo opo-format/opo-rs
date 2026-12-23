@@ -20,19 +20,7 @@ fn map(v: Value) -> Map<String, Value> {
 }
 
 fn options() -> Options {
-    Options {
-        storeys: vec![
-            Storey {
-                name: "Ground".into(),
-                elevation: 0.0,
-            },
-            Storey {
-                name: "First".into(),
-                elevation: 3.0,
-            },
-        ],
-        ..Options::default()
-    }
+    Options::new().with_storeys(vec![Storey::new("Ground", 0.0), Storey::new("First", 3.0)])
 }
 
 fn written() -> String {
@@ -62,10 +50,7 @@ fn written() -> String {
     let mut slabs = Vec::new();
     let mut columns = Vec::new();
     for elevation in [0.0, 3.0] {
-        let ctx = Context {
-            level_elevation: elevation,
-            ..Context::default()
-        };
+        let ctx = Context::new().with_level_elevation(elevation);
         let wall = wall_t
             .evaluate_in(
                 &lib,
@@ -99,10 +84,7 @@ fn written() -> String {
     let walls: Vec<Wall<'_, '_>> = wall_ev
         .iter()
         .enumerate()
-        .map(|(storey, w)| Wall {
-            storey,
-            ..Wall::new(w)
-        })
+        .map(|(storey, w)| Wall::new(w).with_storey(storey))
         .collect();
     let objects = [
         Hosted::new(Placement::new(&doors[0], 0, 2.0)),
@@ -110,14 +92,8 @@ fn written() -> String {
     ];
     let mut free = Vec::new();
     for storey in 0..2 {
-        free.push(Free {
-            storey,
-            ..Free::new(&slabs[storey], [0.0, 0.0])
-        });
-        free.push(Free {
-            storey,
-            ..Free::new(&columns[storey], [1.0, 1.0])
-        });
+        free.push(Free::new(&slabs[storey], [0.0, 0.0]).with_storey(storey));
+        free.push(Free::new(&columns[storey], [1.0, 1.0]).with_storey(storey));
     }
     free.push(Free::new(&stair, [4.0, 1.0]));
     opo_ifc::write_all(&walls, &objects, &free, &options()).unwrap()
@@ -187,10 +163,7 @@ fn a_storey_that_does_not_exist_is_an_error() {
     let slab = slab_t
         .evaluate(&lib, &Map::new(), &Map::new(), None)
         .unwrap();
-    let free = [Free {
-        storey: 2,
-        ..Free::new(&slab, [0.0, 0.0])
-    }];
+    let free = [Free::new(&slab, [0.0, 0.0]).with_storey(2)];
     let err = opo_ifc::write_all(&[], &[], &free, &options()).unwrap_err();
     assert!(err.0.contains("storey 2"), "{err}");
 }
