@@ -619,12 +619,13 @@ pub fn floor_plan_above_svg(
                 &table,
             )
             .map_err(rec)?;
-            let mut edges: Vec<[[f64; 3]; 2]> = Vec::new();
-            for (s, _) in &solids {
-                for [a, b] in opo_recipe::derive::feature_edges(s, 20.0) {
-                    edges.push([place(a), place(b)]);
-                }
-            }
+            // What the object shows of itself from above (what it hides of its own underside
+            // stays hidden), placed; the slabs are always above it, so its height is not needed.
+            let refs: Vec<&opo_recipe::Solid> = solids.iter().map(|(s, _)| s).collect();
+            let edges: Vec<[[f64; 3]; 2]> = opo_recipe::derive::visible_edges_below(&refs, 1.0e6)
+                .into_iter()
+                .map(|[a, b]| [place([a[0], a[1], 0.0]), place([b[0], b[1], 0.0])])
+                .collect();
             let (seen, covered) = opo_recipe::derive::split_edges_by_cover(&edges, &occluders);
             let mut path = String::new();
             for [a, b] in &seen {
