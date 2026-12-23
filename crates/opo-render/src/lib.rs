@@ -493,6 +493,7 @@ pub fn walls_plan_svg(
 
 /// A hosted object placed in a wall of a scene (see [`scene_plan_svg`]).
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct PlacedObject<'a> {
     /// The object's definition.
     pub def: &'a TypeDefinition,
@@ -503,6 +504,18 @@ pub struct PlacedObject<'a> {
     pub wall: usize,
     /// Distance of its insertion point along the wall's path.
     pub at: f64,
+}
+
+impl<'a> PlacedObject<'a> {
+    /// An object placed in the wall at index `wall`, `at` metres along its path.
+    pub fn new(
+        def: &'a TypeDefinition,
+        ev: &'a Evaluation,
+        wall: usize,
+        at: f64,
+    ) -> PlacedObject<'a> {
+        PlacedObject { def, ev, wall, at }
+    }
 }
 
 /// A plan of a scene: walls joined (decision 0026, proposal 0006) with hosted objects placed
@@ -903,6 +916,11 @@ pub fn section_svg(
             .map(|g| !g.is_empty())
             .unwrap_or(false)
     };
+    // Where the cut is made of the parts of the model, not of layers, parts of one mass material
+    // (cast concrete, masonry) that touch are one body: one outline and one hatch, as in a scene
+    // (proposal 0011). Other materials (boards) and layers keep the line between them
+    // (decision 0032).
+    let parts = !((!layer_items.is_empty() || layer_step()) && !poche);
     let items: Vec<RepresentationItem> = if !layer_items.is_empty() && !poche {
         layer_items
     } else if layer_step() && !poche {
@@ -961,19 +979,28 @@ pub fn section_svg(
     }
     let p = pen(Some(LineClass::Cut), None);
     let mut clip = 9000usize;
+    let mut cuts: Vec<(Option<&String>, opo_recipe::MultiPolygon<f64>)> = Vec::new();
     for (s, key) in &turned {
         let shape = opo_recipe::derive::section(s, h);
         if shape.0.is_empty() {
             continue;
         }
-        let (hatch, mass) = material_look(def, key.as_deref());
+        let key = key.as_ref();
+        let mass = material_look(def, key.map(String::as_str)).1;
+        match cuts.iter_mut().find(|(k, _)| parts && mass && *k == key) {
+            Some((_, whole)) => *whole = opo_recipe::cuts::union_welded([&*whole, &shape]),
+            None => cuts.push((key, shape)),
+        }
+    }
+    for (key, shape) in &cuts {
+        let (hatch, mass) = material_look(def, key.map(String::as_str));
         region_fill(
-            &shape,
+            shape,
             &mut body,
             if poche && mass { POCHE } else { "#ffffff" },
         );
         region_svg(
-            &shape,
+            shape,
             if poche { None } else { hatch.as_ref() },
             &p,
             scale,
@@ -994,6 +1021,7 @@ pub fn section_svg(
 /// One cut region of a section of a scene: its shape in the view (x to the right, z up), and the
 /// material, with the definition of the object that owns the material key.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct SectionRegion<'a> {
     /// The cut area, in view coordinates (metres).
     pub shape: opo_recipe::MultiPolygon<f64>,
@@ -1001,6 +1029,22 @@ pub struct SectionRegion<'a> {
     pub def: &'a TypeDefinition,
     /// The material key.
     pub material: Option<String>,
+}
+
+impl<'a> SectionRegion<'a> {
+    /// A cut region with its shape, the definition of the object that owns the material, and
+    /// the material key.
+    pub fn new(
+        shape: opo_recipe::MultiPolygon<f64>,
+        def: &'a TypeDefinition,
+        material: Option<String>,
+    ) -> SectionRegion<'a> {
+        SectionRegion {
+            shape,
+            def,
+            material,
+        }
+    }
 }
 
 /// Draw the cut regions of a section through a scene (walls, slabs, roofs…), each hatched with
@@ -1675,7 +1719,35 @@ pub fn hosted_view_svg_side(
                 .map(|p| (opo_recipe::host::for_x_section(&p.solid), p))
                 .collect();
             let (mut defs, mut body, mut bounds) = (String::new(), String::new(), Bounds::new());
-            let refs: Vec<&opo_recipe::Solid> = turned.iter().map(|(s, _)| s).collect();
+            // The lines beyond the cut are those of the host as one solid: its layers are a
+            // hatch on the cut, not faces (decision 0028), so the jamb of an opening is one
+            // plain face, with no line where two layers meet.
+            let plain_parts;
+            let plain: Vec<_> = if lod != Lod::Low {
+                plain_parts = opo_recipe::host::hosted_model(
+                    host_def,
+                    host_ev,
+                    layer_step,
+                    hosted_def,
+                    hosted_ev,
+                    hosted_model,
+                    x,
+                    false,
+                    drawing,
+                )
+                .map_err(|e| Error::Recipe(e.to_string()))?;
+                plain_parts
+                    .iter()
+                    .map(|p| opo_recipe::host::for_x_section(&p.solid))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let refs: Vec<&opo_recipe::Solid> = if lod != Lod::Low {
+                plain.iter().collect()
+            } else {
+                turned.iter().map(|(s, _)| s).collect()
+            };
             let pp = pen(Some(LineClass::Projected), None);
             let mut path = String::new();
             for [a, b] in opo_recipe::derive::visible_edges_below(&refs, h) {

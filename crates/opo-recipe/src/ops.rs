@@ -1524,9 +1524,9 @@ fn loft(sections: &[Vec<V3>]) -> Result<Value, Error> {
     // two triangles it is only roughly right, and the two triangles of a face and of the face
     // opposite may fall on different diagonals, so that a section through the mesh shows a body
     // much thinner than it is. Each patch is cut into a grid of cells, fine enough for the
-    // mesh to stay within `LOFT_SAG` of the surface. Patches that share an edge cut it into the
+    // mesh to stay within about half a millimetre of the surface. Patches that share an edge cut it into the
     // same number of pieces, and so do the caps, so the mesh stays closed.
-    const LOFT_SAG: f64 = 0.0005;
+    const LOFT_PIECES: usize = 24;
     let corners = |k: usize, i: usize| {
         let j = (i + 1) % m;
         [rings[k][i], rings[k][j], rings[k + 1][j], rings[k + 1][i]]
@@ -1539,9 +1539,12 @@ fn loft(sections: &[Vec<V3>]) -> Result<Value, Error> {
             if crate::exact::is_flat(&c, 1e-9) {
                 continue;
             }
-            // The twist of the patch is `c`: the mesh of one cell is `|c| / 4` off the surface.
-            let twist = norm(add(sub(c[2], c[1]), sub(c[0], c[3])));
-            let n = ((twist / (4.0 * LOFT_SAG)).sqrt().ceil() as usize).clamp(1, 40);
+            // A fixed number of pieces, not one that follows the twist: bodies that share a
+            // twisted face (the steps and the soffit of a winder) then mesh it alike, so that
+            // their cut areas meet and are one area in a section. A patch twists by `c`, and a
+            // cell of this many pieces is `|c| / 4 / 24^2` off the surface: 0.5 mm for a twist
+            // of 1.15 m.
+            let n = LOFT_PIECES;
             *nu_i = (*nu_i).max(n);
             *nt_k = (*nt_k).max(n);
         }
@@ -1672,8 +1675,28 @@ fn loft(sections: &[Vec<V3>]) -> Result<Value, Error> {
                         grid[ti + 1][ui + 1],
                         grid[ti + 1][ui],
                     );
-                    faces.push([p, q, r]);
-                    faces.push([p, r, w]);
+                    // The diagonal runs from the corner that comes first (by position, to a
+                    // nanometre) to the one opposite, so that two bodies that share a face mesh
+                    // it alike, however their sections are listed, and their cut areas meet.
+                    let key = |i: usize| {
+                        let v = points[i];
+                        [
+                            (v[0] * 1e9).round(),
+                            (v[1] * 1e9).round(),
+                            (v[2] * 1e9).round(),
+                        ]
+                    };
+                    let first = [p, q, r, w]
+                        .into_iter()
+                        .min_by(|&a, &b| key(a).partial_cmp(&key(b)).expect("numbers"))
+                        .expect("four corners");
+                    if first == p || first == r {
+                        faces.push([p, q, r]);
+                        faces.push([p, r, w]);
+                    } else {
+                        faces.push([q, r, w]);
+                        faces.push([w, p, q]);
+                    }
                 }
             }
         }
@@ -2188,6 +2211,62 @@ mod tests {
                     "body {b}, slices square to axis {axis}: {got} against {want}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn two_bodies_that_share_a_twisted_face_leave_no_gap_between_their_cuts() {
+        // A winder's steps rest on its soffit and share its twisted faces. Each body meshed the
+        // face on the diagonal that its own corner order gave, so the cuts of the two left thin
+        // gaps (seen as a line between them). The diagonal is now the same for both.
+        use geo::Area;
+        let raw = |sections: &[[[f64; 3]; 4]]| {
+            V::List(
+                sections
+                    .iter()
+                    .map(|r| V::List(r.iter().map(|p| pt(p)).collect()))
+                    .collect(),
+            )
+        };
+        let rows = |dz: f64, flip: bool| -> Vec<[[f64; 3]; 4]> {
+            let mut v: Vec<[[f64; 3]; 4]> = [
+                ([1.95, 0.45], [1.95, -0.45], 0.88),
+                ([1.95, 0.45], [2.55, -0.45], 1.06),
+                ([1.95, 0.45], [2.85, -0.15], 1.24),
+                ([1.95, 0.45], [2.85, 0.45], 1.41),
+            ]
+            .iter()
+            .map(|&(a, b, z)| {
+                let z = z + dz;
+                [
+                    [a[0], a[1], z],
+                    [b[0], b[1], z],
+                    [b[0], b[1], z - 0.17],
+                    [a[0], a[1], z - 0.17],
+                ]
+            })
+            .collect();
+            if flip {
+                v.reverse();
+                for r in &mut v {
+                    r.reverse();
+                }
+            }
+            v
+        };
+        let upper = apply(Op::Loft, Plane::Xy, &[raw(&rows(0.0, false))]).unwrap();
+        let lower = apply(Op::Loft, Plane::Xy, &[raw(&rows(-0.17, true))]).unwrap();
+        let a = flatten(&upper).unwrap()[0].solid().unwrap().clone();
+        let b = flatten(&lower).unwrap()[0].solid().unwrap().clone();
+        for h in [0.9, 1.0, 1.1, 1.2] {
+            let (sa, sb) = (crate::derive::section(&a, h), crate::derive::section(&b, h));
+            let both = crate::cuts::union_welded([&sa, &sb]);
+            let holes: usize = both.0.iter().map(|p| p.interiors().len()).sum();
+            assert_eq!(holes, 0, "a gap between the two cuts at {h}");
+            assert!(
+                (both.unsigned_area() - sa.unsigned_area() - sb.unsigned_area()).abs() < 1e-6,
+                "the cuts at {h} overlap or leave a gap"
+            );
         }
     }
 
