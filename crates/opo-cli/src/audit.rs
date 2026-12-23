@@ -132,7 +132,10 @@ fn checked(b: &Body, p: Vec<Convex>) -> Option<Vec<Convex>> {
 
 /// A revolved or screwed profile as small convex pieces: each triangle of the profile
 /// carried through a step of at most 5°, as the hull of its two positions (the surface is
-/// within a few mm³ of the true one for bodies the size of a stair).
+/// within a few mm³ of the true one for bodies the size of a stair). A hollow profile (a duct)
+/// is each step less the same step of its holes. The pieces are for drawing sections and for
+/// finding overlaps only: a reported volume, a quantity or the IFC never comes from them
+/// (proposal 0029).
 pub(crate) fn revolution_pieces(b: &Body) -> Option<Vec<Convex>> {
     revolution_pieces_by(b, 5.0)
 }
