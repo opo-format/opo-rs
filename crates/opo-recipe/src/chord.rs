@@ -417,6 +417,13 @@ pub fn scribe(
         angle: 360.0,
         rise: 0.0,
     };
+    // A board that is itself a difference (an arched or round head cut from a swept board)
+    // has no usable exact volume when a curved cutter is taken from it (opo-rs#384): the test
+    // below gave a negative number after minutes (4 min 17 s on the pavilion's IFC export, one
+    // call 146 s), so such a board stays as it is, as it always did (opo-rs#385).
+    if matches!(stretched, Body::Difference { .. }) {
+        return None;
+    }
     let result = Body::Difference {
         from: Box::new(stretched),
         minus: vec![ring],
@@ -765,6 +772,48 @@ mod tests {
         assert!(v > board.volume(), "{v} {}", board.volume());
         // It fills the gap to the wall (about 8 cm at the jamb), but is cut by the wall.
         assert!(v < 7.0 * board.volume(), "{v}");
+    }
+
+    #[test]
+    fn a_board_that_is_a_difference_is_left_alone_at_once() {
+        use crate::exact::Loop;
+        // An arched casing is a board with a curved cutter taken from it. Its volume cannot be
+        // measured exactly (opo-rs#384): asking took minutes on the pavilion, so it is skipped.
+        let c = chord(&quarter(5.0, true), 3.9, 1.8).unwrap();
+        let (d, n) = (c.direction, [-c.direction[1], c.direction[0]]);
+        let at = |x: f64, y: f64, z: f64| {
+            [
+                c.middle[0] + d[0] * x + n[0] * y,
+                c.middle[1] + d[1] * x + n[1] * y,
+                z,
+            ]
+        };
+        let y0 = c.sagitta - 0.115;
+        let from = Body::Extrusion {
+            outer: Loop::polygon(&[
+                at(0.9, y0 - 0.02, 0.0),
+                at(1.2, y0 - 0.02, 0.0),
+                at(1.2, y0, 0.0),
+                at(0.9, y0, 0.0),
+            ]),
+            holes: Vec::new(),
+            direction: [0.0, 0.0, 2.1],
+        };
+        let cutter = Body::Revolution {
+            outer: Loop::polygon(&[[0.1, 0.0, 0.5], [0.3, 0.0, 0.5], [0.3, 0.0, 0.9]]),
+            holes: Vec::new(),
+            center: [0.0, 0.0, 0.0],
+            axis: [0.0, 0.0, 1.0],
+            angle: 360.0,
+            rise: 0.0,
+        };
+        let board = Body::Difference {
+            from: Box::new(from),
+            minus: vec![cutter],
+        };
+        let t = std::time::Instant::now();
+        assert!(scribe(&board, &c, [0.0, 0.0], (4.885, 5.115), (-0.1, 2.3)).is_none());
+        assert!(t.elapsed().as_secs_f64() < 1.0, "{:?}", t.elapsed());
     }
 
     #[test]

@@ -695,7 +695,9 @@ fn body_section(
         _ => {
             let pieces = opo_recipe::convex::from_body(body)
                 .or_else(|| audit::revolution_pieces(body))
-                .or_else(|| opo_recipe::convex::from_body(&body.faceted(96)))?;
+                .or_else(|| opo_recipe::convex::from_body(&body.faceted(96)))
+                // A loft or a spiral, cut into small convex pieces as the overlap check does.
+                .or_else(|| audit::pieces(body))?;
             let mut out = opo_recipe::MultiPolygon(Vec::new());
             for piece in &pieces {
                 let Some(corners) = piece.section(n, c) else {
