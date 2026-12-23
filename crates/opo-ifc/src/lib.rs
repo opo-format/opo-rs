@@ -1501,6 +1501,7 @@ impl Writer {
         } else if items.len() == 1 {
             let kind = match items[0].1 {
                 SolidKind::Brep => "AdvancedBrep",
+                SolidKind::Faceted => "Brep",
                 _ => "CSG",
             };
             (kind, items.into_iter().map(|(r, _)| r).collect())
@@ -1566,6 +1567,7 @@ impl Writer {
                 ))
             }
             Body::Loft { sections } => Some((self.loft_brep(sections)?, SolidKind::Brep)),
+            Body::Polyhedron { faces } => Some((self.faceted_brep(faces)?, SolidKind::Faceted)),
             // A face is no solid: `shape_and` writes it as a surface model.
             Body::Face { .. } => None,
             Body::Union { of } => {
@@ -1686,6 +1688,34 @@ impl Writer {
         }
         let shell = self.add(format!("IFCOPENSHELL(({}))", out.join(",")));
         Ok(self.add(format!("IFCSHELLBASEDSURFACEMODEL(({shell}))")))
+    }
+
+    /// A polyhedron (proposal 0060) as an `IfcFacetedBrep`: one `IfcFace` of one polyloop for
+    /// each face, the points written once each.
+    fn faceted_brep(&mut self, faces: &[Vec<[f64; 3]>]) -> Result<String, Error> {
+        // Each face is one polyloop; the points are written once each and shared.
+        let mut points: Vec<([f64; 3], String)> = Vec::new();
+        let mut shell = Vec::new();
+        for f in faces {
+            let mut refs = Vec::new();
+            for &p in f {
+                let known = points.iter().find(|(q, _)| norm(sub(p, *q)) <= 1e-9);
+                let r = match known {
+                    Some((_, r)) => r.clone(),
+                    None => {
+                        let r = self.point3(p);
+                        points.push((p, r.clone()));
+                        r
+                    }
+                };
+                refs.push(r);
+            }
+            let poly = self.add(format!("IFCPOLYLOOP(({}))", refs.join(",")));
+            let bound = self.add(format!("IFCFACEOUTERBOUND({poly},.T.)"));
+            shell.push(self.add(format!("IFCFACE(({bound}))")));
+        }
+        let closed = self.add(format!("IFCCLOSEDSHELL(({}))", shell.join(",")));
+        Ok(self.add(format!("IFCFACETEDBREP({closed})")))
     }
 
     /// A loft body (proposal 0027) as an `IfcAdvancedBrep`: flat faces on `IfcPlane`, twisted
@@ -3926,6 +3956,8 @@ enum SolidKind {
     Csg,
     /// An advanced B-rep (a loft body).
     Brep,
+    /// A faceted B-rep (a polyhedron, proposal 0060).
+    Faceted,
 }
 
 fn real(x: f64) -> String {
@@ -4274,5 +4306,24 @@ mod tests {
             knot_runs(&[0.0, 0.0, 0.0, 1.5, 1.5, 3.0, 3.0, 3.0]),
             (vec![3, 2, 3], vec![0.0, 1.5, 3.0])
         );
+    }
+
+    #[test]
+    fn a_polyhedron_is_a_faceted_brep_with_shared_points() {
+        let p = |x: f64, y: f64, z: f64| [x, y, z];
+        let faces = vec![
+            vec![p(0., 0., 0.), p(0., 1., 0.), p(1., 1., 0.), p(1., 0., 0.)],
+            vec![p(0., 0., 1.), p(1., 0., 1.), p(1., 1., 1.), p(0., 1., 1.)],
+            vec![p(0., 0., 0.), p(1., 0., 0.), p(1., 0., 1.), p(0., 0., 1.)],
+            vec![p(1., 0., 0.), p(1., 1., 0.), p(1., 1., 1.), p(1., 0., 1.)],
+            vec![p(1., 1., 0.), p(0., 1., 0.), p(0., 1., 1.), p(1., 1., 1.)],
+            vec![p(0., 1., 0.), p(0., 0., 0.), p(0., 0., 1.), p(0., 1., 1.)],
+        ];
+        let f = file_of(&[Body::Polyhedron { faces }]);
+        assert_eq!(f.matches("IFCFACETEDBREP(").count(), 1, "{f}");
+        assert_eq!(f.matches("IFCFACE((").count(), 6, "{f}");
+        assert_eq!(f.matches("IFCPOLYLOOP(").count(), 6, "{f}");
+        assert!(f.matches("IFCCARTESIANPOINT(").count() >= 8);
+        assert!(f.contains("'Brep'"), "{f}");
     }
 }

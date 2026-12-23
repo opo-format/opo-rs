@@ -507,6 +507,7 @@ pub fn from_body(body: &Body) -> Option<Vec<Convex>> {
         Body::Difference { .. }
         | Body::Revolution { .. }
         | Body::Loft { .. }
+        | Body::Polyhedron { .. }
         | Body::Face { .. } => None,
         Body::Extrusion {
             outer,
