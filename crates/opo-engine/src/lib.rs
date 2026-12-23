@@ -276,6 +276,200 @@ impl Object {
     }
 }
 
+/// A roof that cuts another, named for [`Object::evaluate_cut_by`] (proposal 0062).
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub struct Cutter<'a, 'b> {
+    /// The evaluated cutting roof, or `None` when the name led to no element.
+    pub roof: Option<&'b Evaluated<'a>>,
+    /// How far this roof's own z is above the z of the roof it cuts, in metres (the storeys
+    /// differ): 0 when both are on the same storey.
+    pub dz: f64,
+}
+
+impl<'a, 'b> Cutter<'a, 'b> {
+    /// A cutting roof on the same storey.
+    pub fn new(roof: &'b Evaluated<'a>) -> Cutter<'a, 'b> {
+        Cutter {
+            roof: Some(roof),
+            dz: 0.0,
+        }
+    }
+}
+
+/// The slopes of `top` (a list of flat lists x1, y1, z1, x2, …) raised by `dz`, or why it is
+/// not a top surface.
+fn shifted_top_surface(top: &Json, dz: f64) -> Result<Vec<Json>, String> {
+    let slopes = top
+        .as_array()
+        .filter(|a| !a.is_empty())
+        .ok_or("it has no top surface (its value `top_surface` is empty or missing)")?;
+    slopes
+        .iter()
+        .map(|slope| {
+            let flat = slope
+                .as_array()
+                .filter(|f| !f.is_empty() && f.len() % 3 == 0)
+                .ok_or("its top surface is not a list of x, y, z numbers")?;
+            flat.iter()
+                .enumerate()
+                .map(|(i, n)| {
+                    n.as_f64()
+                        .map(|x| Json::from(if i % 3 == 2 { x + dz } else { x }))
+                        .ok_or("its top surface has a value that is not a number")
+                })
+                .collect::<Result<Vec<_>, _>>()
+                .map(Json::Array)
+                .map_err(str::to_owned)
+        })
+        .collect()
+}
+
+impl Object {
+    /// [`Object::evaluate_in`] for a roof that other roofs cut (proposal 0062). Each cutter's
+    /// derived value `top_surface` is given to this object's input `cut_by`, so the roof ends
+    /// under them. A cutter that is missing or has no top surface (a wall, a roof the engine
+    /// cannot use) is **left out with a warning** that names its place, and the roof is
+    /// evaluated without it (all of them left out: uncut). A `cut_by` given in `inputs` is
+    /// ignored, with a warning, when at least one cutter is used: the names win.
+    pub fn evaluate_cut_by(
+        &self,
+        library: &Library,
+        values: &Map<String, Json>,
+        inputs: &Map<String, Json>,
+        host: Option<&Map<String, Json>>,
+        context: &Context,
+        cutters: &[Cutter<'_, '_>],
+    ) -> Result<Evaluated<'_>, Error> {
+        let mut warnings = Vec::new();
+        let mut surfaces: Vec<Json> = Vec::new();
+        for (k, c) in cutters.iter().enumerate() {
+            let place = k + 1;
+            let Some(roof) = c.roof else {
+                warnings.push(format!(
+                    "cut_by: the element {place} of the list does not exist; this roof is not cut by it"
+                ));
+                continue;
+            };
+            let top = roof.value("top_surface").map_err(|e| e.to_string());
+            match top.and_then(|t| shifted_top_surface(&t, c.dz)) {
+                Ok(s) => surfaces.extend(s),
+                Err(why) => warnings.push(format!(
+                    "cut_by: element {place} of the list cannot cut this roof: {why}; this roof is not cut by it"
+                )),
+            }
+        }
+        let mut inputs = inputs.clone();
+        if !surfaces.is_empty() {
+            if inputs
+                .get("cut_by")
+                .and_then(Json::as_array)
+                .is_some_and(|a| !a.is_empty())
+            {
+                warnings.push(
+                    "cut_by: the numbers given in `cut_by` are ignored, because roofs are named as cutters; the names win"
+                        .to_owned(),
+                );
+            }
+            inputs.insert("cut_by".into(), Json::Array(surfaces));
+        }
+        let mut ev = self.evaluate_in(library, values, &inputs, host, context)?;
+        ev.ev.warnings.extend(warnings);
+        Ok(ev)
+    }
+}
+
+/// One element of a list some of whose elements cut others, for [`evaluate_cut_items`]
+/// (proposal 0062).
+pub struct CutItem<'o> {
+    /// The object of the element.
+    pub object: &'o Object,
+    /// Its values.
+    pub values: Map<String, Json>,
+    /// Its inputs.
+    pub inputs: Map<String, Json>,
+    /// The places (from 0, in the list) of the elements that cut it.
+    pub cut_by: Vec<usize>,
+    /// Its storey and plan cut.
+    pub context: Context,
+    /// Its z above the base of the first storey, to bring cutters on other storeys to its own z.
+    pub z: f64,
+}
+
+/// Evaluate a list of elements some of which cut others: the cutters are evaluated first,
+/// whatever the order of the list; the result is in the order of the list. Elements that cut
+/// each other, directly or through others, are an error that names them; a place outside the
+/// list is a warning on the element.
+pub fn evaluate_cut_items<'o>(
+    library: &Library,
+    items: &[CutItem<'o>],
+) -> Result<Vec<Evaluated<'o>>, Error> {
+    let n = items.len();
+    let mut state = vec![0u8; n]; // 0 new, 1 in progress, 2 done
+    let mut order = Vec::with_capacity(n);
+    fn visit(
+        i: usize,
+        items: &[CutItem<'_>],
+        state: &mut [u8],
+        order: &mut Vec<usize>,
+        path: &mut Vec<usize>,
+    ) -> Result<(), String> {
+        match state[i] {
+            2 => return Ok(()),
+            1 => {
+                let at = path.iter().position(|p| *p == i).unwrap_or(0);
+                let names: Vec<String> = path[at..].iter().map(|p| (p + 1).to_string()).collect();
+                return Err(format!(
+                    "cut_by: the elements {} cut each other (a roof cannot be cut by a roof that it cuts)",
+                    names.join(", ")
+                ));
+            }
+            _ => {}
+        }
+        state[i] = 1;
+        path.push(i);
+        for &c in &items[i].cut_by {
+            if c < items.len() {
+                visit(c, items, state, order, path)?;
+            }
+        }
+        path.pop();
+        state[i] = 2;
+        order.push(i);
+        Ok(())
+    }
+    for i in 0..n {
+        visit(i, items, &mut state, &mut order, &mut Vec::new()).map_err(Error)?;
+    }
+    let mut done: Vec<Option<Evaluated<'o>>> = (0..n).map(|_| None).collect();
+    for i in order {
+        let it = &items[i];
+        let cutters: Vec<Cutter<'_, '_>> = it
+            .cut_by
+            .iter()
+            .map(|&c| Cutter {
+                roof: done.get(c).and_then(Option::as_ref),
+                dz: items.get(c).map_or(0.0, |o| o.z - it.z),
+            })
+            .collect();
+        let ev = if cutters.is_empty() {
+            it.object
+                .evaluate_in(library, &it.values, &it.inputs, None, &it.context)?
+        } else {
+            it.object.evaluate_cut_by(
+                library,
+                &it.values,
+                &it.inputs,
+                None,
+                &it.context,
+                &cutters,
+            )?
+        };
+        done[i] = Some(ev);
+    }
+    Ok(done.into_iter().map(|e| e.expect("evaluated")).collect())
+}
+
 /// One solid of an object's model, or one face (proposal 0033).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[non_exhaustive]

@@ -1395,20 +1395,30 @@ fn exact(args: &[String]) -> Result<bool, String> {
         .iter()
         .map(|w| lib.load(&folder(w)?).map_err(|e| e.to_string()))
         .collect::<Result<Vec<_>, _>>()?;
-    let elements = list("elements")
+    // An element may name the elements that cut it (`cut_by`: places in this list, from 0,
+    // proposal 0062); they are evaluated first and warnings go to the element.
+    let element_items: Vec<opo_engine::CutItem<'_>> = list("elements")
         .iter()
         .zip(&element_types)
-        .map(|(w, t)| {
-            t.evaluate_in(
-                &lib,
-                &obj(w.get("values")),
-                &obj(w.get("inputs")),
-                None,
-                &context,
-            )
-            .map_err(|e| e.to_string())
+        .map(|(w, t)| opo_engine::CutItem {
+            object: t,
+            values: obj(w.get("values")),
+            inputs: obj(w.get("inputs")),
+            cut_by: w
+                .get("cut_by")
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|n| n.as_u64().map(|n| n as usize))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            context,
+            z: 0.0,
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect();
+    let elements =
+        opo_engine::evaluate_cut_items(&lib, &element_items).map_err(|e| e.to_string())?;
     let area_types = area_objects
         .iter()
         .map(|o| lib.load(&folder(o)?).map_err(|e| e.to_string()))
