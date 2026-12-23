@@ -224,7 +224,9 @@ fn main() {
         },
         ..Options::default()
     };
-    let file = opo_ifc::write_scene_with_areas(&wall_list, &hosted, &free, &rooms, &areas, &options).unwrap();
+    let file =
+        opo_ifc::write_scene_with_areas(&wall_list, &hosted, &free, &rooms, &areas, &options)
+            .unwrap();
     std::fs::write(&a[2], file).unwrap();
     println!("OK {}", a[2]);
 }
