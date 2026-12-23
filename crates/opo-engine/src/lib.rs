@@ -16,6 +16,8 @@ use std::path::Path;
 use opo_model::{Lod, PartCategory, TypeDefinition};
 pub use opo_recipe::cuts;
 mod areas;
+mod roof_frame;
+pub use roof_frame::{RoofFace, RoofFrame, roof_frame};
 mod elements;
 mod shaped;
 pub use elements::{CutPart, SceneElement, merge_by_layer, merge_by_material};
@@ -1171,6 +1173,8 @@ pub struct SceneObject {
     pub plan_cut: Vec<Part>,
     /// The opening it cuts in its wall, placed (already cut from the wall's body).
     pub void: Option<Body>,
+    /// What could not be done for it (a window across the ridge, for example).
+    pub warnings: Vec<String>,
 }
 
 /// A scene built: walls and the objects in them, in world coordinates.
@@ -1191,7 +1195,7 @@ pub struct Scene {
 /// `host.bottom` and `host.thickness`; it names the host by its place in the `others` of the
 /// scene, so a ceiling is a host only when the object says so. Nothing is moved: the object's
 /// z is its own, read from the host's `bottom` by an input with `from: "bottom"`.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct AreaPlacement<'a, 'b> {
     /// The evaluated object.
@@ -1202,6 +1206,11 @@ pub struct AreaPlacement<'a, 'b> {
     pub at: [f64; 2],
     /// The turn of the object about the vertical axis, in degrees, counter-clockwise.
     pub angle: f64,
+    /// For an object in a face of a pitched roof (proposal 0061): the frame of the face at
+    /// its place. Then `at` is not used and `angle` turns the object in the face.
+    pub frame: Option<RoofFrame>,
+    /// How warnings call the object (default: its type).
+    pub label: Option<String>,
 }
 
 impl<'a, 'b> AreaPlacement<'a, 'b> {
@@ -1212,7 +1221,32 @@ impl<'a, 'b> AreaPlacement<'a, 'b> {
             host,
             at,
             angle: 0.0,
+            frame: None,
+            label: None,
         }
+    }
+
+    /// An object in a face of a pitched roof (proposal 0061), where [`roof_frame`] says.
+    pub fn in_roof(
+        object: &'b Evaluated<'a>,
+        host: usize,
+        frame: RoofFrame,
+    ) -> AreaPlacement<'a, 'b> {
+        AreaPlacement {
+            object,
+            host,
+            at: [frame.origin[0], frame.origin[1]],
+            angle: 0.0,
+            frame: Some(frame),
+            label: None,
+        }
+    }
+
+    /// The name warnings call the object by.
+    #[must_use]
+    pub fn with_label(mut self, label: &str) -> Self {
+        self.label = Some(label.to_owned());
+        self
     }
 
     /// The turn of the object about the vertical axis, in degrees.
@@ -2499,6 +2533,7 @@ pub fn build_scene_with(input: &SceneInput<'_>) -> Result<Scene, Error> {
             symbols,
             plan_cut,
             void: placed_void,
+            warnings: Vec::new(),
         });
     }
     // Layers that wrap (proposal 0010): the returns, once every opening is cut.

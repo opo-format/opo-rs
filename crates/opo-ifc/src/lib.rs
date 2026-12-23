@@ -527,6 +527,8 @@ pub struct AreaHosted<'a, 'b> {
     pub angle: f64,
     /// Its name, description and tag.
     pub info: Info,
+    /// For an object in a face of a pitched roof (proposal 0061): where the face puts it.
+    pub frame: Option<opo_engine::RoofFrame>,
 }
 
 impl<'a, 'b> AreaHosted<'a, 'b> {
@@ -539,7 +541,15 @@ impl<'a, 'b> AreaHosted<'a, 'b> {
             at,
             angle: 0.0,
             info: Info::default(),
+            frame: None,
         }
+    }
+
+    /// The same object, in a face of a pitched roof (proposal 0061).
+    #[must_use]
+    pub fn in_roof(mut self, frame: opo_engine::RoofFrame) -> Self {
+        self.frame = Some(frame);
+        self
     }
 }
 
@@ -968,7 +978,16 @@ pub fn write_scene_with_areas(
         occurrences.push((p.object, id.clone()));
         if let Some(void) = &so.void {
             let opening_pl = w.add(format!("IFCLOCALPLACEMENT({storey_pl},{wcs})"));
-            write_openings(&mut w, &body_ctx, &path, &wall_id, &id, void, &opening_pl)?;
+            write_openings(
+                &mut w,
+                &body_ctx,
+                &path,
+                &wall_id,
+                &id,
+                void,
+                &opening_pl,
+                true,
+            )?;
         }
     }
 
@@ -981,7 +1000,11 @@ pub fn write_scene_with_areas(
         let mut placements = Vec::new();
         for (i, a) in areas.iter().enumerate().filter(|(_, a)| a.host == h) {
             area_at[i] = (h, placements.len());
-            placements.push(opo_engine::AreaPlacement::new(a.object, 0, a.at).with_angle(a.angle));
+            placements.push(match &a.frame {
+                Some(frame) => opo_engine::AreaPlacement::in_roof(a.object, 0, frame.clone())
+                    .with_angle(a.angle),
+                None => opo_engine::AreaPlacement::new(a.object, 0, a.at).with_angle(a.angle),
+            });
         }
         area_scenes.push(if placements.is_empty() {
             None
@@ -1191,7 +1214,27 @@ pub fn write_scene_with_areas(
         });
         if let (true, Some(void)) = (cuts_host, &so.void) {
             let void = void.mapped(&place);
-            write_openings(&mut w, &body_ctx, &path, &free_ids[a.host], &id, &void, &pl)?;
+            // A window or rooflight fills its opening; a chimney or pipe that passes through
+            // the roof only gets the opening (proposal 0061).
+            let passes_through = a
+                .object
+                .object()
+                .definition()
+                .host
+                .as_ref()
+                .and_then(|h| h.extra.get("direction"))
+                .and_then(|d| d.as_str())
+                == Some("vertical");
+            write_openings(
+                &mut w,
+                &body_ctx,
+                &path,
+                &free_ids[a.host],
+                &id,
+                &void,
+                &pl,
+                !passes_through,
+            )?;
         }
     }
 
@@ -3716,6 +3759,7 @@ fn host_bounds(f: &Free<'_, '_>, lod: Lod) -> Option<([f64; 3], [f64; 3])> {
 /// An opening that is a union with a curved member (a round window and the notches for its
 /// sill boards) touches its notches along a line only. Readers that fuse the openings of a
 /// host before cutting it drop such notches, so each member voids the host by itself.
+#[allow(clippy::too_many_arguments)]
 fn write_openings(
     w: &mut Writer,
     body_ctx: &str,
@@ -3724,6 +3768,7 @@ fn write_openings(
     id: &str,
     void: &Body,
     opening_pl: &str,
+    fills: bool,
 ) -> Result<(), Error> {
     let members: Vec<&Body> = match void {
         Body::Union { of }
@@ -3752,7 +3797,7 @@ fn write_openings(
         w.add(format!(
             "IFCRELVOIDSELEMENT({gid},$,$,$,{host_id},{opening})"
         ));
-        if n == 0 {
+        if n == 0 && fills {
             let gid = w.gid(&format!("{path}/fills"));
             w.add(format!("IFCRELFILLSELEMENT({gid},$,$,$,{opening},{id})"));
         }
