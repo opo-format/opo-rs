@@ -35,6 +35,8 @@ const SAMPLES: usize = 48;
 pub(crate) struct Options {
     /// `--view ceiling`: the reflected ceiling plan.
     pub ceiling: bool,
+    /// `--view above`: the plan of the floor above, seen from above (proposal 0057).
+    pub above: bool,
     /// `--cut-height M`: where the sheet is cut, above the storey.
     pub cut_height: Option<f64>,
     /// `--beams`: draw the beams above the ceiling, dashed.
@@ -45,6 +47,7 @@ pub(crate) struct Options {
 /// knows.
 pub(crate) fn wants_sheet(spec: &Value, o: &Options) -> bool {
     o.ceiling
+        || o.above
         || spec
             .get("elements")
             .and_then(Value::as_array)
@@ -282,9 +285,89 @@ fn evaluate<'a>(
         .collect()
 }
 
+/// `--view above`: the plan of the floor above, seen from above (proposal 0057). The spec's
+/// `elements` that are slabs, coverings or roofs are the floor above, its top at `floor_z`
+/// (metres above the base of the objects); its `objects` without `wall` or `element` are the
+/// free objects (stairs) that arrive at it, each with `at` [x, y] and `angle`. Each object's
+/// `plan_above` is drawn whole, solid seen through an opening and dashed under a slab.
+fn floor_above(spec: &Value) -> Result<String, String> {
+    use opo_check::{DirResolver, load_type};
+    let root = PathBuf::from(spec.get("root").and_then(Value::as_str).unwrap_or("."));
+    let resolver = DirResolver {
+        prefix: "opo-format.org/".into(),
+        root: root.clone(),
+    };
+    let lod = match spec.get("lod").and_then(Value::as_str).unwrap_or("medium") {
+        "low" => opo_model::Lod::Low,
+        "high" => opo_model::Lod::High,
+        _ => opo_model::Lod::Medium,
+    };
+    let scale = spec.get("scale").and_then(Value::as_f64).unwrap_or(50.0);
+    let floor_z = spec
+        .get("floor_z")
+        .and_then(Value::as_f64)
+        .ok_or("--view above needs `floor_z` in the spec: the top of the floor above, in metres above the base of the stairs")?;
+    let list = |k: &str| {
+        spec.get(k)
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    };
+    let load = |o: &Value| -> Result<_, String> {
+        let folder = o
+            .get("folder")
+            .and_then(Value::as_str)
+            .ok_or("each entry needs a folder")?;
+        let def = load_type(&root.join(folder))?;
+        let input = opo_recipe::Input {
+            values: obj(o.get("values")),
+            inputs: obj(o.get("inputs")),
+            ..Default::default()
+        };
+        let ev = opo_recipe::run(&def, &input, &resolver).map_err(|e| e.to_string())?;
+        Ok((def, ev))
+    };
+    let mut slabs = Vec::new();
+    for o in list("elements") {
+        let (def, ev) = load(&o)?;
+        if kind_of(&def.ifc.class) == Kind::Ceiling {
+            slabs.push((def, ev));
+        }
+    }
+    let mut objects = Vec::new();
+    for o in list("objects") {
+        if o.get("wall").is_some() || o.get("element").is_some() {
+            continue;
+        }
+        let (def, ev) = load(&o)?;
+        let at = match o.get("at").and_then(Value::as_array).map(Vec::as_slice) {
+            Some([x, y]) => [x.as_f64().unwrap_or(0.0), y.as_f64().unwrap_or(0.0)],
+            None => [0.0, 0.0],
+            _ => return Err("an object has `at` as [x, y]".into()),
+        };
+        let angle = o.get("angle").and_then(Value::as_f64).unwrap_or(0.0);
+        objects.push((def, ev, at, angle));
+    }
+    let slab_refs: Vec<_> = slabs.iter().map(|(d, e)| (d, e)).collect();
+    let placed: Vec<_> = objects
+        .iter()
+        .map(|(def, ev, at, angle)| opo_render::FloorObject {
+            def,
+            ev,
+            at: *at,
+            angle: *angle,
+        })
+        .collect();
+    opo_render::floor_plan_above_svg(&slab_refs, &placed, floor_z, lod, scale)
+        .map_err(|e| e.to_string())
+}
+
 /// Draw the sheet of the scene in `spec`: its floor plan, or with `o.ceiling` its reflected
 /// ceiling plan. Returns the SVG.
 pub(crate) fn scene_sheet(spec: &Value, o: &Options) -> Result<String, String> {
+    if o.above {
+        return floor_above(spec);
+    }
     let root = PathBuf::from(spec.get("root").and_then(Value::as_str).unwrap_or("."));
     let lib = Library::new(&root);
     let lod = match spec.get("lod").and_then(Value::as_str).unwrap_or("medium") {

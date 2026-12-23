@@ -36,10 +36,7 @@ fn options(spec: &Path) -> (DirResolver, IfcTemplates) {
 fn reference_objects_are_valid() {
     let spec = spec_dir().join("conformance/fixtures");
     let (resolver, ifc) = options(&spec);
-    let opts = Options {
-        resolver: &resolver,
-        ifc: Some(&ifc),
-    };
+    let opts = Options::new(&resolver).with_ifc(&ifc);
     // (template, cases, volume checks) as reported by tools/check_opo.py
     let expected = [
         ("IfcBeam", 29, 29),
@@ -109,10 +106,7 @@ fn edit(dir: &Path, f: impl FnOnce(&mut serde_json::Map<String, serde_json::Valu
 fn broken_objects_are_reported() {
     let spec = spec_dir().join("conformance/fixtures");
     let (resolver, ifc) = options(&spec);
-    let opts = Options {
-        resolver: &resolver,
-        ifc: Some(&ifc),
-    };
+    let opts = Options::new(&resolver).with_ifc(&ifc);
     let src = spec.join("library/templates/IfcBoiler");
 
     let d = copy(&src, "names");
@@ -177,10 +171,7 @@ fn broken_objects_are_reported() {
 fn provenance_is_checked_and_to_verify_reported() {
     let spec = spec_dir().join("conformance/fixtures");
     let (resolver, ifc) = options(&spec);
-    let opts = Options {
-        resolver: &resolver,
-        ifc: Some(&ifc),
-    };
+    let opts = Options::new(&resolver).with_ifc(&ifc);
     let src = spec.join("library/templates/IfcBoiler");
     let first = |a: &serde_json::Map<String, serde_json::Value>| {
         a["opo::parameters"][0]["name"].as_str().unwrap().to_owned()
@@ -249,10 +240,7 @@ fn provenance_is_checked_and_to_verify_reported() {
 fn grid_class_rules_see_their_member() {
     let spec = spec_dir().join("conformance/fixtures");
     let (resolver, ifc) = options(&spec);
-    let opts = Options {
-        resolver: &resolver,
-        ifc: Some(&ifc),
-    };
+    let opts = Options::new(&resolver).with_ifc(&ifc);
     let src = spec.join("library/templates/IfcBoiler");
     let d = copy(&src, "grid");
     edit(&d, |a| {
@@ -281,10 +269,7 @@ fn grid_class_rules_see_their_member() {
 fn component_objects_must_declare_the_interface() {
     let spec = spec_dir().join("conformance/fixtures");
     let (resolver, ifc) = options(&spec);
-    let opts = Options {
-        resolver: &resolver,
-        ifc: Some(&ifc),
-    };
+    let opts = Options::new(&resolver).with_ifc(&ifc);
     let src = spec.join("library/templates/IfcBoiler");
     let d = copy(&src, "component");
     edit(&d, |a| {
@@ -319,10 +304,7 @@ fn property_sets_warn_about_names_without_a_source() {
         prefix: "opo-format.org/".into(),
         root: spec.join("conformance/fixtures"),
     };
-    let opts = Options {
-        resolver: &resolver,
-        ifc: None,
-    };
+    let opts = Options::new(&resolver);
     let r = check_dir(
         &spec.join("conformance/fixtures/examples/properties/property-sources"),
         &opts,
