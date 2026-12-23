@@ -12,6 +12,7 @@ import sys
 import ifcopenshell
 import ifcopenshell.geom
 import ifcopenshell.util.element as element
+import ifcopenshell.util.placement
 import numpy as np
 import trimesh
 
@@ -53,6 +54,8 @@ def part_meshes(e, settings):
     aspects = list(getattr(e.Representation, "HasShapeAspects", None) or [])
     if not aspects:
         return None
+    # An item's geometry is in the element's own frame: put it in the world by the placement.
+    placement = ifcopenshell.util.placement.get_local_placement(e.ObjectPlacement)
     parts = []
     for a in aspects:
         meshes = [
@@ -61,7 +64,9 @@ def part_meshes(e, settings):
             for i in r.Items
         ]
         if meshes:
-            parts.append((a.Name, trimesh.util.concatenate(meshes)))
+            mesh = trimesh.util.concatenate(meshes)
+            mesh.apply_transform(placement)
+            parts.append((a.Name, mesh))
     return parts
 
 
