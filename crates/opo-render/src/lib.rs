@@ -489,6 +489,7 @@ pub fn walls_plan_svg(
 
 /// A hosted object placed in a wall of a scene (see [`scene_plan_svg`]).
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct PlacedObject<'a> {
     /// The object's definition.
     pub def: &'a TypeDefinition,
@@ -499,6 +500,18 @@ pub struct PlacedObject<'a> {
     pub wall: usize,
     /// Distance of its insertion point along the wall's path.
     pub at: f64,
+}
+
+impl<'a> PlacedObject<'a> {
+    /// An object placed in the wall at index `wall`, `at` metres along its path.
+    pub fn new(
+        def: &'a TypeDefinition,
+        ev: &'a Evaluation,
+        wall: usize,
+        at: f64,
+    ) -> PlacedObject<'a> {
+        PlacedObject { def, ev, wall, at }
+    }
 }
 
 /// A plan of a scene: walls joined (decision 0026, proposal 0006) with hosted objects placed
@@ -998,6 +1011,7 @@ pub fn section_svg(
 /// One cut region of a section of a scene: its shape in the view (x to the right, z up), and the
 /// material, with the definition of the object that owns the material key.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct SectionRegion<'a> {
     /// The cut area, in view coordinates (metres).
     pub shape: opo_recipe::MultiPolygon<f64>,
@@ -1005,6 +1019,22 @@ pub struct SectionRegion<'a> {
     pub def: &'a TypeDefinition,
     /// The material key.
     pub material: Option<String>,
+}
+
+impl<'a> SectionRegion<'a> {
+    /// A cut region with its shape, the definition of the object that owns the material, and
+    /// the material key.
+    pub fn new(
+        shape: opo_recipe::MultiPolygon<f64>,
+        def: &'a TypeDefinition,
+        material: Option<String>,
+    ) -> SectionRegion<'a> {
+        SectionRegion {
+            shape,
+            def,
+            material,
+        }
+    }
 }
 
 /// Draw the cut regions of a section through a scene (walls, slabs, roofs…), each hatched with

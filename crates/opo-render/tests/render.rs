@@ -569,12 +569,7 @@ fn a_scene_places_doors_in_joined_walls() {
     let dev = run(&door, &din, &resolver).unwrap();
     let walls: Vec<_> = evs.iter().map(|e| (&wall, e)).collect();
     let bare = walls_plan_svg(&walls, opo_model::Lod::Medium, 50.0).unwrap();
-    let placed = [opo_render::PlacedObject {
-        def: &door,
-        ev: &dev,
-        wall: 1,
-        at: 1.5,
-    }];
+    let placed = [opo_render::PlacedObject::new(&door, &dev, 1, 1.5)];
     let svg = opo_render::scene_plan_svg(&walls, &placed, opo_model::Lod::Medium, 50.0).unwrap();
     if let Some(dir) = std::env::var_os("OPO_RENDER_OUT") {
         std::fs::write(PathBuf::from(dir).join("scene.svg"), &svg).unwrap();
@@ -598,16 +593,15 @@ fn a_scene_places_doors_in_joined_walls() {
         ..Input::default()
     };
     let fev = run(&door, &fin, &resolver).unwrap();
-    let flipped = [opo_render::PlacedObject {
-        ev: &fev,
-        ..placed[0]
-    }];
+    let flipped = [opo_render::PlacedObject::new(
+        placed[0].def,
+        &fev,
+        placed[0].wall,
+        placed[0].at,
+    )];
     let svg = opo_render::scene_plan_svg(&walls, &flipped, opo_model::Lod::Medium, 50.0).unwrap();
     assert!(svg.contains("scale(-1 -1)"), "mirrored for its flips");
-    let missing = opo_render::PlacedObject {
-        wall: 7,
-        ..placed[0]
-    };
+    let missing = opo_render::PlacedObject::new(placed[0].def, placed[0].ev, 7, placed[0].at);
     assert!(opo_render::scene_plan_svg(&walls, &[missing], opo_model::Lod::Low, 50.0).is_err());
 }
 

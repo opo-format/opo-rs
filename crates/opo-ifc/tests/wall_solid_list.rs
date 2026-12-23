@@ -60,10 +60,7 @@ fn write(solids: &Value, door: Option<f64>, schema: Schema) -> Result<String, op
         .zip(door)
         .map(|(e, at)| Hosted::new(Placement::new(e, 0, at)))
         .collect();
-    let options = opo_ifc::Options {
-        schema,
-        ..Default::default()
-    };
+    let options = opo_ifc::Options::new().with_schema(schema);
     opo_ifc::write_all(&[Wall::new(&wall)], &hosted, &[], &options)
 }
 
