@@ -225,6 +225,50 @@
     "top_mode": "unconnected",
     "unconnected_height": 3.61
    }
+  },
+  {
+   "folder": "library/objects/wall-brick-cavity",
+   "storey": 0,
+   "name": "Link wall south",
+   "inputs": {
+    "path": [
+     [
+      17.72137,
+      6.8356
+     ],
+     [
+      15.12508,
+      5.89063
+     ]
+    ]
+   },
+   "values": {
+    "is_external": true,
+    "top_mode": "unconnected",
+    "unconnected_height": 3.61
+   }
+  },
+  {
+   "folder": "library/objects/wall-brick-cavity",
+   "storey": 0,
+   "name": "Link wall north",
+   "inputs": {
+    "path": [
+     [
+      14.03062,
+      8.89765
+     ],
+     [
+      16.6269,
+      9.84262
+     ]
+    ]
+   },
+   "values": {
+    "is_external": true,
+    "top_mode": "unconnected",
+    "unconnected_height": 3.61
+   }
   }
  ],
  "hosted": [

@@ -15,10 +15,9 @@ Known faults, reported to the threads that own them (not hidden by this example)
 - Round windows and arched doors share space with their wall in IFC (`ci/overlaps_ifc.py`).
 - A closed circular wall, and any wall without a slab or roof, draws nothing in `opo section`;
   circular slabs have no layers in sections.
-- The covered link has no side walls: a straight wall T-joined onto the full round wall is still
-  refused ("lies along") after opo-rs#314. Set SIDEWALLS=1 for generate.py to try it.
+- The covered link has two side walls, T-joined onto the full round wall (their ends lie on its core line, radius 5.0 m). `SIDEWALLS=0` leaves them out.
 - A wall under a conical (rounded-corner) roof cannot be cut to the cone, only to a flat top.
-- Arched and round openings are slow to build (about 5 s for this building).
+- Arched and round openings are slow in `opo scene` plans: the time grows much faster than their number on one wall (minutes for this building's plan).
 
 ## Ceiling objects and ceiling plan
 
