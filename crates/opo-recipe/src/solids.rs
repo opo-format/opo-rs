@@ -248,11 +248,40 @@ fn validate(body: &Body) -> Result<(), String> {
              parts as separate entries"
                 .into(),
         ),
-        Body::Revolution { .. } => Err(
-            "a revolution is not supported in a list yet (extrusions with straight edges, and \
-             unions of them, are)"
-                .into(),
-        ),
+        Body::Revolution {
+            outer,
+            holes,
+            center,
+            axis,
+            angle,
+            rise,
+        } => {
+            let finite = center
+                .iter()
+                .chain(axis)
+                .chain([angle, rise])
+                .all(|x| x.is_finite())
+                && outer
+                    .0
+                    .iter()
+                    .chain(holes.iter().flat_map(|h| h.0.iter()))
+                    .all(|c| c.points.iter().flatten().all(|x| x.is_finite()));
+            if !finite {
+                return Err("the revolution has a number that is not finite".into());
+            }
+            if rise.abs() > 1e-12 {
+                return Err(
+                    "a revolution that rises (a helix) is not supported in a list yet".into(),
+                );
+            }
+            if *angle <= 0.0 || *angle > 360.0 + 1e-9 {
+                return Err("the revolution turns by an angle outside 0 to 360 degrees".into());
+            }
+            if len(*axis) < 1e-12 {
+                return Err("the revolution has no axis".into());
+            }
+            Ok(())
+        }
         Body::Loft { .. } => Err(
             "a loft body is not supported in a list yet (extrusions with straight edges, and \
              unions of them, are)"
@@ -284,6 +313,8 @@ fn has_round(body: &Body) -> bool {
             .any(|c| !(c.degree == 1 && c.points.len() == 2)),
         Body::Union { of } => of.iter().any(has_round),
         Body::Difference { from, minus } => has_round(from) || minus.iter().any(has_round),
+        // A revolution (a wedge of a cone, say) is kept exact and drawn as facets.
+        Body::Revolution { .. } => true,
         _ => false,
     }
 }
@@ -403,10 +434,81 @@ pub fn pieces(body: &Body) -> Result<Vec<Convex>, String> {
             }
             Ok(left)
         }
-        Body::Revolution { .. } => Err("it contains a revolution".into()),
+        Body::Revolution { .. } => revolution_pieces(body),
         Body::Loft { .. } => Err("it contains a loft body".into()),
         Body::Face { .. } => Err("it contains a face".into()),
     }
+}
+
+/// The convex pieces of a revolution of a convex profile of straight edges (a wedge of a cone, say): one piece for each step of the turn, the hull of the
+/// profile at both ends of the step, so the pieces lie inside the solid. The reason in words
+/// when the revolution is not of that kind.
+fn revolution_pieces(body: &Body) -> Result<Vec<Convex>, String> {
+    let Body::Revolution {
+        outer,
+        holes,
+        center,
+        axis,
+        angle,
+        ..
+    } = body
+    else {
+        return Err("not a revolution".into());
+    };
+    let refuse = |why: &str| {
+        Err(format!(
+            "{why}; only a revolution of a convex profile of straight edges can be added to or subtracted from"
+        ))
+    };
+    if !holes.is_empty() {
+        return refuse("the revolution has a hole in its profile");
+    }
+    if outer
+        .0
+        .iter()
+        .any(|c| !(c.degree == 1 && c.points.len() == 2))
+    {
+        return refuse("the profile of the revolution has curved edges");
+    }
+    let pts: Vec<V> = outer.0.iter().map(|c| c.points[0]).collect();
+    if pts.len() < 3 {
+        return refuse("the profile of the revolution has fewer than three corners");
+    }
+    let nrm = outer.vector_area();
+    for i in 0..pts.len() {
+        let (a, b, c) = (pts[i], pts[(i + 1) % pts.len()], pts[(i + 2) % pts.len()]);
+        if dot(cross(sub(b, a), sub(c, b)), nrm) < -1e-12 {
+            return refuse("the profile of the revolution is not convex");
+        }
+    }
+    let l = len(*axis);
+    let k = scale(*axis, 1.0 / l);
+    let turn = |p: V, a: f64| -> V {
+        let (s, c) = a.sin_cos();
+        let d = sub(p, *center);
+        let r = add(
+            add(scale(d, c), scale(cross(k, d), s)),
+            scale(k, dot(k, d) * (1.0 - c)),
+        );
+        add(*center, r)
+    };
+    let steps = ((angle / 360.0 * CHORDS as f64).ceil() as usize).max(4);
+    let mut out = Vec::new();
+    for i in 0..steps {
+        let (a0, a1) = (
+            angle.to_radians() * i as f64 / steps as f64,
+            angle.to_radians() * (i + 1) as f64 / steps as f64,
+        );
+        let mut all: Vec<V> = pts.iter().map(|&p| turn(p, a0)).collect();
+        all.extend(pts.iter().map(|&p| turn(p, a1)));
+        if let Some(c) = Convex::hull(&all) {
+            out.push(c);
+        }
+    }
+    if out.is_empty() {
+        return refuse("the revolution has no volume");
+    }
+    Ok(out)
 }
 
 /// `left` less the solid made of `cutter`.
@@ -717,22 +819,49 @@ fn mesh_of(pieces: &[Convex]) -> Option<Solid> {
     // way round.
     let area2 = |t: &[V; 3]| len(cross(sub(t[1], t[0]), sub(t[2], t[0])));
     tris.retain(|t| area2(t) > 1e-12);
+    // A triangle that no corner lies on stays as it is in every later pass (the corners do not
+    // change), so only the triangles made by a split are looked at again.
+    let mut settled: Vec<bool> = vec![false; tris.len()];
+    let mut passes = 0;
     loop {
+        passes += 1;
+        if passes > MAX_SPLIT_PASSES {
+            // Corners a few micrometres apart along one edge can make the splitting go round in
+            // circles; the faces are then not closed, and the entry is refused.
+            break;
+        }
         let mut split = false;
         let mut next: Vec<[V; 3]> = Vec::with_capacity(tris.len());
-        for t in &tris {
+        let mut next_settled: Vec<bool> = Vec::with_capacity(tris.len());
+        for (t, &was_settled) in tris.iter().zip(&settled) {
+            if was_settled {
+                next.push(*t);
+                next_settled.push(true);
+                continue;
+            }
             let mut done = false;
             for e in 0..3 {
                 let (a, b, c) = (t[e], t[(e + 1) % 3], t[(e + 2) % 3]);
                 let ab = sub(b, a);
                 let l2 = dot(ab, ab);
+                let (lo, hi): (V, V) = (
+                    [0, 1, 2].map(|i| a[i].min(b[i]) - 5e-7),
+                    [0, 1, 2].map(|i| a[i].max(b[i]) + 5e-7),
+                );
                 let found = corners.iter().copied().find(|p| {
+                    if (0..3).any(|i| p[i] < lo[i] || p[i] > hi[i]) {
+                        return false;
+                    }
                     let k = dot(sub(*p, a), ab) / l2;
                     k > 1e-9 && k < 1.0 - 1e-9 && len(sub(*p, add(a, scale(ab, k)))) < 5e-7
                 });
                 if let Some(m) = found {
-                    next.push([a, m, c]);
-                    next.push([m, b, c]);
+                    for child in [[a, m, c], [m, b, c]] {
+                        if area2(&child) > 1e-12 {
+                            next.push(child);
+                            next_settled.push(false);
+                        }
+                    }
                     done = true;
                     break;
                 }
@@ -741,10 +870,11 @@ fn mesh_of(pieces: &[Convex]) -> Option<Solid> {
                 split = true;
             } else {
                 next.push(*t);
+                next_settled.push(true);
             }
         }
         tris = next;
-        tris.retain(|t| area2(t) > 1e-12);
+        settled = next_settled;
         if !split {
             break;
         }
@@ -771,6 +901,9 @@ struct Weld {
     pts: Vec<V>,
     cells: HashMap<(i64, i64, i64), Vec<usize>>,
 }
+
+/// The most passes of splitting triangle edges at corners that lie on them.
+const MAX_SPLIT_PASSES: usize = 500;
 
 /// Corners closer than this, in metres, are the same corner.
 const WELD: f64 = 5e-7;
@@ -1852,6 +1985,52 @@ mod tests {
         // The chords are inside the circle: a little less than pi r^2 x 2, within 2e-3 (64 chords).
         let exact = std::f64::consts::PI * 0.05 * 0.05 * 2.0;
         assert!(volume(&p) < exact && volume(&p) > exact * (1.0 - 2e-3));
+    }
+
+    /// The space above the cone z = 1 - r/2 for a quarter turn from +x to +y about the z axis.
+    fn cone_wedge() -> Body {
+        let pts = [
+            [0.0, 0.0, 1.0],
+            [2.0, 0.0, 0.0],
+            [2.0, 0.0, 3.0],
+            [0.0, 0.0, 3.0],
+        ];
+        Body::Revolution {
+            outer: crate::exact::Loop::polygon(&pts),
+            holes: vec![],
+            center: [0.0; 3],
+            axis: [0.0, 0.0, 1.0],
+            angle: 90.0,
+            rise: 0.0,
+        }
+    }
+
+    #[test]
+    fn a_cone_wedge_is_accepted_exact_and_drawn_as_convex_pieces() {
+        let w = cone_wedge();
+        assert!(validate(&w).is_ok());
+        assert!(has_round(&w));
+        let p = pieces(&w).unwrap();
+        // Facets lie inside the cone's wedge: a little less than the exact volume.
+        let exact = w.volume();
+        assert!(
+            volume(&p) < exact && volume(&p) > exact * 0.995,
+            "{} {exact}",
+            volume(&p)
+        );
+    }
+
+    #[test]
+    fn a_wall_cut_by_a_cone_wedge_is_measured_exactly() {
+        let wall = cuboid([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]);
+        let cut = Body::Difference {
+            from: Box::new(wall),
+            minus: vec![cone_wedge()],
+        };
+        let v = strict_volume(&cut).unwrap();
+        assert!(v < 1.0 && v > 0.5, "{v}");
+        let drawn = volume(&pieces(&cut).unwrap());
+        assert!((drawn - v).abs() < 5e-3, "{drawn} vs {v}");
     }
 
     #[test]
