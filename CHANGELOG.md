@@ -10,11 +10,6 @@ For a longer walk through a move, see [upgrading-the-engine.md](https://github.c
 
 ### Breaking for applications (next release, 0.6.0)
 
-- `opo_recipe::Input` is now `#[non_exhaustive]`, so that a field for a new kind of input can be added. You can no longer write it out in full, and `..Input::default()` after a field list does not work either. **Do:** `Input::new().with_values(..).with_inputs(..).with_context(..)` (each is optional; `Input::default()` still works).
-- `opo_recipe::Evaluation` is now `#[non_exhaustive]`. You only get one from `run`, so reading it is not affected. **Do:** if you wrote one out in full (as in the 0.5.0 note), build it with `run` instead; fields can still be read.
-- `opo_recipe::joins::JoinOverride` is now `#[non_exhaustive]`. **Do:** `JoinOverride::new(wall, end, kind)`. `JoinKind` and `WallEnd` stay open to exhaustive `match` on purpose: a fifth join kind is unlikely, and a catch-all arm would only hide a mistake.
-- `opo_engine::Part` is now `#[non_exhaustive]`. The engine builds it and you read it. **Do:** where you built one, `Part::new(body)` with `.with_material()`, `.with_part()`, `.with_category()`; fields can still be read and assigned.
-
 These types are now `#[non_exhaustive]`, so that adding a field or a variant later does not break an application again. You can no longer write them out in full, and `..Default::default()` or `..Free::new(..)` after a field list does not work either (Rust refuses it for these types outside their crate). Each has a constructor and `with_*` methods that give the same result.
 
 - `opo_ifc::Info`. **Do:** `Info::new().with_name(..).with_description(..).with_tag(..).with_key(..).with_property(..)`. Fields can still be read, and changed on a value you hold.
@@ -26,6 +21,10 @@ These types are now `#[non_exhaustive]`, so that adding a field or a variant lat
 - `opo_ifc::Wall`, `opo_ifc::Hosted`, `opo_ifc::Free`. **Do:** keep `Wall::new(..)`, `Hosted::new(..)`, `Free::new(..)` and add `.with_storey()`, `.with_join_storey()` (wall), `.with_rotation()`, `.with_height()` (free), `.with_info()`, and `Free::with_transform()` as before; replace `Free { storey: 1, ..Free::new(..) }` with `Free::new(..).with_storey(1)`.
 - `opo_engine::Context`. **Do:** `Context::new()` then `.with_level_elevation()`, `.with_level_height()`, `.with_cut_height()`. It can still be read, copied, serialised and deserialised as before.
 - `opo_render::PlacedObject` and `opo_render::SectionRegion`. **Do:** `PlacedObject::new(def, ev, wall, at)` and `SectionRegion::new(shape, def, material)`.
+- `opo_recipe::Input` is now `#[non_exhaustive]`, so that a field for a new kind of input can be added. You can no longer write it out in full, and `..Input::default()` after a field list does not work either. **Do:** `Input::new().with_values(..).with_inputs(..).with_context(..)` (each is optional; `Input::default()` still works).
+- `opo_recipe::Evaluation` is now `#[non_exhaustive]`. You only get one from `run`, so reading it is not affected. **Do:** if you wrote one out in full (as in the 0.5.0 note), build it with `run` instead; fields can still be read.
+- `opo_recipe::joins::JoinOverride` is now `#[non_exhaustive]`. **Do:** `JoinOverride::new(wall, end, kind)`. `JoinKind` and `WallEnd` stay open to exhaustive `match` on purpose: a fifth join kind is unlikely, and a catch-all arm would only hide a mistake.
+- `opo_engine::Part` is now `#[non_exhaustive]`. The engine builds it and you read it. **Do:** where you built one, `Part::new(body)` with `.with_material()`, `.with_part()`, `.with_category()`; fields can still be read and assigned.
 
 No function changed its arguments between 0.1.0 and now, and none was removed.
 
