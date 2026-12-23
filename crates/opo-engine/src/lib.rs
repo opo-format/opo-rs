@@ -764,6 +764,14 @@ impl Evaluated<'_> {
         self.plan_symbols_in("plan", lod)
     }
 
+    /// The symbols and areas of the object's reflected ceiling plan at a level of detail
+    /// (proposal 0049): the items of its `rcp.<lod>` representation, in the object's own
+    /// coordinates. Empty where the object has none; the application then draws what it
+    /// draws for an object without a ceiling symbol (its outline seen from below).
+    pub fn rcp_symbols(&self, lod: Lod) -> Result<Vec<DrawingItem>, Error> {
+        self.plan_symbols_in("rcp", lod)
+    }
+
     fn plan_symbols_in(&self, prefix: &str, lod: Lod) -> Result<Vec<DrawingItem>, Error> {
         let id = format!("{prefix}.{}", lod_suffix(lod));
         let Some(rep) = self.object.def.representation(&id) else {
