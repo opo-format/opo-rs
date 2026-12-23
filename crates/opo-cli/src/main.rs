@@ -387,14 +387,15 @@ fn render(args: &[String]) -> Result<bool, String> {
         let ev = opo_recipe::run(&def, &input, &resolver).map_err(|e| e.to_string())?;
         let svg = match view.as_str() {
             "plan" => opo_render::hosted_plan_svg(
-                &hdef,
-                &hev,
-                "layer_solids",
-                &def,
-                &ev,
-                rep.as_deref().unwrap_or("plan.medium"),
-                at,
-                scale,
+                &opo_render::HostedInput::new(
+                    &hdef,
+                    &hev,
+                    &def,
+                    &ev,
+                    rep.as_deref().unwrap_or("plan.medium"),
+                )
+                .with_x(at),
+                &opo_render::SvgOptions::new(scale),
             ),
             v => {
                 let kind = match v {
@@ -407,17 +408,17 @@ fn render(args: &[String]) -> Result<bool, String> {
                         ));
                     }
                 };
-                opo_render::hosted_view_svg_side(
-                    &hdef,
-                    &hev,
-                    "layer_solids",
-                    &def,
-                    &ev,
-                    rep.as_deref().unwrap_or("model.medium"),
-                    at,
+                opo_render::hosted_view_svg(
+                    &opo_render::HostedInput::new(
+                        &hdef,
+                        &hev,
+                        &def,
+                        &ev,
+                        rep.as_deref().unwrap_or("model.medium"),
+                    )
+                    .with_x(at),
                     kind,
-                    scale,
-                    side,
+                    &opo_render::SvgOptions::new(scale).with_side(side),
                 )
             }
         }
@@ -448,22 +449,22 @@ fn render(args: &[String]) -> Result<bool, String> {
                 def.representation(id)
                     .is_some_and(|r| r.items.as_ref().is_some_and(|i| !i.is_empty()))
             });
-            opo_render::elevation_svg_side(
+            let mut options = opo_render::SvgOptions::new(scale).with_side(side);
+            if let Some(id) = overlay {
+                options = options.with_overlay(id);
+            }
+            opo_render::elevation_svg(
                 &def,
                 &ev,
                 rep.as_deref().unwrap_or("model.medium"),
-                overlay,
-                scale,
-                side,
+                &options,
             )
         }
         "section" => opo_render::section_svg(
             &def,
             &ev,
             rep.as_deref().unwrap_or("model.medium"),
-            axis,
-            at,
-            scale,
+            &opo_render::SvgOptions::new(scale).with_section(axis, at),
         ),
         other => {
             return Err(format!(

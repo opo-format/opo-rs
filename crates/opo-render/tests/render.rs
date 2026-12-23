@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use opo_check::{DirResolver, load_type};
 use opo_recipe::{Input, run};
 use opo_render::{
-    Side, elevation_svg, elevation_svg_side, hosted_plan_svg, model_svg, model_svg_side, plan_svg,
-    solid_colour, walls_plan_svg,
+    HostedInput, Side, SvgOptions, elevation_svg, hosted_plan_svg, model_svg, model_svg_side,
+    plan_svg, solid_colour, walls_plan_svg,
 };
 
 fn spec_dir() -> PathBuf {
@@ -153,9 +153,15 @@ fn door_elevation_has_the_model_and_its_lines() {
     };
     let def = load_type(&spec.join("examples/door/single-swing-door")).unwrap();
     let ev = run(&def, &Input::default(), &resolver).unwrap();
-    let bare = elevation_svg(&def, &ev, "model.medium", None, 50.0).unwrap();
+    let bare = elevation_svg(&def, &ev, "model.medium", &SvgOptions::new(50.0)).unwrap();
     assert!(balanced(&bare) && bare.contains("<image"), "front view");
-    let drawn = elevation_svg(&def, &ev, "model.medium", Some("elevation.medium"), 50.0).unwrap();
+    let drawn = elevation_svg(
+        &def,
+        &ev,
+        "model.medium",
+        &SvgOptions::new(50.0).with_overlay("elevation.medium"),
+    )
+    .unwrap();
     assert!(balanced(&drawn) && drawn.contains("<image"));
     assert!(
         drawn.len() > bare.len(),
@@ -165,7 +171,15 @@ fn door_elevation_has_the_model_and_its_lines() {
         drawn.contains("stroke-dasharray") && !bare.contains("stroke-dasharray"),
         "the swing indicator is dashed in elevation"
     );
-    assert!(elevation_svg(&def, &ev, "model.medium", Some("elevation.none"), 50.0).is_err());
+    assert!(
+        elevation_svg(
+            &def,
+            &ev,
+            "model.medium",
+            &SvgOptions::new(50.0).with_overlay("elevation.none"),
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -339,14 +353,8 @@ fn a_hosted_door_cuts_its_wall() {
             .unwrap();
     assert_eq!(merged.len(), 1, "at low detail the wall is one region");
     let svg = hosted_plan_svg(
-        &wall,
-        &wev,
-        "layer_solids",
-        &door,
-        &dev,
-        "plan.medium",
-        0.0,
-        50.0,
+        &HostedInput::new(&wall, &wev, &door, &dev, "plan.medium"),
+        &SvgOptions::new(50.0),
     )
     .unwrap();
     if let Some(dir) = std::env::var_os("OPO_RENDER_OUT") {
@@ -395,15 +403,9 @@ fn a_hosted_door_shows_in_elevation_section_and_3d() {
         opo_render::HostedView::Section,
     ] {
         let svg = opo_render::hosted_view_svg(
-            &wall,
-            &wev,
-            "layer_solids",
-            &door,
-            &dev,
-            "model.medium",
-            0.0,
+            &HostedInput::new(&wall, &wev, &door, &dev, "model.medium"),
             v,
-            50.0,
+            &SvgOptions::new(50.0),
         )
         .unwrap();
         assert!(balanced(&svg), "{v:?}");
@@ -438,15 +440,9 @@ fn the_lines_beyond_a_section_are_those_of_the_wall_as_one_solid() {
     let dev = run(&door, &din, &resolver).unwrap();
     let section = |step: &str| {
         let svg = opo_render::hosted_view_svg(
-            &wall,
-            &wev,
-            step,
-            &door,
-            &dev,
-            "model.medium",
-            0.0,
+            &HostedInput::new(&wall, &wev, &door, &dev, "model.medium").with_layer_step(step),
             opo_render::HostedView::Section,
-            50.0,
+            &SvgOptions::new(50.0),
         )
         .unwrap();
         // The paths that are not closed are the lines beyond the cut.
@@ -660,8 +656,14 @@ fn the_back_side_is_a_different_view_and_front_is_the_default() {
     let back = model_svg_side(&def, &ev, "model.medium", Side::Back).unwrap();
     assert!(back.contains("<image"));
     assert_ne!(front, back);
-    let e_front = elevation_svg(&def, &ev, "model.medium", None, 50.0).unwrap();
-    let e_back = elevation_svg_side(&def, &ev, "model.medium", None, 50.0, Side::Back).unwrap();
+    let e_front = elevation_svg(&def, &ev, "model.medium", &SvgOptions::new(50.0)).unwrap();
+    let e_back = elevation_svg(
+        &def,
+        &ev,
+        "model.medium",
+        &SvgOptions::new(50.0).with_side(Side::Back),
+    )
+    .unwrap();
     assert_ne!(e_front, e_back);
 }
 
@@ -792,4 +794,44 @@ fn the_plan_of_a_floor_draws_what_lies_under_a_slab_dashed() {
         svg.contains("stroke-dasharray"),
         "the part under the slab is dashed"
     );
+}
+
+#[test]
+fn svg_options_default_and_choose_the_section_plane() {
+    let o = SvgOptions::new(50.0);
+    assert_eq!(
+        (o.scale, o.side, o.axis, o.at),
+        (50.0, Side::Front, 'x', 0.0)
+    );
+    assert_eq!(o.overlay, None);
+    let o = o
+        .with_side(Side::Back)
+        .with_overlay("e")
+        .with_section('y', 1.5);
+    assert_eq!((o.side, o.axis, o.at), (Side::Back, 'y', 1.5));
+    assert_eq!(o.overlay.as_deref(), Some("e"));
+
+    let spec = spec_dir().join("conformance/fixtures");
+    let wall = load_type(&spec.join("library/templates/IfcWall")).unwrap();
+    let mut win = Input::default();
+    win.inputs
+        .insert("path".into(), serde_json::json!([[-1.5, 0], [1.5, 0]]));
+    let wev = run(&wall, &win, &opo_recipe::NoNesting).unwrap();
+    // Across the wall (x = 0) and along it (y = 0) are different drawings.
+    let across = opo_render::section_svg(
+        &wall,
+        &wev,
+        "model.medium",
+        &SvgOptions::new(50.0).with_section('x', 0.0),
+    )
+    .unwrap();
+    let along = opo_render::section_svg(
+        &wall,
+        &wev,
+        "model.medium",
+        &SvgOptions::new(50.0).with_section('y', 0.0),
+    )
+    .unwrap();
+    assert!(balanced(&across) && balanced(&along));
+    assert_ne!(across, along);
 }
