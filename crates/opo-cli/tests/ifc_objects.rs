@@ -107,3 +107,45 @@ fn a_missing_output_folder_is_an_error() {
     assert_eq!(r.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&r.stderr).contains("-o OUT_DIR"));
 }
+
+/// Writes the fixture object with its IFC class changed to `IfcKerb`, in the given schema.
+fn kerb_file(schema: &str) -> Option<String> {
+    let root = built_library(&format!("kerb-{schema}"))?;
+    let f = root.join("library/objects/ceiling-terminal/object.ifcx");
+    let text = std::fs::read_to_string(&f).unwrap();
+    assert!(text.contains("\"class\": \"IfcBuildingElementProxy\""));
+    std::fs::write(
+        &f,
+        text.replace(
+            "\"class\": \"IfcBuildingElementProxy\"",
+            "\"class\": \"IfcKerb\"",
+        ),
+    )
+    .unwrap();
+    let out = root.join("out");
+    let r = opo()
+        .arg("ifc-objects")
+        .arg(&root)
+        .arg("-o")
+        .arg(&out)
+        .args(["--schema", schema, "--lod", "medium", "ceiling-terminal"])
+        .output()
+        .unwrap();
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stdout));
+    Some(std::fs::read_to_string(out.join("ceiling-terminal__00.ifc")).unwrap())
+}
+
+#[test]
+fn a_kerb_is_a_kerb_in_ifc43_and_a_named_proxy_in_ifc4() {
+    if let Some(f) = kerb_file("ifc4x3") {
+        assert!(f.contains("=IFCKERB("), "{f}");
+    }
+    if let Some(f) = kerb_file("ifc4") {
+        assert!(!f.contains("IFCKERB"), "IFC 4 has no IfcKerb");
+        assert!(f.contains("=IFCBUILDINGELEMENTPROXY("));
+        assert!(
+            f.contains(",'Kerb',") && f.contains(".USERDEFINED.);"),
+            "{f}"
+        );
+    }
+}
