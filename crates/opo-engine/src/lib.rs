@@ -2272,6 +2272,21 @@ pub fn build_scene_with_areas(
             let radius = |off: f64| if ccw { arc.r - off } else { arc.r + off };
             let (ra, rb) = (radius(wall_front), radius(wall_back));
             for part in &mut parts {
+                // Sill boards lie in notches of the opening's void: scribed only where they
+                // stand outside them.
+                if part.part.as_deref().is_some_and(|n| n.contains("Sill")) {
+                    if let Some(void) = &placed_void
+                        && let Some(body) = opo_recipe::chord::scribe_to_notches(
+                            &part.body,
+                            void,
+                            [arc.c[0], arc.c[1]],
+                            (ra.min(rb), ra.max(rb)),
+                        )
+                    {
+                        part.body = body;
+                    }
+                    continue;
+                }
                 // Casings stand against a face. (Sill boards lie partly in the opening, in
                 // notches of the wall's void: left as they are for now.)
                 let board = part.part.as_deref().is_some_and(|n| n.contains("Casing"));
