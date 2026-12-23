@@ -2169,7 +2169,7 @@ pub fn build_scene_with_areas(
                 opening = Some((p.wall, foot, o, d));
             }
         }
-        let parts: Vec<Part> = p
+        let mut parts: Vec<Part> = p
             .object
             .model(lod)?
             .into_iter()
@@ -2178,6 +2178,35 @@ pub fn build_scene_with_areas(
                 part
             })
             .collect();
+        // In a wall along one arc, casings are scribed to its faces (proposal
+        // 0013 §4): the wall's faces curve away from the flat boards or stand in them.
+        if let (Some(c), Some(curve)) = (&chord, &plans[p.wall].curve)
+            && let [opo_feel::curve::Piece::Arc(arc)] = curve.pieces.as_slice()
+        {
+            let ccw = arc.normal()[2] > 0.0;
+            let radius = |off: f64| if ccw { arc.r - off } else { arc.r + off };
+            let (ra, rb) = (radius(wall_front), radius(wall_back));
+            for part in &mut parts {
+                // Casings stand against a face. (Sill boards lie partly in the opening, in
+                // notches of the wall's void: left as they are for now.)
+                let board = part.part.as_deref().is_some_and(|n| n.contains("Casing"));
+                if !board {
+                    continue;
+                }
+                let Some((lo, hi)) = opo_recipe::chord::bounds(&part.body) else {
+                    continue;
+                };
+                if let Some(body) = opo_recipe::chord::scribe(
+                    &part.body,
+                    c,
+                    [arc.c[0], arc.c[1]],
+                    (ra.min(rb), ra.max(rb)),
+                    (lo[2] - 0.01, hi[2] + 0.01),
+                ) {
+                    part.body = body;
+                }
+            }
+        }
         // Where the object's frame parts lie across the wall (offsets from the path).
         let frame = {
             let n = [-d[1], d[0]];

@@ -347,6 +347,88 @@ pub fn opening_strip(chord: &Chord, x0: f64, x1: f64, reach: f64) -> geo::MultiP
     )])
 }
 
+/// A trim board (a casing, a sill board) of an opening in a wall along an arc, scribed to the
+/// wall like a joiner does (proposal 0013 §4): its flat face stays flat, its back is carried on
+/// towards the wall where the wall's face curves away from the chord plane, and the board is
+/// cut by the wall's face where that stands in it. `board` is in world coordinates; the wall
+/// is the ring between the radii `r1` and `r2` about `centre`. `None` if the board is not
+/// beside the wall, or the wall would cut more than 80 % of it (it would nearly vanish: the
+/// caller keeps it flat).
+pub fn scribe(
+    board: &Body,
+    chord: &Chord,
+    centre: [f64; 2],
+    (r1, r2): (f64, f64),
+    (z0, z1): (f64, f64),
+) -> Option<Body> {
+    let (d, n) = (chord.direction, [-chord.direction[1], chord.direction[0]]);
+    // The board in the chord's frame (x along the chord, y across), for its true extent.
+    let local = board.transformed(&[
+        [
+            d[0],
+            d[1],
+            0.0,
+            -(chord.middle[0] * d[0] + chord.middle[1] * d[1]),
+        ],
+        [
+            n[0],
+            n[1],
+            0.0,
+            -(chord.middle[0] * n[0] + chord.middle[1] * n[1]),
+        ],
+        [0.0, 0.0, 1.0, 0.0],
+    ]);
+    let (lo, hi) = bounds(&local)?;
+    let (yl, yh) = (lo[1], hi[1]);
+    let xmax = lo[0].abs().max(hi[0].abs());
+    let t = yh - yl;
+    if t < 1e-6 || r1 < 1e-6 {
+        return None;
+    }
+    // The back faces the wall's middle line (at the sagitta from the chord).
+    let toward = if (yl + yh) / 2.0 > chord.sagitta {
+        -1.0
+    } else {
+        1.0
+    };
+    let front = if toward < 0.0 { yh } else { yl };
+    // How far the wall's face falls away from the chord plane at the board's far end.
+    let ext = (xmax * xmax / (2.0 * r1.min(r2))).min(0.4 * (r2 - r1)) + 0.01;
+    let k = (t + ext) / t;
+    // y' = front + k (y - front), in world coordinates.
+    let g = k - 1.0;
+    let off = rel_dot(chord, n) + front;
+    let m = [
+        [1.0 + g * n[0] * n[0], g * n[0] * n[1], 0.0, -g * n[0] * off],
+        [g * n[1] * n[0], 1.0 + g * n[1] * n[1], 0.0, -g * n[1] * off],
+        [0.0, 0.0, 1.0, 0.0],
+    ];
+    let stretched = board.transformed(&m);
+    let ring = Body::Revolution {
+        outer: Loop::polygon(&[
+            [centre[0] + r1, centre[1], z0],
+            [centre[0] + r2, centre[1], z0],
+            [centre[0] + r2, centre[1], z1],
+            [centre[0] + r1, centre[1], z1],
+        ]),
+        holes: Vec::new(),
+        center: [centre[0], centre[1], 0.0],
+        axis: [0.0, 0.0, 1.0],
+        angle: 360.0,
+        rise: 0.0,
+    };
+    let result = Body::Difference {
+        from: Box::new(stretched),
+        minus: vec![ring],
+    };
+    (result.volume() > 0.2 * board.volume()).then_some(result)
+}
+
+/// The dot product of the chord's middle with a unit vector `n`.
+fn rel_dot(chord: &Chord, n: [f64; 2]) -> f64 {
+    chord.middle[0] * n[0] + chord.middle[1] * n[1]
+}
+
 /// A layer of a wall whose path is a chain of lines and arcs (proposal 0026), with openings
 /// cut out: the layer's exact profile less one strip for each opening, the strip between the
 /// chord's two parallel sides, `reach` metres each side of the chord's middle across the wall,
@@ -533,6 +615,41 @@ mod tests {
             (area - 2.0 * (0.3 + c.sagitta.abs())).abs() < 1e-9,
             "{area}"
         );
+    }
+
+    #[test]
+    fn a_casing_is_scribed_to_the_curve_of_the_wall_quickly() {
+        use crate::exact::Loop;
+        // A wall of radius 5 m (centre line), 0.23 m thick, ccw; an opening 1.8 m wide.
+        let c = chord(&quarter(5.0, true), 3.9, 1.8).unwrap();
+        let (d, n) = (c.direction, [-c.direction[1], c.direction[0]]);
+        // A board 0.07 m wide and 0.02 m thick standing at the jamb on the outside (the
+        // wall's face is 0.115 m beyond the centre line, which is `sagitta` off the chord).
+        let at = |x: f64, y: f64, z: f64| {
+            [
+                c.middle[0] + d[0] * x + n[0] * y,
+                c.middle[1] + d[1] * x + n[1] * y,
+                z,
+            ]
+        };
+        let y0 = c.sagitta - 0.115;
+        let board = Body::Extrusion {
+            outer: Loop::polygon(&[
+                at(0.9, y0 - 0.02, 0.0),
+                at(0.97, y0 - 0.02, 0.0),
+                at(0.97, y0, 0.0),
+                at(0.9, y0, 0.0),
+            ]),
+            holes: Vec::new(),
+            direction: [0.0, 0.0, 2.1],
+        };
+        let t = std::time::Instant::now();
+        let out = scribe(&board, &c, [0.0, 0.0], (4.885, 5.115), (-0.1, 2.3)).unwrap();
+        let v = out.volume();
+        assert!(t.elapsed().as_secs_f64() < 3.0, "{:?}", t.elapsed());
+        // The board keeps its flat face and reaches the wall: it is longer than it was in y.
+        assert!(v > board.volume(), "{v} {}", board.volume());
+        assert!(v < 3.0 * board.volume(), "{v}");
     }
 
     fn quarter(r: f64, ccw: bool) -> Curve {
