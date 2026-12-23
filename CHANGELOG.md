@@ -8,7 +8,7 @@ For a longer walk through a move, see [upgrading-the-engine.md](https://github.c
 
 ## Unreleased
 
-`opo section` now cuts free objects (furniture, fittings: `objects` entries with `at` [x, y] and `angle`, no `wall`), hatched by their own materials.
+`opo section` now cuts free objects (furniture, fittings: `objects` entries with `at` [x, y] and `angle`, no `wall`), hatched by their own materials. Curved edges, revolutions, unions and differences are drawn too (17 library objects had parts missing before); a part that still cannot be drawn is named on stderr.
 - `opo scene --view above` draws only what an object shows of itself from above: its own underside edges (a stringer or a landing seen through the treads) are hidden, and smooth round parts such as handrails show by their outline. Before, every edge of the object was drawn.
 
 - Curtain wall members that run into a sloping edge of a face (a gable under a pitched roof) end at the inside face of the boundary member in the library's stick curtain wall (library `curtain-wall-mullion` 0.3.0 passes the end cuts; before, they were cut square and shared up to 65 cm3 with the sloping member). At a ridge, where two sloping edges meet, the member stops square, far enough back to clear both faces (`opo_recipe::grid`: its `trim` is longer than before). Existing curtain walls on faces with sloping edges change in these members; walls with straight edges do not. A face's edges are the middle lines of the boundary members, so the face is set in half a member from the roof, floor and walls.

@@ -82,7 +82,7 @@ fn gap(a: &Bounds, b: &Bounds) -> f64 {
 
 /// The convex pieces of a solid (a difference is cut piece by piece; a curved edge is cut
 /// into chords), or `None` for a body that cannot be cut up.
-fn pieces(b: &Body) -> Option<Vec<Convex>> {
+pub(crate) fn pieces(b: &Body) -> Option<Vec<Convex>> {
     match b {
         Body::Difference { from, minus } => {
             let mut left = pieces(from)?;
