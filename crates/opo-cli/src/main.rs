@@ -84,6 +84,8 @@ Commands:
            \"objects\": [{\"folder\": DIR, \"values\": {...}, \"wall\": INDEX, \"at\": METRES}, ...]}
           An object's \"values\" may flip it: {\"flip\": {\"x\": \"right\", \"y\": \"back\"}}
           mirrors a door to hinge on the other side and swing to the back.
+          An object with no \"wall\" and no \"element\" but \"at\": [x, y] (and \"angle\", degrees) stands
+          on the floor, a fixture or a piece of furniture: the floor plan draws it where it stands.
           ('opo walls' is the same command.)
   exact   Build the same scene with the engine for applications and write its exact
           geometry as JSON: walls as one solid each with openings cut, layer areas, and
