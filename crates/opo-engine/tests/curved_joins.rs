@@ -150,11 +150,11 @@ fn a_straight_wall_ends_on_a_wall_along_an_arc_as_a_t() {
         &[&arc, &stem],
         &[],
         Lod::Medium,
-        &[opo_recipe::joins::JoinOverride {
-            wall: 1,
-            end: opo_recipe::joins::WallEnd::End,
-            kind: opo_recipe::joins::JoinKind::None,
-        }],
+        &[opo_recipe::joins::JoinOverride::new(
+            1,
+            opo_recipe::joins::WallEnd::End,
+            opo_recipe::joins::JoinKind::None,
+        )],
     )
     .unwrap();
     assert!((layer_area(&unjoined, 0) - 1.884956).abs() < 1e-6);
@@ -274,11 +274,11 @@ fn a_butt_join_with_a_wall_along_an_arc_lets_the_first_wall_run_through() {
             &[&a, &b],
             &[],
             Lod::Medium,
-            &[opo_recipe::joins::JoinOverride {
-                wall: 0,
-                end: opo_recipe::joins::WallEnd::Start,
+            &[opo_recipe::joins::JoinOverride::new(
+                0,
+                opo_recipe::joins::WallEnd::Start,
                 kind,
-            }],
+            )],
         )
         .unwrap()
     };

@@ -78,10 +78,12 @@ fn run(case: &Value, with_overrides: bool) -> Vec<JoinedWall> {
             .map(|a| a.as_slice())
             .unwrap_or(&[])
             .iter()
-            .map(|o| JoinOverride {
-                wall: o["wall"].as_u64().unwrap() as usize,
-                end: end(o["end"].as_str().unwrap()),
-                kind: kind(o["kind"].as_str().unwrap()),
+            .map(|o| {
+                JoinOverride::new(
+                    o["wall"].as_u64().unwrap() as usize,
+                    end(o["end"].as_str().unwrap()),
+                    kind(o["kind"].as_str().unwrap()),
+                )
             })
             .collect()
     } else {

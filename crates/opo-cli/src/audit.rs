@@ -598,21 +598,20 @@ fn render_path_removed(
         root,
     };
     let hdef = opo_check::load_type(&built.join(wall))?;
-    let hin = opo_recipe::Input {
-        inputs: json!({"path": [[0.0, 0.0], [6.0, 0.0]]})
+    let hin = opo_recipe::Input::new().with_inputs(
+        json!({"path": [[0.0, 0.0], [6.0, 0.0]]})
             .as_object()
             .cloned()
             .unwrap_or_default(),
-        ..Default::default()
-    };
+    );
     let hev = opo_recipe::run(&hdef, &hin, &resolver).map_err(|e| e.to_string())?;
     let provided = opo_recipe::host::provides(&hdef, &hev).map_err(|e| e.to_string())?;
     let def = opo_check::load_type(&built.join(id))?;
-    let input = opo_recipe::Input {
-        values: values.clone(),
-        context: opo_recipe::host::hosted_context_for(&def, values, &provided),
-        ..Default::default()
-    };
+    let input = opo_recipe::Input::new()
+        .with_values(values.clone())
+        .with_context(opo_recipe::host::hosted_context_for(
+            &def, values, &provided,
+        ));
     let ev = opo_recipe::run(&def, &input, &resolver).map_err(|e| e.to_string())?;
     let table = opo_model::LodTable::default();
     let parts = opo_recipe::host::hosted_model(
@@ -1952,12 +1951,7 @@ mod tests {
 
     #[test]
     fn a_part_that_floats_is_a_warning_and_an_overlap_an_error() {
-        let part = |lo: [f64; 3], hi: [f64; 3]| Part {
-            body: Body::cuboid(lo, hi),
-            material: None,
-            part: Some("P".into()),
-            category: None,
-        };
+        let part = |lo: [f64; 3], hi: [f64; 3]| Part::new(Body::cuboid(lo, hi)).with_part("P");
         let base = json!({ "id": "t" });
         let touching = [
             part([0.0; 3], [1.0; 3]),
