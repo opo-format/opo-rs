@@ -951,12 +951,58 @@ fn scene_section(args: &[String]) -> Result<bool, String> {
             .or_else(|| audit::revolution_pieces(&part.body))
             // A round slab or wall: the outline as chords.
             .or_else(|| opo_recipe::convex::from_body(&part.body.faceted(CHORDS)))
+            // A solid cut by others (tiles with holes, a grid of openings), cut into pieces as
+            // the overlap check does.
+            .or_else(|| audit::pieces(&part.body))
             .ok_or_else(|| "it is not made of straight-edged solids".to_owned())
     };
     let mut parts: Vec<Part<'_>> = Vec::new();
     let mut listed = 0usize;
     for (w, ev) in scene.walls.iter().zip(&walls) {
         let core = core_flags(ev);
+        // A plane across a straight wall cuts what the wall's own section gives: the layers with
+        // the openings passed through (the wall above a lintel and under a sill stays cut), and
+        // the wrap of the layers round the frames.
+        if w.cut.is_empty() {
+            if let Some((distance, normal, point)) = w
+                .section
+                .as_ref()
+                .and_then(|ws| crossing(&ws.path, axis, at))
+            {
+                for (profile, material) in w.section(distance) {
+                    let Some(shape) = profile.to_polygons().filter(|s| !s.0.is_empty()) else {
+                        continue;
+                    };
+                    // (height, offset from the path) to the view: for x, (-y, z); else (x, z).
+                    let view = |c: (f64, f64)| {
+                        let q = [point[0] + c.1 * normal[0], point[1] + c.1 * normal[1]];
+                        let u = if axis == 'x' { -q[1] } else { q[0] };
+                        (u, c.0)
+                    };
+                    let mapped: Vec<opo_recipe::Polygon<f64>> = shape
+                        .iter()
+                        .map(|poly| {
+                            let ring = |r: &opo_recipe::LineString<f64>| {
+                                opo_recipe::LineString::from(
+                                    r.coords().map(|c| view((c.x, c.y))).collect::<Vec<_>>(),
+                                )
+                            };
+                            opo_recipe::Polygon::new(
+                                ring(poly.exterior()),
+                                poly.interiors().iter().map(ring).collect(),
+                            )
+                        })
+                        .collect();
+                    regions.push(opo_render::SectionRegion::new(
+                        opo_recipe::MultiPolygon(mapped),
+                        ev.object().definition(),
+                        material,
+                    ));
+                }
+                listed += 1;
+                continue;
+            }
+        }
         if w.cut.is_empty() {
             // The engine cuts the layers of a wall against other elements only where the wall is
             // straight and the scene has another element. Otherwise each layer is drawn whole,
@@ -1983,4 +2029,27 @@ fn beyond_pieces(body: &opo_recipe::exact::Body) -> Option<Vec<opo_recipe::conve
         Body::Revolution { .. } => audit::revolution_pieces(body),
         _ => None,
     }
+}
+
+/// Where the plane `x = at` (for `x`) or `y = at` (else) crosses a straight wall path squarely:
+/// the distance along the path, the unit normal to the left of the path, and the point.
+fn crossing(path: &[[f64; 2]], axis: char, at: f64) -> Option<(f64, [f64; 2], [f64; 2])> {
+    let k = if axis == 'x' { 0 } else { 1 };
+    let mut done = 0.0;
+    for w in path.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        let d = [b[0] - a[0], b[1] - a[1]];
+        let len = (d[0] * d[0] + d[1] * d[1]).sqrt();
+        if len < 1e-9 {
+            continue;
+        }
+        // Square to the plane: the path runs along its normal.
+        if d[k].abs() / len > 0.9998 && (a[k] - at) * (b[k] - at) <= 0.0 {
+            let t = (at - a[k]) / d[k];
+            let point = [a[0] + d[0] * t, a[1] + d[1] * t];
+            return Some((done + t * len, [-d[1] / len, d[0] / len], point));
+        }
+        done += len;
+    }
+    None
 }
