@@ -575,6 +575,17 @@ fn walls(args: &[String]) -> Result<bool, String> {
         Some(serde_json::Value::Object(m)) => m.clone(),
         _ => Default::default(),
     };
+    // Each object type is read from disk once, however many walls and objects use it.
+    let mut types: std::collections::HashMap<String, opo_model::TypeDefinition> =
+        std::collections::HashMap::new();
+    let mut type_of = |folder: &str| -> Result<opo_model::TypeDefinition, String> {
+        if let Some(t) = types.get(folder) {
+            return Ok(t.clone());
+        }
+        let t = opo_check::load_type(&root.join(folder))?;
+        types.insert(folder.to_owned(), t.clone());
+        Ok(t)
+    };
     let mut loaded = Vec::new();
     for w in j
         .get("walls")
@@ -585,7 +596,7 @@ fn walls(args: &[String]) -> Result<bool, String> {
             .get("folder")
             .and_then(|v| v.as_str())
             .ok_or("each wall needs a folder")?;
-        let def = opo_check::load_type(&root.join(folder))?;
+        let def = type_of(folder)?;
         let input = opo_recipe::Input::new()
             .with_values(obj(w.get("values")))
             .with_inputs(obj(w.get("inputs")));
@@ -594,6 +605,8 @@ fn walls(args: &[String]) -> Result<bool, String> {
     }
     // Hosted objects: each runs with its wall's values as host (proposal 0004).
     let mut hosted = Vec::new();
+    let mut distinct: Vec<(opo_model::TypeDefinition, opo_recipe::Evaluation)> = Vec::new();
+    let mut same: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for o in j
         .get("objects")
         .and_then(|v| v.as_array())
@@ -612,7 +625,7 @@ fn walls(args: &[String]) -> Result<bool, String> {
             .get(wall)
             .ok_or_else(|| format!("an object names wall {wall}, which is not in the scene"))?;
         let provided = opo_recipe::host::provides(wdef, wev).map_err(|e| e.to_string())?;
-        let def = opo_check::load_type(&root.join(folder))?;
+        let def = type_of(folder)?;
         let values = obj(o.get("values"));
         let input = opo_recipe::Input::new()
             .with_context(opo_recipe::host::hosted_context_for(
@@ -620,14 +633,26 @@ fn walls(args: &[String]) -> Result<bool, String> {
             ))
             .with_values(values)
             .with_inputs(obj(o.get("inputs")));
-        let ev = opo_recipe::run(&def, &input, &resolver).map_err(|e| e.to_string())?;
+        // Objects of one type with the same values, inputs and host context are one evaluation.
+        let key = format!("{folder}|{input:?}");
+        let slot = match same.get(&key) {
+            Some(&k) => k,
+            None => {
+                let ev = opo_recipe::run(&def, &input, &resolver).map_err(|e| e.to_string())?;
+                distinct.push((def, ev));
+                same.insert(key, distinct.len() - 1);
+                distinct.len() - 1
+            }
+        };
         let at = o.get("at").and_then(|v| v.as_f64()).unwrap_or(0.0);
-        hosted.push((def, ev, wall, at));
+        hosted.push((slot, wall, at));
     }
     let refs: Vec<_> = loaded.iter().map(|(d, e)| (d, e)).collect();
     let placed: Vec<_> = hosted
         .iter()
-        .map(|(def, ev, wall, at)| opo_render::PlacedObject::new(def, ev, *wall, *at))
+        .map(|(slot, wall, at)| {
+            opo_render::PlacedObject::new(&distinct[*slot].0, &distinct[*slot].1, *wall, *at)
+        })
         .collect();
     let svg = opo_render::scene_plan_svg(&refs, &placed, lod, scale).map_err(|e| e.to_string())?;
     match out {

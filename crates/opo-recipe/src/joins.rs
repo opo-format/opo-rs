@@ -461,13 +461,17 @@ pub fn locate(path: &[[f64; 2]], p: [f64; 2]) -> (f64, f64) {
 /// every vertex is put back on these lines at the end ([`snap`]): a corner at 0.115 m comes out
 /// at 0.115, not 0.11499999.
 #[derive(Default)]
-pub(crate) struct Lines(Vec<([f64; 2], [f64; 2])>);
+pub(crate) struct Lines(Vec<([f64; 2], [f64; 2])>, std::cell::OnceCell<LineIndex>);
+
+/// Lines of one direction (its bits), each with its offset from the origin, sorted by offset.
+type LineIndex = std::collections::HashMap<[u64; 2], Vec<(f64, usize)>>;
 
 impl Lines {
     pub(crate) fn add(&mut self, p: [f64; 2], d: [f64; 2]) {
         let d = unit(d);
         if d != [0.0, 0.0] {
             self.0.push((p, d));
+            self.1 = std::cell::OnceCell::new();
         }
     }
 
@@ -497,6 +501,11 @@ impl Lines {
             .iter()
             .filter(|(p, d)| ((v[0] - p[0]) * d[1] - (v[1] - p[1]) * d[0]).abs() < tol)
             .collect();
+        Self::snap_near(&near, v, tol)
+    }
+
+    /// [`Lines::snap`] with the lines that lie within `tol` of `v` already found, in order.
+    fn snap_near(near: &[&([f64; 2], [f64; 2])], v: [f64; 2], tol: f64) -> [f64; 2] {
         let mut best: Option<([f64; 2], f64)> = None;
         for (i, (p, d)) in near.iter().enumerate() {
             for (q, e) in &near[i + 1..] {
@@ -546,10 +555,48 @@ impl Lines {
 
     /// A shape with every vertex snapped (see [`Lines::snap`]), repeated vertices dropped.
     pub(crate) fn snapped(&self, shape: &MultiPolygon<f64>, tol: f64) -> MultiPolygon<f64> {
+        // Lines of one direction, by their offset from the origin: the lines within `tol` of a
+        // point are found by a search in each group, not by going through all of them. (Only
+        // for many lines; the result is the same lines in the same order.)
+        let index: Option<&LineIndex> = (self.0.len() > 32).then(|| {
+            self.1.get_or_init(|| {
+                let mut g = LineIndex::new();
+                for (i, (p, d)) in self.0.iter().enumerate() {
+                    g.entry([d[0].to_bits(), d[1].to_bits()])
+                        .or_default()
+                        .push((p[0] * d[1] - p[1] * d[0], i));
+                }
+                for v in g.values_mut() {
+                    v.sort_by(|a, b| a.0.total_cmp(&b.0));
+                }
+                g
+            })
+        });
+        let snap = |v: [f64; 2]| -> [f64; 2] {
+            let Some(index) = index else {
+                return self.snap(v, tol);
+            };
+            let mut hits: Vec<usize> = Vec::new();
+            for (key, offs) in index {
+                let d = [f64::from_bits(key[0]), f64::from_bits(key[1])];
+                let at = v[0] * d[1] - v[1] * d[0];
+                let slack = tol + 1e-9;
+                let from = offs.partition_point(|o| o.0 < at - slack);
+                for &(_, i) in offs[from..].iter().take_while(|o| o.0 <= at + slack) {
+                    let (p, d) = &self.0[i];
+                    if ((v[0] - p[0]) * d[1] - (v[1] - p[1]) * d[0]).abs() < tol {
+                        hits.push(i);
+                    }
+                }
+            }
+            hits.sort_unstable();
+            let near: Vec<_> = hits.iter().map(|&i| &self.0[i]).collect();
+            Self::snap_near(&near, v, tol)
+        };
         let ring = |ls: &LineString<f64>| {
             let mut pts: Vec<(f64, f64)> = Vec::new();
             for c in ls.coords() {
-                let q = self.snap([c.x, c.y], tol);
+                let q = snap([c.x, c.y]);
                 if pts.last() != Some(&(q[0], q[1])) {
                     pts.push((q[0], q[1]));
                 }
