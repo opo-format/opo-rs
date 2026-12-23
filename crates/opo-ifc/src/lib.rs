@@ -3292,8 +3292,9 @@ impl Measured {
         }
         // Weights add up each layer's volume times its material's density. One layer is the
         // whole volume. Several layers use the engine's volume of each layer's part of the
-        // joined wall (they may differ in length), when no layer wraps, no void is a niche and
-        // the parts add up to the wall.
+        // joined wall (they may differ in length) less what the openings and niches take from
+        // that layer (a niche from the front takes nothing from the back layers), when no
+        // layer wraps and the parts add up to the wall.
         let materials = &ev.object().definition().materials;
         let close = |a: f64, b: f64| (a - b).abs() <= 1e-9 * b.abs().max(1.0);
         let parts: Option<Vec<[f64; 2]>> = if section.layers.len() == 1 {
@@ -3301,7 +3302,6 @@ impl Measured {
         } else {
             let v = &sw.layer_volumes;
             (v.len() == section.layers.len()
-                && !niches
                 && section
                     .layers
                     .iter()
