@@ -9,6 +9,7 @@ For a longer walk through a move, see [upgrading-the-engine.md](https://github.c
 ## Unreleased
 
 `opo section` now cuts free objects (furniture, fittings: `objects` entries with `at` [x, y] and `angle`, no `wall`), hatched by their own materials. Curved edges, revolutions, unions and differences are drawn too (17 library objects had parts missing before); a part that still cannot be drawn is named on stderr.
+- `opo scene --view above` draws only what an object shows of itself from above: its own underside edges (a stringer or a landing seen through the treads) are hidden, and smooth round parts such as handrails show by their outline. Before, every edge of the object was drawn.
 
 ### Breaking for applications (next release, 0.6.0)
 
@@ -34,6 +35,12 @@ These types are now `#[non_exhaustive]`, so that adding a field or a variant lat
   - `build_scene_with_joins(w, o, lod, joins)`. **Do:** `build_scene_with(&SceneInput::new(lod).with_walls(w).with_objects(o).with_joins(joins))`.
   - `build_scene_with_elements(w, o, others, lod, joins, whole)`. **Do:** `build_scene_with(&SceneInput::new(lod).with_walls(w).with_objects(o).with_others(others).with_joins(joins).with_whole(whole))`.
   - `build_scene_with_areas(w, o, others, area_objects, lod, joins, whole)`. **Do:** the same, plus `.with_area_objects(area_objects)`. Leave out any `with_*` for an empty list.
+- `opo_render::hosted_plan_svg`, `hosted_view_svg`, `hosted_view_svg_side`, `elevation_svg`, `elevation_svg_side` and `section_svg` (5 to 10 positional arguments) now take two input structs, so that a new view option no longer changes their signatures. `opo_render::HostedInput` (host and hosted object, `new(host_def, host_ev, hosted_def, hosted_ev, representation)`, then `.with_layer_step()` (default `layer_solids`) and `.with_x()` (default 0)) and `opo_render::SvgOptions` (`new(scale)`, then `.with_side()`, `.with_overlay()`, `.with_section(axis, at)`) are both `#[non_exhaustive]`. `hosted_view_svg_side` and `elevation_svg_side` are removed: the side is an option. The drawings are identical. `plan_svg`, `model_svg`, `model_svg_side`, `walls_plan_svg`, `scene_plan_svg` and `floor_plan_above_svg` are unchanged.
+  - `hosted_plan_svg(host_def, host_ev, step, def, ev, rep, x, scale)`. **Do:** `hosted_plan_svg(&HostedInput::new(host_def, host_ev, def, ev, rep).with_layer_step(step).with_x(x), &SvgOptions::new(scale))`.
+  - `hosted_view_svg(host_def, host_ev, step, def, ev, rep, x, view, scale)`. **Do:** `hosted_view_svg(&HostedInput::new(..).with_layer_step(step).with_x(x), view, &SvgOptions::new(scale))`.
+  - `hosted_view_svg_side(.., view, scale, side)`. **Do:** the same, with `&SvgOptions::new(scale).with_side(side)`.
+  - `elevation_svg(def, ev, model, overlay, scale)` and `elevation_svg_side(.., scale, side)`. **Do:** `elevation_svg(def, ev, model, &SvgOptions::new(scale))`, adding `.with_overlay(id)` where you passed `Some(id)` and `.with_side(side)` where you passed a side.
+  - `section_svg(def, ev, model, axis, at, scale)`. **Do:** `section_svg(def, ev, model, &SvgOptions::new(scale).with_section(axis, at))`.
 
 No function changed its arguments between 0.1.0 and now, and none was removed.
 

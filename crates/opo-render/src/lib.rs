@@ -389,22 +389,128 @@ pub fn plan_svg(
     Ok(svg_document(bounds, &all, true))
 }
 
+/// What a host with one hosted object is drawn from, for [`hosted_plan_svg`] and
+/// [`hosted_view_svg`]. [`HostedInput::new`] takes the required parts; the layer step
+/// (default `layer_solids`) and the position along the host (default 0) are set with
+/// `with_*`, so a new part does not break callers.
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub struct HostedInput<'a> {
+    /// The host's definition.
+    pub host_def: &'a TypeDefinition,
+    /// The host's evaluation.
+    pub host_ev: &'a Evaluation,
+    /// The recipe step that gives the host's layer solids.
+    pub layer_step: &'a str,
+    /// The hosted object's definition.
+    pub hosted_def: &'a TypeDefinition,
+    /// The hosted object's evaluation (run with the host's values as `host`).
+    pub hosted_ev: &'a Evaluation,
+    /// The hosted object's representation (a plan or a model, by the view).
+    pub representation: &'a str,
+    /// Position of the hosted object along the host, in metres.
+    pub x: f64,
+}
+
+impl<'a> HostedInput<'a> {
+    /// A host with a hosted object, drawn from `representation` of the hosted object.
+    pub fn new(
+        host_def: &'a TypeDefinition,
+        host_ev: &'a Evaluation,
+        hosted_def: &'a TypeDefinition,
+        hosted_ev: &'a Evaluation,
+        representation: &'a str,
+    ) -> Self {
+        HostedInput {
+            host_def,
+            host_ev,
+            layer_step: "layer_solids",
+            hosted_def,
+            hosted_ev,
+            representation,
+            x: 0.0,
+        }
+    }
+
+    /// Set the recipe step that gives the host's layer solids.
+    pub fn with_layer_step(mut self, layer_step: &'a str) -> Self {
+        self.layer_step = layer_step;
+        self
+    }
+
+    /// Set the position of the hosted object along the host, in metres.
+    pub fn with_x(mut self, x: f64) -> Self {
+        self.x = x;
+        self
+    }
+}
+
+/// How an SVG view is drawn, for [`hosted_plan_svg`], [`hosted_view_svg`], [`elevation_svg`]
+/// and [`section_svg`]. [`SvgOptions::new`] takes the scale; the rest has a default and is set
+/// with `with_*`. A view ignores the options that do not concern it.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct SvgOptions {
+    /// The scale (the paper line widths follow it).
+    pub scale: f64,
+    /// The side the camera of a model or elevation view looks from (default `Front`).
+    pub side: Side,
+    /// The id of a 2D elevation representation drawn over an elevation (default none).
+    pub overlay: Option<String>,
+    /// The axis of a section: `'x'` (the plane x = `at`) or `'y'` (default `'x'`).
+    pub axis: char,
+    /// Where a section is cut along its axis, in metres (default 0).
+    pub at: f64,
+}
+
+impl SvgOptions {
+    /// Options at `scale`, with the defaults for everything else.
+    pub fn new(scale: f64) -> Self {
+        SvgOptions {
+            scale,
+            side: Side::Front,
+            overlay: None,
+            axis: 'x',
+            at: 0.0,
+        }
+    }
+
+    /// Set the side the camera looks from.
+    pub fn with_side(mut self, side: Side) -> Self {
+        self.side = side;
+        self
+    }
+
+    /// Set the 2D elevation representation drawn over an elevation.
+    pub fn with_overlay(mut self, overlay: impl Into<String>) -> Self {
+        self.overlay = Some(overlay.into());
+        self
+    }
+
+    /// Set the plane of a section: `axis` is `'x'` or `'y'`, `at` is in metres.
+    pub fn with_section(mut self, axis: char, at: f64) -> Self {
+        self.axis = axis;
+        self.at = at;
+        self
+    }
+}
+
 /// A host's plan with one hosted object in it (proposal 0004): the host's layers cut at the
 /// view's cut height with the object's void cut out, and the object's own plan placed at `x`
 /// along the host on its seat. At low detail the host is one region filled solid (if its core
 /// is mass construction); at medium and high its layers are hatched. Openings cut the host
 /// square (decision 0028).
-#[allow(clippy::too_many_arguments)]
-pub fn hosted_plan_svg(
-    host_def: &TypeDefinition,
-    host_ev: &Evaluation,
-    layer_step: &str,
-    hosted_def: &TypeDefinition,
-    hosted_ev: &Evaluation,
-    hosted_representation: &str,
-    x: f64,
-    scale: f64,
-) -> Result<String, Error> {
+pub fn hosted_plan_svg(input: &HostedInput<'_>, options: &SvgOptions) -> Result<String, Error> {
+    let HostedInput {
+        host_def,
+        host_ev,
+        layer_step,
+        hosted_def,
+        hosted_ev,
+        representation: hosted_representation,
+        x,
+    } = *input;
+    let scale = options.scale;
     use opo_model::Lod;
     let rep = representation(hosted_def, hosted_representation)?;
     let lod = rep.lod;
@@ -619,12 +725,13 @@ pub fn floor_plan_above_svg(
                 &table,
             )
             .map_err(rec)?;
-            let mut edges: Vec<[[f64; 3]; 2]> = Vec::new();
-            for (s, _) in &solids {
-                for [a, b] in opo_recipe::derive::feature_edges(s, 20.0) {
-                    edges.push([place(a), place(b)]);
-                }
-            }
+            // What the object shows of itself from above (what it hides of its own underside
+            // stays hidden), placed; the slabs are always above it, so its height is not needed.
+            let refs: Vec<&opo_recipe::Solid> = solids.iter().map(|(s, _)| s).collect();
+            let edges: Vec<[[f64; 3]; 2]> = opo_recipe::derive::visible_edges_below(&refs, 1.0e6)
+                .into_iter()
+                .map(|[a, b]| [place([a[0], a[1], -1.0e6]), place([b[0], b[1], -1.0e6])])
+                .collect();
             let (seen, covered) = opo_recipe::derive::split_edges_by_cover(&edges, &occluders);
             let mut path = String::new();
             for [a, b] in &seen {
@@ -1099,10 +1206,9 @@ pub fn section_svg(
     def: &TypeDefinition,
     ev: &Evaluation,
     model_id: &str,
-    axis: char,
-    at: f64,
-    scale: f64,
+    options: &SvgOptions,
 ) -> Result<String, Error> {
+    let (axis, at, scale) = (options.axis, options.at, options.scale);
     let rep = representation(def, model_id)?;
     let poche = rep.lod == opo_model::Lod::Low;
     let rec = |e: opo_recipe::Error| Error::Recipe(e.to_string());
@@ -1651,26 +1757,18 @@ pub fn model_svg_side(
 /// Draw an elevation: the 3D representation seen square from the −y side (x to the right, z
 /// up), drawn as in [`model_svg`], with the 2D items of the elevation representation, if there
 /// is one, drawn over it (opening symbols, outlines). `scale` sets the paper line widths.
+/// Draw an elevation: the 3D representation seen square from the −y side (x to the right, z
+/// up), drawn as in [`model_svg`], with the 2D items of the elevation representation named by
+/// [`SvgOptions::overlay`], if any, drawn over it (opening symbols, outlines).
+/// [`SvgOptions::scale`] sets the paper line widths. With [`SvgOptions::side`] `Back` it looks
+/// from the +y side; the 2D overlay is drawn for the front and is left out from the back.
 pub fn elevation_svg(
     def: &TypeDefinition,
     ev: &Evaluation,
     model_id: &str,
-    elevation_id: Option<&str>,
-    scale: f64,
+    options: &SvgOptions,
 ) -> Result<String, Error> {
-    elevation_svg_side(def, ev, model_id, elevation_id, scale, Side::Front)
-}
-
-/// As [`elevation_svg`], seen from the given [`Side`] (`Back` looks from the +y side; the 2D
-/// overlay is drawn for the front and is left out from the back).
-pub fn elevation_svg_side(
-    def: &TypeDefinition,
-    ev: &Evaluation,
-    model_id: &str,
-    elevation_id: Option<&str>,
-    scale: f64,
-    side: Side,
-) -> Result<String, Error> {
+    let (elevation_id, scale, side) = (options.overlay.as_deref(), options.scale, options.side);
     let rep = representation(def, model_id)?;
     let back = side == Side::Back;
     let elevation_id = if back { None } else { elevation_id };
@@ -1797,48 +1895,24 @@ pub enum HostedView {
 /// the level-of-detail table. The host is one solid (decision 0028); a section hatches its
 /// layers where it is cut. Cut regions are filled solid
 /// at low detail (mass construction) and hatched otherwise.
-#[allow(clippy::too_many_arguments)]
+///
+/// [`SvgOptions::side`] turns the camera of a model or elevation view (relative to the default
+/// camera, or to the host's outside face in elevation); a section ignores it.
 pub fn hosted_view_svg(
-    host_def: &TypeDefinition,
-    host_ev: &Evaluation,
-    layer_step: &str,
-    hosted_def: &TypeDefinition,
-    hosted_ev: &Evaluation,
-    hosted_model: &str,
-    x: f64,
+    input: &HostedInput<'_>,
     view: HostedView,
-    scale: f64,
+    options: &SvgOptions,
 ) -> Result<String, Error> {
-    hosted_view_svg_side(
+    let HostedInput {
         host_def,
         host_ev,
         layer_step,
         hosted_def,
         hosted_ev,
-        hosted_model,
+        representation: hosted_model,
         x,
-        view,
-        scale,
-        Side::Front,
-    )
-}
-
-/// As [`hosted_view_svg`], with the camera of a model or elevation view turned to the given
-/// [`Side`] (relative to the default camera, or to the host's outside face in elevation). A
-/// section ignores it.
-#[allow(clippy::too_many_arguments)]
-pub fn hosted_view_svg_side(
-    host_def: &TypeDefinition,
-    host_ev: &Evaluation,
-    layer_step: &str,
-    hosted_def: &TypeDefinition,
-    hosted_ev: &Evaluation,
-    hosted_model: &str,
-    x: f64,
-    view: HostedView,
-    scale: f64,
-    side: Side,
-) -> Result<String, Error> {
+    } = *input;
+    let (scale, side) = (options.scale, options.side);
     use opo_model::Lod;
     let lod = representation(hosted_def, hosted_model)?.lod;
     let table = opo_model::LodTable::default();
