@@ -839,6 +839,7 @@ impl Op {
                     "overrides",
                     "holes",
                     "widths",
+                    "hole_lines",
                     "supports",
                 ],
             ),

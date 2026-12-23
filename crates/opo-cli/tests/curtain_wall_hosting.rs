@@ -1,0 +1,126 @@
+//! Doors and windows hosted in a curtain wall (proposal 0059): the hole follows the object, the
+//! file aggregates it into the curtain wall, and what cannot be hosted is refused.
+
+use std::path::PathBuf;
+use std::process::Command;
+
+use serde_json::{Value, json};
+
+fn opo() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_opo"))
+}
+
+/// The built library next to this repository (`OPO_LIBRARY_BUILD`, or `../library/build`) when
+/// its doors list `IfcCurtainWall` in their hosts. An older build is skipped with a message;
+/// where `OPO_REQUIRE_CEILING_LIBRARY` is set (the CI job that builds the library) it fails.
+fn library_build() -> Option<PathBuf> {
+    let dir = std::env::var_os("OPO_LIBRARY_BUILD")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../library/build")
+        });
+    let ready = std::fs::read_to_string(dir.join("library/objects/door-single-swing/object.ifcx"))
+        .is_ok_and(|t| t.contains("IfcCurtainWall"));
+    assert!(
+        ready || std::env::var_os("OPO_REQUIRE_CEILING_LIBRARY").is_none(),
+        "no library build with doors in curtain walls in {}",
+        dir.display()
+    );
+    if !ready {
+        eprintln!("skipped: no library build with doors in curtain walls");
+        return None;
+    }
+    Some(dir)
+}
+
+fn scene(root: &PathBuf, baseline: Value, objects: Value) -> Value {
+    json!({
+        "root": root,
+        "walls": [],
+        "elements": [{
+            "folder": "library/objects/curtain-wall-stick",
+            "values": {"storey_height": 2.7, "lower_spandrel": 0, "upper_spandrel": 0,
+                "spandrel_height": 0, "has_transoms": false, "mullion_width": 0.03,
+                "mullion_depth": 0.05, "has_edge_frame": true, "edge_width": 0.04,
+                "edge_depth": 0.05, "glass_thickness": 0.012, "module": 1.2},
+            "inputs": {"surface": {"baseline": baseline, "base": 0, "top": 2.7}}
+        }],
+        "objects": objects
+    })
+}
+
+fn run(args: &[&str], spec: &Value, name: &str) -> Result<String, String> {
+    let dir = std::env::temp_dir().join(format!("opo-hosting-{}-{name}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (spec_file, out) = (
+        dir.join("spec.json"),
+        dir.join(if name == "ifc" { "out.ifc" } else { "out.svg" }),
+    );
+    std::fs::write(&spec_file, spec.to_string()).unwrap();
+    let r = opo()
+        .args(args)
+        .arg(&spec_file)
+        .arg("-o")
+        .arg(&out)
+        .output()
+        .unwrap();
+    if !r.status.success() {
+        return Err(String::from_utf8_lossy(&r.stderr).into_owned());
+    }
+    Ok(std::fs::read_to_string(&out).unwrap())
+}
+
+fn door(at: f64) -> Value {
+    json!({"folder": "library/objects/door-single-swing", "curtain_wall": 0, "at": at})
+}
+
+#[test]
+fn a_door_cuts_the_grid_to_its_outline_and_is_a_part_of_the_curtain_wall() {
+    let Some(root) = library_build() else { return };
+    let spec = scene(&root, json!([[0, 0], [4.8, 0]]), json!([door(2.4)]));
+    // Plan: the glass ends at the door's jambs (1.95 and 2.85), not at the cell lines.
+    let svg = run(&["scene", "--view", "plan"], &spec, "plan").unwrap();
+    assert!(svg.contains("L1.95 0.006"), "no glass ending at 1.95 m");
+    assert!(svg.contains("M2.85 -0.006"), "no glass starting at 2.85 m");
+    // The file: the door is aggregated into the curtain wall, and nothing is opened.
+    let ifc = run(&["exact"], &spec, "ifc").unwrap();
+    assert!(ifc.contains("IFCDOOR("));
+    assert!(ifc.contains("IFCRELAGGREGATES"));
+    assert!(
+        !ifc.contains("IFCOPENINGELEMENT"),
+        "a curtain wall has no solid to open"
+    );
+}
+
+#[test]
+fn what_cannot_be_hosted_is_refused_with_a_message() {
+    let Some(root) = library_build() else { return };
+    // Past the start of the run.
+    let spec = scene(&root, json!([[0, 0], [4.8, 0]]), json!([door(0.3)]));
+    let e = run(&["scene", "--view", "plan"], &spec, "start").unwrap_err();
+    assert!(e.contains("not within one straight run"), "{e}");
+    // Across a corner.
+    let spec = scene(
+        &root,
+        json!([[0, 0], [2.4, 0], [2.4, 3.0]]),
+        json!([door(2.4)]),
+    );
+    let e = run(&["scene", "--view", "plan"], &spec, "corner").unwrap_err();
+    assert!(e.contains("not within one straight run"), "{e}");
+    // Two objects that overlap.
+    let spec = scene(
+        &root,
+        json!([[0, 0], [4.8, 0]]),
+        json!([door(2.4), door(2.9)]),
+    );
+    let e = run(&["scene", "--view", "plan"], &spec, "overlap").unwrap_err();
+    assert!(e.contains("overlap"), "{e}");
+    // An object that does not list curtain walls as its hosts.
+    let spec = scene(
+        &root,
+        json!([[0, 0], [4.8, 0]]),
+        json!([{"folder": "library/objects/door-pocket", "curtain_wall": 0, "at": 2.4}]),
+    );
+    let e = run(&["scene", "--view", "plan"], &spec, "hosts").unwrap_err();
+    assert!(e.contains("IfcCurtainWall"), "{e}");
+}

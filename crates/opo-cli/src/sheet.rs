@@ -112,6 +112,36 @@ fn profile_rings(p: &opo_recipe::exact::Profile) -> Vec<Vec<[f64; 2]>> {
     }
 }
 
+/// A profile as polygons, its arcs and circles drawn as small chords (the plan of a round wall).
+fn chord_polygons(p: &opo_recipe::exact::Profile) -> Option<MultiPolygon<f64>> {
+    use opo_recipe::exact::Profile;
+    const CHORDS: usize = 96;
+    if let Some(shape) = p.to_polygons() {
+        return Some(shape);
+    }
+    match p {
+        Profile::Area { outer, holes } => Profile::Area {
+            outer: outer.faceted(CHORDS),
+            holes: holes.iter().map(|h| h.faceted(CHORDS)).collect(),
+        }
+        .to_polygons(),
+        Profile::Union { of } => {
+            let mut all = MultiPolygon(Vec::new());
+            for q in of {
+                all = union_exact(&all, &chord_polygons(q)?);
+            }
+            Some(all)
+        }
+        Profile::Difference { from, minus } => {
+            let mut all = chord_polygons(from)?;
+            for q in minus {
+                all = difference_exact(&all, &chord_polygons(q)?);
+            }
+            Some(all)
+        }
+    }
+}
+
 /// The rings of a shape as closed polylines.
 fn rings(shape: &MultiPolygon<f64>) -> Vec<Vec<[f64; 2]>> {
     shape
@@ -164,7 +194,15 @@ fn hull(mut pts: Vec<[f64; 2]>) -> Vec<[f64; 2]> {
 fn pieces(body: &opo_recipe::exact::Body) -> Vec<opo_recipe::convex::Convex> {
     opo_recipe::convex::from_body(body)
         .or_else(|| opo_recipe::convex::from_body(&body.faceted(SAMPLES)))
-        .unwrap_or_default()
+        // A solid cut by another (a frame with an arched opening), or turned, as the overlap
+        // check cuts it into pieces.
+        .or_else(|| crate::audit::pieces(body))
+        .unwrap_or_else(|| {
+            eprintln!(
+                "a solid is left out of the sheet: it is not made of solids this drawing can cut"
+            );
+            Vec::new()
+        })
 }
 
 /// What a body covers in plan, seen from below: the part of it at or above `from` (all of it
@@ -636,7 +674,11 @@ impl<'a> Drawn<'a> {
         // Walls, cut at the height of the sheet with their layer hatches.
         for (wi, (w, ev)) in scene.walls.iter().zip(walls).enumerate() {
             for (li, (profile, material)) in w.layers.iter().enumerate() {
-                let Some(shape) = profile.to_polygons().filter(|s| !s.0.is_empty()) else {
+                let Some(shape) = chord_polygons(profile).filter(|s| !s.0.is_empty()) else {
+                    eprintln!(
+                        "a layer of wall {wi} ({}) is left out of the plan: its outline cannot be drawn",
+                        material.as_deref().unwrap_or("?")
+                    );
                     continue;
                 };
                 layers.push(SheetLayer {
@@ -652,7 +694,12 @@ impl<'a> Drawn<'a> {
         // Where each area object is: its hole in its host.
         let mut holes: Vec<(usize, MultiPolygon<f64>)> = Vec::new();
         for (k, so) in scene.objects[n_wall_objects..].iter().enumerate() {
-            if let Some(v) = &so.void {
+            // A curtain wall has the hole in its own grid (proposal 0059), not cut from outside.
+            let in_curtain_wall = scene
+                .elements
+                .get(hosts[k])
+                .is_some_and(|e| e.class == "IfcCurtainWall");
+            if let Some(v) = so.void.as_ref().filter(|_| !in_curtain_wall) {
                 let shape = footprint(v, None);
                 if !shape.0.is_empty() {
                     holes.push((hosts[k], shape));
@@ -790,6 +837,37 @@ impl<'a> Drawn<'a> {
                     role: None,
                     polylines,
                 });
+            }
+        }
+        // A door or window in a curtain wall (proposal 0059) is drawn on the floor plan as in a
+        // wall: the parts the plane cuts, hatched.
+        if !o.ceiling {
+            for (k, so) in scene.objects[n_wall_objects..].iter().enumerate() {
+                if !scene
+                    .elements
+                    .get(hosts[k])
+                    .is_some_and(|e| e.class == "IfcCurtainWall")
+                {
+                    continue;
+                }
+                let (ev, _, _) = area_objects[k];
+                let def = ev.object().definition();
+                let h = ev.plan_cut_height(lod).unwrap_or(cut);
+                for (n, part) in so.plan_cut.iter().enumerate() {
+                    let shape = cut_shape(pieces(&part.body), h);
+                    if !shape.0.is_empty() {
+                        for p in rings(&shape).iter().flatten() {
+                            extend(&mut extent, *p);
+                        }
+                        layers.push(SheetLayer {
+                            shape,
+                            def,
+                            material: part.material.clone(),
+                            element: walls.len() + elements.len() + wall_objects.len() + k,
+                            layer: n,
+                        });
+                    }
+                }
             }
         }
         // The sides of the openings of walls, which the ceiling sheet draws (the head of a door

@@ -65,7 +65,9 @@ pub(crate) fn place(
             part
         })
         .collect();
-    if let Some(void) = &void {
+    // A curtain wall (proposal 0059) is not cut by the object's void: its hole is in its
+    // grid, from the object's main opening.
+    if let Some(void) = void.as_ref().filter(|_| host.class != "IfcCurtainWall") {
         cut_host(a, host, void)?;
     }
     Ok(SceneObject {

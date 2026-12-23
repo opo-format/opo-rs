@@ -790,6 +790,7 @@ pub fn write_scene_with_areas(
         scenes.push(build_scene(&here, &placed, options.lod)?);
     }
     let mut w = Writer::new(&options.seed);
+    w.ifc4 = options.schema == Schema::Ifc4;
 
     // Project, units and contexts.
     let origin = w.add("IFCCARTESIANPOINT((0.,0.,0.))");
@@ -1165,8 +1166,19 @@ pub fn write_scene_with_areas(
             &Measured::of_parts(a.object, &so.parts),
         )?;
         w.material(&path, a.object, &id, &so.parts)?;
-        contained[f.storey].push(id.clone());
         occurrences.push((a.object, id.clone()));
+        // A door or window in a curtain wall (proposal 0059) is a part of it: the curtain wall
+        // has no solid to open, so no opening is written.
+        if f.object.object().definition().ifc.class == "IfcCurtainWall" {
+            w.relate(
+                &format!("{path}/in-curtain-wall"),
+                "IFCRELAGGREGATES",
+                &free_ids[a.host],
+                std::slice::from_ref(&id),
+            );
+            continue;
+        }
+        contained[f.storey].push(id.clone());
         // A void that takes nothing from the host (the object is not in it, or beside it) is
         // no opening.
         let cuts_host = so.void.as_ref().is_some_and(|void| {
@@ -1331,6 +1343,8 @@ struct Writer {
     last_items: Vec<(usize, String)>,
     /// The kind of the last `Body` representation.
     last_kind: String,
+    /// Whether the file is IFC 4, which lacks some classes and enumeration values of IFC 4.3.
+    ifc4: bool,
 }
 
 impl Writer {
@@ -1345,6 +1359,7 @@ impl Writer {
             approximation: None,
             last_items: Vec::new(),
             last_kind: String::new(),
+            ifc4: false,
         }
     }
 
@@ -1377,6 +1392,42 @@ impl Writer {
                 "IFCSHAPEASPECT(({rep}),{},$,.T.,{shape})",
                 text(&name)
             ));
+        }
+    }
+
+    /// The class, predefined type and user-defined type to write for an object: those of the
+    /// object in IFC 4.3, and in IFC 4, which lacks `IfcKerb`, `IfcPavement`, `IfcSign` and the
+    /// railing type `FENCE` and the geographic element type `VEGETATION`, the nearest IFC 4 form: a building element proxy (or a railing) of
+    /// the user-defined type named like the 4.3 class or value.
+    fn for_schema(
+        &self,
+        class: &str,
+        predefined: &str,
+        object_type: &str,
+    ) -> (String, String, String) {
+        let plain = (
+            class.to_string(),
+            predefined.to_string(),
+            object_type.to_string(),
+        );
+        if !self.ifc4 {
+            return plain;
+        }
+        let user = |c: &str, name: &str| {
+            let given = if object_type == "$" {
+                text(name)
+            } else {
+                object_type.to_string()
+            };
+            (c.to_string(), ".USERDEFINED.".to_string(), given)
+        };
+        match (class, predefined) {
+            ("IFCKERB", _) => user("IFCBUILDINGELEMENTPROXY", "Kerb"),
+            ("IFCPAVEMENT", _) => user("IFCBUILDINGELEMENTPROXY", "Pavement"),
+            ("IFCSIGN", _) => user("IFCBUILDINGELEMENTPROXY", "Sign"),
+            ("IFCRAILING", ".FENCE.") => user("IFCRAILING", "Fence"),
+            ("IFCGEOGRAPHICELEMENT", ".VEGETATION.") => user(class, "Vegetation"),
+            _ => plain,
         }
     }
 
@@ -2494,6 +2545,7 @@ impl Writer {
             .and_then(|e| object_type_text(ev, e))
             .unwrap_or_else(|| "$".into());
         let predefined = predefined.unwrap_or_else(|| "$".into());
+        let (class, predefined, object_type) = self.for_schema(&class, &predefined, &object_type);
         let gid = self.gid(path);
         let shape = shape.unwrap_or("$");
         let head = format!("{gid},$,{name},{description},{object_type},{placement},{shape},{tag}");
@@ -2549,6 +2601,17 @@ impl Writer {
                 .as_ref()
                 .and_then(|e| enum_value(ev, e))
                 .unwrap_or_else(|| "$".into());
+            let (class, predefined, element_type_given) = {
+                let base = class.trim_end_matches("TYPE");
+                let object_type = def
+                    .ifc
+                    .object_type
+                    .as_ref()
+                    .and_then(|e| object_type_text(ev, e))
+                    .unwrap_or_else(|| "$".into());
+                let (c, p, o) = self.for_schema(base, &predefined, &object_type);
+                (format!("{c}TYPE"), p, o)
+            };
             let gid = self.gid(&format!("type/{key}"));
             let name = text(&def.object.name);
             // Owner, name, description, applicable occurrence, property sets, representation
@@ -2561,11 +2624,7 @@ impl Writer {
             };
             // A user-defined type names itself (`ElementType`), as the occurrences do.
             let element_type = if predefined == ".USERDEFINED." {
-                def.ifc
-                    .object_type
-                    .as_ref()
-                    .and_then(|e| object_type_text(ev, e))
-                    .unwrap_or_else(|| "$".into())
+                element_type_given
             } else {
                 "$".into()
             };

@@ -16,8 +16,8 @@ Known faults, reported to the threads that own them (not hidden by this example)
 - A closed circular wall, and any wall without a slab or roof, draws nothing in `opo section`;
   circular slabs have no layers in sections.
 - The covered link has two side walls, T-joined onto the full round wall (their ends lie on its core line, radius 5.0 m). `SIDEWALLS=0` leaves them out.
-- A wall under a conical (rounded-corner) roof cannot be cut to the cone, only to a flat top.
-- Arched and round openings are slow in `opo scene` plans: the time grows much faster than their number on one wall (minutes for this building's plan).
+- A wall under a conical (rounded-corner) roof is cut to the cone with a cone wedge in its `solids` list (proposal 0047, stage 4) at all six corners. The four walls with arched or round openings (North, East, South, South-west) do not take a list yet: the engine reports it and they keep the flat cut, up to 18 cm into the roof at each corner. West and North-west walls follow the cone.
+- Arched and round openings are slow to build (about 5 s for this building).
 
 ## Ceiling objects and ceiling plan
 
