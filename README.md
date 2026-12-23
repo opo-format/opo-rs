@@ -2,7 +2,7 @@
 
 Rust reference implementation and command-line tool for the [OPO format](https://github.com/opo-format/opo) (Open Parametric Object).
 
-> Status: phase 3 of [opo/docs/migration.md](https://github.com/opo-format/opo/blob/main/docs/migration.md). `opo-feel`, `opo-model`, `opo-ifcx` and `opo-recipe` pass the conformance suite; `opo check`, `opo bake`, `opo pack`, `opo unpack`, `opo render`, `opo build` (YAML sources) and `opo export` work; the class template generator is next.
+> Status: phase 3 of [opo/docs/migration.md](https://github.com/opo-format/opo/blob/main/docs/migration.md) is done, the class template generator (`opo generate`) included. `just check` runs the conformance suite of the pinned spec on every crate. `opo --help` lists the commands: checking, building and packing objects, previews, plans and sections of objects and scenes, exact solids, and IFC 4.3 files.
 
 Planned crates:
 
