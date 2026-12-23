@@ -1694,16 +1694,23 @@ fn exact(args: &[String]) -> Result<bool, String> {
         .collect::<Result<Vec<_>, _>>()?;
     let mut area_evaluated = Vec::new();
     let mut area_at = Vec::new();
+    let mut area_frames: Vec<Option<opo_engine::RoofFrame>> = Vec::new();
+    let mut area_labels: Vec<Option<String>> = Vec::new();
     for (o, t) in area_objects.iter().zip(&area_types) {
         let element =
             o.get("element")
                 .and_then(|v| v.as_u64())
                 .ok_or("`element` is the position of the host in `elements`")? as usize;
-        let host = elements
-            .get(element)
-            .ok_or_else(|| format!("an object names element {element}, which is not in the scene"))?
-            .provides()
-            .map_err(|e| e.to_string())?;
+        let roof = elements.get(element).ok_or_else(|| {
+            format!("an object names element {element}, which is not in the scene")
+        })?;
+        let mut host = roof.provides().map_err(|e| e.to_string())?;
+        let frame = sheet::area_frame(o, roof, t)?;
+        if let Some(f) = &frame {
+            for (k, v) in f.provides() {
+                host.insert(k, v);
+            }
+        }
         area_evaluated.push(
             t.evaluate_in(
                 &lib,
@@ -1721,12 +1728,23 @@ fn exact(args: &[String]) -> Result<bool, String> {
         };
         let angle = o.get("angle").and_then(|v| v.as_f64()).unwrap_or(0.0);
         area_at.push((element, at, angle));
+        area_frames.push(frame);
+        area_labels.push(o.get("name").and_then(|v| v.as_str()).map(str::to_owned));
     }
     let area_placements: Vec<_> = area_evaluated
         .iter()
         .zip(&area_at)
-        .map(|(e, (element, at, angle))| {
-            opo_engine::AreaPlacement::new(e, *element, *at).with_angle(*angle)
+        .zip(area_frames.iter().zip(&area_labels))
+        .map(|((e, (element, at, angle)), (frame, label))| {
+            let p = match frame {
+                Some(f) => opo_engine::AreaPlacement::in_roof(e, *element, f.clone()),
+                None => opo_engine::AreaPlacement::new(e, *element, *at),
+            }
+            .with_angle(*angle);
+            match label {
+                Some(l) => p.with_label(l),
+                None => p,
+            }
         })
         .collect();
     let element_refs: Vec<_> = elements.iter().collect();
@@ -1754,6 +1772,7 @@ fn exact(args: &[String]) -> Result<bool, String> {
             .map(|a| {
                 let mut h = opo_ifc::AreaHosted::new(a.object, a.host, a.at);
                 h.angle = a.angle;
+                h.frame = a.frame.clone();
                 h
             })
             .collect();
@@ -1768,6 +1787,9 @@ fn exact(args: &[String]) -> Result<bool, String> {
                 .with_area_objects(&area_placements),
         )
         .map_err(|e| e.to_string())?;
+        for w in scene.objects.iter().flat_map(|o| &o.warnings) {
+            eprintln!("warning: {w}");
+        }
         serde_json::to_string_pretty(&scene).map_err(|e| e.to_string())?
     };
     match out {

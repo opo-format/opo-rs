@@ -532,16 +532,21 @@ pub(crate) fn scene_sheet(spec: &Value, o: &Options) -> Result<String, String> {
     let area_types = load(&area_specs)?;
     let mut area_objects = Vec::new();
     let mut area_at = Vec::new();
+    let mut area_frames: Vec<Option<opo_engine::RoofFrame>> = Vec::new();
     for (s, t) in area_specs.iter().zip(&area_types) {
         let element =
             s.get("element")
                 .and_then(Value::as_u64)
                 .ok_or("`element` is the position of the host in `elements`")? as usize;
-        let host = elements
-            .get(element)
-            .ok_or_else(|| format!("an object names element {element}, which is not in the scene"))?
-            .provides()
-            .map_err(|e| e.to_string())?;
+        let roof = elements.get(element).ok_or_else(|| {
+            format!("an object names element {element}, which is not in the scene")
+        })?;
+        let mut host = roof.provides().map_err(|e| e.to_string())?;
+        let frame = area_frame(s, roof, t)?;
+        if let Some(f) = &frame {
+            host.extend(f.provides());
+        }
+        area_frames.push(frame);
         area_objects.push(
             t.evaluate_in(
                 &lib,
@@ -552,9 +557,13 @@ pub(crate) fn scene_sheet(spec: &Value, o: &Options) -> Result<String, String> {
             )
             .map_err(|e| e.to_string())?,
         );
-        let at = match s.get("at").and_then(Value::as_array).map(Vec::as_slice) {
-            Some([x, y]) => [x.as_f64().unwrap_or(0.0), y.as_f64().unwrap_or(0.0)],
-            None => [0.0, 0.0],
+        let at = match (
+            s.get("at").and_then(Value::as_array).map(Vec::as_slice),
+            &area_frames[area_frames.len() - 1],
+        ) {
+            (_, Some(f)) => [f.origin[0], f.origin[1]],
+            (Some([x, y]), None) => [x.as_f64().unwrap_or(0.0), y.as_f64().unwrap_or(0.0)],
+            (None, None) => [0.0, 0.0],
             _ => return Err("an object in an element has `at` as [x, y]".into()),
         };
         let angle = s.get("angle").and_then(Value::as_f64).unwrap_or(0.0);
@@ -589,7 +598,11 @@ pub(crate) fn scene_sheet(spec: &Value, o: &Options) -> Result<String, String> {
     let area_placements: Vec<_> = area_objects
         .iter()
         .zip(&area_at)
-        .map(|(e, (element, at, angle))| AreaPlacement::new(e, *element, *at).with_angle(*angle))
+        .zip(&area_frames)
+        .map(|((e, (element, at, angle)), frame)| match frame {
+            Some(f) => AreaPlacement::in_roof(e, *element, f.clone()).with_angle(*angle),
+            None => AreaPlacement::new(e, *element, *at).with_angle(*angle),
+        })
         .collect();
     let wall_refs: Vec<_> = walls.iter().collect();
     let element_refs: Vec<_> = elements.iter().collect();
@@ -1072,4 +1085,42 @@ impl<'a> Drawn<'a> {
             scale,
         )
     }
+}
+
+/// The frame of an object in a face of a pitched roof (proposal 0061), from the keys `face`
+/// (the edge number), `face_at` (a point in plan, `[x, y]`), `up` and `along` of its entry in
+/// the scene; `None` for an object that has no face (it stands where `at` puts it).
+pub(crate) fn area_frame(
+    spec: &Value,
+    roof: &Evaluated<'_>,
+    object: &opo_engine::Object,
+) -> Result<Option<opo_engine::RoofFrame>, String> {
+    use opo_engine::RoofFace;
+    let face = spec.get("face").and_then(Value::as_u64).map(|n| n as usize);
+    let face_at = match spec
+        .get("face_at")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+    {
+        Some([x, y]) => Some([x.as_f64().unwrap_or(0.0), y.as_f64().unwrap_or(0.0)]),
+        None => None,
+        _ => return Err("`face_at` is a point [x, y] in the plan of the roof".into()),
+    };
+    let face = match (face, face_at) {
+        (None, None) => return Ok(None),
+        (Some(n), None) => RoofFace::Edge(n),
+        (None, Some(p)) => RoofFace::At(p),
+        (Some(n), Some(p)) => RoofFace::Both(n, p),
+    };
+    let num = |k: &str| spec.get(k).and_then(Value::as_f64).unwrap_or(0.0);
+    let vertical = object
+        .definition()
+        .host
+        .as_ref()
+        .and_then(|h| h.extra.get("direction"))
+        .and_then(|d| d.as_str())
+        == Some("vertical");
+    opo_engine::roof_frame(roof, face, num("up"), num("along"), vertical)
+        .map(Some)
+        .map_err(|e| e.to_string())
 }
