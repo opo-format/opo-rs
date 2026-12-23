@@ -248,11 +248,40 @@ fn validate(body: &Body) -> Result<(), String> {
              parts as separate entries"
                 .into(),
         ),
-        Body::Revolution { .. } => Err(
-            "a revolution is not supported in a list yet (extrusions with straight edges, and \
-             unions of them, are)"
-                .into(),
-        ),
+        Body::Revolution {
+            outer,
+            holes,
+            center,
+            axis,
+            angle,
+            rise,
+        } => {
+            let finite = center
+                .iter()
+                .chain(axis)
+                .chain([angle, rise])
+                .all(|x| x.is_finite())
+                && outer
+                    .0
+                    .iter()
+                    .chain(holes.iter().flat_map(|h| h.0.iter()))
+                    .all(|c| c.points.iter().flatten().all(|x| x.is_finite()));
+            if !finite {
+                return Err("the revolution has a number that is not finite".into());
+            }
+            if rise.abs() > 1e-12 {
+                return Err(
+                    "a revolution that rises (a helix) is not supported in a list yet".into(),
+                );
+            }
+            if *angle <= 0.0 || *angle > 360.0 + 1e-9 {
+                return Err("the revolution turns by an angle outside 0 to 360 degrees".into());
+            }
+            if len(*axis) < 1e-12 {
+                return Err("the revolution has no axis".into());
+            }
+            Ok(())
+        }
         Body::Loft { .. } => Err(
             "a loft body is not supported in a list yet (extrusions with straight edges, and \
              unions of them, are)"
@@ -284,6 +313,8 @@ fn has_round(body: &Body) -> bool {
             .any(|c| !(c.degree == 1 && c.points.len() == 2)),
         Body::Union { of } => of.iter().any(has_round),
         Body::Difference { from, minus } => has_round(from) || minus.iter().any(has_round),
+        // A revolution (a wedge of a cone, say) is kept exact and drawn as facets.
+        Body::Revolution { .. } => true,
         _ => false,
     }
 }
@@ -403,10 +434,81 @@ pub fn pieces(body: &Body) -> Result<Vec<Convex>, String> {
             }
             Ok(left)
         }
-        Body::Revolution { .. } => Err("it contains a revolution".into()),
+        Body::Revolution { .. } => revolution_pieces(body),
         Body::Loft { .. } => Err("it contains a loft body".into()),
         Body::Face { .. } => Err("it contains a face".into()),
     }
+}
+
+/// The convex pieces of a revolution of a convex profile of straight edges (a wedge of a cone, say): one piece for each step of the turn, the hull of the
+/// profile at both ends of the step, so the pieces lie inside the solid. The reason in words
+/// when the revolution is not of that kind.
+fn revolution_pieces(body: &Body) -> Result<Vec<Convex>, String> {
+    let Body::Revolution {
+        outer,
+        holes,
+        center,
+        axis,
+        angle,
+        ..
+    } = body
+    else {
+        return Err("not a revolution".into());
+    };
+    let refuse = |why: &str| {
+        Err(format!(
+            "{why}; only a revolution of a convex profile of straight edges can be added to or subtracted from"
+        ))
+    };
+    if !holes.is_empty() {
+        return refuse("the revolution has a hole in its profile");
+    }
+    if outer
+        .0
+        .iter()
+        .any(|c| !(c.degree == 1 && c.points.len() == 2))
+    {
+        return refuse("the profile of the revolution has curved edges");
+    }
+    let pts: Vec<V> = outer.0.iter().map(|c| c.points[0]).collect();
+    if pts.len() < 3 {
+        return refuse("the profile of the revolution has fewer than three corners");
+    }
+    let nrm = outer.vector_area();
+    for i in 0..pts.len() {
+        let (a, b, c) = (pts[i], pts[(i + 1) % pts.len()], pts[(i + 2) % pts.len()]);
+        if dot(cross(sub(b, a), sub(c, b)), nrm) < -1e-12 {
+            return refuse("the profile of the revolution is not convex");
+        }
+    }
+    let l = len(*axis);
+    let k = scale(*axis, 1.0 / l);
+    let turn = |p: V, a: f64| -> V {
+        let (s, c) = a.sin_cos();
+        let d = sub(p, *center);
+        let r = add(
+            add(scale(d, c), scale(cross(k, d), s)),
+            scale(k, dot(k, d) * (1.0 - c)),
+        );
+        add(*center, r)
+    };
+    let steps = ((angle / 360.0 * CHORDS as f64).ceil() as usize).max(4);
+    let mut out = Vec::new();
+    for i in 0..steps {
+        let (a0, a1) = (
+            angle.to_radians() * i as f64 / steps as f64,
+            angle.to_radians() * (i + 1) as f64 / steps as f64,
+        );
+        let mut all: Vec<V> = pts.iter().map(|&p| turn(p, a0)).collect();
+        all.extend(pts.iter().map(|&p| turn(p, a1)));
+        if let Some(c) = Convex::hull(&all) {
+            out.push(c);
+        }
+    }
+    if out.is_empty() {
+        return refuse("the revolution has no volume");
+    }
+    Ok(out)
 }
 
 /// `left` less the solid made of `cutter`.
@@ -1789,6 +1891,52 @@ mod tests {
         // The chords are inside the circle: a little less than pi r^2 x 2, within 2e-3 (64 chords).
         let exact = std::f64::consts::PI * 0.05 * 0.05 * 2.0;
         assert!(volume(&p) < exact && volume(&p) > exact * (1.0 - 2e-3));
+    }
+
+    /// The space above the cone z = 1 - r/2 for a quarter turn from +x to +y about the z axis.
+    fn cone_wedge() -> Body {
+        let pts = [
+            [0.0, 0.0, 1.0],
+            [2.0, 0.0, 0.0],
+            [2.0, 0.0, 3.0],
+            [0.0, 0.0, 3.0],
+        ];
+        Body::Revolution {
+            outer: crate::exact::Loop::polygon(&pts),
+            holes: vec![],
+            center: [0.0; 3],
+            axis: [0.0, 0.0, 1.0],
+            angle: 90.0,
+            rise: 0.0,
+        }
+    }
+
+    #[test]
+    fn a_cone_wedge_is_accepted_exact_and_drawn_as_convex_pieces() {
+        let w = cone_wedge();
+        assert!(validate(&w).is_ok());
+        assert!(has_round(&w));
+        let p = pieces(&w).unwrap();
+        // Facets lie inside the cone's wedge: a little less than the exact volume.
+        let exact = w.volume();
+        assert!(
+            volume(&p) < exact && volume(&p) > exact * 0.995,
+            "{} {exact}",
+            volume(&p)
+        );
+    }
+
+    #[test]
+    fn a_wall_cut_by_a_cone_wedge_is_measured_exactly() {
+        let wall = cuboid([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]);
+        let cut = Body::Difference {
+            from: Box::new(wall),
+            minus: vec![cone_wedge()],
+        };
+        let v = strict_volume(&cut).unwrap();
+        assert!(v < 1.0 && v > 0.5, "{v}");
+        let drawn = volume(&pieces(&cut).unwrap());
+        assert!((drawn - v).abs() < 5e-3, "{drawn} vs {v}");
     }
 
     #[test]

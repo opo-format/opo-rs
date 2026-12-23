@@ -337,3 +337,33 @@ fn a_union_of_boxes_is_one_solid_of_the_list() {
     near(measure(&ev, "body").1, 4.8 - 0.4);
     near(measure(&ev, "body").2, 4.8 - 0.4);
 }
+
+#[test]
+fn a_cone_wedge_cuts_the_body_exactly_and_is_drawn_as_facets() {
+    let def = object(false);
+    // The space above the cone z = 0.1 - 0.1 r, a quarter turn from +x to +y about the z axis
+    // through the corner of the body.
+    let pts = [
+        [0.0, 0.0, 0.1],
+        [1.0, 0.0, 0.0],
+        [1.0, 0.0, 1.0],
+        [0.0, 0.0, 1.0],
+    ];
+    let wedge = serde_json::to_value(Body::Revolution {
+        outer: opo_recipe::exact::Loop::polygon(&pts),
+        holes: vec![],
+        center: [0.0; 3],
+        axis: [0.0, 0.0, 1.0],
+        angle: 90.0,
+        rise: 0.0,
+    })
+    .unwrap();
+    let ev = go(&def, json!([{"op": "subtract", "solid": wedge}]));
+    assert!(ev.warnings.is_empty(), "{:?}", ev.warnings);
+    // Removed: the quarter disc of radius 1 under the plane z = 0.2, above the cone.
+    let removed = 0.1 * std::f64::consts::FRAC_PI_4 + 0.1 * std::f64::consts::PI / 6.0;
+    let (_, mesh, exact) = measure(&ev, "body");
+    assert!((exact - (4.8 - removed)).abs() < 1e-9, "{exact}");
+    // The drawing has facets inside the cone: a little more is left.
+    assert!(mesh > exact && mesh - exact < 2e-3, "{mesh} {exact}");
+}
