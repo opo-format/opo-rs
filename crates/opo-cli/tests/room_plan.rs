@@ -343,3 +343,37 @@ fn a_section_through_a_window_cuts_the_wall_above_and_below() {
         "the wall above and under the window is not cut: {at_the_window} areas, {away} away from it"
     );
 }
+
+/// The blocks of a concrete spiral stair are one part of one material: a section cuts them into
+/// one area with one hatch, and draws no line where two blocks touch.
+#[test]
+fn a_section_joins_the_pieces_of_one_part_of_one_material() {
+    let Some(build) = library_build() else {
+        return;
+    };
+    let object = build.join("library/objects/stair-spiral/object.ifcx");
+    if !std::fs::read_to_string(&object).is_ok_and(|s| s.contains("slab_blocks")) {
+        eprintln!("skipped: the library build has no concrete spiral stair");
+        return;
+    }
+    let file = std::env::temp_dir().join(format!("opo-spiral-sec-{}.json", std::process::id()));
+    let spec = json!({
+        "root": build,
+        "walls": [],
+        "objects": [{
+            "folder": "library/objects/stair-spiral", "at": [0.0, 0.0], "angle": 0,
+            "values": {"structure": "blocks", "central_column": false}
+        }],
+    });
+    std::fs::write(&file, spec.to_string()).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_opo"))
+        .arg("section")
+        .arg(&file)
+        .args(["--axis", "y", "--at", "0.15"])
+        .output()
+        .unwrap();
+    std::fs::remove_file(&file).ok();
+    assert!(out.status.success());
+    let svg = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(svg.matches("<clipPath").count(), 1, "{svg}");
+}

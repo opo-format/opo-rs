@@ -1149,7 +1149,12 @@ fn scene_section(args: &[String]) -> Result<bool, String> {
         .map(|t| eval(&lib, &context, t))
         .collect::<Result<Vec<_>, _>>()?;
     let mut free_regions = Vec::new();
-    for (spec, ev) in free_types.iter().map(|t| &t.1).zip(&free_evals) {
+    for (spec_index, (spec, ev)) in free_types.iter().map(|t| &t.1).zip(&free_evals).enumerate() {
+        let mut merged: Vec<(
+            usize,
+            (Option<String>, Option<String>),
+            opo_recipe::MultiPolygon<f64>,
+        )> = Vec::new();
         let at: Vec<f64> = spec["at"]
             .as_array()
             .map(|a| a.iter().filter_map(|v| v.as_f64()).collect())
@@ -1177,13 +1182,28 @@ fn scene_section(args: &[String]) -> Result<bool, String> {
                 );
                 continue;
             };
-            if !shape.0.is_empty() {
-                free_regions.push(opo_render::SectionRegion::new(
-                    shape,
-                    ev.object().definition(),
-                    part.material.clone(),
-                ));
+            if shape.0.is_empty() {
+                continue;
             }
+            // Pieces of one part with one material (the blocks of a concrete stair) are one
+            // area: no line is drawn where they touch.
+            let key = (part.part.clone(), part.material.clone());
+            if let Some((_, _, joined)) = merged
+                .iter_mut()
+                .find(|(i, k, _)| *i == spec_index && *k == key)
+            {
+                *joined = opo_recipe::joins::union_exact(joined, &shape);
+            } else {
+                merged.push((spec_index, key, shape));
+            }
+        }
+        for (i, key, shape) in merged.drain(..) {
+            let _ = i;
+            free_regions.push(opo_render::SectionRegion::new(
+                shape,
+                ev.object().definition(),
+                key.1,
+            ));
         }
     }
     regions.extend(free_regions);
