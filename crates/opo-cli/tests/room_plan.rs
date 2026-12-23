@@ -250,3 +250,53 @@ fn a_section_draws_what_lies_beyond_the_cut() {
         "nothing beyond the cut is cut or hatched"
     );
 }
+
+/// A round wall is in the plan of a sheet (a scene with a slab or objects on the floor); a wall
+/// with curved edges used to drop out of it without a word.
+#[test]
+fn a_round_wall_is_in_the_plan_of_a_sheet() {
+    let Some(build) = library_build() else {
+        return;
+    };
+    let file = std::env::temp_dir().join(format!("opo-round-sheet-{}.json", std::process::id()));
+    let spec = json!({
+        "root": build,
+        "walls": [{
+            "folder": "library/objects/wall-block",
+            "values": {"unconnected_height": 3.0, "top_mode": "unconnected"},
+            "inputs": {"path": {"type": "path", "closed": true, "segments": [
+                {"arc": {"start": [3.0, 0.0], "end": [3.0, 0.0], "center": [0.0, 0.0], "ccw": true}}]}},
+        }],
+        "objects": [{"folder": "library/objects/furniture-table", "at": [0.0, 0.0], "angle": 0}],
+    });
+    std::fs::write(&file, spec.to_string()).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_opo"))
+        .arg("scene")
+        .arg(&file)
+        .output()
+        .unwrap();
+    std::fs::remove_file(&file).ok();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let svg = String::from_utf8(out.stdout).unwrap();
+    // The wall's hatch and outline reach the whole circle: the drawing is about 6 m wide.
+    assert!(
+        svg.contains("<pattern") || svg.matches("<path").count() > 3,
+        "{svg:.400}"
+    );
+    let vb = svg
+        .split("viewBox=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
+    let w: f64 = vb.split_whitespace().nth(2).unwrap().parse().unwrap();
+    assert!(
+        w > 5.5,
+        "the round wall is missing: the drawing is {w} m wide"
+    );
+}
