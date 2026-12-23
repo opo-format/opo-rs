@@ -573,7 +573,7 @@ pub fn floor_plan_above_svg(
     // The slabs' own edges: their outlines and the edges of their holes.
     if !slab_solids.is_empty() {
         let refs: Vec<&opo_recipe::Solid> = slab_solids.iter().collect();
-        let p = pen(Some(LineClass::Cut), None);
+        let p = pen(Some(LineClass::Projected), None);
         let mut path = String::new();
         for [a, b] in opo_recipe::derive::visible_edges_below(&refs, 1.0e6) {
             bounds.add(a);
