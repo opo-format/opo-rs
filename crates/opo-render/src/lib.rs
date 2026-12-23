@@ -552,6 +552,8 @@ pub fn scene_plan_svg(
             }
         }
     }
+    // Walls that no opening was cut from (they are put back on their own edges once, below).
+    let mut cut_once = vec![false; joined.len()];
     // Where each object sits: a point on its wall, the wall's direction there, and its seat.
     let rec = |e: opo_recipe::Error| Error::Recipe(e.to_string());
     let mut seats = Vec::new();
@@ -594,7 +596,18 @@ pub fn scene_plan_svg(
                 void = opo_recipe::joins::union_exact(&void, &strip);
             }
         }
-        for j in &mut joined {
+        for (j, cut) in joined.iter_mut().zip(&mut cut_once) {
+            // A wall whose box is clear of the opening is left as it is, as are its layers (it
+            // may be tens of thousands of edges along an arc): the cost of cutting one object
+            // from every wall would grow with the walls times the openings.
+            if opo_recipe::joins::boxes_apart(&j.shape, &void)
+                && j.layers
+                    .iter()
+                    .all(|l| opo_recipe::joins::boxes_apart(&l.0, &void))
+            {
+                continue;
+            }
+            *cut = true;
             // Exact, so a corner shared by two walls keeps the same coordinates in both and
             // the union of the layers later draws no seam along the mitre.
             j.shape = opo_recipe::joins::difference_exact(&j.shape, &void);
@@ -603,6 +616,14 @@ pub fn scene_plan_svg(
             }
         }
         seats.push((origin, dir, seat));
+    }
+    for (j, cut) in joined.iter_mut().zip(&cut_once) {
+        if !*cut && !objects.is_empty() {
+            j.shape = opo_recipe::joins::snapped_exact(&j.shape);
+            for l in &mut j.layers {
+                l.0 = opo_recipe::joins::snapped_exact(&l.0);
+            }
+        }
     }
     let (mut defs, mut body, mut bounds) = (String::new(), String::new(), Bounds::new());
     let p = pen(Some(LineClass::Cut), None);
