@@ -1862,6 +1862,26 @@ impl Grid {
                 } else {
                     // A member that runs into a sloping edge stops at the inside face of the
                     // boundary member, and is cut in the plane square to the edge.
+                    if sloping.len() > 1 {
+                        // A ridge: two sloping edges meet at the node, and the boundary members
+                        // are mitred there, so no one plane is their inside face. The member is
+                        // cut square, as far back that both of its corners clear both faces.
+                        let half = width_of(&sg.id).unwrap_or(0.0) / 2.0;
+                        let across = [-o[1], o[0]];
+                        let mut t: f64 = 0.0;
+                        for &k in &sloping {
+                            let n = outward(k);
+                            let along = o[0] * n[0] + o[1] * n[1];
+                            if along <= 1e-3 {
+                                continue;
+                            }
+                            let side = across[0] * n[0] + across[1] * n[1];
+                            t = t.max((boundary_width(p) / 2.0 + half * side.abs()) / along);
+                        }
+                        trims[end] = t;
+                        cuts[end] = to3(o);
+                        continue;
+                    }
                     let sum = sloping.iter().fold([0.0, 0.0], |m, &k| {
                         [m[0] + outward(k)[0], m[1] + outward(k)[1]]
                     });
@@ -2563,6 +2583,35 @@ mod tests {
             (0.0, 0.0),
             "a mitre passes through the corner"
         );
+    }
+
+    #[test]
+    fn a_mullion_at_the_ridge_stops_below_the_inside_faces_of_both_sloping_members() {
+        let cols = r#"{pattern: [{size: 1.5}], distribution: "fixed"}"#;
+        let mut g = Grid::build(&val(GABLE), &val(cols), &val(ONE_BAY)).unwrap();
+        let widths: BTreeMap<String, f64> =
+            [("boundary".into(), 0.05), ("mullion".into(), 0.05)].into();
+        g.finish("u_continuous", &widths).unwrap();
+        let m = g
+            .segments
+            .iter()
+            .find(|s| {
+                s.direction == "v"
+                    && s.uv.is_some_and(|[a, b]| {
+                        (a[0] - 3.0).abs() < 1e-9 && (b[0] - 3.0).abs() < 1e-9
+                    })
+            })
+            .expect("the mullion under the ridge");
+        // Both of its top corners clear both faces: half a boundary member, plus the half
+        // width of the post times the slope, over the cosine of the slope.
+        let (c, s) = (
+            26.565051177f64.to_radians().cos(),
+            26.565051177f64.to_radians().sin(),
+        );
+        let want = (0.025 + 0.025 * s) / c;
+        assert!((m.trim_end - want).abs() < 1e-6, "{}", m.trim_end);
+        // Cut square: the end plane is horizontal.
+        close(&m.end_cut_normal, &[0.0, 0.0, 1.0]);
     }
 
     #[test]

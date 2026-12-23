@@ -11,6 +11,9 @@ For a longer walk through a move, see [upgrading-the-engine.md](https://github.c
 `opo section` now cuts free objects (furniture, fittings: `objects` entries with `at` [x, y] and `angle`, no `wall`), hatched by their own materials.
 - `opo scene --view above` draws only what an object shows of itself from above: its own underside edges (a stringer or a landing seen through the treads) are hidden, and smooth round parts such as handrails show by their outline. Before, every edge of the object was drawn.
 
+- Curtain wall members that run into a sloping edge of a face (a gable under a pitched roof) end at the inside face of the boundary member in the library's stick curtain wall (library `curtain-wall-mullion` 0.3.0 passes the end cuts; before, they were cut square and shared up to 65 cm3 with the sloping member). At a ridge, where two sloping edges meet, the member stops square, far enough back to clear both faces (`opo_recipe::grid`: its `trim` is longer than before). Existing curtain walls on faces with sloping edges change in these members; walls with straight edges do not. A face's edges are the middle lines of the boundary members, so the face is set in half a member from the roof, floor and walls.
+- A wall's `solids` list takes a cone wedge (a revolution of a convex profile) as a subtract (proposal 0047, stage 4): exact volume and IFC, drawn as 64 steps to a turn. Before it was refused.
+
 ### Breaking for applications (next release, 0.6.0)
 
 These types are now `#[non_exhaustive]`, so that adding a field or a variant later does not break an application again. You can no longer write them out in full, and `..Default::default()` or `..Free::new(..)` after a field list does not work either (Rust refuses it for these types outside their crate). Each has a constructor and `with_*` methods that give the same result.
