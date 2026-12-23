@@ -100,6 +100,13 @@ fn pen(class: Option<LineClass>, role: Option<&str>) -> Pen {
             dash: &[],
             colour: "#555555",
         },
+        // `LineClass` is `#[non_exhaustive]`: a class this crate does not know is drawn as
+        // a projected line, the default.
+        _ => Pen {
+            width: 0.18,
+            dash: &[],
+            colour: "#000000",
+        },
     };
     if role == Some("outline") {
         p.width *= 1.8;
@@ -224,10 +231,7 @@ fn material_key(
     ev: &Evaluation,
     g: &Geometry,
 ) -> Option<String> {
-    let probe = RepresentationItem {
-        material: Some(expr.into()),
-        ..item.clone()
-    };
+    let probe = item.clone().with_material(expr);
     match resolve_material(&probe, &ev.env, g).ok().flatten()? {
         Value::String(s) => Some(s),
         _ => None,
@@ -902,15 +906,7 @@ pub fn section_svg(
     let items: Vec<RepresentationItem> = if !layer_items.is_empty() && !poche {
         layer_items
     } else if layer_step() && !poche {
-        vec![RepresentationItem {
-            geometry: "layer_solids".into(),
-            material: Some("each.material".into()),
-            hatch: None,
-            class: None,
-            role: None,
-            part: None,
-            category: None,
-        }]
+        vec![RepresentationItem::new("layer_solids").with_material("each.material")]
     } else {
         rep.items
             .iter()
