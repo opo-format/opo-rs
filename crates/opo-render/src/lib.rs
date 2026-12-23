@@ -861,22 +861,37 @@ pub fn scene_plan_svg(
         opo_model::Lod::Medium => "plan.medium",
         _ => "plan.high",
     };
+    // The drawing of an object depends on its type and evaluation only, not on where it stands:
+    // objects that share both (the doors of a floor) are drawn once.
+    type Drawn = (String, String, Bounds, String, String, Bounds);
+    let mut drawn: std::collections::HashMap<(usize, usize), Drawn> =
+        std::collections::HashMap::new();
     for (idx, (o, (origin, dir, seat))) in objects.iter().zip(&seats).enumerate() {
         let rep = representation(o.def, rep_id)?;
-        let (mut d2, mut b2, mut bb) = (String::new(), String::new(), Bounds::new());
-        if let Some(d) = &rep.derive {
-            derived_plan(
-                o.def,
-                o.ev,
-                d,
-                lod == opo_model::Lod::Low,
-                scale,
-                &mut d2,
-                &mut b2,
-                &mut bb,
-            )?;
+        let key = (
+            o.def as *const TypeDefinition as usize,
+            o.ev as *const Evaluation as usize,
+        );
+        if let std::collections::hash_map::Entry::Vacant(slot) = drawn.entry(key) {
+            let (mut d2, mut b2, mut bb) = (String::new(), String::new(), Bounds::new());
+            if let Some(d) = &rep.derive {
+                derived_plan(
+                    o.def,
+                    o.ev,
+                    d,
+                    lod == opo_model::Lod::Low,
+                    scale,
+                    &mut d2,
+                    &mut b2,
+                    &mut bb,
+                )?;
+            }
+            let (d3, b3, b3b) = draw_2d(o.def, o.ev, rep, scale, false)?;
+            slot.insert((d2, b2, bb, d3, b3, b3b));
         }
-        let (d3, b3, b3b) = draw_2d(o.def, o.ev, rep, scale, false)?;
+        let (d2, b2, bb, d3, b3, b3b) = drawn[&key].clone();
+        let (mut d2, mut b2) = (d2, b2);
+        let mut bb = bb;
         let m = opo_recipe::host::flips(o.def, o.ev);
         // Every object numbers its clip paths from the same start, and all of them share one
         // document: give each object its own range, or a later object's hatch is clipped by an

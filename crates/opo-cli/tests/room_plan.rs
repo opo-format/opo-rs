@@ -1,0 +1,163 @@
+//! `opo scene --view plan` with objects standing on the floor (`at` [x, y] and `angle`, with
+//! no wall and no element): their plan is drawn where they stand, turned by `angle`.
+
+use std::path::PathBuf;
+use std::process::Command;
+
+use serde_json::{Value, json};
+
+/// The built library next to this repository (`OPO_LIBRARY_BUILD`, or `../library/build`) when
+/// it has the objects these tests use. Where `OPO_REQUIRE_CEILING_LIBRARY` is set (the CI job
+/// that builds the library) a missing build is a failure, otherwise the test is skipped.
+fn library_build() -> Option<PathBuf> {
+    let dir = std::env::var_os("OPO_LIBRARY_BUILD")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../library/build")
+        });
+    let ready = ["furniture-table", "wall-block"].into_iter().all(|id| {
+        dir.join(format!("library/objects/{id}/object.ifcx"))
+            .exists()
+    });
+    assert!(
+        ready || std::env::var_os("OPO_REQUIRE_CEILING_LIBRARY").is_none(),
+        "no library build with the objects of this test at {}",
+        dir.display()
+    );
+    if !ready {
+        eprintln!("skipped: no library build at {}", dir.display());
+    }
+    ready.then_some(dir)
+}
+
+fn plan(name: &str, spec: &Value) -> String {
+    let file = std::env::temp_dir().join(format!("opo-room-{name}-{}.json", std::process::id()));
+    std::fs::write(&file, spec.to_string()).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_opo"))
+        .arg("scene")
+        .arg(&file)
+        .args(["--view", "plan"])
+        .output()
+        .unwrap();
+    std::fs::remove_file(&file).ok();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// The points of the lines in the group `name`, as drawn (the y of the SVG is down).
+fn group_points(svg: &str, name: &str) -> Vec<[f64; 2]> {
+    let open = format!("<g class=\"{name}\">");
+    let mut out = Vec::new();
+    let mut rest = svg;
+    while let Some(i) = rest.find(&open) {
+        rest = &rest[i + open.len()..];
+        let end = rest.find("</g>").unwrap();
+        let mut part = &rest[..end];
+        while let Some(k) = part.find("points=\"") {
+            part = &part[k + 8..];
+            let e = part.find('"').unwrap();
+            for pt in part[..e].split_whitespace() {
+                if let Some((x, y)) = pt.split_once(',') {
+                    out.push([x.parse().unwrap(), y.parse().unwrap()]);
+                }
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn an_object_on_the_floor_is_drawn_where_it_stands() {
+    let Some(build) = library_build() else {
+        return;
+    };
+    let spec = |at: [f64; 2], angle: f64| {
+        json!({
+            "root": build,
+            "walls": [{"folder": "library/objects/wall-block",
+                       "inputs": {"path": [[0, 0], [6, 0], [6, 4], [0, 4], [0, 0]]}}],
+            "objects": [{"folder": "library/objects/furniture-table", "at": at, "angle": angle}]
+        })
+    };
+    let middle = |svg: &str| {
+        let pts = group_points(svg, "free-object-0");
+        assert!(!pts.is_empty(), "the table is not drawn");
+        let (mut lo, mut hi) = ([f64::MAX; 2], [f64::MIN; 2]);
+        for p in &pts {
+            for i in 0..2 {
+                lo[i] = lo[i].min(p[i]);
+                hi[i] = hi[i].max(p[i]);
+            }
+        }
+        (
+            [(lo[0] + hi[0]) / 2.0, -(lo[1] + hi[1]) / 2.0],
+            [hi[0] - lo[0], hi[1] - lo[1]],
+        )
+    };
+    let at = [2.0, 1.5];
+    let (mid, size) = middle(&plan("a", &spec(at, 0.0)));
+    // The table's origin is not its middle: turned by 90° about `at`, the middle of its box
+    // turns with it, and the sides of its box swap.
+    let (mid90, size90) = middle(&plan("b", &spec(at, 90.0)));
+    let want = [at[0] - (mid[1] - at[1]), at[1] + (mid[0] - at[0])];
+    assert!(
+        (mid90[0] - want[0]).abs() < 0.02 && (mid90[1] - want[1]).abs() < 0.02,
+        "{mid90:?}, wanted {want:?}"
+    );
+    assert!(
+        (size[0] - size90[1]).abs() < 0.02 && (size[1] - size90[0]).abs() < 0.02,
+        "{size:?} {size90:?}"
+    );
+    // It stands in the room, not at the origin.
+    assert!(
+        (mid[0] - at[0]).abs() < 1.0 && (mid[1] - at[1]).abs() < 1.0,
+        "{mid:?}"
+    );
+}
+
+/// `opo section` cuts objects standing on the floor too: a plane through a table draws its top.
+#[test]
+fn a_section_cuts_an_object_on_the_floor() {
+    let Some(build) = library_build() else {
+        return;
+    };
+    let section = |objects: Value| {
+        let file = std::env::temp_dir().join(format!("opo-room-sec-{}.json", std::process::id()));
+        let spec = json!({
+            "root": build,
+            "walls": [{
+                "folder": "library/objects/wall-block",
+                "inputs": {"path": [[0.0, 0.0], [4.0, 0.0]]},
+                "values": {"top_mode": "unconnected", "unconnected_height": 2.6}
+            }],
+            "objects": objects,
+        });
+        std::fs::write(&file, spec.to_string()).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_opo"))
+            .arg("section")
+            .arg(&file)
+            .args(["--axis", "y", "--at", "1.5"])
+            .output()
+            .unwrap();
+        std::fs::remove_file(&file).ok();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let empty = section(json!([]));
+    let with = section(json!([{
+        "folder": "library/objects/furniture-table", "at": [2.0, 1.5], "angle": 0
+    }]));
+    assert!(
+        with.matches("<path").count() + with.matches("<polygon").count()
+            > empty.matches("<path").count() + empty.matches("<polygon").count(),
+        "the table is not in the section"
+    );
+}

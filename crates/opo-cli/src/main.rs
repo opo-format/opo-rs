@@ -84,6 +84,8 @@ Commands:
            \"objects\": [{\"folder\": DIR, \"values\": {...}, \"wall\": INDEX, \"at\": METRES}, ...]}
           An object's \"values\" may flip it: {\"flip\": {\"x\": \"right\", \"y\": \"back\"}}
           mirrors a door to hinge on the other side and swing to the back.
+          An object with no \"wall\" and no \"element\" but \"at\": [x, y] (and \"angle\", degrees) stands
+          on the floor, a fixture or a piece of furniture: the floor plan draws it where it stands.
           ('opo walls' is the same command.)
   exact   Build the same scene with the engine for applications and write its exact
           geometry as JSON: walls as one solid each with openings cut, layer areas, and
@@ -575,6 +577,17 @@ fn walls(args: &[String]) -> Result<bool, String> {
         Some(serde_json::Value::Object(m)) => m.clone(),
         _ => Default::default(),
     };
+    // Each object type is read from disk once, however many walls and objects use it.
+    let mut types: std::collections::HashMap<String, opo_model::TypeDefinition> =
+        std::collections::HashMap::new();
+    let mut type_of = |folder: &str| -> Result<opo_model::TypeDefinition, String> {
+        if let Some(t) = types.get(folder) {
+            return Ok(t.clone());
+        }
+        let t = opo_check::load_type(&root.join(folder))?;
+        types.insert(folder.to_owned(), t.clone());
+        Ok(t)
+    };
     let mut loaded = Vec::new();
     for w in j
         .get("walls")
@@ -585,7 +598,7 @@ fn walls(args: &[String]) -> Result<bool, String> {
             .get("folder")
             .and_then(|v| v.as_str())
             .ok_or("each wall needs a folder")?;
-        let def = opo_check::load_type(&root.join(folder))?;
+        let def = type_of(folder)?;
         let input = opo_recipe::Input::new()
             .with_values(obj(w.get("values")))
             .with_inputs(obj(w.get("inputs")));
@@ -594,6 +607,8 @@ fn walls(args: &[String]) -> Result<bool, String> {
     }
     // Hosted objects: each runs with its wall's values as host (proposal 0004).
     let mut hosted = Vec::new();
+    let mut distinct: Vec<(opo_model::TypeDefinition, opo_recipe::Evaluation)> = Vec::new();
+    let mut same: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for o in j
         .get("objects")
         .and_then(|v| v.as_array())
@@ -612,7 +627,7 @@ fn walls(args: &[String]) -> Result<bool, String> {
             .get(wall)
             .ok_or_else(|| format!("an object names wall {wall}, which is not in the scene"))?;
         let provided = opo_recipe::host::provides(wdef, wev).map_err(|e| e.to_string())?;
-        let def = opo_check::load_type(&root.join(folder))?;
+        let def = type_of(folder)?;
         let values = obj(o.get("values"));
         let input = opo_recipe::Input::new()
             .with_context(opo_recipe::host::hosted_context_for(
@@ -620,14 +635,26 @@ fn walls(args: &[String]) -> Result<bool, String> {
             ))
             .with_values(values)
             .with_inputs(obj(o.get("inputs")));
-        let ev = opo_recipe::run(&def, &input, &resolver).map_err(|e| e.to_string())?;
+        // Objects of one type with the same values, inputs and host context are one evaluation.
+        let key = format!("{folder}|{input:?}");
+        let slot = match same.get(&key) {
+            Some(&k) => k,
+            None => {
+                let ev = opo_recipe::run(&def, &input, &resolver).map_err(|e| e.to_string())?;
+                distinct.push((def, ev));
+                same.insert(key, distinct.len() - 1);
+                distinct.len() - 1
+            }
+        };
         let at = o.get("at").and_then(|v| v.as_f64()).unwrap_or(0.0);
-        hosted.push((def, ev, wall, at));
+        hosted.push((slot, wall, at));
     }
     let refs: Vec<_> = loaded.iter().map(|(d, e)| (d, e)).collect();
     let placed: Vec<_> = hosted
         .iter()
-        .map(|(def, ev, wall, at)| opo_render::PlacedObject::new(def, ev, *wall, *at))
+        .map(|(slot, wall, at)| {
+            opo_render::PlacedObject::new(&distinct[*slot].0, &distinct[*slot].1, *wall, *at)
+        })
         .collect();
     let svg = opo_render::scene_plan_svg(&refs, &placed, lod, scale).map_err(|e| e.to_string())?;
     match out {
@@ -709,6 +736,7 @@ fn scene_section(args: &[String]) -> Result<bool, String> {
     };
     let wall_types = load("walls")?;
     let element_types = load("elements")?;
+    let objects = list("objects");
     fn eval<'a>(
         lib: &opo_engine::Library,
         context: &opo_engine::Context,
@@ -912,6 +940,93 @@ fn scene_section(args: &[String]) -> Result<bool, String> {
             material,
         ));
     }
+    // Free objects (furniture, fittings): what the plane cuts of their 3D model, turned about
+    // `at` by `angle` and set on the floor, hatched by their own materials. A solid the plane
+    // does not reach is not drawn, as for every other element.
+    let free_specs: Vec<&serde_json::Value> = objects
+        .iter()
+        .filter(|o| o.get("wall").is_none() && o.get("at").is_some_and(|a| a.is_array()))
+        .collect();
+    let free_types = free_specs
+        .iter()
+        .map(|o| {
+            let folder = o
+                .get("folder")
+                .and_then(|v| v.as_str())
+                .ok_or("each object needs a folder")?;
+            let t = lib.load(&root.join(folder)).map_err(|e| e.to_string())?;
+            Ok((t, (*o).clone()))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let free_evals = free_types
+        .iter()
+        .map(|t| eval(&lib, &context, t))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut free_regions = Vec::new();
+    for (spec, ev) in free_types.iter().map(|t| &t.1).zip(&free_evals) {
+        let at: Vec<f64> = spec["at"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|v| v.as_f64()).collect())
+            .unwrap_or_default();
+        if at.len() < 2 {
+            return Err("an object's `at` needs [x, y]".to_owned());
+        }
+        let angle = spec.get("angle").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let (sin, cos) = angle.to_radians().sin_cos();
+        let flat = |q: [f64; 3]| {
+            [
+                at[0] + q[0] * cos - q[1] * sin,
+                at[1] + q[0] * sin + q[1] * cos,
+                q[2],
+            ]
+        };
+        for part in ev.model(lod).map_err(|e| e.to_string())? {
+            let body = part.body.mapped(&flat);
+            let Some(pieces) = opo_recipe::convex::from_body(&body)
+                .or_else(|| opo_recipe::convex::from_body(&body.faceted(CHORDS)))
+            else {
+                continue;
+            };
+            let mut polys = Vec::new();
+            for piece in &pieces {
+                let Some(corners) = piece.section(n, c) else {
+                    continue;
+                };
+                let mut pts: Vec<[f64; 2]> = corners
+                    .iter()
+                    .map(|p| {
+                        if axis == 'x' {
+                            [-p[1], p[2]]
+                        } else {
+                            [p[0], p[2]]
+                        }
+                    })
+                    .collect();
+                let (cx, cy) = (
+                    pts.iter().map(|p| p[0]).sum::<f64>() / pts.len() as f64,
+                    pts.iter().map(|p| p[1]).sum::<f64>() / pts.len() as f64,
+                );
+                pts.sort_by(|a, b| {
+                    (a[1] - cy)
+                        .atan2(a[0] - cx)
+                        .total_cmp(&(b[1] - cy).atan2(b[0] - cx))
+                });
+                let ring: Vec<(f64, f64)> = pts.iter().map(|p| (p[0], p[1])).collect();
+                polys.push(opo_recipe::Polygon::new(
+                    opo_recipe::LineString::from(ring),
+                    vec![],
+                ));
+            }
+            if !polys.is_empty() {
+                free_regions.push(opo_render::SectionRegion::new(
+                    opo_recipe::MultiPolygon(polys),
+                    ev.object().definition(),
+                    part.material.clone(),
+                ));
+            }
+        }
+    }
+    regions.extend(free_regions);
     let svg = opo_render::regions_section_svg(&regions, lod == opo_model::Lod::Low, scale);
     match out {
         Some(f) => std::fs::write(&f, svg).map_err(|e| format!("{}: {e}", f.display()))?,

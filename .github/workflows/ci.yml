@@ -59,6 +59,9 @@ jobs:
           cargo build --release -p opo-ifc --example library_ifc --example building_ifc --example house_ifc
           cd library
           OPO=$GITHUB_WORKSPACE/target/release/opo just build
+      # These tests skip on a machine with no library build; here a missing or old build must fail.
+      - name: "Ceiling plan tests against this library build"
+        run: OPO_REQUIRE_CEILING_LIBRARY=1 OPO_LIBRARY_BUILD=$GITHUB_WORKSPACE/library/build cargo test -p opo-cli --test ceiling_plan
       - name: "Write every object as IFC"
         run: |
           set +e
