@@ -609,7 +609,26 @@ fn boundary(pieces: &[Convex]) -> Option<Solid> {
 /// faces that pieces share left out and faces in one plane joined where it can be made closed,
 /// else the faces of every piece.
 pub fn drawing_mesh(pieces: &[Convex]) -> Option<Solid> {
-    boundary(pieces).or_else(|| mesh_of(pieces))
+    // Joining the faces of many pieces (a spiral stair) is slow, can fail and can hang inside the
+    // geometry library; the faces of every piece draw the same edges where it matters.
+    if pieces.len() <= 40 {
+        let joined = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            boundary(pieces).or_else(|| mesh_of(pieces))
+        }));
+        if let Ok(Some(solid)) = joined {
+            return Some(solid);
+        }
+    }
+    let mut points = Vec::new();
+    let mut faces = Vec::new();
+    for piece in pieces {
+        for t in piece.triangles() {
+            let i = points.len();
+            points.extend(t);
+            faces.push([i, i + 1, i + 2]);
+        }
+    }
+    (!faces.is_empty()).then(|| Solid::new(points, faces))
 }
 
 fn mesh_of(pieces: &[Convex]) -> Option<Solid> {

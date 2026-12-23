@@ -1176,13 +1176,7 @@ fn scene_section(args: &[String]) -> Result<bool, String> {
     }
     let meshes: Vec<opo_recipe::Solid> = every_body
         .iter()
-        .filter_map(|b| {
-            let pieces = opo_recipe::solids::pieces(b)
-                .ok()
-                .or_else(|| opo_recipe::convex::from_body(&b.faceted(48)))
-                .or_else(|| audit::pieces(b))?;
-            opo_recipe::solids::drawing_mesh(&pieces)
-        })
+        .filter_map(|b| opo_recipe::solids::drawing_mesh(&beyond_pieces(b)?))
         .collect();
     let turned: Vec<opo_recipe::Solid> = meshes
         .iter()
@@ -1947,5 +1941,34 @@ fn main() -> ExitCode {
             eprintln!("opo: {e}\n\n{USAGE}");
             ExitCode::from(2)
         }
+    }
+}
+
+/// The convex pieces of a body to draw its edges beyond a cut: quick, and an approximation where
+/// a part is curved (a cutter of a curved part is not taken off, a loft is left out), because
+/// the lines beyond a cut are a background; the cut itself is exact as far as it is drawn.
+fn beyond_pieces(body: &opo_recipe::exact::Body) -> Option<Vec<opo_recipe::convex::Convex>> {
+    use opo_recipe::exact::Body;
+    // Straight-edged solids, and walls and slabs with straight openings, are exact.
+    let straight = |b: &Body| opo_recipe::convex::from_body(b).is_some();
+    let exact = match body {
+        Body::Difference { from, minus } => {
+            straight(from) && minus.iter().all(|m| straight(m)) && minus.len() <= 60
+        }
+        _ => true,
+    };
+    if exact {
+        if let Ok(p) = opo_recipe::solids::pieces(body) {
+            return Some(p);
+        }
+    }
+    if let Some(p) = opo_recipe::convex::from_body(&body.faceted(48)) {
+        return Some(p);
+    }
+    match body {
+        Body::Union { of } => Some(of.iter().filter_map(beyond_pieces).flatten().collect()),
+        Body::Difference { from, .. } => beyond_pieces(from),
+        Body::Revolution { .. } => audit::revolution_pieces(body),
+        _ => None,
     }
 }
