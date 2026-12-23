@@ -161,15 +161,16 @@ fn footprint(body: &opo_recipe::exact::Body, from: Option<f64>) -> MultiPolygon<
     out
 }
 
-/// A line across an opening: along its length, through the middle of its width.
-fn head_line(opening: &MultiPolygon<f64>) -> Option<Vec<[f64; 2]>> {
+/// The two sides of an opening: a line across the wall at each end of its width, which the
+/// ceiling sheet draws dashed over the hatch of the wall above the opening.
+fn jamb_lines(opening: &MultiPolygon<f64>) -> Vec<Vec<[f64; 2]>> {
     let pts: Vec<[f64; 2]> = opening
         .iter()
         .flat_map(|p| p.exterior().coords().map(|c| [c.x, c.y]))
         .collect();
     let h = hull(pts);
     if h.len() < 3 {
-        return None;
+        return Vec::new();
     }
     // The longest edge gives the direction along the opening.
     let (mut best, mut d) = (0.0, [1.0, 0.0]);
@@ -189,9 +190,30 @@ fn head_line(opening: &MultiPolygon<f64>) -> Option<Vec<[f64; 2]>> {
     let (c0, c1) = h.iter().fold((f64::MAX, f64::MIN), |(lo, hi), p| {
         (lo.min(across(p)), hi.max(across(p)))
     });
-    let c = (c0 + c1) / 2.0;
-    let at = |a: f64| [a * d[0] - c * d[1], a * d[1] + c * d[0]];
-    Some(vec![at(a0), at(a1)])
+    let at = |a: f64, c: f64| [a * d[0] - c * d[1], a * d[1] + c * d[0]];
+    vec![vec![at(a0, c0), at(a0, c1)], vec![at(a1, c0), at(a1, c1)]]
+}
+
+/// What a set of solids covers in plan where the plane at `cut` meets them.
+fn cut_shape(solids: Vec<opo_recipe::convex::Convex>, cut: f64) -> MultiPolygon<f64> {
+    let mut shape = MultiPolygon(Vec::new());
+    for s in solids {
+        let Some(mut c) = s.section([0.0, 0.0, 1.0], cut) else {
+            continue;
+        };
+        let (cx, cy) = (
+            c.iter().map(|p| p[0]).sum::<f64>() / c.len() as f64,
+            c.iter().map(|p| p[1]).sum::<f64>() / c.len() as f64,
+        );
+        c.sort_by(|a, b| {
+            (a[1] - cy)
+                .atan2(a[0] - cx)
+                .total_cmp(&(b[1] - cy).atan2(b[0] - cx))
+        });
+        let ring: Vec<[f64; 2]> = c.iter().map(|p| [p[0], p[1]]).collect();
+        shape = union_exact(&shape, &polygon(&ring));
+    }
+    shape
 }
 
 fn extend(extent: &mut Option<[[f64; 2]; 2]>, p: [f64; 2]) {
@@ -409,8 +431,32 @@ pub(crate) fn scene_sheet(spec: &Value, o: &Options) -> Result<String, String> {
     )
     .map_err(|e| e.to_string())?;
     let hosts: Vec<usize> = area_at.iter().map(|(e, _, _)| *e).collect();
-    let sheet = Drawn::new(&scene, &walls, &elements, &hosts, lod, cut, o)?;
+    let sheet = Drawn::new(
+        &scene,
+        &Inputs {
+            walls: &walls,
+            elements: &elements,
+            wall_objects: &wall_objects,
+            hosts: &hosts,
+            lod,
+            cut,
+        },
+        o,
+    )?;
     Ok(sheet.svg(o.ceiling, scale))
+}
+
+/// What a sheet is drawn from, besides the scene.
+#[derive(Clone, Copy)]
+struct Inputs<'a> {
+    walls: &'a [Evaluated<'a>],
+    elements: &'a [Evaluated<'a>],
+    /// The objects placed in walls, in the order of the scene's objects.
+    wall_objects: &'a [Evaluated<'a>],
+    /// The element each object placed in an element is in.
+    hosts: &'a [usize],
+    lod: opo_model::Lod,
+    cut: f64,
 }
 
 /// Everything the scene draws on either sheet.
@@ -418,21 +464,25 @@ struct Drawn<'a> {
     layers: Vec<SheetLayer<'a>>,
     /// What only the ceiling sheet draws: the ceiling's grid, the holes, the heads, the beams.
     ceiling: Vec<SheetLines>,
+    /// What the ceiling sheet draws over the walls: the sides of the openings.
+    over: Vec<SheetLines>,
+    /// What the floor plan draws of the objects in walls: their swings and opening lines.
+    wall_lines: Vec<SheetLines>,
     /// The objects placed in ceilings, as lines of their own class.
     objects: Vec<SheetLines>,
     extent: Option<[[f64; 2]; 2]>,
 }
 
 impl<'a> Drawn<'a> {
-    fn new(
-        scene: &Scene,
-        walls: &'a [Evaluated<'a>],
-        elements: &'a [Evaluated<'a>],
-        hosts: &[usize],
-        lod: opo_model::Lod,
-        cut: f64,
-        o: &Options,
-    ) -> Result<Drawn<'a>, String> {
+    fn new(scene: &Scene, i: &Inputs<'a>, o: &Options) -> Result<Drawn<'a>, String> {
+        let Inputs {
+            walls,
+            elements,
+            wall_objects,
+            hosts,
+            lod,
+            cut,
+        } = *i;
         let mut layers = Vec::new();
         let mut ceiling = Vec::new();
         let mut objects = Vec::new();
@@ -505,6 +555,7 @@ impl<'a> Drawn<'a> {
                         ceiling.push(SheetLines {
                             group: Some(format!("ceiling-{ei}")),
                             class,
+                            role: None,
                             polylines,
                         });
                     }
@@ -515,6 +566,7 @@ impl<'a> Drawn<'a> {
                         ceiling.push(SheetLines {
                             group: Some(format!("beam-{ei}")),
                             class: LineClass::Overhead,
+                            role: None,
                             polylines: rings(&shape),
                         });
                     }
@@ -522,24 +574,8 @@ impl<'a> Drawn<'a> {
                 Kind::Cut => {
                     // Cut by the plane: what the solids cover at that height, hatched.
                     for part in &e.layers {
-                        let mut shape = MultiPolygon(Vec::new());
                         let solids = part.trimmed.clone().unwrap_or_else(|| pieces(&part.body));
-                        for s in solids {
-                            let Some(mut c) = s.section([0.0, 0.0, 1.0], cut) else {
-                                continue;
-                            };
-                            let (cx, cy) = (
-                                c.iter().map(|p| p[0]).sum::<f64>() / c.len() as f64,
-                                c.iter().map(|p| p[1]).sum::<f64>() / c.len() as f64,
-                            );
-                            c.sort_by(|a, b| {
-                                (a[1] - cy)
-                                    .atan2(a[0] - cx)
-                                    .total_cmp(&(b[1] - cy).atan2(b[0] - cx))
-                            });
-                            let ring: Vec<[f64; 2]> = c.iter().map(|p| [p[0], p[1]]).collect();
-                            shape = union_exact(&shape, &polygon(&ring));
-                        }
+                        let shape = cut_shape(solids, cut);
                         if !shape.0.is_empty() {
                             layers.push(SheetLayer {
                                 shape,
@@ -558,6 +594,7 @@ impl<'a> Drawn<'a> {
             ceiling.push(SheetLines {
                 group: Some(format!("hole-{k}")),
                 class: LineClass::Projected,
+                role: None,
                 polylines: rings(shape),
             });
         }
@@ -587,20 +624,84 @@ impl<'a> Drawn<'a> {
                 objects.push(SheetLines {
                     group: Some(format!("object-{k}")),
                     class,
+                    role: None,
                     polylines,
                 });
             }
         }
-        // The heads of the openings of walls: a line across each.
+        // The sides of the openings of walls, which the ceiling sheet draws (the head of a door
+        // or window below the cut), and on the floor plan the objects themselves: the plan
+        // of each door or window, its swing, and the parts the plane cuts.
+        let mut over = Vec::new();
+        let mut wall_lines = Vec::new();
         for (j, so) in scene.objects[..n_wall_objects].iter().enumerate() {
-            if let Some(v) = &so.void
-                && let Some(line) = head_line(&footprint(v, None))
-            {
-                ceiling.push(SheetLines {
-                    group: Some(format!("head-{j}")),
-                    class: LineClass::Hidden,
-                    polylines: vec![line],
+            // What the floor plan draws of the object: its cut parts, its areas and its
+            // curves. Both sheets have one frame, so the ceiling sheet is as wide as these.
+            let def = wall_objects[j].object().definition();
+            let element = walls.len() + elements.len() + j;
+            let h = wall_objects[j].plan_cut_height(lod).unwrap_or(cut);
+            let mut mine: Vec<SheetLayer<'a>> = Vec::new();
+            for (k, part) in so.plan_cut.iter().enumerate() {
+                let shape = cut_shape(pieces(&part.body), h);
+                if !shape.0.is_empty() {
+                    mine.push(SheetLayer {
+                        shape,
+                        def,
+                        material: part.material.clone(),
+                        element,
+                        layer: k,
+                    });
+                }
+            }
+            let mut drawn = Vec::new();
+            for (k, s) in so.symbols.iter().enumerate() {
+                let area = s.area.as_ref().and_then(|a| a.to_polygons());
+                let mut lines: Vec<Vec<[f64; 2]>> = s.curves.iter().map(polyline).collect();
+                match (area, &s.material) {
+                    (Some(shape), Some(_)) if !shape.0.is_empty() => mine.push(SheetLayer {
+                        shape,
+                        def,
+                        material: s.material.clone(),
+                        element,
+                        layer: 1000 + k,
+                    }),
+                    (Some(shape), _) => lines.extend(rings(&shape)),
+                    _ => {}
+                }
+                drawn.push(SheetLines {
+                    group: Some(format!("wall-object-{j}")),
+                    class: class_of(s.class.as_deref()),
+                    role: s.role.clone(),
+                    polylines: lines,
                 });
+            }
+            for l in &mine {
+                for p in rings(&l.shape).iter().flatten() {
+                    extend(&mut extent, *p);
+                }
+            }
+            for l in &drawn {
+                l.polylines
+                    .iter()
+                    .flatten()
+                    .for_each(|p| extend(&mut extent, *p));
+            }
+            let jambs = so
+                .void
+                .as_ref()
+                .map(|v| jamb_lines(&footprint(v, None)))
+                .unwrap_or_default();
+            jambs.iter().flatten().for_each(|p| extend(&mut extent, *p));
+            if o.ceiling {
+                over.push(SheetLines {
+                    group: Some(format!("head-{j}")),
+                    class: LineClass::Projected,
+                    role: Some("jamb".into()),
+                    polylines: jambs,
+                });
+            } else {
+                layers.extend(mine);
+                wall_lines.extend(drawn);
             }
         }
         for l in &layers {
@@ -611,25 +712,31 @@ impl<'a> Drawn<'a> {
         Ok(Drawn {
             layers,
             ceiling,
+            over,
+            wall_lines,
             objects,
             extent,
         })
     }
 
     fn svg(self, ceiling: bool, scale: f64) -> String {
-        let mut lines = Vec::new();
+        let (mut under, mut lines) = (Vec::new(), Vec::new());
         if ceiling {
-            lines.extend(self.ceiling);
-            lines.extend(self.objects);
+            // The walls hide the grid and the objects behind them, so those are drawn first.
+            under.extend(self.ceiling);
+            under.extend(self.objects);
+            lines.extend(self.over);
         } else {
             // On the floor plan the ceiling is above the cut: what is placed in it shows dashed.
             lines.extend(self.objects.into_iter().map(|mut l| {
                 l.class = LineClass::Overhead;
                 l
             }));
+            lines.extend(self.wall_lines);
         }
         opo_render::plan_sheet_svg(
             &PlanSheet {
+                under,
                 layers: self.layers,
                 lines,
                 extent: self.extent,

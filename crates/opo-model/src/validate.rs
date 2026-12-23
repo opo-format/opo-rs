@@ -10,6 +10,7 @@ use crate::definition::TypeDefinition;
 
 /// One problem found by [`TypeDefinition::validate`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Issue {
     /// Where: attribute and entry, e.g. `opo::recipe[frame]`.
     pub at: String,

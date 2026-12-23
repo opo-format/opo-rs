@@ -333,15 +333,7 @@ pub fn cut_host_plan(
                 .collect()
         })
         .unwrap_or_default();
-    let item = opo_model::RepresentationItem {
-        geometry: layer_step.into(),
-        material: Some("each.material".into()),
-        hatch: None,
-        class: None,
-        role: None,
-        part: None,
-        category: None,
-    };
+    let item = opo_model::RepresentationItem::new(layer_step).with_material("each.material");
     let mut layers = Vec::new();
     for (i, g) in host_ev.items(layer_step)?.iter().enumerate() {
         let Some(s) = g.solid() else { continue };
@@ -451,15 +443,7 @@ pub fn hosted_model(
                 .collect()
         })
         .unwrap_or_default();
-    let item = opo_model::RepresentationItem {
-        geometry: layer_step.into(),
-        material: Some("each.material".into()),
-        hatch: None,
-        class: None,
-        role: None,
-        part: None,
-        category: None,
-    };
+    let item = opo_model::RepresentationItem::new(layer_step).with_material("each.material");
     let mut out = Vec::new();
     let mut bands = Vec::new();
     for (i, g) in host_ev.items(layer_step)?.iter().enumerate() {

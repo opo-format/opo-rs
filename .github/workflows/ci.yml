@@ -85,3 +85,44 @@ jobs:
           .venv/bin/python -I ci/check_round_wall_ifc.py round-wall.ifc 60
           # A big generated building must stay within its time budgets (a large slowdown fails).
           python3 -I ci/scale_check.py target/release library/build
+
+  # Which library drawings change with this pull request: the plan, sections and elevation of
+  # every object, drawn with the base and with this branch. Only a report, it never fails.
+  engine-report:
+    name: "Library drawings that change (report)"
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: true
+          path: new
+      - uses: actions/checkout@v5
+        with:
+          submodules: true
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: base
+      - uses: actions/checkout@v5
+        with:
+          repository: opo-format/library
+          path: library
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            new
+            base
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just
+      - name: "Build both versions of opo and the library"
+        run: |
+          (cd base && cargo build --release -p opo-cli)
+          (cd new && cargo build --release -p opo-cli)
+          cd library
+          OPO=$GITHUB_WORKSPACE/new/target/release/opo just build
+      - name: "Draw every object twice and compare"
+        run: |
+          python3 -I new/ci/engine_report.py base/target/release/opo new/target/release/opo library/build report.md
+          cat report.md >> "$GITHUB_STEP_SUMMARY"
