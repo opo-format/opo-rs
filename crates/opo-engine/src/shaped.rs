@@ -57,6 +57,18 @@ impl WallShape<'_> {
 
     /// The part of one convex solid that lies inside the wall's own shape.
     pub fn trim(&self, solid: &Convex) -> Vec<Convex> {
+        self.trim_to(solid, true)
+    }
+
+    /// The part of a solid that the wall's list adds (proposal 0058) that lies under the wall's
+    /// top line and top face and over its bottom line. Where the wall has no such line the
+    /// solid is not cut at the flat top or base of the wall, as it is not on a wall of flat
+    /// shape (a post may stand on the top of a wall).
+    pub fn trim_added(&self, solid: &Convex) -> Vec<Convex> {
+        self.trim_to(solid, false)
+    }
+
+    fn trim_to(&self, solid: &Convex, flat: bool) -> Vec<Convex> {
         let (p0, u, n) = self.frame();
         let up = u[0] * p0[0] + u[1] * p0[1];
         let np = n[0] * p0[0] + n[1] * p0[1];
@@ -92,7 +104,8 @@ impl WallShape<'_> {
                         p.clipped([-k * u[0], -k * u[1], 1.0], self.base + ha - k * (a + up))
                     })
                 }
-                None => piece.and_then(|p| p.clipped([0.0, 0.0, 1.0], self.top)),
+                None if flat => piece.and_then(|p| p.clipped([0.0, 0.0, 1.0], self.top)),
+                None => piece,
             };
             // The underside: the line, else the wall's base.
             piece = match self.under {
@@ -103,7 +116,8 @@ impl WallShape<'_> {
                         p.clipped([k * u[0], k * u[1], -1.0], -self.base - ha + k * (a + up))
                     })
                 }
-                None => piece.and_then(|p| p.clipped([0.0, 0.0, -1.0], -self.base)),
+                None if flat => piece.and_then(|p| p.clipped([0.0, 0.0, -1.0], -self.base)),
+                None => piece,
             };
             out.extend(piece);
         }

@@ -138,7 +138,14 @@ fn a_subtract_that_misses_and_an_add_wholly_inside_change_nothing() {
             entry("add", [1.0, 1.0, 0.05], [2.0, 2.0, 0.15]),
         ]),
     );
-    assert!(ev.warnings.is_empty(), "{:?}", ev.warnings);
+    // A subtract that misses removes nothing, in silence; an add that adds nothing says so, as
+    // nothing drawn may vanish without a word (proposal 0058).
+    assert_eq!(ev.warnings.len(), 1, "{:?}", ev.warnings);
+    assert!(
+        ev.warnings[0].contains("entry 3 (add): the solid lies wholly inside the body"),
+        "{:?}",
+        ev.warnings
+    );
     for step in ["body", "layer"] {
         assert_eq!(
             plain.items(step).unwrap(),
@@ -146,6 +153,27 @@ fn a_subtract_that_misses_and_an_add_wholly_inside_change_nothing() {
             "{step}"
         );
     }
+}
+
+#[test]
+fn an_add_that_a_later_subtract_takes_away_completely_is_reported() {
+    let def = object(false);
+    let plain = run(&def, &Input::default(), &NoNesting).unwrap();
+    let ev = go(
+        &def,
+        json!([
+            entry("add", [1.0, 1.0, 0.2], [2.0, 2.0, 0.4]),
+            entry("subtract", [0.5, 0.5, 0.1], [2.5, 2.5, 0.5]),
+        ]),
+    );
+    assert_eq!(ev.warnings.len(), 1, "{:?}", ev.warnings);
+    assert!(
+        ev.warnings[0].contains("entry 1 (add): the entries after it take all of it away"),
+        "{:?}",
+        ev.warnings
+    );
+    // The subtract works on the slab too: the body is the slab less the cutter.
+    assert!(ev.items("body").unwrap() != plain.items("body").unwrap());
 }
 
 #[test]

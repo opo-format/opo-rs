@@ -883,9 +883,6 @@ pub fn write_scene_with_areas(
         let (info, wall, sw) = (&wall.info, wall.object, &scenes[g].walls[j]);
         let storey_pl = &storey_ids[s].1;
         let wcs = &shifted(&mut w, g, s);
-        if let Some(why) = &sw.listed_refusal {
-            return Err(Error(format!("wall {}: {why}", i + 1)));
-        }
         let solid = match (&sw.listed, &sw.body) {
             // The list of added and subtracted solids (proposal 0047) is in the solid; the
             // openings are elements of their own.

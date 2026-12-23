@@ -961,7 +961,7 @@ impl Body {
         }
         let mut groups: Vec<Vec<crate::convex::Convex>> = Vec::new();
         for m in cutters {
-            match crate::convex::from_body(m) {
+            match convex_pieces(m) {
                 Some(cutter) => groups.push(cutter),
                 None => curved.push(m),
             }
@@ -1537,6 +1537,40 @@ fn through_or_cylinder(
     })
 }
 
+/// The convex pieces of a body of straight edges, a difference included: the pieces of what it
+/// is cut from, each cut by every piece of every cutter. `None` when any part has curved
+/// edges or is not a plain extrusion (see [`crate::convex::from_body`]).
+fn convex_pieces(body: &Body) -> Option<Vec<crate::convex::Convex>> {
+    match body {
+        Body::Difference { from, minus } => {
+            let mut left = convex_pieces(from)?;
+            for m in minus {
+                for c in convex_pieces(m)? {
+                    let cb = c.bounds();
+                    let mut next = Vec::with_capacity(left.len() + 4);
+                    for p in left {
+                        if boxes_apart(&p.bounds(), &cb) {
+                            next.push(p);
+                        } else {
+                            next.extend(p.minus(&c));
+                        }
+                    }
+                    left = next;
+                }
+            }
+            Some(left)
+        }
+        Body::Union { of } => {
+            let mut all = Vec::new();
+            for b in of {
+                all.extend(convex_pieces(b)?);
+            }
+            Some(all)
+        }
+        other => crate::convex::from_body(other),
+    }
+}
+
 /// Whether two boxes `[lowest, highest]` do not share volume.
 fn boxes_apart(a: &[[f64; 3]; 2], b: &[[f64; 3]; 2]) -> bool {
     (0..3).any(|i| a[0][i] >= b[1][i] - 1e-9 || b[0][i] >= a[1][i] - 1e-9)
@@ -1832,6 +1866,70 @@ mod tests {
         };
         assert!(slanted.surface_area().is_none());
         assert!(Body::Union { of: vec![b] }.surface_area().is_none());
+    }
+
+    #[test]
+    fn a_cutter_with_a_hole_in_it_takes_out_only_what_it_holds() {
+        // A cutter 4 long with a hole through it from 0.5 to 1.0, and a board 2 long inside
+        // its span: the board is left where the hole is (opo-rs#384).
+        let cube = |x0: f64, x1: f64| Body::Extrusion {
+            outer: Loop::polygon(&[
+                [x0, 0.0, 0.0],
+                [x1, 0.0, 0.0],
+                [x1, 1.0, 0.0],
+                [x0, 1.0, 0.0],
+            ]),
+            holes: Vec::new(),
+            direction: [0.0, 0.0, 1.0],
+        };
+        let cutter = Body::Difference {
+            from: Box::new(cube(-1.0, 3.0)),
+            minus: vec![cube(0.5, 1.0)],
+        };
+        let out = Body::Difference {
+            from: Box::new(cube(0.0, 2.0)),
+            minus: vec![cutter],
+        };
+        assert!((out.exact_volume().unwrap() - 0.5).abs() < 1e-9);
+        assert!((out.volume() - 0.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_board_cut_by_a_round_ring_loses_only_what_is_in_the_ring() {
+        // A 1.2 x 0.3 x 0.05 m board across a ring of radius 2.9 to 3.2 (a curved wall): by a
+        // fine grid the board loses the part inside the ring.
+        let board = Body::cuboid([2.4, -0.15, 0.0], [3.6, 0.15, 0.05]);
+        let ring = Body::Difference {
+            from: Box::new(Body::Extrusion {
+                outer: Loop::circle([0.0, 0.0], 3.2, -0.5),
+                holes: vec![],
+                direction: [0.0, 0.0, 1.0],
+            }),
+            minus: vec![Body::Extrusion {
+                outer: Loop::circle([0.0, 0.0], 2.9, -0.6),
+                holes: vec![],
+                direction: [0.0, 0.0, 1.2],
+            }],
+        };
+        let n = 3000;
+        let (dx, dy) = (1.2 / n as f64, 0.3 / n as f64);
+        let mut inside = 0.0;
+        for i in 0..n {
+            for j in 0..n {
+                let (x, y) = (2.4 + (i as f64 + 0.5) * dx, -0.15 + (j as f64 + 0.5) * dy);
+                let d = (x * x + y * y).sqrt();
+                if (2.9..=3.2).contains(&d) {
+                    inside += dx * dy;
+                }
+            }
+        }
+        let want = 1.2 * 0.3 * 0.05 - inside * 0.05;
+        let v = Body::Difference {
+            from: Box::new(board),
+            minus: vec![ring],
+        }
+        .volume();
+        assert!((v - want).abs() < 2e-6, "got {v}, want {want}");
     }
 
     #[test]

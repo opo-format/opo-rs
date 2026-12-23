@@ -456,9 +456,41 @@ fn minus_all(body: &Body, cutters: Vec<Body>) -> Body {
 }
 
 /// An entry with its pieces, for the work below.
+#[derive(Clone)]
 struct Work {
     entry: Entry,
     pieces: Vec<Convex>,
+    /// For an added solid of a wall in a scene: what is left of it (exact body and pieces, less
+    /// the later entries) after the openings and the cuts between elements have cut it with the
+    /// core layer it joins. `None`: it has not been cut (a single object).
+    cut: Option<(Body, Vec<Convex>)>,
+}
+
+impl Work {
+    fn new(entry: Entry, pieces: Vec<Convex>) -> Work {
+        Work {
+            entry,
+            pieces,
+            cut: None,
+        }
+    }
+
+    /// The pieces this entry takes from or gives to the others: those of an added solid after
+    /// the cuts, if it has been cut.
+    fn effective(&self) -> &[Convex] {
+        match &self.cut {
+            Some((_, p)) => p,
+            None => &self.pieces,
+        }
+    }
+
+    /// The exact solid this entry takes from or gives to the others (see [`Work::effective`]).
+    fn effective_body(&self) -> &Body {
+        match &self.cut {
+            Some((b, _)) => b,
+            None => &self.entry.solid,
+        }
+    }
 }
 
 /// The mesh of the boundary of a set of pieces that do not overlap, or `None` if it cannot be
@@ -917,6 +949,11 @@ fn select(
             Op::Add => {
                 let new = take_away(ps.clone(), &result);
                 if volume(&new) <= TOUCH {
+                    warnings.push(format!(
+                        "solids: entry {} (add): the solid lies wholly inside the body, so it \
+                         adds nothing and is not drawn; the entry is left out",
+                        entry.position
+                    ));
                     continue;
                 }
                 let mut r = result.clone();
@@ -929,10 +966,7 @@ fn select(
         // (before the faces are closed: that is the dearer work, and a refused entry skips it).
         let round = work.iter().any(|w| has_round(&w.entry.solid)) || has_round(&entry.solid);
         if round {
-            let trial = Work {
-                entry: entry.clone(),
-                pieces: ps.clone(),
-            };
+            let trial = Work::new(entry.clone(), ps.clone());
             work.push(trial);
             let measured = measurable(parts, &work);
             work.pop();
@@ -956,8 +990,17 @@ fn select(
             ));
             continue;
         }
-        work.push(Work { entry, pieces: ps });
+        work.push(Work::new(entry, ps));
         result = next;
+    }
+    for a in 0..work.len() {
+        if work[a].entry.op == Op::Add && added_term(&work, a).is_none() {
+            warnings.push(format!(
+                "solids: entry {} (add): the entries after it take all of it away, so it is not \
+                 drawn",
+                work[a].entry.position
+            ));
+        }
     }
     work
 }
@@ -974,6 +1017,7 @@ fn measurable(parts: &[(Body, Vec<Convex>)], work: &[Work]) -> Result<(), String
 
 /// What a list did to a body: the entries that had an effect, for [`apply_to_body`] and
 /// [`apply_to_area`].
+#[derive(Clone)]
 pub struct Worked(Vec<Work>);
 
 impl Worked {
@@ -1004,22 +1048,78 @@ impl Worked {
         rebuild_one(&body, pieces, &self.0, gains).map(|(_, p)| p)
     }
 
-    /// Whether an added solid reaches into any of `cutters` (openings cut from the wall before the
-    /// list). Decided from the boxes round the solids: a cutter whose box cannot be found counts as
-    /// reached. Used by the IFC writer, whose openings void the whole wall, added solids too.
-    pub fn adds_reach_into(&self, cutters: &[Body]) -> bool {
-        let boxes: Vec<Option<[V; 2]>> = cutters.iter().map(control_box).collect();
-        self.0.iter().filter(|w| w.entry.op == Op::Add).any(|w| {
-            let Some(mine) = control_box(&w.entry.solid) else {
-                return true;
-            };
-            boxes.iter().any(|b| match b {
-                None => true,
-                Some(b) => {
-                    (0..3).all(|k| mine[0][k] < b[1][k] - 1e-9 && b[0][k] < mine[1][k] - 1e-9)
-                }
-            })
+    /// The exact solid of `body` with the list applied, last writer wins: the body loses every
+    /// entry that overlaps it, and the added solids are united in (each as it is left after the
+    /// later entries and, in a scene, after the cuts: see [`Worked::with_cut`]). `None`, with a
+    /// message, when the body cannot be changed (curved edges).
+    pub fn apply_to_body(&self, body: &Body, warnings: &mut Vec<String>) -> Option<Body> {
+        let base = match pieces(body) {
+            Ok(p) => p,
+            Err(why) => {
+                warnings.push(format!(
+                    "solids: the body of the object cannot be changed by the list: {why}; no \
+                     entry is applied"
+                ));
+                return None;
+            }
+        };
+        let hits: Vec<&Work> = self
+            .0
+            .iter()
+            .filter(|w| overlap(w.effective(), &base))
+            .collect();
+        let mut terms = vec![minus_all(
+            body,
+            hits.iter().map(|w| w.effective_body().clone()).collect(),
+        )];
+        terms.extend(add_terms(&self.0));
+        Some(if terms.len() == 1 {
+            terms.pop().expect("one term")
+        } else {
+            Body::Union { of: terms }
         })
+    }
+
+    /// The added solids of the list, each as it is left after the entries that come later: the
+    /// position of its entry in the list (from 1), its exact solid and its pieces. An added solid
+    /// that the later entries take completely is not in the list.
+    pub fn added(&self) -> Vec<Added> {
+        (0..self.0.len())
+            .filter(|&a| self.0[a].entry.op == Op::Add)
+            .filter_map(|a| {
+                let (body, pieces) = added_term(&self.0, a)?;
+                Some(Added {
+                    index: a,
+                    position: self.0[a].entry.position,
+                    body,
+                    pieces,
+                })
+            })
+            .collect()
+    }
+
+    /// The same list with the added solids as they are left after the cuts of a scene: for each
+    /// `(index, left)`, the entry [`Added::index`] keeps `left` (its exact solid and pieces; an
+    /// empty set of pieces if the cuts took all of it) in place of what the later entries leave.
+    /// An added solid is then cut as the core layer it joins is cut, by the openings of its wall
+    /// (through its whole depth) and by the other elements.
+    pub fn with_cut(&self, left: Vec<(usize, (Body, Vec<Convex>))>) -> Worked {
+        let mut out = self.clone();
+        for (i, l) in left {
+            out.0[i].cut = Some(l);
+        }
+        out
+    }
+
+    /// The entries (positions from 1) of added solids of which nothing is left after the cuts
+    /// given to [`Worked::with_cut`]: they are not drawn.
+    pub fn vanished(&self) -> Vec<usize> {
+        self.0
+            .iter()
+            .filter(|w| w.entry.op == Op::Add)
+            .filter(|w| w.cut.as_ref().is_some_and(|(_, p)| volume(p) <= TOUCH))
+            .map(|w| w.entry.position)
+            .collect()
     }
 
     /// The volume the list adds to the core layer: each added solid less the entries after it.
@@ -1032,40 +1132,22 @@ impl Worked {
     pub fn entries(&self) -> Vec<(Op, Vec<Convex>)> {
         self.0
             .iter()
-            .map(|w| (w.entry.op, w.pieces.clone()))
+            .map(|w| (w.entry.op, w.effective().to_vec()))
             .collect()
     }
 }
 
-/// The box round a solid's control points (and those moved along an extrusion's direction), or
-/// `None` for a solid of a kind that has no such box here.
-fn control_box(body: &Body) -> Option<[V; 2]> {
-    fn grow(b: &Body, lo: &mut V, hi: &mut V) -> Option<()> {
-        match b {
-            Body::Extrusion {
-                outer,
-                holes,
-                direction,
-            } => {
-                for c in outer.0.iter().chain(holes.iter().flat_map(|h| h.0.iter())) {
-                    for p in &c.points {
-                        let q = add(*p, *direction);
-                        for k in 0..3 {
-                            lo[k] = lo[k].min(p[k]).min(q[k]);
-                            hi[k] = hi[k].max(p[k]).max(q[k]);
-                        }
-                    }
-                }
-                Some(())
-            }
-            Body::Union { of } => of.iter().try_for_each(|x| grow(x, lo, hi)),
-            Body::Difference { from, .. } => grow(from, lo, hi),
-            _ => None,
-        }
-    }
-    let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
-    grow(body, &mut lo, &mut hi)?;
-    (lo[0] <= hi[0]).then_some([lo, hi])
+/// One added solid of a list, as the later entries leave it (see [`Worked::added`]).
+#[derive(Debug, Clone)]
+pub struct Added {
+    /// Its place among the effective entries, for [`Worked::with_cut`].
+    pub index: usize,
+    /// The position of its entry in the list, from 1.
+    pub position: usize,
+    /// What is left of it, exact.
+    pub body: Body,
+    /// What is left of it as straight-edged convex pieces.
+    pub pieces: Vec<Convex>,
 }
 
 /// Where a vertical plane cuts the pieces of an entry, as a region of `(height, offset)`: the
@@ -1119,6 +1201,16 @@ pub fn apply_to_body(
     body: &Body,
     warnings: &mut Vec<String>,
 ) -> Option<(Body, Worked)> {
+    let worked = work_out(entries, body, warnings)?;
+    let exact = worked.apply_to_body(body, warnings)?;
+    Some((exact, worked))
+}
+
+/// What the list does to `body`: the entries that have an effect, in order. Entries that cannot
+/// be used, and added solids that add nothing (they lie wholly inside the body, or the later
+/// entries take all of them), are reported in `warnings`. `None`, with a message, when the
+/// body cannot be changed (curved edges), and `None` without one when no entry has an effect.
+pub fn work_out(entries: Vec<Entry>, body: &Body, warnings: &mut Vec<String>) -> Option<Worked> {
     if entries.is_empty() {
         return None;
     }
@@ -1132,65 +1224,46 @@ pub fn apply_to_body(
             return None;
         }
     };
-    let work = select(
-        entries,
-        base.clone(),
-        &[(body.clone(), base.clone())],
-        warnings,
-    );
+    let work = select(entries, base.clone(), &[(body.clone(), base)], warnings);
     if work.is_empty() {
         return None;
     }
-    let part = Part {
-        step: String::new(),
-        at: 0,
-        geometry: Geometry::new(Shape::Solid(Solid::new(Vec::new(), Vec::new()))),
-        body: body.clone(),
-        pieces: base,
-    };
-    let mut terms = vec![];
-    let hits: Vec<&Work> = work
+    Some(Worked(work))
+}
+
+/// What an added solid contributes: the solid less the entries after it that overlap it, or, if
+/// it has been cut (a wall in a scene), what is left after the cuts. `None` when nothing is left.
+fn added_term(work: &[Work], a: usize) -> Option<(Body, Vec<Convex>)> {
+    let w = &work[a];
+    if let Some((body, pieces)) = &w.cut {
+        return (volume(pieces) > TOUCH).then(|| (body.clone(), pieces.clone()));
+    }
+    let later: Vec<&Work> = work[a + 1..]
         .iter()
-        .filter(|w| overlap(&w.pieces, &part.pieces))
+        .filter(|l| overlap(l.effective(), &w.pieces))
         .collect();
-    terms.push(minus_all(
-        body,
-        hits.iter().map(|w| w.entry.solid.clone()).collect(),
-    ));
-    terms.extend(add_terms(&work));
-    let exact = if terms.len() == 1 {
-        terms.pop().expect("one term")
-    } else {
-        Body::Union { of: terms }
-    };
-    Some((exact, Worked(work)))
+    let mut kept = w.pieces.clone();
+    for l in &later {
+        kept = take_away(kept, l.effective());
+    }
+    if volume(&kept) <= TOUCH {
+        return None;
+    }
+    Some((
+        minus_all(
+            &w.entry.solid,
+            later.iter().map(|l| l.effective_body().clone()).collect(),
+        ),
+        kept,
+    ))
 }
 
 /// The added solids as terms, each less the entries after it that overlap it.
 fn add_terms(work: &[Work]) -> Vec<Body> {
-    let mut out = Vec::new();
-    for (a, w) in work
-        .iter()
-        .enumerate()
-        .filter(|(_, w)| w.entry.op == Op::Add)
-    {
-        let later: Vec<&Work> = work[a + 1..]
-            .iter()
-            .filter(|l| overlap(&l.pieces, &w.pieces))
-            .collect();
-        let mut kept = w.pieces.clone();
-        for l in &later {
-            kept = take_away(kept, &l.pieces);
-        }
-        if volume(&kept) <= TOUCH {
-            continue;
-        }
-        out.push(minus_all(
-            &w.entry.solid,
-            later.iter().map(|l| l.entry.solid.clone()).collect(),
-        ));
-    }
-    out
+    (0..work.len())
+        .filter(|&a| work[a].entry.op == Op::Add)
+        .filter_map(|a| added_term(work, a).map(|(b, _)| b))
+        .collect()
 }
 
 /// What part of the wall's cut area a region is, for [`apply_to_area`].
@@ -1213,7 +1286,7 @@ pub fn apply_to_area(
 ) -> MultiPolygon<f64> {
     let mut area = area.clone();
     for w in &worked.0 {
-        let cut = section_at(&w.pieces, z);
+        let cut = section_at(w.effective(), z);
         if cut.0.is_empty() {
             continue;
         }
@@ -1235,11 +1308,12 @@ fn rebuild_one(
     work: &[Work],
     gains: bool,
 ) -> Option<(Body, Vec<Convex>)> {
-    let hits: Vec<&Work> = work.iter().filter(|w| overlap(&w.pieces, pieces)).collect();
-    let adds: Vec<(usize, &Work)> = work
+    let hits: Vec<&Work> = work
         .iter()
-        .enumerate()
-        .filter(|(_, w)| w.entry.op == Op::Add)
+        .filter(|w| overlap(w.effective(), pieces))
+        .collect();
+    let adds: Vec<usize> = (0..work.len())
+        .filter(|&a| work[a].entry.op == Op::Add)
         .collect();
     let gains = gains && !adds.is_empty();
     if hits.is_empty() && !gains {
@@ -1247,30 +1321,19 @@ fn rebuild_one(
     }
     let mut mesh_pieces = pieces.to_vec();
     for w in &hits {
-        mesh_pieces = take_away(mesh_pieces, &w.pieces);
+        mesh_pieces = take_away(mesh_pieces, w.effective());
     }
     let mut terms: Vec<Body> = vec![minus_all(
         body,
-        hits.iter().map(|w| w.entry.solid.clone()).collect(),
+        hits.iter().map(|w| w.effective_body().clone()).collect(),
     )];
     if gains {
-        for (a, w) in &adds {
-            let later: Vec<&Work> = work[a + 1..]
-                .iter()
-                .filter(|l| overlap(&l.pieces, &w.pieces))
-                .collect();
-            let mut kept = w.pieces.clone();
-            for l in &later {
-                kept = take_away(kept, &l.pieces);
-            }
-            if volume(&kept) <= TOUCH {
+        for a in adds {
+            let Some((term, kept)) = added_term(work, a) else {
                 continue;
-            }
+            };
             mesh_pieces.extend(kept);
-            terms.push(minus_all(
-                &w.entry.solid,
-                later.iter().map(|l| l.entry.solid.clone()).collect(),
-            ));
+            terms.push(term);
         }
     }
     let exact = if terms.len() == 1 {
