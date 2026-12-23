@@ -3,6 +3,7 @@
 mod audit;
 mod changes;
 mod hosting;
+mod ifc_objects;
 mod sheet;
 
 use std::path::{Path, PathBuf};
@@ -32,6 +33,7 @@ Usage:
   opo scene SPEC.json [--view plan|ceiling|above] [--cut-height M] [--beams] [-o FILE.svg]
   opo section SPEC.json [--axis x|y] [--at N] [-o FILE.svg]
   opo exact SPEC.json [-o FILE.json|FILE.ifc] [--schema ifc4x3|ifc4]
+  opo ifc-objects BUILT_ROOT -o OUT_DIR [--schema ifc4x3|ifc4] [--lod low|medium|high] [--variants] [--free] [ID...]
   opo fingerprint BUILT_ROOT [-o FILE.json] [OBJECT...]
   opo changes BEFORE.json AFTER.json [-o FILE.md]
   opo audit [--plans] [--sizes] [--scenes] [--known FILE] BUILT_ROOT [OBJECT...]
@@ -67,6 +69,11 @@ Commands:
           its archetype, template, predefined types and library objects, from the IFC
           data in DIR, <ROOT>/templates/classes.yaml and <ROOT>/objects; exit 1 if the
           per-class table names a class that is not a concrete element class.
+  ifc-objects
+          Write every built library object (or the ones named) as an IFC file in OUT_DIR, with the
+          engine's volume beside it (FILE.vol), at its defaults, or at every option with --variants.
+          Prints OK or FAIL for each file; exits 1 when one cannot be written. Check the files
+          with ci/validate_library_ifc.py.
   fingerprint
           Measure every built object at its defaults and at each option alone (3D volume,
           box and parts; plan box and lines) and write JSON. Quick: no overlap measuring.
@@ -1926,6 +1933,7 @@ fn main() -> ExitCode {
         Some("walls") => walls(&args[1..]),
         Some("section") => scene_section(&args[1..]),
         Some("exact") => exact(&args[1..]),
+        Some("ifc-objects") => ifc_objects::run(&args[1..]),
         Some("audit") => audit(&args[1..]),
         Some("fingerprint") => fingerprint(&args[1..]),
         Some("changes") => changes(&args[1..]),
