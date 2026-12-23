@@ -8,8 +8,8 @@ For a longer walk through a move, see [upgrading-the-engine.md](https://github.c
 
 ## Unreleased
 
+`opo section` now cuts free objects (furniture, fittings: `objects` entries with `at` [x, y] and `angle`, no `wall`), hatched by their own materials. Curved edges, revolutions, unions and differences are drawn too (17 library objects had parts missing before); a part that still cannot be drawn is named on stderr.
 - New recipe step `polyhedron(faces)` and `Body::Polyhedron { faces }` (`#[non_exhaustive]`, so a `match` with a catch-all still compiles): a closed solid of flat faces, each a counter-clockwise loop seen from outside (proposal 0060, opo-rs#369). `opo_recipe::exact::polyhedron_check` refuses a shell that is open, not flat or inward, and `polyhedron_volume` gives the exact volume. It is written to IFC as an `IfcFacetedBrep`. First slice: it is not the body or the cutter of a `difference`. **Do:** build it with your kernel's solid from faces, and sew each loop as given.
-`opo section` now cuts free objects (furniture, fittings: `objects` entries with `at` [x, y] and `angle`, no `wall`), hatched by their own materials.
 - `opo scene --view above` draws only what an object shows of itself from above: its own underside edges (a stringer or a landing seen through the treads) are hidden, and smooth round parts such as handrails show by their outline. Before, every edge of the object was drawn.
 
 ### Breaking for applications (next release, 0.6.0)
