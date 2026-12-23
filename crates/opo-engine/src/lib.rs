@@ -970,12 +970,10 @@ pub struct SceneWall {
     pub layer_volumes: Vec<[f64; 2]>,
     /// For a wall with a list of added and subtracted solids (proposal 0047): the wall's solid as
     /// an IFC file holds it, which is the solid before its openings (they are elements of their
-    /// own) with the list applied. `None` for a wall without an effective list: the file holds
+    /// own) with the list applied; what the list adds is already cut by the openings through its
+    /// whole depth (proposal 0058), so the openings of the file void the rest. `None` for a wall without an effective list: the file holds
     /// the solid of `body` before its openings, as always.
     pub listed: Option<Body>,
-    /// Why `listed` cannot be written to IFC exactly, if so (an added solid that reaches into an
-    /// opening: the opening of an IFC file voids the whole wall, the added solid too).
-    pub listed_refusal: Option<String>,
 }
 
 /// The layers of a wall and its voids, as a vertical section across the wall needs them
@@ -1890,7 +1888,6 @@ pub fn build_scene_with_areas(
                 notes: std::mem::take(&mut notes[wi]),
                 layer_volumes: Vec::new(),
                 listed: None,
-                listed_refusal: None,
             });
             layer_areas.push(Vec::new());
             continue;
@@ -1962,7 +1959,6 @@ pub fn build_scene_with_areas(
             notes: std::mem::take(&mut notes[wi]),
             layer_volumes: Vec::new(),
             listed: None,
-            listed_refusal: None,
         });
         let mut areas: Vec<_> = j
             .layers
@@ -2028,6 +2024,8 @@ pub fn build_scene_with_areas(
     let mut openings: Vec<Opening> = Vec::new();
     // The openings as prisms, for the cuts between elements.
     let mut void_boxes: Vec<Vec<elements::Void>> = vec![Vec::new(); walls.len()];
+    // The same openings as bands across the wall, for the solids a list adds (proposal 0058).
+    let mut through: Vec<Vec<elements::Through>> = vec![Vec::new(); walls.len()];
     let mut scene_objects = Vec::new();
     let mut curved_openings: Vec<Vec<(opo_recipe::chord::Chord, f64, f64)>> =
         vec![Vec::new(); walls.len()];
@@ -2200,7 +2198,15 @@ pub fn build_scene_with_areas(
                             // The opening itself, where the cut height meets it, keeps its
                             // exact footprint (an arch is not a box).
                             if size(solid) >= biggest && lo[2] <= h && h <= hi[2] {
-                                void_boxes[p.wall].push((foot.clone(), lo[2] + lift, hi[2] + lift));
+                                push_void(
+                                    &mut void_boxes,
+                                    &mut through,
+                                    p.wall,
+                                    &foot,
+                                    (o, d),
+                                    lo[2] + lift,
+                                    hi[2] + lift,
+                                );
                                 continue;
                             }
                             let ring: Vec<(f64, f64)> = [
@@ -2219,12 +2225,28 @@ pub fn build_scene_with_areas(
                                 opo_recipe::LineString::from(ring),
                                 vec![],
                             )]);
-                            void_boxes[p.wall].push((rect, lo[2] + lift, hi[2] + lift));
+                            push_void(
+                                &mut void_boxes,
+                                &mut through,
+                                p.wall,
+                                &rect,
+                                (o, d),
+                                lo[2] + lift,
+                                hi[2] + lift,
+                            );
                         }
                     }
                     Some(v) => {
                         if let Some((lo, hi)) = opo_recipe::chord::bounds(v) {
-                            void_boxes[p.wall].push((foot.clone(), lo[2] + lift, hi[2] + lift));
+                            push_void(
+                                &mut void_boxes,
+                                &mut through,
+                                p.wall,
+                                &foot,
+                                (o, d),
+                                lo[2] + lift,
+                                hi[2] + lift,
+                            );
                         }
                     }
                     None => {}
@@ -2557,8 +2579,65 @@ pub fn build_scene_with_areas(
             })
             .collect();
     }
-    let mut elements = if others.is_empty() {
-        Vec::new()
+    // Added and subtracted solids (proposal 0047), worked out on the wall as it is after its
+    // joins and openings. A solid that is added joins the core layer before the cuts between
+    // elements, so the openings of its wall (through its whole depth) and the other elements cut
+    // it as they cut that layer (proposal 0058). The subtracts are applied after the cuts, below.
+    let mut problems_of: Vec<Vec<String>> = vec![Vec::new(); scene_walls.len()];
+    let mut pre: Vec<Option<opo_recipe::solids::Worked>> =
+        (0..scene_walls.len()).map(|_| None).collect();
+    let mut added: Vec<Vec<opo_recipe::solids::Added>> = vec![Vec::new(); scene_walls.len()];
+    for (i, sw) in scene_walls.iter().enumerate() {
+        let Some(list) = walls[i].solid_list() else {
+            continue;
+        };
+        let (entries, mut problems) = opo_recipe::solids::parse(&list);
+        pre[i] = opo_recipe::solids::work_out(entries, &sw.body, &mut problems);
+        if let (Some(worked), None) = (&pre[i], &plans[i].curve) {
+            let mut mine = worked.added();
+            // A wall under a top line or a top face, or over a bottom line, has them cut what it
+            // adds, as it cuts its own layers.
+            let shape = shaped::WallShape {
+                plan: &plans[i],
+                line: top_lines[i].as_ref(),
+                under: bottom_lines[i].as_ref(),
+                face: faces[i].as_ref(),
+                base: walls[i]
+                    .value("bottom")
+                    .ok()
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0),
+                top: plans[i].top,
+            };
+            if shape.is_shaped() {
+                mine = trim_added(&shape, mine);
+                pre[i] = Some(
+                    worked.with_cut(
+                        mine.iter()
+                            .map(|a| (a.index, (a.body.clone(), a.pieces.clone())))
+                            .collect(),
+                    ),
+                );
+                mine.retain(|a| !a.pieces.is_empty());
+            }
+            added[i] = mine;
+        }
+        problems_of[i] = problems;
+    }
+    let (mut elements, left) = if others.is_empty() {
+        // No other element: only the openings of the wall cut what the list adds.
+        let left = (0..scene_walls.len())
+            .map(|i| {
+                added[i]
+                    .iter()
+                    .map(|a| AddedLeft {
+                        index: a.index,
+                        left: through_cut(a.body.clone(), a.pieces.clone(), &through[i]),
+                    })
+                    .collect()
+            })
+            .collect();
+        (Vec::new(), left)
     } else {
         cut_elements(
             walls,
@@ -2570,43 +2649,54 @@ pub fn build_scene_with_areas(
             lod,
             whole,
             (&top_lines, &bottom_lines, &faces),
+            &added,
+            &through,
         )?
     };
-    // Added and subtracted solids (proposal 0047), after the joins, the openings and the cuts
-    // between elements. A subtract is one more cutter of the wall's solid; the plan layers lose
-    // its section at the plan cut; the layers cut between elements, the vertical section and
-    // the volume of each layer follow the same list below.
-    let mut lists: Vec<Option<(opo_recipe::solids::Worked, Vec<Body>)>> =
+    // The list on the wall as it is after the cuts. A subtract is one more cutter of the wall's
+    // solid; the plan layers lose its section at the plan cut; the layers cut between elements,
+    // the vertical section and the volume of each layer follow the same list below.
+    let mut lists: Vec<Option<(opo_recipe::solids::Worked, Vec<Body>, f64)>> =
         (0..scene_walls.len()).map(|_| None).collect();
     for (i, sw) in scene_walls.iter_mut().enumerate() {
-        let Some(list) = walls[i].solid_list() else {
+        let Some(uncut) = pre[i].take() else {
+            sw.notes.append(&mut problems_of[i]);
             continue;
         };
-        let (entries, mut problems) = opo_recipe::solids::parse(&list);
+        let mut problems = std::mem::take(&mut problems_of[i]);
         // What was cut from the wall before the list: its openings and the cuts of the others.
         let before = match &sw.body {
             Body::Difference { minus, .. } => minus.clone(),
             _ => Vec::new(),
         };
-        // The solid of an IFC file: before the openings, with the list.
+        // The solid of an IFC file: before the openings, with the list. An IFC opening is an
+        // element of its own that voids the wall, so what the list adds is cut by the openings
+        // of the wall here, through its whole depth, and the file holds what the engine builds.
         let leaf = match &sw.body {
             Body::Difference { from, .. } => from.as_ref().clone(),
             b => b.clone(),
         };
-        let kept = entries.clone();
-        if let Some((body, worked)) =
-            opo_recipe::solids::apply_to_body(entries, &sw.body, &mut problems)
-        {
+        let for_ifc = uncut.with_cut(
+            added[i]
+                .iter()
+                .map(|a| {
+                    (
+                        a.index,
+                        through_cut(a.body.clone(), a.pieces.clone(), &through[i]),
+                    )
+                })
+                .collect(),
+        );
+        let worked = uncut.with_cut(left[i].iter().map(|l| (l.index, l.left.clone())).collect());
+        for position in worked.vanished() {
+            problems.push(format!(
+                "solids: entry {position} (add): nothing of the solid is left after the openings \
+                 of the wall and the cuts between elements, so it is not drawn"
+            ));
+        }
+        if let Some(body) = worked.apply_to_body(&sw.body, &mut problems) {
             sw.body = body;
-            sw.listed = opo_recipe::solids::apply_to_body(kept, &leaf, &mut Vec::new())
-                .map(|(b, _)| b)
-                .or(Some(leaf));
-            if worked.adds_reach_into(&before) {
-                sw.listed_refusal = Some(
-                    "an added solid reaches into an opening of the wall; an IFC opening voids the                      whole wall, so the file cannot hold the wall as the engine builds it"
-                        .into(),
-                );
-            }
+            sw.listed = for_ifc.apply_to_body(&leaf, &mut Vec::new()).or(Some(leaf));
             let z = opo_recipe::derive::cut_height(&walls[i].ev);
             let core = walls[i]
                 .value("core_index")
@@ -2700,7 +2790,7 @@ pub fn build_scene_with_areas(
                  each layer (proposal 0047)"
                     .into(),
             );
-            lists[i] = Some((worked, before));
+            lists[i] = Some((worked, before, uncut.added_volume()));
         }
         sw.notes.extend(problems);
     }
@@ -2719,7 +2809,7 @@ pub fn build_scene_with_areas(
         };
         // What was cut from the wall without the list: the list is applied to each layer below.
         let minus = match (&lists[i], &sw.body) {
-            (Some((_, before)), _) => before.clone(),
+            (Some((_, before, _)), _) => before.clone(),
             (None, Body::Difference { minus, .. }) => minus.clone(),
             _ => Vec::new(),
         };
@@ -2749,7 +2839,7 @@ pub fn build_scene_with_areas(
             // The list (proposal 0047): the layer loses every entry that overlaps it, and the
             // core layer (or the only one) gains what is added, as the wall's solid does. The
             // volume is exact, or the layers are not measured (the list says why in the notes).
-            if let Some((worked, _)) = &lists[i] {
+            if let Some((worked, _, uncut_added)) = &lists[i] {
                 let gains = core.is_none() || core == Some(k + 1);
                 if let Some((body, _)) = worked.apply_to_solid(&left, gains) {
                     left = body;
@@ -2769,7 +2859,7 @@ pub fn build_scene_with_areas(
                     net = left.volume() + worked.added_volume();
                 }
                 if gains {
-                    gross += worked.added_volume();
+                    gross += uncut_added;
                 }
             }
             volumes.push([gross, net]);
@@ -2784,6 +2874,25 @@ pub fn build_scene_with_areas(
         objects: scene_objects,
         elements,
     })
+}
+
+/// Record an opening of a wall as a prism for the cuts between elements, and as a band across
+/// the wall that goes through the whole depth of whatever the list of the wall adds (proposal
+/// 0058). `at` is the point of the wall's path where the opening stands and the direction along
+/// the wall there.
+fn push_void(
+    void_boxes: &mut [Vec<elements::Void>],
+    through: &mut [Vec<elements::Through>],
+    wall: usize,
+    foot: &opo_recipe::MultiPolygon<f64>,
+    at: ([f64; 2], [f64; 2]),
+    low: f64,
+    high: f64,
+) {
+    void_boxes[wall].push((foot.clone(), low, high));
+    if let Some(band) = elements::Through::of(foot, at.0, at.1, low, high) {
+        through[wall].push(band);
+    }
 }
 
 /// The plan footprint of straight-edged convex solids: the union of their outlines in plan.
@@ -2828,6 +2937,109 @@ type WallShapes<'a> = (
     &'a [Option<opo_recipe::top_line::Face>],
 );
 
+/// The solids a wall's list adds, cut to the wall's own shape (proposal 0058): under its top line
+/// and top face and over its bottom line. The pieces are clipped exactly; the exact solid loses
+/// the prisms above the line and the face and below the bottom line.
+fn trim_added(
+    sh: &shaped::WallShape<'_>,
+    added: Vec<opo_recipe::solids::Added>,
+) -> Vec<opo_recipe::solids::Added> {
+    added
+        .into_iter()
+        .map(|mut a| {
+            let pieces: Vec<opo_recipe::convex::Convex> =
+                a.pieces.iter().flat_map(|c| sh.trim_added(c)).collect();
+            a.body = shape_cutters(sh, &a.pieces)
+                .into_iter()
+                .fold(a.body, cut_from);
+            a.pieces = pieces;
+            a
+        })
+        .collect()
+}
+
+/// The solids above the top line and the top face of a wall and below its bottom line, over the
+/// plan area of `pieces`, to be cut from a solid the wall's list adds.
+fn shape_cutters(sh: &shaped::WallShape<'_>, pieces: &[opo_recipe::convex::Convex]) -> Vec<Body> {
+    let p0 = sh.plan.path[0];
+    let u = opo_recipe::joins::point_at(&sh.plan.path, 0.0).1;
+    let n = [-u[1], u[0]];
+    let (mut b, mut z) = (
+        [
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ],
+        (f64::INFINITY, f64::NEG_INFINITY),
+    );
+    for q in pieces.iter().flat_map(|p| p.points()) {
+        let (dx, dy) = (q[0] - p0[0], q[1] - p0[1]);
+        let (s, t) = (dx * u[0] + dy * u[1], dx * n[0] + dy * n[1]);
+        b = [b[0].min(s), b[1].max(s), b[2].min(t), b[3].max(t)];
+        z = (z.0.min(q[2]), z.1.max(q[2]));
+    }
+    if !b.iter().all(|v| v.is_finite()) {
+        return Vec::new();
+    }
+    let b = [b[0] - 0.5, b[1] + 0.5, b[2] - 0.5, b[3] + 0.5];
+    let world = |s: f64, t: f64| [p0[0] + u[0] * s + n[0] * t, p0[1] + u[1] * s + n[1] * t];
+    let across = b[3] - b[2];
+    let section = |outline: Vec<[f64; 2]>| {
+        let points: Vec<[f64; 3]> = outline
+            .iter()
+            .map(|q| {
+                let w = world(q[0], b[2]);
+                [w[0], w[1], q[1]]
+            })
+            .collect();
+        Body::Extrusion {
+            outer: opo_recipe::exact::Loop::polygon(&points),
+            holes: Vec::new(),
+            direction: [n[0] * across, n[1] * across, 0.0],
+        }
+    };
+    let mut out = Vec::new();
+    if let Some(line) = sh.line {
+        let mut outline: Vec<[f64; 2]> = line
+            .top_between(b[0], b[1])
+            .into_iter()
+            .map(|q| [q[0], sh.base + q[1]])
+            .collect();
+        let high = outline.iter().fold(z.1, |m, q| m.max(q[1])) + 1.0;
+        outline.extend([[b[1], high], [b[0], high]]);
+        out.push(section(outline));
+    }
+    if let Some(under) = sh.under {
+        let mut outline: Vec<[f64; 2]> = under
+            .top_between(b[0], b[1])
+            .into_iter()
+            .map(|q| [q[0], sh.base + q[1]])
+            .collect();
+        let low = outline.iter().fold(z.0, |m, q| m.min(q[1])) - 1.0;
+        outline.extend([[b[1], low], [b[0], low]]);
+        out.push(section(outline));
+    }
+    if let Some(face) = sh.face {
+        let rect = opo_recipe::MultiPolygon(vec![opo_recipe::Polygon::new(
+            opo_recipe::LineString::from(
+                [(b[0], b[2]), (b[1], b[2]), (b[1], b[3]), (b[0], b[3])]
+                    .iter()
+                    .map(|(s, t)| {
+                        let w = world(*s, *t);
+                        (w[0], w[1])
+                    })
+                    .collect::<Vec<_>>(),
+            ),
+            vec![],
+        )]);
+        if let Some(c) = face_cutter(sh.plan, face, &rect, sh.base, z.1 - sh.base) {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// One layer of a shaped wall (a top line, a bottom line, a top face) as an exact solid: its plan
 /// region between the wall's base and flat top, under the line and the face.
 fn shaped_layer_body(
@@ -2866,7 +3078,9 @@ fn cut_elements(
     lod: Lod,
     whole: &[(usize, usize)],
     shapes: WallShapes<'_>,
-) -> Result<Vec<SceneElement>, Error> {
+    added: &[Vec<opo_recipe::solids::Added>],
+    through: &[Vec<elements::Through>],
+) -> Result<(Vec<SceneElement>, Vec<Vec<AddedLeft>>), Error> {
     let heights = |w: &Evaluated<'_>| -> Result<(f64, f64), Error> {
         let n = |k: &str| {
             w.value(k)?
@@ -2909,6 +3123,12 @@ fn cut_elements(
                     );
                 }
             }
+            // Each solid the wall's list adds (proposal 0058) joins the core layer: it is one
+            // more core layer of the wall, so the cuts between elements cut it as they cut the
+            // core layer.
+            for a in &added[spans.len() - 1] {
+                element.layers.push(added_layer(&a.pieces));
+            }
             element
         });
     }
@@ -2921,12 +3141,46 @@ fn cut_elements(
     // The original solid of a layer, by (element, layer), for the layers that cut it.
     let body_of = |(e, l): (usize, usize)| -> Option<Body> {
         if e < walls.len() {
+            // A layer past those of the wall is a solid its list adds.
+            if let Some(a) = l
+                .checked_sub(joined[e].layers.len())
+                .and_then(|j| added[e].get(j))
+            {
+                return Some(a.body.clone());
+            }
             let layer = all[e].layers.get(l)?;
             elements::extruded(&layer.region, layer.bottom, layer.top)
         } else {
             reads[e - walls.len()].original.get(l).cloned()
         }
     };
+    // What is left of each added solid: cut by the other elements as the core layer is, then
+    // by the openings of its wall through its whole depth.
+    let left: Vec<Vec<AddedLeft>> = (0..walls.len())
+        .map(|i| {
+            let n = joined[i].layers.len();
+            added[i]
+                .iter()
+                .enumerate()
+                .map(|(j, a)| {
+                    let c = &result[i][n + j];
+                    let pieces: Vec<opo_recipe::convex::Convex> = match &c.solids {
+                        Some(s) => s.clone(),
+                        None => c
+                            .pieces
+                            .iter()
+                            .flat_map(|(lo, hi, r)| cuts::region_solids(r, *lo, *hi))
+                            .collect(),
+                    };
+                    let body = elements::difference(&a.body, &c.beaten_by, &body_of);
+                    AddedLeft {
+                        index: a.index,
+                        left: through_cut(body, pieces, &through[i]),
+                    }
+                })
+                .collect()
+        })
+        .collect();
     for (i, sw) in scene_walls.iter_mut().enumerate() {
         if plans[i].curve.is_some() {
             continue;
@@ -3013,11 +3267,95 @@ fn cut_elements(
             };
         }
     }
-    Ok(reads
+    Ok((
+        reads
+            .iter()
+            .enumerate()
+            .map(|(k, r)| elements::result(r, &result[walls.len() + k], &body_of))
+            .collect(),
+        left,
+    ))
+}
+
+/// What is left of a solid the list of a wall adds, after the cuts of a scene (see
+/// [`opo_recipe::solids::Worked::with_cut`]).
+struct AddedLeft {
+    /// The entry, as [`opo_recipe::solids::Added::index`].
+    index: usize,
+    /// Its exact solid and its pieces.
+    left: (Body, Vec<opo_recipe::convex::Convex>),
+}
+
+/// The layer of the wall that a solid the list adds stands for in the cuts between elements:
+/// a core layer of its own, made of the solid's pieces.
+fn added_layer(pieces: &[opo_recipe::convex::Convex]) -> cuts::Layer {
+    let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+    for p in pieces {
+        let [a, b] = p.bounds();
+        for k in 0..3 {
+            lo[k] = lo[k].min(a[k]);
+            hi[k] = hi[k].max(b[k]);
+        }
+    }
+    cuts::Layer {
+        region: footprint_of_pieces(pieces)
+            .to_polygons()
+            .unwrap_or_else(|| opo_recipe::MultiPolygon(Vec::new())),
+        bottom: lo[2],
+        top: hi[2],
+        core: true,
+        solid: Some(pieces.to_vec()),
+    }
+}
+
+/// A solid the list adds, cut by the openings of its wall through its whole depth, also where it
+/// stands proud of the wall (proposal 0058).
+fn through_cut(
+    body: Body,
+    pieces: Vec<opo_recipe::convex::Convex>,
+    bands: &[elements::Through],
+) -> (Body, Vec<opo_recipe::convex::Convex>) {
+    let room: Vec<[f64; 2]> = pieces
         .iter()
-        .enumerate()
-        .map(|(k, r)| elements::result(r, &result[walls.len() + k], &body_of))
-        .collect())
+        .flat_map(|p| p.points().map(|q| [q[0], q[1]]).collect::<Vec<_>>())
+        .collect();
+    let mut left = pieces;
+    let mut minus = Vec::new();
+    for band in bands {
+        let Some((foot, lo, hi)) = band.prism(&room) else {
+            continue;
+        };
+        let cutters = cuts::region_solids(&foot, lo, hi);
+        let before = left.len();
+        let hit = left
+            .iter()
+            .any(|p| cutters.iter().any(|c| p.meet(c).is_some()));
+        let _ = before;
+        if !hit {
+            continue;
+        }
+        for c in &cutters {
+            left = left.iter().flat_map(|p| p.minus(c)).collect();
+        }
+        if let Some(b) = elements::extruded(&foot, lo, hi) {
+            minus.push(b);
+        }
+    }
+    let body = if minus.is_empty() {
+        body
+    } else {
+        match body {
+            Body::Difference { from, minus: mut m } => {
+                m.extend(minus);
+                Body::Difference { from, minus: m }
+            }
+            b => Body::Difference {
+                from: Box::new(b),
+                minus,
+            },
+        }
+    };
+    (body, left)
 }
 
 #[cfg(test)]
