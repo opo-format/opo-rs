@@ -70,6 +70,24 @@ def part_meshes(e, settings):
     return parts
 
 
+def cut_parts(e, parts, settings):
+    """The parts of an element with its openings taken out of each (the parts' items carry none:
+    a ceiling with an opening for a light). A part that cannot be cut stays as it is."""
+    cutters = [
+        mesh_of(ifcopenshell.geom.create_shape(settings, r.RelatedOpeningElement))
+        for r in e.HasOpenings
+    ]
+    cut = []
+    for name, mesh in parts:
+        try:
+            for c in cutters:
+                mesh = trimesh.boolean.difference([mesh, c], engine="manifold")
+        except (RuntimeError, ValueError):
+            pass
+        cut.append((name, mesh))
+    return cut
+
+
 def with_openings(e, plain, settings):
     """The element with each of its openings taken out one at a time, as IFC defines it.
 
@@ -110,6 +128,8 @@ def main(path):
         if m is None:
             named = part_meshes(e, settings)
             m = mesh_of(s)
+            if named and e.HasOpenings:
+                named = cut_parts(e, named, settings)
         # An element can be several closed pieces (a door's leaf and frame, a window's panes).
         # Parts the IFC names are compared by name, so a board can be told from a frame.
         for name, mesh in named or [(None, m)]:
