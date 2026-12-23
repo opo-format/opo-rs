@@ -22,11 +22,16 @@ fn fixtures() -> PathBuf {
 fn fixtures_ready() -> Option<PathBuf> {
     let root = fixtures();
     if root.join("examples/hosted/ceiling-terminal").exists() {
-        Some(root)
-    } else {
-        eprintln!("skipped: no hosted ceiling fixtures in {}", root.display());
-        None
+        return Some(root);
     }
+    // On CI (the variable `CI` is set) a missing fixture is a failure, never a skip.
+    assert!(
+        std::env::var_os("CI").is_none(),
+        "no hosted ceiling fixtures in {}: the opo-spec checkout is too old",
+        root.display()
+    );
+    eprintln!("skipped: no hosted ceiling fixtures in {}", root.display());
+    None
 }
 
 /// The built library next to this repository (`OPO_LIBRARY_BUILD`, or `../library/build`),
@@ -50,6 +55,13 @@ fn library_build() -> Option<PathBuf> {
         && ["light-fixture", "air-terminal", "fire-sprinkler-head"]
             .into_iter()
             .all(hung_under_host);
+    // `OPO_REQUIRE_CEILING_LIBRARY` is set where a library build is always there (the CI job
+    // that builds the library): a missing or old build is a failure, never a skip.
+    assert!(
+        ready || std::env::var_os("OPO_REQUIRE_CEILING_LIBRARY").is_none(),
+        "OPO_REQUIRE_CEILING_LIBRARY is set but {} has no library build with ceiling objects",
+        dir.display()
+    );
     if !ready {
         eprintln!(
             "skipped: no library build with ceiling objects at {} (set OPO_LIBRARY_BUILD)",
