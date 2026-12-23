@@ -161,3 +161,45 @@ fn a_section_cuts_an_object_on_the_floor() {
         "the table is not in the section"
     );
 }
+
+/// A curved or hollow part (the washbasin's bowl is a difference of curved solids) is drawn in
+/// a section, and nothing is left out without being named on stderr.
+#[test]
+fn a_section_draws_a_hollow_curved_part() {
+    let build = std::env::var_os("OPO_LIBRARY_BUILD")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../library/build")
+        });
+    if !build
+        .join("library/objects/sanitary-washbasin/object.ifcx")
+        .exists()
+    {
+        assert!(
+            std::env::var_os("OPO_REQUIRE_CEILING_LIBRARY").is_none(),
+            "no library build at {}",
+            build.display()
+        );
+        eprintln!("skipped: no library build at {}", build.display());
+        return;
+    }
+    let file = std::env::temp_dir().join(format!("opo-basin-sec-{}.json", std::process::id()));
+    let spec = json!({
+        "root": build,
+        "walls": [],
+        "objects": [{"folder": "library/objects/sanitary-washbasin", "at": [0.0, 0.0], "angle": 0}],
+    });
+    std::fs::write(&file, spec.to_string()).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_opo"))
+        .arg("section")
+        .arg(&file)
+        .args(["--axis", "x", "--at", "0.0"])
+        .output()
+        .unwrap();
+    std::fs::remove_file(&file).ok();
+    assert!(out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!err.contains("left out"), "{err}");
+    let svg = String::from_utf8(out.stdout).unwrap();
+    assert!(svg.matches("<path").count() + svg.matches("<polygon").count() > 0);
+}
