@@ -1732,61 +1732,119 @@ fn strips(
 /// one solid from its base to its top, each object's opening is cut out of its wall, and each
 /// object's parts, plan symbols and plan cut (at `lod`) are placed in the world. Heights
 /// are measured from the storey the walls were evaluated on ([`Context`]).
+///
+/// This is the simplest call. For joins, other elements or objects in slabs, build a
+/// [`SceneInput`] and call [`build_scene_with`].
 pub fn build_scene(
     walls: &[&Evaluated<'_>],
     objects: &[Placement<'_, '_>],
     lod: Lod,
 ) -> Result<Scene, Error> {
-    build_scene_with_joins(walls, objects, lod, &[])
+    build_scene_with(&SceneInput::new(lod).with_walls(walls).with_objects(objects))
 }
 
-/// [`build_scene`] with the application's choice of how walls meet at some wall ends
-/// (proposal 0009): `none`, `mitre` or `butt`. The wall placed first in `walls` runs through
-/// at a butt.
-pub fn build_scene_with_joins(
-    walls: &[&Evaluated<'_>],
-    objects: &[Placement<'_, '_>],
-    lod: Lod,
-    joins: &[opo_recipe::joins::JoinOverride],
-) -> Result<Scene, Error> {
-    build_scene_with_elements(walls, objects, &[], lod, joins, &[])
-}
-
-/// [`build_scene_with_joins`] with the other elements of the scene: slabs, columns and the
-/// like (proposal 0011). Where elements share space, one keeps it and the other loses it,
-/// layer by layer, by the table of the proposal ([`cuts`]); each wall's cut layers are in
-/// [`SceneWall::cut`] and each other element's in [`Scene::elements`]. A wall that loses
-/// something is cut in its solid too. `others` must be passed in a stable order: where the
-/// table says "the one listed first", that is the one first in `others`. `whole` lists pairs
-/// that the application wants left whole, as positions in the list of all elements: the
-/// walls first, then `others`.
+/// What goes into a scene, for [`build_scene_with`]. [`SceneInput::new`] takes the level of
+/// detail; everything else is empty until set with a `with_*` method, so a feature added later
+/// does not break callers.
 ///
-/// An element whose layers are not prisms (an arc, a slope) is left whole and cuts nothing;
-/// sloped slabs and roofs are a later slice. Walls along arcs are left whole too.
-pub fn build_scene_with_elements(
-    walls: &[&Evaluated<'_>],
-    objects: &[Placement<'_, '_>],
-    others: &[&Evaluated<'_>],
-    lod: Lod,
-    joins: &[opo_recipe::joins::JoinOverride],
-    whole: &[(usize, usize)],
-) -> Result<Scene, Error> {
-    build_scene_with_areas(walls, objects, others, &[], lod, joins, whole)
+/// - `walls`: joined in plan (proposal 0006); the wall placed first runs through at a butt.
+/// - `objects`: placed in the walls.
+/// - `others`: the other elements of the scene, slabs, columns and the like (proposal 0011).
+///   Where elements share space, one keeps it and the other loses it, layer by layer, by the
+///   table of the proposal ([`cuts`]); each wall's cut layers are in [`SceneWall::cut`] and
+///   each other element's in [`Scene::elements`]. A wall that loses something is cut in its
+///   solid too. `others` must be passed in a stable order: where the table says "the one
+///   listed first", that is the one first in `others`. An element whose layers are not prisms
+///   (an arc, a slope) is left whole and cuts nothing. Walls along arcs are left whole too.
+/// - `area_objects`: objects placed in the slabs, coverings and roofs of `others` (proposal
+///   0048): each cuts its host by its own void, as far as the void goes. They come in
+///   [`Scene::objects`] after those placed in walls, in the order given.
+/// - `joins`: the application's choice of how walls meet at some wall ends (proposal 0009):
+///   `none`, `mitre` or `butt`.
+/// - `whole`: pairs of elements that the application wants left whole, as positions in the
+///   list of all elements: the walls first, then `others`.
+#[derive(Clone, Copy)]
+#[non_exhaustive]
+pub struct SceneInput<'a> {
+    /// The walls.
+    pub walls: &'a [&'a Evaluated<'a>],
+    /// The objects placed in the walls.
+    pub objects: &'a [Placement<'a, 'a>],
+    /// The other elements.
+    pub others: &'a [&'a Evaluated<'a>],
+    /// The objects placed in the other elements.
+    pub area_objects: &'a [AreaPlacement<'a, 'a>],
+    /// The level of detail.
+    pub lod: Lod,
+    /// The application's join choices.
+    pub joins: &'a [opo_recipe::joins::JoinOverride],
+    /// Pairs of elements left whole.
+    pub whole: &'a [(usize, usize)],
 }
 
-/// [`build_scene_with_elements`] with objects placed in the slabs, coverings and roofs of
-/// `others` (proposal 0048): each cuts its host by its own void, as far as the void goes. The
-/// objects come in [`Scene::objects`] after those placed in walls, in the order given.
-#[allow(clippy::too_many_arguments)]
-pub fn build_scene_with_areas(
-    walls: &[&Evaluated<'_>],
-    objects: &[Placement<'_, '_>],
-    others: &[&Evaluated<'_>],
-    area_objects: &[AreaPlacement<'_, '_>],
-    lod: Lod,
-    joins: &[opo_recipe::joins::JoinOverride],
-    whole: &[(usize, usize)],
-) -> Result<Scene, Error> {
+impl<'a> SceneInput<'a> {
+    /// An empty scene at `lod`.
+    pub fn new(lod: Lod) -> Self {
+        SceneInput {
+            walls: &[],
+            objects: &[],
+            others: &[],
+            area_objects: &[],
+            lod,
+            joins: &[],
+            whole: &[],
+        }
+    }
+
+    /// Set the walls.
+    pub fn with_walls(mut self, walls: &'a [&'a Evaluated<'a>]) -> Self {
+        self.walls = walls;
+        self
+    }
+
+    /// Set the objects placed in the walls.
+    pub fn with_objects(mut self, objects: &'a [Placement<'a, 'a>]) -> Self {
+        self.objects = objects;
+        self
+    }
+
+    /// Set the other elements (slabs, columns and the like).
+    pub fn with_others(mut self, others: &'a [&'a Evaluated<'a>]) -> Self {
+        self.others = others;
+        self
+    }
+
+    /// Set the objects placed in the other elements.
+    pub fn with_area_objects(mut self, area_objects: &'a [AreaPlacement<'a, 'a>]) -> Self {
+        self.area_objects = area_objects;
+        self
+    }
+
+    /// Set how walls meet at some ends.
+    pub fn with_joins(mut self, joins: &'a [opo_recipe::joins::JoinOverride]) -> Self {
+        self.joins = joins;
+        self
+    }
+
+    /// Set the pairs of elements left whole.
+    pub fn with_whole(mut self, whole: &'a [(usize, usize)]) -> Self {
+        self.whole = whole;
+        self
+    }
+}
+
+/// Build a scene from a [`SceneInput`]; see there for what each part does. This is the one
+/// way to build a scene with joins, other elements or objects in them.
+pub fn build_scene_with(input: &SceneInput<'_>) -> Result<Scene, Error> {
+    let SceneInput {
+        walls,
+        objects,
+        others,
+        area_objects,
+        lod,
+        joins,
+        whole,
+    } = *input;
     for a in area_objects {
         if a.host >= others.len() {
             return Err(Error(format!(

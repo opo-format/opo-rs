@@ -7,7 +7,7 @@
 use std::path::PathBuf;
 
 use opo_engine::{
-    Evaluated, Library, Object, Placement, Scene, build_scene, build_scene_with_elements,
+    Evaluated, Library, Object, Placement, Scene, SceneInput, build_scene, build_scene_with,
 };
 use opo_model::Lod;
 use serde_json::{Map, Value, json};
@@ -200,7 +200,12 @@ fn what_a_wall_adds_cuts_a_slab_as_the_core_layer_does() {
         let id = case["id"].as_str().unwrap();
         let want = &case["expected"];
         let w = evaluate(&lib, &object, &doc, case, None);
-        let scene = build_scene_with_elements(&[&w], &[], &[&s], Lod::Medium, &[], &[]).unwrap();
+        let scene = build_scene_with(
+            &SceneInput::new(Lod::Medium)
+                .with_walls(&[&w])
+                .with_others(&[&s]),
+        )
+        .unwrap();
         near(
             &format!("{id}: wall"),
             scene.walls[0].body.exact_volume().unwrap(),

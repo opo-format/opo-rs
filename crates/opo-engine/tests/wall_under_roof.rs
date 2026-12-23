@@ -4,7 +4,7 @@
 
 use std::path::PathBuf;
 
-use opo_engine::{Body, Evaluated, Library, Object, build_scene, build_scene_with_elements};
+use opo_engine::{Body, Evaluated, Library, Object, SceneInput, build_scene, build_scene_with};
 use opo_model::Lod;
 use serde_json::{Map, Value, json};
 
@@ -77,7 +77,12 @@ fn a_wall_under_a_slab_ends_at_its_underside_and_shares_no_space() {
     );
     let w = wall(&lib, &wo, json!({"top_face_height": 3}));
     let s = slab(&lib, &so, rect([-1.0, 5.0], [-1.0, 1.0]), 3.26);
-    let r = build_scene_with_elements(&[&w], &[], &[&s], Lod::Medium, &[], &[]).unwrap();
+    let r = build_scene_with(
+        &SceneInput::new(Lod::Medium)
+            .with_walls(&[&w])
+            .with_others(&[&s]),
+    )
+    .unwrap();
     let cut: Vec<f64> = r.walls[0].cut.iter().map(|p| p.volume).collect();
     // The wall is as high as the face (3 m), not as high as its flat top (8 m).
     near(cut[0], 0.02 * 4.0 * 3.0);
@@ -104,7 +109,12 @@ fn a_wall_under_a_roof_slope_follows_the_slope() {
     );
     // A slab far from the wall, so that the cuts run but touch nothing.
     let s = slab(&lib, &so, rect([10.0, 12.0], [10.0, 12.0]), 3.26);
-    let r = build_scene_with_elements(&[&w], &[], &[&s], Lod::Medium, &[], &[]).unwrap();
+    let r = build_scene_with(
+        &SceneInput::new(Lod::Medium)
+            .with_walls(&[&w])
+            .with_others(&[&s]),
+    )
+    .unwrap();
     let cut: Vec<f64> = r.walls[0].cut.iter().map(|p| p.volume).collect();
     let area = 3.0 * 4.0 + 0.5 * 4.0 * 4.0;
     near(cut[1], 0.2 * area);

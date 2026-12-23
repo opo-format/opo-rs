@@ -765,9 +765,12 @@ fn scene_section(args: &[String]) -> Result<bool, String> {
         .collect::<Result<Vec<_>, _>>()?;
     let wall_refs: Vec<_> = walls.iter().collect();
     let element_refs: Vec<_> = elements.iter().collect();
-    let scene =
-        opo_engine::build_scene_with_elements(&wall_refs, &[], &element_refs, lod, &[], &[])
-            .map_err(|e| e.to_string())?;
+    let scene = opo_engine::build_scene_with(
+        &opo_engine::SceneInput::new(lod)
+            .with_walls(&wall_refs)
+            .with_others(&element_refs),
+    )
+    .map_err(|e| e.to_string())?;
     // The view: for x, (u, v) = (-y, z) looking towards +x; for y, (x, z).
     let (n, c) = if axis == 'x' {
         ([1.0, 0.0, 0.0], at)
@@ -1253,14 +1256,12 @@ fn exact(args: &[String]) -> Result<bool, String> {
         opo_ifc::write_scene_with_areas(&walls, &hosted, &free, &[], &areas, &options)
             .map_err(|e| e.to_string())?
     } else {
-        let scene = opo_engine::build_scene_with_areas(
-            &wall_refs,
-            &placements,
-            &element_refs,
-            &area_placements,
-            lod,
-            &[],
-            &[],
+        let scene = opo_engine::build_scene_with(
+            &opo_engine::SceneInput::new(lod)
+                .with_walls(&wall_refs)
+                .with_objects(&placements)
+                .with_others(&element_refs)
+                .with_area_objects(&area_placements),
         )
         .map_err(|e| e.to_string())?;
         serde_json::to_string_pretty(&scene).map_err(|e| e.to_string())?

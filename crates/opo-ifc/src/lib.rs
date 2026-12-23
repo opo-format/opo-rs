@@ -980,14 +980,10 @@ pub fn write_scene_with_areas(
             None
         } else {
             Some(
-                opo_engine::build_scene_with_areas(
-                    &[],
-                    &[],
-                    &[f.object],
-                    &placements,
-                    options.lod,
-                    &[],
-                    &[],
+                opo_engine::build_scene_with(
+                    &opo_engine::SceneInput::new(options.lod)
+                        .with_others(&[f.object])
+                        .with_area_objects(&placements),
                 )
                 .map_err(|e| Error(e.to_string()))?,
             )
