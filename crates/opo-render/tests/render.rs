@@ -728,10 +728,7 @@ fn the_plan_of_a_floor_draws_what_lies_under_a_slab_dashed() {
         root: spec.clone(),
     };
     let slab = load_type(&spec.join("library/templates/IfcSlab")).unwrap();
-    let input = |b: serde_json::Value| Input {
-        inputs: serde_json::from_value(b).unwrap(),
-        ..Default::default()
-    };
+    let input = |b: serde_json::Value| Input::new().with_inputs(serde_json::from_value(b).unwrap());
     let floor = run(
         &slab,
         &input(serde_json::json!({
