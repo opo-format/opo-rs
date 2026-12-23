@@ -19,10 +19,7 @@ fn main() {
     let obj = |id: &str| lib.load(&build.join("library/objects").join(id)).unwrap();
     let tpl = |id: &str| lib.load(&build.join("library/templates").join(id)).unwrap();
     let none = Map::new();
-    let level = |z: f64| Context {
-        level_elevation: z,
-        ..Context::default()
-    };
+    let level = |z: f64| Context::new().with_level_elevation(z);
     let (ground, first) = (level(0.0), level(3.0));
     let wall_t = obj("wall-block");
     let door_t = obj("door-single-swing");
@@ -97,10 +94,7 @@ fn main() {
             &none,
             &map(outline),
             None,
-            &Context {
-                level_elevation: 6.0,
-                ..Context::default()
-            },
+            &Context::new().with_level_elevation(6.0),
         )
         .unwrap();
 
@@ -108,13 +102,10 @@ fn main() {
         .iter()
         .zip(&storey_of)
         .enumerate()
-        .map(|(i, (w, s))| Wall {
-            storey: *s,
-            info: Info {
-                key: Some(format!("wall-{i}")),
-                ..Info::default()
-            },
-            ..Wall::new(w)
+        .map(|(i, (w, s))| {
+            Wall::new(w)
+                .with_storey(*s)
+                .with_info(Info::new().with_key(format!("wall-{i}")))
         })
         .collect();
     let hosted: Vec<Hosted> = placed
@@ -123,70 +114,28 @@ fn main() {
         .collect();
     let free = vec![
         Free::new(&slab_ground, [0.0, 0.0]),
-        Free {
-            storey: 1,
-            ..Free::new(&slab_first, [0.0, 0.0])
-        },
-        Free {
-            storey: 0,
-            ..Free::new(&stair, [1.0, 1.0])
-        },
-        Free {
-            storey: 1,
-            height: 3.0,
-            ..Free::new(&roof, [0.0, 0.0])
-        },
+        Free::new(&slab_first, [0.0, 0.0]).with_storey(1),
+        Free::new(&stair, [1.0, 1.0]).with_storey(0),
+        Free::new(&roof, [0.0, 0.0]).with_storey(1).with_height(3.0),
     ];
     let square =
         |x: f64, y: f64, w: f64, h: f64| vec![[x, y], [x + w, y], [x + w, y + h], [x, y + h]];
     let rooms = vec![
-        Room {
-            outline: square(0.1, 0.1, 3.8, 5.8),
-            height: 2.7,
-            predefined_type: Some("INTERNAL".into()),
-            long_name: Some("Living room".into()),
-            info: Info {
-                name: Some("G01".into()),
-                ..Info::default()
-            },
-            ..Room::default()
-        },
-        Room {
-            outline: square(4.1, 0.1, 3.8, 5.8),
-            holes: vec![square(5.0, 2.0, 0.4, 0.4)],
-            height: 2.7,
-            long_name: Some("Kitchen".into()),
-            info: Info {
-                name: Some("G02".into()),
-                ..Info::default()
-            },
-            ..Room::default()
-        },
-        Room {
-            outline: square(0.1, 0.1, 7.8, 5.8),
-            height: 2.7,
-            storey: 1,
-            long_name: Some("Bedroom".into()),
-            info: Info {
-                name: Some("F01".into()),
-                ..Info::default()
-            },
-            ..Room::default()
-        },
+        Room::new(square(0.1, 0.1, 3.8, 5.8), 2.7)
+            .with_predefined_type("INTERNAL")
+            .with_long_name("Living room")
+            .with_info(Info::new().with_name("G01")),
+        Room::new(square(4.1, 0.1, 3.8, 5.8), 2.7)
+            .with_holes(vec![square(5.0, 2.0, 0.4, 0.4)])
+            .with_long_name("Kitchen")
+            .with_info(Info::new().with_name("G02")),
+        Room::new(square(0.1, 0.1, 7.8, 5.8), 2.7)
+            .with_storey(1)
+            .with_long_name("Bedroom")
+            .with_info(Info::new().with_name("F01")),
     ];
-    let options = Options {
-        storeys: vec![
-            Storey {
-                name: "Ground".into(),
-                elevation: 0.0,
-            },
-            Storey {
-                name: "First".into(),
-                elevation: 3.0,
-            },
-        ],
-        ..Options::default()
-    };
+    let options =
+        Options::new().with_storeys(vec![Storey::new("Ground", 0.0), Storey::new("First", 3.0)]);
     let file = opo_ifc::write_scene(&wall_list, &hosted, &free, &rooms, &options).unwrap();
     std::fs::write(&a[1], file).unwrap();
     println!("OK {}", a[1]);

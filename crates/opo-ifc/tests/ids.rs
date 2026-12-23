@@ -20,11 +20,7 @@ fn map(v: Value) -> Map<String, Value> {
 }
 
 fn info(key: &str) -> Info {
-    Info {
-        name: Some(key.into()),
-        key: Some(key.into()),
-        ..Info::default()
-    }
+    Info::new().with_name(key).with_key(key)
 }
 
 /// Three walls "W1".."W3", each with a door "D1".."D3", and a slab "S1". `order` lists the
@@ -58,23 +54,17 @@ fn written(order: &[usize]) -> String {
     let slab = slab_t.evaluate_in(&lib, &none, &none, None, &ctx).unwrap();
     let walls: Vec<Wall<'_, '_>> = order
         .iter()
-        .map(|&n| Wall {
-            info: info(&format!("W{}", n + 1)),
-            ..Wall::new(&evaluated[n].0)
-        })
+        .map(|&n| Wall::new(&evaluated[n].0).with_info(info(&format!("W{}", n + 1))))
         .collect();
     let doors: Vec<Hosted<'_, '_>> = order
         .iter()
         .enumerate()
-        .map(|(at, &n)| Hosted {
-            info: info(&format!("D{}", n + 1)),
-            ..Hosted::new(Placement::new(&evaluated[n].1, at, 2.0))
+        .map(|(at, &n)| {
+            Hosted::new(Placement::new(&evaluated[n].1, at, 2.0))
+                .with_info(info(&format!("D{}", n + 1)))
         })
         .collect();
-    let free = [Free {
-        info: info("S1"),
-        ..Free::new(&slab, [0.0, 0.0])
-    }];
+    let free = [Free::new(&slab, [0.0, 0.0]).with_info(info("S1"))];
     opo_ifc::write_all(&walls, &doors, &free, &Options::default()).unwrap()
 }
 
@@ -165,10 +155,7 @@ fn two_elements_with_one_key_are_an_error() {
     let slab = slab_t
         .evaluate_in(&lib, &Map::new(), &Map::new(), None, &Context::default())
         .unwrap();
-    let twice = Free {
-        info: info("S1"),
-        ..Free::new(&slab, [0.0, 0.0])
-    };
+    let twice = Free::new(&slab, [0.0, 0.0]).with_info(info("S1"));
     let err =
         opo_ifc::write_all(&[], &[], &[twice.clone(), twice], &Options::default()).unwrap_err();
     assert!(err.0.contains("\"S1\""), "{err}");

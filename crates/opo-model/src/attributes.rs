@@ -20,6 +20,7 @@ pub type JsonMap = Map<String, Json>;
 /// `opo::object`: identity of the object (spec §4.1, §4.14).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct Object {
     /// Unique id, such as `opo:library/templates/IfcWall`.
     pub id: String,
@@ -51,6 +52,7 @@ pub struct Object {
 /// `opo::object.kind`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum ObjectKind {
     /// A library object.
     Object,
@@ -64,6 +66,7 @@ pub enum ObjectKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[allow(missing_docs)]
+#[non_exhaustive]
 pub enum Archetype {
     Point,
     Linear,
@@ -79,6 +82,7 @@ pub enum Archetype {
 /// One entry of `opo::object.references`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct Reference {
     /// Role: parametric basis, IFC parameters, norm, rule source…
     pub role: String,
@@ -103,6 +107,7 @@ pub struct Reference {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[allow(missing_docs)]
+#[non_exhaustive]
 pub enum ParameterType {
     Length,
     Angle,
@@ -122,6 +127,7 @@ pub enum ParameterType {
 /// One entry of `opo::parameters`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct Parameter {
     /// snake_case name; property-set parameters use the IFC name (`Pset_…`).
     pub name: String,
@@ -170,6 +176,7 @@ pub struct Parameter {
 /// (proposal 0001 §3).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct Interface {
     /// Interface name: `frame`, `panel`, `node`, `post` or an object's own.
     pub name: String,
@@ -182,6 +189,29 @@ pub struct Interface {
 }
 
 impl Interface {
+    /// An interface called `name` with no inputs and no reports.
+    pub fn new(name: impl Into<String>) -> Self {
+        Interface {
+            name: name.into(),
+            inputs: Vec::new(),
+            reports: Vec::new(),
+        }
+    }
+
+    /// Set the inputs the parent must pass.
+    #[must_use]
+    pub fn with_inputs(mut self, inputs: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.inputs = inputs.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Set the derived values reported back to the parent.
+    #[must_use]
+    pub fn with_reports(mut self, reports: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.reports = reports.into_iter().map(Into::into).collect();
+        self
+    }
+
     /// The inputs and reports a standard interface requires, or `None` for an object's own.
     pub fn standard(name: &str) -> Option<(&'static [&'static str], &'static [&'static str])> {
         Some(match name {
@@ -207,6 +237,7 @@ impl Interface {
 /// `options` of a parameter.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
+#[non_exhaustive]
 pub enum Options {
     /// A list of choices.
     List(Vec<String>),
@@ -217,6 +248,7 @@ pub enum Options {
 /// Parameter limits.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct Limits {
     /// Minimum.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -235,6 +267,7 @@ pub struct Limits {
 /// A step, one value or one per unit system.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
+#[non_exhaustive]
 pub enum Step {
     /// One step for all unit systems.
     One(f64),
@@ -250,6 +283,7 @@ pub enum Step {
 /// A min/max range.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct Range {
     /// Minimum.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -262,6 +296,7 @@ pub struct Range {
 /// One property of a `property_set` parameter.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct PsetProperty {
     /// IFC property name.
     pub name: String,
@@ -278,6 +313,7 @@ pub struct PsetProperty {
 /// One layer of a `layers` value.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct Layer {
     /// Material key.
     pub material: String,
@@ -295,6 +331,7 @@ pub struct Layer {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[allow(missing_docs)]
+#[non_exhaustive]
 pub enum LayerFunction {
     Structure,
     Finish,
@@ -311,6 +348,7 @@ pub enum LayerFunction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[allow(missing_docs)]
+#[non_exhaustive]
 pub enum SlotType {
     Point,
     Polyline,
@@ -359,6 +397,7 @@ pub enum Plane {
 /// One entry of `opo::slots`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct Slot {
     /// snake_case name.
     pub name: String,
@@ -387,6 +426,7 @@ pub struct Slot {
 
 /// Validity rules of a slot.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct SlotRules {
     /// The curve must be open.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -416,6 +456,7 @@ pub struct SlotRules {
 /// `opo::rules`: derived values, checks and rule sets (spec §4.4).
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct Rules {
     /// Derived values, evaluated in order.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -431,6 +472,7 @@ pub struct Rules {
 /// A derived value.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct Derived {
     /// snake_case name.
     pub name: String,
@@ -441,9 +483,28 @@ pub struct Derived {
     pub note: Option<String>,
 }
 
+impl Derived {
+    /// A derived value `name` computed by the FEEL expression `expr`, with no note.
+    pub fn new(name: impl Into<String>, expr: impl Into<Expr>) -> Self {
+        Derived {
+            name: name.into(),
+            expr: expr.into(),
+            note: None,
+        }
+    }
+
+    /// Set the note.
+    #[must_use]
+    pub fn with_note(mut self, note: impl Into<String>) -> Self {
+        self.note = Some(note.into());
+        self
+    }
+}
+
 /// A check.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct Check {
     /// snake_case id.
     pub id: String,
@@ -469,6 +530,7 @@ pub enum Severity {
 /// rule-set node ([`RuleSetNode`], decision 0020).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct RuleSet {
     /// snake_case id (e.g. `accessibility`); formulas read `rules.<id>.<field>`.
     pub id: String,
@@ -491,6 +553,7 @@ pub struct RuleSet {
 /// decision 0020).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct RuleSetNode {
     /// The declared rule-set id it gives values for.
     pub id: String,
@@ -514,6 +577,7 @@ pub struct RuleSetNode {
 /// Where a value comes from (decision 0017).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum ProvenanceStatus {
     /// Taken from a norm.
     Norm,
@@ -530,6 +594,7 @@ pub enum ProvenanceStatus {
 /// One entry of `opo::provenance`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct ProvenanceEntry {
     /// Id of the source in the library's references registry, or a citation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -607,6 +672,7 @@ pub fn check_provenance(p: &Provenance) -> Vec<String> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[allow(missing_docs)]
+#[non_exhaustive]
 pub enum Op {
     Rectangle,
     Polygon,
@@ -779,6 +845,7 @@ impl Op {
 /// One step of `opo::recipe`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct RecipeStep {
     /// snake_case id, referenced by later steps and representations.
     pub id: String,
@@ -803,6 +870,7 @@ pub struct RecipeStep {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[allow(missing_docs)]
+#[non_exhaustive]
 pub enum Context {
     Model,
     Plan,
@@ -829,6 +897,7 @@ pub enum Lod {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[allow(missing_docs)]
+#[non_exhaustive]
 pub enum LineClass {
     Cut,
     Projected,
@@ -842,6 +911,7 @@ pub enum LineClass {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[allow(missing_docs)]
+#[non_exhaustive]
 pub enum Kind {
     Face,
 }
@@ -849,6 +919,7 @@ pub enum Kind {
 /// One entry of `opo::representations`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct Representation {
     /// `context` or `context.lod`, e.g. `model.medium`.
     pub id: String,
@@ -883,6 +954,7 @@ pub struct Representation {
 /// Scale range of a representation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct ScaleRange {
     /// Smallest scale denominator.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -895,6 +967,7 @@ pub struct ScaleRange {
 /// Where a representation comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum RepresentationSource {
     /// Listed recipe items.
     Authored,
@@ -905,6 +978,7 @@ pub enum RepresentationSource {
 /// IFC representation context and target view.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct IfcRepresentation {
     /// Body, Plan, Profile, Axis, Annotation, Box or FootPrint.
     pub context: String,
@@ -916,6 +990,7 @@ pub struct IfcRepresentation {
 /// One item of a representation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct RepresentationItem {
     /// Recipe step id.
     pub geometry: String,
@@ -939,10 +1014,69 @@ pub struct RepresentationItem {
     pub category: Option<PartCategory>,
 }
 
+impl RepresentationItem {
+    /// An item that draws the recipe step `geometry`, with no material, hatch, class, role,
+    /// part or category.
+    pub fn new(geometry: impl Into<String>) -> Self {
+        RepresentationItem {
+            geometry: geometry.into(),
+            material: None,
+            hatch: None,
+            class: None,
+            role: None,
+            part: None,
+            category: None,
+        }
+    }
+
+    /// Set the material key (or FEEL expression).
+    #[must_use]
+    pub fn with_material(mut self, material: impl Into<String>) -> Self {
+        self.material = Some(material.into());
+        self
+    }
+
+    /// Set the hatch key (or FEEL expression).
+    #[must_use]
+    pub fn with_hatch(mut self, hatch: impl Into<String>) -> Self {
+        self.hatch = Some(hatch.into());
+        self
+    }
+
+    /// Set the line class.
+    #[must_use]
+    pub fn with_class(mut self, class: LineClass) -> Self {
+        self.class = Some(class);
+        self
+    }
+
+    /// Set the role.
+    #[must_use]
+    pub fn with_role(mut self, role: impl Into<String>) -> Self {
+        self.role = Some(role.into());
+        self
+    }
+
+    /// Set the part name.
+    #[must_use]
+    pub fn with_part(mut self, part: impl Into<String>) -> Self {
+        self.part = Some(part.into());
+        self
+    }
+
+    /// Set the part category.
+    #[must_use]
+    pub fn with_category(mut self, category: PartCategory) -> Self {
+        self.category = Some(category);
+        self
+    }
+}
+
 /// Part categories (proposal 0005, decision 0027).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[allow(missing_docs)]
+#[non_exhaustive]
 pub enum PartCategory {
     Structure,
     Insulation,
@@ -1095,6 +1229,7 @@ impl LodTable {
 /// How a derived representation is made.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct Derive {
     /// Representation id to derive from.
     pub from: String,
@@ -1113,10 +1248,49 @@ pub struct Derive {
     pub cut_height: Option<String>,
 }
 
+impl Derive {
+    /// A derivation of the representation `from` by `method`, with no excluded parts, no
+    /// exceptions and no cut height of its own.
+    pub fn new(from: impl Into<String>, method: DeriveMethod) -> Self {
+        Derive {
+            from: from.into(),
+            method,
+            exclude_parts: None,
+            lod_exceptions: None,
+            cut_height: None,
+        }
+    }
+
+    /// Set the parts to leave out.
+    #[must_use]
+    pub fn with_exclude_parts(mut self, parts: Vec<String>) -> Self {
+        self.exclude_parts = Some(parts);
+        self
+    }
+
+    /// Set the exceptions to the level-of-detail table.
+    #[must_use]
+    pub fn with_lod_exceptions(
+        mut self,
+        exceptions: std::collections::BTreeMap<PartCategory, Visibility>,
+    ) -> Self {
+        self.lod_exceptions = Some(exceptions);
+        self
+    }
+
+    /// Set the FEEL expression for the cut height.
+    #[must_use]
+    pub fn with_cut_height(mut self, cut_height: impl Into<String>) -> Self {
+        self.cut_height = Some(cut_height.into());
+        self
+    }
+}
+
 /// Derivation methods.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[allow(missing_docs)]
+#[non_exhaustive]
 pub enum DeriveMethod {
     Cut,
     Project,
@@ -1127,6 +1301,7 @@ pub enum DeriveMethod {
 
 /// `opo::host`: host behaviour (spec §4.7). Open: unknown keys are kept in `extra`.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Host {
     /// The object is a host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1159,6 +1334,7 @@ pub struct Host {
 /// One entry of `opo::handles` (spec §4.8).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct Handle {
     /// Parameter it edits (exactly one of `parameter` and `slot`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1193,6 +1369,7 @@ pub struct Handle {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[allow(missing_docs)]
+#[non_exhaustive]
 pub enum HandleKind {
     Points,
     Linear,
@@ -1205,6 +1382,7 @@ pub enum HandleKind {
 /// One entry of `opo::materials` (spec §4.6, decision 0011).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct Material {
     /// Label.
     pub label: String,
@@ -1236,6 +1414,7 @@ pub struct Material {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[allow(missing_docs)]
+#[non_exhaustive]
 pub enum MaterialCategory {
     Concrete,
     Masonry,
@@ -1254,6 +1433,7 @@ pub enum MaterialCategory {
 /// A reference to a hatch key.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct HatchRef {
     /// Hatch key in `opo::hatches`.
     pub hatch: String,
@@ -1262,6 +1442,7 @@ pub struct HatchRef {
 /// One entry of `opo::hatches`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct Hatch {
     /// Label.
     pub label: String,
@@ -1309,6 +1490,7 @@ pub enum ScaleMode {
 /// One line family of a hatch.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct LineFamily {
     /// Angle in degrees.
     pub angle: f64,
@@ -1327,6 +1509,7 @@ pub struct LineFamily {
 /// One entry of `opo::ports` (spec §4.9a).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct Port {
     /// snake_case name.
     pub name: String,
@@ -1351,6 +1534,7 @@ pub struct Port {
 
 /// `opo::ifc`: IFC class, properties and quantities (spec §4.10, §7).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Ifc {
     /// IFC class.
     pub class: String,
@@ -1388,6 +1572,7 @@ pub struct Ifc {
 /// One quantity set of `opo::ifc.quantities`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct QuantitySet {
     /// Quantity name to FEEL expression.
     pub values: Map<String, Json>,

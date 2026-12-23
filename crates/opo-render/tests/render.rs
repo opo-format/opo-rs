@@ -185,13 +185,10 @@ fn derived_plan_is_cut_from_the_model() {
     rep.items = None;
     rep.overlay = None;
     rep.source = opo_model::RepresentationSource::Derived;
-    rep.derive = Some(opo_model::Derive {
-        from: "model.medium".into(),
-        method: opo_model::DeriveMethod::CutOrProject,
-        exclude_parts: None,
-        lod_exceptions: None,
-        cut_height: None,
-    });
+    rep.derive = Some(opo_model::Derive::new(
+        "model.medium",
+        opo_model::DeriveMethod::CutOrProject,
+    ));
     let svg = plan_svg(&def, &ev, "plan.medium", 50.0).unwrap();
     if let Some(dir) = std::env::var_os("OPO_RENDER_OUT") {
         std::fs::write(PathBuf::from(dir).join("door-derived-plan.svg"), &svg).unwrap();
@@ -234,13 +231,10 @@ fn low_detail_plans_fill_masonry_and_concrete() {
     rep.overlay = None;
     rep.lod = opo_model::Lod::Low;
     rep.source = opo_model::RepresentationSource::Derived;
-    rep.derive = Some(opo_model::Derive {
-        from: "model.medium".into(),
-        method: opo_model::DeriveMethod::Cut,
-        exclude_parts: None,
-        lod_exceptions: None,
-        cut_height: None,
-    });
+    rep.derive = Some(opo_model::Derive::new(
+        "model.medium",
+        opo_model::DeriveMethod::Cut,
+    ));
     let svg = plan_svg(&def, &ev, "plan.medium", 100.0).unwrap();
     assert!(svg.contains("fill=\"#3c3c3c\""), "the wall is filled solid");
 }
@@ -274,12 +268,10 @@ fn part_categories_follow_the_lod_table() {
         rep.items = None;
         rep.overlay = None;
         rep.source = opo_model::RepresentationSource::Derived;
-        rep.derive = Some(opo_model::Derive {
-            from: from.into(),
-            method: opo_model::DeriveMethod::Cut,
-            exclude_parts: None,
-            lod_exceptions: exc,
-            cut_height: None,
+        rep.derive = Some({
+            let mut d = opo_model::Derive::new(from, opo_model::DeriveMethod::Cut);
+            d.lod_exceptions = exc;
+            d
         });
         plan_svg(def, &ev, "plan.medium", 50.0).unwrap()
     };
@@ -306,14 +298,11 @@ fn part_categories_follow_the_lod_table() {
 fn def_items_with_finish(
     _items: &Option<Vec<opo_model::RepresentationItem>>,
 ) -> Option<Vec<opo_model::RepresentationItem>> {
-    let item = |cat| opo_model::RepresentationItem {
-        geometry: "layer_solids".into(),
-        material: Some("each.material".into()),
-        hatch: None,
-        class: None,
-        role: None,
-        part: Some("Layer".into()),
-        category: Some(cat),
+    let item = |cat| {
+        opo_model::RepresentationItem::new("layer_solids")
+            .with_material("each.material")
+            .with_part("Layer")
+            .with_category(cat)
     };
     Some(vec![
         item(opo_model::PartCategory::Structure),
@@ -433,6 +422,71 @@ fn a_hosted_door_shows_in_elevation_section_and_3d() {
             assert!(svg.contains("<image"), "{v:?} is shaded");
         }
     }
+}
+
+#[test]
+fn the_lines_beyond_a_section_are_those_of_the_wall_as_one_solid() {
+    // Layers are a hatch on the cut (decision 0028): beyond it the jamb of an opening is one
+    // plain face, with no line where two layers of the wall meet.
+    let spec = spec_dir().join("conformance/fixtures");
+    let resolver = DirResolver {
+        prefix: "opo-format.org/".into(),
+        root: spec.clone(),
+    };
+    let wall = load_type(&spec.join("library/templates/IfcWall")).unwrap();
+    let mut win = Input::default();
+    win.inputs
+        .insert("path".into(), serde_json::json!([[-1.5, 0], [1.5, 0]]));
+    let wev = run(&wall, &win, &opo_recipe::NoNesting).unwrap();
+    let host = opo_recipe::host::provides(&wall, &wev).unwrap();
+    let door = load_type(&spec.join("examples/door/single-swing-door")).unwrap();
+    let din = Input {
+        context: opo_recipe::host::hosted_context(&host),
+        ..Input::default()
+    };
+    let dev = run(&door, &din, &resolver).unwrap();
+    let section = |step: &str| {
+        let svg = opo_render::hosted_view_svg(
+            &wall,
+            &wev,
+            step,
+            &door,
+            &dev,
+            "model.medium",
+            0.0,
+            opo_render::HostedView::Section,
+            50.0,
+        )
+        .unwrap();
+        // The paths that are not closed are the lines beyond the cut.
+        svg.split("<path d=\"")
+            .skip(1)
+            .filter_map(|t| t.split('"').next())
+            .filter(|d| !d.contains('Z'))
+            .collect::<Vec<_>>()
+            .join("|")
+    };
+    let lines = section("layer_solids");
+    let mut xs: Vec<i64> = Vec::new();
+    for seg in lines.split('M').skip(1) {
+        let nums: Vec<f64> = seg
+            .split(['L', ' '])
+            .filter_map(|v| v.parse().ok())
+            .collect();
+        if let [x0, _, x1, _] = nums[..] {
+            if (x0 - x1).abs() < 1e-9 {
+                xs.push((x0 * 1e4).round() as i64);
+            }
+        }
+    }
+    xs.sort();
+    xs.dedup();
+    assert!(!xs.is_empty(), "there are lines beyond the cut");
+    // The template wall's layers meet at 0.1 m either side of its path.
+    assert!(
+        !xs.contains(&1000) && !xs.contains(&-1000),
+        "no line where two layers of the wall meet: {xs:?}"
+    );
 }
 
 #[test]
@@ -569,12 +623,7 @@ fn a_scene_places_doors_in_joined_walls() {
     let dev = run(&door, &din, &resolver).unwrap();
     let walls: Vec<_> = evs.iter().map(|e| (&wall, e)).collect();
     let bare = walls_plan_svg(&walls, opo_model::Lod::Medium, 50.0).unwrap();
-    let placed = [opo_render::PlacedObject {
-        def: &door,
-        ev: &dev,
-        wall: 1,
-        at: 1.5,
-    }];
+    let placed = [opo_render::PlacedObject::new(&door, &dev, 1, 1.5)];
     let svg = opo_render::scene_plan_svg(&walls, &placed, opo_model::Lod::Medium, 50.0).unwrap();
     if let Some(dir) = std::env::var_os("OPO_RENDER_OUT") {
         std::fs::write(PathBuf::from(dir).join("scene.svg"), &svg).unwrap();
@@ -598,16 +647,15 @@ fn a_scene_places_doors_in_joined_walls() {
         ..Input::default()
     };
     let fev = run(&door, &fin, &resolver).unwrap();
-    let flipped = [opo_render::PlacedObject {
-        ev: &fev,
-        ..placed[0]
-    }];
+    let flipped = [opo_render::PlacedObject::new(
+        placed[0].def,
+        &fev,
+        placed[0].wall,
+        placed[0].at,
+    )];
     let svg = opo_render::scene_plan_svg(&walls, &flipped, opo_model::Lod::Medium, 50.0).unwrap();
     assert!(svg.contains("scale(-1 -1)"), "mirrored for its flips");
-    let missing = opo_render::PlacedObject {
-        wall: 7,
-        ..placed[0]
-    };
+    let missing = opo_render::PlacedObject::new(placed[0].def, placed[0].ev, 7, placed[0].at);
     assert!(opo_render::scene_plan_svg(&walls, &[missing], opo_model::Lod::Low, 50.0).is_err());
 }
 
@@ -656,13 +704,10 @@ fn a_derived_plan_may_set_its_own_cut_height() {
     rep.items = None;
     rep.overlay = None;
     rep.source = opo_model::RepresentationSource::Derived;
-    rep.derive = Some(opo_model::Derive {
-        from: "model.medium".into(),
-        method: opo_model::DeriveMethod::CutOrProject,
-        exclude_parts: None,
-        lod_exceptions: None,
-        cut_height: None,
-    });
+    rep.derive = Some(opo_model::Derive::new(
+        "model.medium",
+        opo_model::DeriveMethod::CutOrProject,
+    ));
     let plain = plan_svg(&def, &ev, "plan.medium", 50.0).unwrap();
     let set = |def: &mut opo_model::TypeDefinition, e: Option<&str>| {
         let rep = def
@@ -725,13 +770,10 @@ fn the_plan_of_a_floor_draws_what_lies_under_a_slab_dashed() {
     rep.source = opo_model::RepresentationSource::Derived;
     rep.items = None;
     rep.overlay = None;
-    rep.derive = Some(opo_model::Derive {
-        from: "model.medium".into(),
-        method: opo_model::DeriveMethod::Project,
-        exclude_parts: None,
-        lod_exceptions: None,
-        cut_height: None,
-    });
+    rep.derive = Some(opo_model::Derive::new(
+        "model.medium",
+        opo_model::DeriveMethod::Project,
+    ));
     thing.representations.push(rep);
     let mk = |t: &opo_model::TypeDefinition| {
         run(

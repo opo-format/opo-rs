@@ -382,6 +382,148 @@ impl Profile {
         }
     }
 
+    /// As [`Profile::polygons`], but where three or more edges in a row lie on one circle about
+    /// one of the `centres`, they are one arc of it again, not many short lines. Polygon work on
+    /// arcs (tessellated finely) leaves thousands of lines, which is slow to build and makes
+    /// some kernels fail or hang; the arc is what the wall is.
+    pub fn polygons_on_arcs(shape: &MultiPolygon<f64>, centres: &[[f64; 2]]) -> Profile {
+        use std::f64::consts::{PI, TAU};
+        // The mesh of an arc is off it by up to its sag (10 µm), more at the points where
+        // polygon work cut it.
+        const ON: f64 = 2.5e-5;
+        let wrap = |x: f64| (x + PI).rem_euclid(TAU) - PI;
+        let loop_of = |ls: &geo::LineString<f64>| -> Loop {
+            let mut pts: Vec<[f64; 2]> = Vec::new();
+            for c in ls.coords() {
+                let q = [c.x, c.y];
+                if pts
+                    .last()
+                    .is_none_or(|l| (l[0] - q[0]).hypot(l[1] - q[1]) > 1e-6)
+                {
+                    pts.push(q);
+                }
+            }
+            if pts.len() > 1
+                && (pts[0][0] - pts[pts.len() - 1][0]).hypot(pts[0][1] - pts[pts.len() - 1][1])
+                    <= 1e-6
+            {
+                pts.pop();
+            }
+            let n = pts.len();
+            let line =
+                |a: [f64; 2], b: [f64; 2]| NurbsCurve::line([a[0], a[1], 0.0], [b[0], b[1], 0.0]);
+            if n < 3 {
+                return Loop(Vec::new());
+            }
+            let rad = |q: [f64; 2], k: usize| (q[0] - centres[k][0]).hypot(q[1] - centres[k][1]);
+            // The centre that edge i (from point i to the next) is on a circle about, if any.
+            let label: Vec<Option<usize>> = (0..n)
+                .map(|i| {
+                    (0..centres.len()).find(|&k| {
+                        (rad(pts[i], k) - rad(pts[(i + 1) % n], k)).abs() < ON
+                            && rad(pts[i], k) > 1e-3
+                    })
+                })
+                .collect();
+            // Edges i and j are on one circle if they share the centre and the radius.
+            let same = |i: usize, j: usize| match (label[i], label[j]) {
+                (Some(k), Some(l)) => k == l && (rad(pts[i], k) - rad(pts[j], k)).abs() < ON,
+                (None, None) => true,
+                _ => false,
+            };
+            let turn = |k: usize, from: [f64; 2], to: [f64; 2]| {
+                let c = centres[k];
+                wrap((to[1] - c[1]).atan2(to[0] - c[0]) - (from[1] - c[1]).atan2(from[0] - c[0]))
+            };
+            // Start where the circle changes, so that no run is split by the ring's start.
+            let Some(start) = (0..n).find(|&i| !same(i, (i + n - 1) % n)) else {
+                if let Some(k) = label[0] {
+                    let c = centres[k];
+                    let sweep: f64 = (0..n).map(|i| turn(k, pts[i], pts[(i + 1) % n])).sum();
+                    // A ring on one circle that does not go all the way round is a sliver.
+                    if sweep.abs() < TAU - 1e-3 {
+                        return Loop((0..n).map(|i| line(pts[i], pts[(i + 1) % n])).collect());
+                    }
+                    let a0 = (pts[0][1] - c[1]).atan2(pts[0][0] - c[0]);
+                    let full = if sweep >= 0.0 { TAU } else { -TAU };
+                    return Loop(vec![NurbsCurve::arc(c, rad(pts[0], k), a0, full, 0.0)]);
+                }
+                return Loop((0..n).map(|i| line(pts[i], pts[(i + 1) % n])).collect());
+            };
+            let mut runs: Vec<(usize, usize)> = Vec::new();
+            let mut i = 0;
+            while i < n {
+                let a = (start + i) % n;
+                let mut len = 1;
+                while i + len < n && same(a, (start + i + len) % n) {
+                    len += 1;
+                }
+                runs.push((a, len));
+                i += len;
+            }
+            // The points of an arc are put on one circle (the widest of them), ends included,
+            // so that the arc and the lines next to it meet exactly.
+            let mut radii = vec![0.0; runs.len()];
+            for (ri, &(a, len)) in runs.iter().enumerate() {
+                if let (Some(k), true) = (label[a], len >= 3) {
+                    let c = centres[k];
+                    let r = (0..=len)
+                        .map(|j| rad(pts[(a + j) % n], k))
+                        .fold(0.0, f64::max);
+                    for j in 0..=len {
+                        let q = &mut pts[(a + j) % n];
+                        let d = rad(*q, k);
+                        *q = [c[0] + (q[0] - c[0]) * r / d, c[1] + (q[1] - c[1]) * r / d];
+                    }
+                    radii[ri] = r;
+                }
+            }
+            let mut curves = Vec::new();
+            for (ri, &(a, len)) in runs.iter().enumerate() {
+                match label[a] {
+                    Some(k) if len >= 3 => {
+                        let c = centres[k];
+                        let sweep: f64 = (0..len)
+                            .map(|j| turn(k, pts[(a + j) % n], pts[(a + j + 1) % n]))
+                            .sum();
+                        let a0 = (pts[a][1] - c[1]).atan2(pts[a][0] - c[0]);
+                        curves.push(NurbsCurve::arc(c, radii[ri], a0, sweep, 0.0));
+                    }
+                    _ => {
+                        for j in 0..len {
+                            curves.push(line(pts[(a + j) % n], pts[(a + j + 1) % n]));
+                        }
+                    }
+                }
+            }
+            Loop(curves)
+        };
+        let area = |p: &Polygon<f64>| {
+            use geo::orient::{Direction, Orient};
+            let p = p.orient(Direction::Default);
+            Profile::Area {
+                outer: loop_of(p.exterior()),
+                // Holes of a square millimetre or less are specks that polygon work leaves
+                // (some twenty on a joined round wall): not drawn, not built.
+                holes: p
+                    .interiors()
+                    .iter()
+                    .filter(|h| {
+                        use geo::Area;
+                        Polygon::new((*h).clone(), Vec::new()).unsigned_area() > 1e-6
+                    })
+                    .map(&loop_of)
+                    .collect(),
+            }
+        };
+        match shape.0.as_slice() {
+            [one] => area(one),
+            many => Profile::Union {
+                of: many.iter().map(area).collect(),
+            },
+        }
+    }
+
     /// The profile as polygons, if all its edges are straight lines; `None` if a curve is not.
     pub fn to_polygons(&self) -> Option<MultiPolygon<f64>> {
         use geo::BooleanOps;
@@ -776,7 +918,8 @@ impl Body {
     /// straight edges: it takes out its cross-section square to its direction times the
     /// thickness of the body square to its faces over the cosine between the two (a hole of
     /// area *A* cut straight down through a slab of thickness *t* sloped at *α* takes out
-    /// *A·t/cos α*). Several cutters are taken not to overlap each other when one is curved.
+    /// *A·t/cos α*). Cutters may share space: a curved one takes out only what the straight ones
+    /// left, by the share of its faceted form still in the body.
     /// Any other pair is refused with the reason.
     pub fn exact_volume(&self) -> Result<f64, String> {
         let Body::Difference { from, minus } = self else {
@@ -788,18 +931,6 @@ impl Body {
             minus: first,
         } = &**from
         {
-            // Only a curved cutter is measured apart from the others, and then each takes its
-            // volume out whole: cutters that share space would be counted twice. Straight-edged
-            // cutters are taken one after the other and need no such care.
-            let curved = |b: &Body| crate::convex::from_body(b).is_none();
-            if (first.iter().any(curved) || minus.iter().any(curved))
-                && cutters_overlap(first, minus)
-            {
-                return Err(
-                    "a body cut twice by cutters that share space, one of them curved, is not measured exactly"
-                        .to_string(),
-                );
-            }
             let mut all = first.clone();
             all.extend(minus.iter().cloned());
             return Body::Difference {
@@ -838,7 +969,35 @@ impl Body {
         // Cutters that share no space (the slices of one cutter never do) take out the sum of
         // what each takes: nothing is cut into fragments, so a curved opening faceted into
         // hundreds of slices stays quick.
-        if cutters_are_disjoint(&groups) {
+        // A curved cutter whose box meets that of a straight cutter or of another curved one may
+        // share space with it: that goes the slower way below, which counts the shared space once.
+        let curved_boxes: Vec<Option<([f64; 3], [f64; 3])>> =
+            curved.iter().map(|m| crate::chord::bounds(m)).collect();
+        let curved_apart = curved_boxes.iter().enumerate().all(|(i, a)| {
+            let Some((lo, hi)) = a else { return false };
+            let own = [*lo, *hi];
+            groups
+                .iter()
+                .flatten()
+                .all(|c| boxes_apart(&own, &c.bounds()))
+                && curved_boxes
+                    .iter()
+                    .skip(i + 1)
+                    .all(|b| b.is_some_and(|(lo2, hi2)| boxes_apart(&own, &[lo2, hi2])))
+        });
+        for (i, a) in curved_boxes.iter().enumerate() {
+            for b in curved_boxes.iter().skip(i + 1) {
+                if let (Some((lo, hi)), Some((lo2, hi2))) = (a, b) {
+                    if !boxes_apart(&[*lo, *hi], &[*lo2, *hi2]) {
+                        return Err(
+                            "two cutters with curved edges that may share space are not measured exactly"
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+        }
+        if cutters_are_disjoint(&groups) && curved_apart {
             let mut v: f64 = pieces.iter().map(crate::convex::Convex::volume).sum();
             for c in groups.iter().flatten() {
                 let cb = c.bounds();
@@ -870,8 +1029,35 @@ impl Body {
             left = next;
         }
         let mut v: f64 = left.iter().map(crate::convex::Convex::volume).sum();
+        // The cutters cut the body into `left`, so a curved cutter that meets one of them takes
+        // out only what is still there: its whole volume (taken right through the body, which
+        // is checked) less what the others already took from its faceted form.
         for m in curved {
-            v -= curved_cut_volume(from, &pieces, m)?;
+            let whole = curved_cut_volume(from, &pieces, m)?;
+            let Some(parts) = crate::convex::from_body(&m.faceted(96)) else {
+                return Err("a cutter with curved edges is measured only in one extrusion".into());
+            };
+            let meets = |held: &[crate::convex::Convex]| -> f64 {
+                let mut sum = 0.0;
+                for c in &parts {
+                    let cb = c.bounds();
+                    for p in held {
+                        if boxes_apart(&p.bounds(), &cb) {
+                            continue;
+                        }
+                        if let Some(x) = p.meet(c) {
+                            sum += x.volume();
+                        }
+                    }
+                }
+                sum
+            };
+            let all = meets(&pieces);
+            let kept = meets(&left);
+            // What the straight cutters took out of the faceted form is taken off the whole: the
+            // two agree wherever the straight edges lie inside the circle, and differ by a
+            // sliver only where they cross it.
+            v -= (whole - (all - kept)).max(0.0);
         }
         Ok(v)
     }
@@ -1607,9 +1793,6 @@ fn curved_prism_minus_boxes(from: &Body, minus: &[Body]) -> Option<f64> {
     Some(from.volume() - taken)
 }
 
-/// Whether any cutter of `a` shares space with any cutter of `b`: found on the straight-edged
-/// approximation of curved cutters where it can be made, else by the boxes around them (a box
-/// is a yes where the cutters might meet, so a refusal is never wrong, only early).
 /// The volume a curved cutter takes out of a body made of convex `pieces`: a revolution (a cone
 /// wedge, say) shares with each piece what the theorem of Pappus and the piece's planes give;
 /// any other curved cutter must pass right through, as in [`through_volume`].
@@ -1622,39 +1805,6 @@ fn curved_cut_volume(
         return crate::arc_cut::revolution_inside_volume(cutter, pieces);
     }
     through_or_cylinder(from, pieces, cutter)
-}
-
-fn cutters_overlap(a: &[Body], b: &[Body]) -> bool {
-    let pieces = |x: &Body| crate::convex::from_body(&x.faceted(24));
-    for x in a {
-        for y in b {
-            match (pieces(x), pieces(y)) {
-                (Some(px), Some(py)) => {
-                    for p in &px {
-                        for c in &py {
-                            let left: f64 =
-                                p.minus(c).iter().map(crate::convex::Convex::volume).sum();
-                            if p.volume() - left > 1e-9 {
-                                return true;
-                            }
-                        }
-                    }
-                }
-                _ => {
-                    if let (Some((lo1, hi1)), Some((lo2, hi2))) =
-                        (crate::chord::bounds(x), crate::chord::bounds(y))
-                    {
-                        if (0..3).all(|k| lo1[k] < hi2[k] - 1e-9 && lo2[k] < hi1[k] - 1e-9) {
-                            return true;
-                        }
-                    } else {
-                        return true;
-                    }
-                }
-            }
-        }
-    }
-    false
 }
 
 #[cfg(test)]
@@ -1682,6 +1832,35 @@ mod tests {
         };
         assert!(slanted.surface_area().is_none());
         assert!(Body::Union { of: vec![b] }.surface_area().is_none());
+    }
+
+    #[test]
+    fn a_round_hole_over_the_crossing_of_two_slots_loses_only_what_is_left() {
+        // A 6 x 4 x 0.015 m tile layer with two 3 mm slots crossing at (3, 2), and a round
+        // hole of radius 0.1 m over the crossing. The joints hold no tile, so the hole takes
+        // out the circle less the two strips (each a circle segment band) added back once.
+        let tile = Body::cuboid([0.0, 0.0, 0.0], [6.0, 4.0, 0.015]);
+        let slot_x = Body::cuboid([-0.1, 1.9985, -0.1], [6.1, 2.0015, 0.2]);
+        let slot_y = Body::cuboid([2.9985, -0.1, -0.1], [3.0015, 4.1, 0.2]);
+        let hole = Body::Extrusion {
+            outer: Loop::circle([3.0, 2.0], 0.1, -0.05),
+            holes: vec![],
+            direction: [0.0, 0.0, 0.1],
+        };
+        let cut = Body::Difference {
+            from: Box::new(Body::Difference {
+                from: Box::new(tile),
+                minus: vec![slot_x, slot_y],
+            }),
+            minus: vec![hole],
+        };
+        let (r, h) = (0.1_f64, 0.0015_f64);
+        let band = 2.0 * (h * (r * r - h * h).sqrt() + r * r * (h / r).asin());
+        let area = std::f64::consts::PI * r * r - (2.0 * band - 4.0 * h * h);
+        let slots = 6.0 * 0.003 * 0.015 + 4.0 * 0.003 * 0.015 - 0.003 * 0.003 * 0.015;
+        let want = 6.0 * 4.0 * 0.015 - slots - area * 0.015;
+        let v = cut.exact_volume().unwrap();
+        assert!((v - want).abs() < 1e-8, "{v} {want}");
     }
 
     #[test]
