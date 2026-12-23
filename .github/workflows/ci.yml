@@ -88,6 +88,8 @@ jobs:
           .venv/bin/python -I ci/check_round_wall_ifc.py round-wall.ifc 60
           # A big generated building must stay within its time budgets (a large slowdown fails).
           python3 -I ci/scale_check.py target/release library/build
+          # Every object cut at several places, and every door and window in three wall types.
+          python3 -I ci/section_check.py target/release/opo library/build
 
   # Which library drawings change with this pull request: the plan, sections and elevation of
   # every object, drawn with the base and with this branch. Only a report, it never fails.
