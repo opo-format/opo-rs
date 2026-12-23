@@ -100,6 +100,20 @@ fn walls_and_slabs_have_layer_set_usages_and_other_objects_constituent_sets() {
     // The door's parts give a constituent set.
     assert_eq!(count(&f, "IFCMATERIALCONSTITUENTSET"), 1);
     assert!(count(&f, "IFCMATERIALCONSTITUENT") >= 2);
+    // Each constituent names the solids of its part: one shape aspect of the same name, with
+    // its own representation that lists solids already in the door's Body.
+    let constituents = f
+        .lines()
+        .filter(|l| l.contains("=IFCMATERIALCONSTITUENT("))
+        .count();
+    assert_eq!(count(&f, "IFCSHAPEASPECT"), constituents, "{f}");
+    for line in f.lines().filter(|l| l.contains("=IFCMATERIALCONSTITUENT(")) {
+        let name = line.split('(').nth(1).unwrap().split(',').next().unwrap();
+        assert!(
+            f.contains(&format!(",{name},$,.T.,#")),
+            "an aspect for {name}"
+        );
+    }
     // Walls, door and slab are each related to their material.
     assert_eq!(count(&f, "IFCRELASSOCIATESMATERIAL"), 4);
 }

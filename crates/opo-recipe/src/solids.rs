@@ -1004,6 +1004,24 @@ impl Worked {
         rebuild_one(&body, pieces, &self.0, gains).map(|(_, p)| p)
     }
 
+    /// Whether an added solid reaches into any of `cutters` (openings cut from the wall before the
+    /// list). Decided from the boxes round the solids: a cutter whose box cannot be found counts as
+    /// reached. Used by the IFC writer, whose openings void the whole wall, added solids too.
+    pub fn adds_reach_into(&self, cutters: &[Body]) -> bool {
+        let boxes: Vec<Option<[V; 2]>> = cutters.iter().map(control_box).collect();
+        self.0.iter().filter(|w| w.entry.op == Op::Add).any(|w| {
+            let Some(mine) = control_box(&w.entry.solid) else {
+                return true;
+            };
+            boxes.iter().any(|b| match b {
+                None => true,
+                Some(b) => {
+                    (0..3).all(|k| mine[0][k] < b[1][k] - 1e-9 && b[0][k] < mine[1][k] - 1e-9)
+                }
+            })
+        })
+    }
+
     /// The volume the list adds to the core layer: each added solid less the entries after it.
     pub fn added_volume(&self) -> f64 {
         add_terms(&self.0).iter().map(Body::volume).sum()
@@ -1017,6 +1035,37 @@ impl Worked {
             .map(|w| (w.entry.op, w.pieces.clone()))
             .collect()
     }
+}
+
+/// The box round a solid's control points (and those moved along an extrusion's direction), or
+/// `None` for a solid of a kind that has no such box here.
+fn control_box(body: &Body) -> Option<[V; 2]> {
+    fn grow(b: &Body, lo: &mut V, hi: &mut V) -> Option<()> {
+        match b {
+            Body::Extrusion {
+                outer,
+                holes,
+                direction,
+            } => {
+                for c in outer.0.iter().chain(holes.iter().flat_map(|h| h.0.iter())) {
+                    for p in &c.points {
+                        let q = add(*p, *direction);
+                        for k in 0..3 {
+                            lo[k] = lo[k].min(p[k]).min(q[k]);
+                            hi[k] = hi[k].max(p[k]).max(q[k]);
+                        }
+                    }
+                }
+                Some(())
+            }
+            Body::Union { of } => of.iter().try_for_each(|x| grow(x, lo, hi)),
+            Body::Difference { from, .. } => grow(from, lo, hi),
+            _ => None,
+        }
+    }
+    let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+    grow(body, &mut lo, &mut hi)?;
+    (lo[0] <= hi[0]).then_some([lo, hi])
 }
 
 /// Where a vertical plane cuts the pieces of an entry, as a region of `(height, offset)`: the

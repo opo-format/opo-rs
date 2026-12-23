@@ -869,7 +869,7 @@ impl Body {
                 }
             }
             for m in curved {
-                v -= through_or_cylinder(from, &pieces, m)?;
+                v -= curved_cut_volume(from, &pieces, m)?;
             }
             return Ok(v);
         }
@@ -891,7 +891,7 @@ impl Body {
         // out only what is still there: its whole volume (taken right through the body, which
         // is checked) less what the others already took from its faceted form.
         for m in curved {
-            let whole = through_or_cylinder(from, &pieces, m)?;
+            let whole = curved_cut_volume(from, &pieces, m)?;
             let Some(parts) = crate::convex::from_body(&m.faceted(96)) else {
                 return Err("a cutter with curved edges is measured only in one extrusion".into());
             };
@@ -1651,6 +1651,20 @@ fn curved_prism_minus_boxes(from: &Body, minus: &[Body]) -> Option<f64> {
     Some(from.volume() - taken)
 }
 
+/// The volume a curved cutter takes out of a body made of convex `pieces`: a revolution (a cone
+/// wedge, say) shares with each piece what the theorem of Pappus and the piece's planes give;
+/// any other curved cutter must pass right through, as in [`through_volume`].
+fn curved_cut_volume(
+    from: &Body,
+    pieces: &[crate::convex::Convex],
+    cutter: &Body,
+) -> Result<f64, String> {
+    if matches!(cutter, Body::Revolution { .. }) {
+        return crate::arc_cut::revolution_inside_volume(cutter, pieces);
+    }
+    through_or_cylinder(from, pieces, cutter)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1949,5 +1963,52 @@ mod tests {
             let (a, b) = (c.points[0], c.points[1]);
             assert!((a[0] - b[0]).hypot(a[1] - b[1]) > 1e-6);
         }
+    }
+}
+
+#[cfg(test)]
+mod cone_wedge_tests {
+    use super::*;
+
+    /// A wall cut by the wedge of a cone: the volume is the wall less the grid-measured wedge.
+    #[test]
+    fn a_box_cut_by_a_cone_wedge_is_exact() {
+        let wall = Body::cuboid([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]);
+        // Space above the cone z = 1 − r/2, a quarter turn from +x to +y.
+        let pts = [
+            [0.0, 0.0, 1.0],
+            [2.0, 0.0, 0.0],
+            [2.0, 0.0, 3.0],
+            [0.0, 0.0, 3.0],
+        ];
+        let wedge = Body::Revolution {
+            outer: Loop::polygon(&pts),
+            holes: vec![],
+            center: [0.0; 3],
+            axis: [0.0, 0.0, 1.0],
+            angle: 90.0,
+            rise: 0.0,
+        };
+        let cut = Body::Difference {
+            from: Box::new(wall),
+            minus: vec![wedge],
+        };
+        let got = cut.exact_volume().unwrap();
+        // Midpoint grid of the removed height max(0, z − (1 − r/2)) over the unit square.
+        let n = 2000;
+        let mut removed = 0.0;
+        for i in 0..n {
+            for j in 0..n {
+                let (x, y) = ((i as f64 + 0.5) / n as f64, (j as f64 + 0.5) / n as f64);
+                let top = 1.0 - (x * x + y * y).sqrt() / 2.0;
+                removed += (1.0 - top).clamp(0.0, 1.0);
+            }
+        }
+        removed /= (n * n) as f64;
+        assert!(
+            (got - (1.0 - removed)).abs() < 1e-5,
+            "{got} vs {}",
+            1.0 - removed
+        );
     }
 }
