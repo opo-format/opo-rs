@@ -59,8 +59,11 @@ def main(log, out):
             if any(b in text for b in CHECKER_BUGS):
                 continue
             report(f"{name}: {text[:160]}")
+        # A space (a parking bay) is no IfcElement but is an object of the library too.
         elements = [
-            e for e in f.by_type("IfcElement") if not e.is_a("IfcOpeningElement")
+            e
+            for e in f.by_type("IfcElement") + f.by_type("IfcSpace")
+            if not e.is_a("IfcOpeningElement")
         ]
         if not elements:
             report(f"{name}: no element")
@@ -68,9 +71,13 @@ def main(log, out):
             who = f"{name}: {e.is_a()} '{e.Name}'"
             if not e.Name:
                 report(f"{who} has no name")
+            # A space written with a short attribute list puts its predefined type in the
+            # composition type's place: both must be where IFC has them.
+            if e.is_a("IfcSpace") and (e.CompositionType != "ELEMENT" or e.PredefinedType is None):
+                report(f"{who} has composition type {e.CompositionType}, predefined type {e.PredefinedType}")
             if not e.Representation and not e.IsDecomposedBy:
                 report(f"{who} has no shape")
-            if not element.get_materials(e) and not e.IsDecomposedBy:
+            if not e.is_a("IfcSpace") and not element.get_materials(e) and not e.IsDecomposedBy:
                 report(f"{who} has no material")
             if not element.get_psets(e):
                 report(f"{who} has no property set")

@@ -899,9 +899,15 @@ pub fn write_scene_with_areas(
         let pl = w.add(format!("IFCLOCALPLACEMENT({storey_pl},{wcs})"));
         let path = element_path("wall", i, info);
         let id = w.element(&path, wall, info, i, &pl, shape.as_deref())?;
-        let net = sw.body.volume();
         let gross = solid.volume();
-        let measured = Measured::of_wall(wall, sw, solid, gross, net);
+        // A net volume the engine could not measure is left out, with everything derived from it.
+        let measured = match sw.body.try_volume() {
+            Ok(net) => Measured::of_wall(wall, sw, solid, gross, net.value),
+            Err(_) => Measured {
+                gross_volume: Some(gross),
+                ..Measured::default()
+            },
+        };
         w.psets(&path, wall, info, &id, &measured)?;
         w.material(&path, wall, &id, &[])?;
         contained[s].push(id.clone());
@@ -1049,8 +1055,17 @@ pub fn write_scene_with_areas(
         // area and net weight are then not known exactly, so they are not written.
         if let Some(scene) = &area_scenes[i] {
             if let Some(element) = scene.elements.first() {
-                let net = element.body.volume();
-                if (measured.gross_volume.unwrap_or(net) - net).abs() > 1e-12 {
+                // Not measured: no NetVolume is written, rather than a bound given as a volume.
+                let net = element.body.try_volume().map(|m| m.value).ok();
+                if net.is_none() {
+                    measured.net_volume = None;
+                    measured.net_weight = None;
+                    measured.net_footprint_area = None;
+                    measured.overrides.push(("NetVolume", f64::NAN));
+                }
+                if let Some(net) = net
+                    && (measured.gross_volume.unwrap_or(net) - net).abs() > 1e-12
+                {
                     measured.net_volume = Some(net);
                     measured.net_weight = None;
                     measured.net_footprint_area = None;
@@ -1501,6 +1516,7 @@ impl Writer {
         } else if items.len() == 1 {
             let kind = match items[0].1 {
                 SolidKind::Brep => "AdvancedBrep",
+                SolidKind::Faceted => "Brep",
                 _ => "CSG",
             };
             (kind, items.into_iter().map(|(r, _)| r).collect())
@@ -1566,6 +1582,7 @@ impl Writer {
                 ))
             }
             Body::Loft { sections } => Some((self.loft_brep(sections)?, SolidKind::Brep)),
+            Body::Polyhedron { faces } => Some((self.faceted_brep(faces)?, SolidKind::Faceted)),
             // A face is no solid: `shape_and` writes it as a surface model.
             Body::Face { .. } => None,
             Body::Union { of } => {
@@ -1686,6 +1703,34 @@ impl Writer {
         }
         let shell = self.add(format!("IFCOPENSHELL(({}))", out.join(",")));
         Ok(self.add(format!("IFCSHELLBASEDSURFACEMODEL(({shell}))")))
+    }
+
+    /// A polyhedron (proposal 0060) as an `IfcFacetedBrep`: one `IfcFace` of one polyloop for
+    /// each face, the points written once each.
+    fn faceted_brep(&mut self, faces: &[Vec<[f64; 3]>]) -> Result<String, Error> {
+        // Each face is one polyloop; the points are written once each and shared.
+        let mut points: Vec<([f64; 3], String)> = Vec::new();
+        let mut shell = Vec::new();
+        for f in faces {
+            let mut refs = Vec::new();
+            for &p in f {
+                let known = points.iter().find(|(q, _)| norm(sub(p, *q)) <= 1e-9);
+                let r = match known {
+                    Some((_, r)) => r.clone(),
+                    None => {
+                        let r = self.point3(p);
+                        points.push((p, r.clone()));
+                        r
+                    }
+                };
+                refs.push(r);
+            }
+            let poly = self.add(format!("IFCPOLYLOOP(({}))", refs.join(",")));
+            let bound = self.add(format!("IFCFACEOUTERBOUND({poly},.T.)"));
+            shell.push(self.add(format!("IFCFACE(({bound}))")));
+        }
+        let closed = self.add(format!("IFCCLOSEDSHELL(({}))", shell.join(",")));
+        Ok(self.add(format!("IFCFACETEDBREP({closed})")))
     }
 
     /// A loft body (proposal 0027) as an `IfcAdvancedBrep`: flat faces on `IfcPlane`, twisted
@@ -2463,6 +2508,9 @@ impl Writer {
                 let operation = self.attribute(ev, operation_name(&class), AttrKind::Enum);
                 format!("{class}({head},{height},{width},{predefined},{operation},$)")
             }
+            // A space: long name (the tag's place), composition type, predefined type,
+            // elevation with flooring.
+            "IFCSPACE" => format!("{class}({head},.ELEMENT.,{predefined},$)"),
             // Assembly place, predefined type.
             "IFCELEMENTASSEMBLY" => format!("{class}({head},$,{predefined})"),
             _ => format!("{class}({head},{predefined})"),
@@ -2911,9 +2959,13 @@ impl Writer {
                     .iter()
                     .find(|(n, _)| n == name)
                     .map(|(_, x)| *x);
+                // A NaN override says "not measured": the quantity is left out.
                 let Some(x) = given.or_else(|| feel(ev, expr).and_then(|v| v.as_f64())) else {
                     continue;
                 };
+                if x.is_nan() {
+                    continue;
+                }
                 let (class, unit_value) = quantity_kind(name, x);
                 items.push(self.add(format!("{class}({},$,$,{unit_value},$)", text(name))));
             }
@@ -3926,6 +3978,8 @@ enum SolidKind {
     Csg,
     /// An advanced B-rep (a loft body).
     Brep,
+    /// A faceted B-rep (a polyhedron, proposal 0060).
+    Faceted,
 }
 
 fn real(x: f64) -> String {
@@ -4274,5 +4328,24 @@ mod tests {
             knot_runs(&[0.0, 0.0, 0.0, 1.5, 1.5, 3.0, 3.0, 3.0]),
             (vec![3, 2, 3], vec![0.0, 1.5, 3.0])
         );
+    }
+
+    #[test]
+    fn a_polyhedron_is_a_faceted_brep_with_shared_points() {
+        let p = |x: f64, y: f64, z: f64| [x, y, z];
+        let faces = vec![
+            vec![p(0., 0., 0.), p(0., 1., 0.), p(1., 1., 0.), p(1., 0., 0.)],
+            vec![p(0., 0., 1.), p(1., 0., 1.), p(1., 1., 1.), p(0., 1., 1.)],
+            vec![p(0., 0., 0.), p(1., 0., 0.), p(1., 0., 1.), p(0., 0., 1.)],
+            vec![p(1., 0., 0.), p(1., 1., 0.), p(1., 1., 1.), p(1., 0., 1.)],
+            vec![p(1., 1., 0.), p(0., 1., 0.), p(0., 1., 1.), p(1., 1., 1.)],
+            vec![p(0., 1., 0.), p(0., 0., 0.), p(0., 0., 1.), p(0., 1., 1.)],
+        ];
+        let f = file_of(&[Body::Polyhedron { faces }]);
+        assert_eq!(f.matches("IFCFACETEDBREP(").count(), 1, "{f}");
+        assert_eq!(f.matches("IFCFACE((").count(), 6, "{f}");
+        assert_eq!(f.matches("IFCPOLYLOOP(").count(), 6, "{f}");
+        assert!(f.matches("IFCCARTESIANPOINT(").count() >= 8);
+        assert!(f.contains("'Brep'"), "{f}");
     }
 }

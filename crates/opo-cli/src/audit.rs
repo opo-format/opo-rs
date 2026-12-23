@@ -43,6 +43,10 @@ fn points(b: &Body, out: &mut Vec<[f64; 3]>) -> bool {
             sections.iter().for_each(|s| out.extend(s.iter().copied()));
             true
         }
+        Body::Polyhedron { faces } => {
+            faces.iter().for_each(|f| out.extend(f.iter().copied()));
+            true
+        }
         Body::Union { of } => of.iter().all(|x| points(x, out)),
         Body::Difference { from, .. } => points(from, out),
         Body::Revolution { .. } => match revolution_pieces(b) {
@@ -82,7 +86,7 @@ fn gap(a: &Bounds, b: &Bounds) -> f64 {
 
 /// The convex pieces of a solid (a difference is cut piece by piece; a curved edge is cut
 /// into chords), or `None` for a body that cannot be cut up.
-fn pieces(b: &Body) -> Option<Vec<Convex>> {
+pub(crate) fn pieces(b: &Body) -> Option<Vec<Convex>> {
     match b {
         Body::Difference { from, minus } => {
             let mut left = pieces(from)?;
@@ -855,10 +859,10 @@ fn gable_curtain_scene(lib: &Library, built: &Path, report: &mut impl FnMut((boo
     };
     let solids: Vec<&Part> = parts.iter().filter(|p| p.kind() == "solid").collect();
     let base = json!({"scene": "gable-curtain"});
-    // Known fault (opo-rs#395): the members that meet the sloping edges of a gable share up to
-    // 65 cm3 with the boundary members. Kept a warning until that is fixed, then an error.
-    for (_, f) in check_parts(&parts, &base) {
-        report((false, f));
+    // The members that meet the sloping edges of a gable are cut to the inside face of the
+    // boundary members (opo-rs#395), so no part may share space with another.
+    for (error, f) in check_parts(&parts, &base) {
+        report((error, f));
     }
     let mut check = |what: &str, body: &Body| {
         for p in &solids {
