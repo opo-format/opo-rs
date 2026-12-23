@@ -4,7 +4,7 @@ Rust reference implementation and command-line tool for the [OPO format](https:/
 
 > Status: phase 3 of [opo/docs/migration.md](https://github.com/opo-format/opo/blob/main/docs/migration.md). `opo-feel`, `opo-model`, `opo-ifcx` and `opo-recipe` pass the conformance suite; `opo check`, `opo bake`, `opo pack`, `opo unpack`, `opo render`, `opo build` (YAML sources) and `opo export` work; the class template generator is next.
 
-Planned crates:
+Crates:
 
 | Crate | Does |
 |---|---|
@@ -12,9 +12,11 @@ Planned crates:
 | `opo-model` | Types for every `opo::` attribute |
 | `opo-ifcx` | Read, write and compose IFCX documents and layers |
 | `opo-recipe` | Geometry kernel that runs recipes |
-| `opo-build` | Compile YAML object sources to `.opo` packages; generate class templates |
+| `opo-source` | Read, compile and export the YAML sources of objects (proposal 0002); generate class templates (`opo generate`) |
+| `opo-build` | Bake fallback geometry; pack and unpack `.opo` packages |
 | `opo-check` | Validate objects |
 | `opo-render` | Previews, plans and sections with hatches |
+| `opo-engine` | The engine for applications: load and evaluate objects, exact geometry, drawing symbols, wall joins and openings |
 | `opo-ifc` | Write scenes as IFC 4.3 (STEP) files |
 | `opo-cli` | The `opo` command |
 
