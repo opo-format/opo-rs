@@ -128,15 +128,33 @@ fn main() {
     // Everything that stands on its own.
     let free_specs = list("free");
     let free_types: Vec<Object> = free_specs.iter().map(load).collect();
-    let free_evs: Vec<Evaluated<'_>> = free_specs
+    // An object may name the objects that cut it (`cut_by`: places in `free`, from 0, proposal
+    // 0062): they are evaluated first.
+    let free_items: Vec<opo_engine::CutItem<'_>> = free_specs
         .iter()
         .zip(&free_types)
         .map(|(s, t)| {
             let z = num(s, "level").unwrap_or(storeys[index(s, "storey")].elevation);
-            t.evaluate_in(&lib, &obj(s, "values"), &obj(s, "inputs"), None, &level(z))
-                .unwrap_or_else(|e| panic!("{}: {e}", s["name"]))
+            opo_engine::CutItem {
+                object: t,
+                values: obj(s, "values"),
+                inputs: obj(s, "inputs"),
+                cut_by: s
+                    .get("cut_by")
+                    .and_then(|v| v.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|n| n.as_u64().map(|n| n as usize))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                context: level(z),
+                z,
+            }
         })
         .collect();
+    let free_evs: Vec<Evaluated<'_>> =
+        opo_engine::evaluate_cut_items(&lib, &free_items).unwrap_or_else(|e| panic!("{e}"));
     let free: Vec<Free> = free_specs
         .iter()
         .zip(&free_evs)
