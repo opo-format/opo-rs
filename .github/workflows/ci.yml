@@ -86,6 +86,12 @@ jobs:
           # A full round wall joined by two side walls must mesh in IfcOpenShell within a minute.
           target/release/examples/house_ifc library/build crates/opo-ifc/examples/round-wall/house.json round-wall.ifc
           .venv/bin/python -I ci/check_round_wall_ifc.py round-wall.ifc 60
+          # Whole rooms (bathroom, kitchen, office, stair hall): the objects of a room against its
+          # walls, floor and ceiling and against each other must not share space.
+          for r in bathroom kitchen office stair-hall; do
+            target/release/examples/house_ifc library/build crates/opo-ifc/examples/rooms/$r.json room-$r.ifc
+            .venv/bin/python -I ci/overlaps_ifc.py room-$r.ifc
+          done
           # A big generated building must stay within its time budgets (a large slowdown fails).
           python3 -I ci/scale_check.py target/release library/build
           # Every object cut at several places, and every door and window in three wall types.

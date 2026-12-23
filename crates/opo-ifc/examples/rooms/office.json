@@ -1,0 +1,377 @@
+{
+ "name": "Office",
+ "storeys": [
+  {
+   "name": "G",
+   "elevation": 0.0
+  }
+ ],
+ "walls": [
+  {
+   "folder": "library/objects/wall-block",
+   "storey": 0,
+   "name": "Walls",
+   "inputs": {
+    "path": [
+     [
+      0,
+      0
+     ],
+     [
+      6.0,
+      0
+     ],
+     [
+      6.0,
+      5.0
+     ],
+     [
+      0,
+      5.0
+     ],
+     [
+      0,
+      0
+     ]
+    ]
+   },
+   "values": {
+    "top_mode": "unconnected",
+    "unconnected_height": 3.0
+   }
+  }
+ ],
+ "hosted": [
+  {
+   "folder": "library/objects/door-single-swing",
+   "at": 0.9,
+   "wall": 0,
+   "name": "door-single-swing"
+  },
+  {
+   "folder": "library/objects/window-casement",
+   "at": 3.0,
+   "wall": 0,
+   "name": "window-casement"
+  },
+  {
+   "folder": "library/objects/window-casement",
+   "at": 4.6,
+   "wall": 0,
+   "name": "window-casement"
+  },
+  {
+   "folder": "library/objects/exit-sign",
+   "at": 0.9,
+   "wall": 0,
+   "name": "exit-sign"
+  },
+  {
+   "folder": "library/objects/electrical-socket-outlet",
+   "at": 6.5,
+   "values": {
+    "recess_wall": true
+   },
+   "wall": 0,
+   "name": "electrical-socket-outlet"
+  }
+ ],
+ "free": [
+  {
+   "folder": "library/templates/IfcSlab",
+   "inputs": {
+    "boundary": [
+     [
+      -0.1,
+      -0.1
+     ],
+     [
+      6.1,
+      -0.1
+     ],
+     [
+      6.1,
+      5.1
+     ],
+     [
+      -0.1,
+      5.1
+     ]
+    ]
+   },
+   "storey": 0,
+   "name": "Floor",
+   "values": {
+    "elevation_offset": 0.0,
+    "layers": [
+     {
+      "material": "concrete",
+      "thickness": 0.2,
+      "function": "structure",
+      "core": true
+     }
+    ]
+   }
+  },
+  {
+   "folder": "library/objects/furniture-desk",
+   "at": [
+    1.5,
+    3.5
+   ],
+   "rotation": 180,
+   "storey": 0,
+   "name": "furniture-desk"
+  },
+  {
+   "folder": "library/objects/furniture-chair",
+   "at": [
+    1.5,
+    2.35
+   ],
+   "rotation": 0,
+   "storey": 0,
+   "name": "furniture-chair"
+  },
+  {
+   "folder": "library/objects/furniture-desk",
+   "at": [
+    3.0,
+    3.5
+   ],
+   "rotation": 180,
+   "storey": 0,
+   "name": "furniture-desk"
+  },
+  {
+   "folder": "library/objects/furniture-chair",
+   "at": [
+    3.0,
+    2.35
+   ],
+   "rotation": 0,
+   "storey": 0,
+   "name": "furniture-chair"
+  },
+  {
+   "folder": "library/objects/furniture-desk",
+   "at": [
+    4.5,
+    3.5
+   ],
+   "rotation": 180,
+   "storey": 0,
+   "name": "furniture-desk"
+  },
+  {
+   "folder": "library/objects/furniture-chair",
+   "at": [
+    4.5,
+    2.35
+   ],
+   "rotation": 0,
+   "storey": 0,
+   "name": "furniture-chair"
+  },
+  {
+   "folder": "library/objects/furniture-shelving",
+   "at": [
+    3.0,
+    4.85
+   ],
+   "rotation": 180,
+   "storey": 0,
+   "name": "furniture-shelving"
+  },
+  {
+   "folder": "library/objects/furniture-storage",
+   "at": [
+    5.05,
+    4.85
+   ],
+   "rotation": 180,
+   "values": {
+    "width": 1.4
+   },
+   "storey": 0,
+   "name": "furniture-storage"
+  },
+  {
+   "folder": "library/objects/fire-extinguisher",
+   "at": [
+    5.8,
+    2.0
+   ],
+   "rotation": 0,
+   "storey": 0,
+   "name": "fire-extinguisher"
+  },
+  {
+   "folder": "library/objects/covering-suspended-ceiling",
+   "storey": 0,
+   "name": "Ceiling",
+   "inputs": {
+    "boundary": [
+     [
+      0.11,
+      0.11
+     ],
+     [
+      5.89,
+      0.11
+     ],
+     [
+      5.89,
+      4.89
+     ],
+     [
+      0.11,
+      4.89
+     ]
+    ]
+   },
+   "values": {
+    "height": 2.7,
+    "soffit_height": 3.0
+   }
+  }
+ ],
+ "rooms": [
+  {
+   "name": "R1",
+   "long_name": "Office",
+   "storey": 0,
+   "outline": [
+    [
+     0,
+     0
+    ],
+    [
+     6.0,
+     0
+    ],
+    [
+     6.0,
+     5.0
+    ],
+    [
+     0,
+     5.0
+    ]
+   ]
+  }
+ ],
+ "area_hosted": [
+  {
+   "folder": "library/objects/light-fixture",
+   "at": [
+    1.8,
+    1.3
+   ],
+   "values": {
+    "kind": "downlight"
+   },
+   "host": 10,
+   "name": "light-fixture"
+  },
+  {
+   "folder": "library/objects/light-fixture",
+   "at": [
+    3.0,
+    1.3
+   ],
+   "values": {
+    "kind": "downlight"
+   },
+   "host": 10,
+   "name": "light-fixture"
+  },
+  {
+   "folder": "library/objects/light-fixture",
+   "at": [
+    4.2,
+    1.3
+   ],
+   "values": {
+    "kind": "downlight"
+   },
+   "host": 10,
+   "name": "light-fixture"
+  },
+  {
+   "folder": "library/objects/light-fixture",
+   "at": [
+    1.8,
+    3.7
+   ],
+   "values": {
+    "kind": "downlight"
+   },
+   "host": 10,
+   "name": "light-fixture"
+  },
+  {
+   "folder": "library/objects/light-fixture",
+   "at": [
+    4.2,
+    3.7
+   ],
+   "values": {
+    "kind": "downlight"
+   },
+   "host": 10,
+   "name": "light-fixture"
+  },
+  {
+   "folder": "library/objects/air-terminal",
+   "at": [
+    3.0,
+    2.5
+   ],
+   "values": {
+    "kind": "diffuser"
+   },
+   "host": 10,
+   "name": "air-terminal"
+  },
+  {
+   "folder": "library/objects/air-terminal",
+   "at": [
+    3.0,
+    4.3
+   ],
+   "values": {
+    "kind": "linear_slot"
+   },
+   "host": 10,
+   "name": "air-terminal"
+  },
+  {
+   "folder": "library/objects/fire-sprinkler-head",
+   "at": [
+    1.2,
+    1.9
+   ],
+   "host": 10,
+   "name": "fire-sprinkler-head"
+  },
+  {
+   "folder": "library/objects/fire-sprinkler-head",
+   "at": [
+    4.8,
+    1.9
+   ],
+   "host": 10,
+   "name": "fire-sprinkler-head"
+  },
+  {
+   "folder": "library/objects/fire-sprinkler-head",
+   "at": [
+    3.0,
+    0.7
+   ],
+   "host": 10,
+   "name": "fire-sprinkler-head"
+  }
+ ]
+}

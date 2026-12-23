@@ -1,0 +1,234 @@
+{
+ "name": "Stair hall",
+ "storeys": [
+  {
+   "name": "G",
+   "elevation": 0.0
+  },
+  {
+   "name": "First",
+   "elevation": 3.0
+  }
+ ],
+ "walls": [
+  {
+   "folder": "library/objects/wall-block",
+   "storey": 0,
+   "name": "Walls",
+   "inputs": {
+    "path": [
+     [
+      0,
+      0
+     ],
+     [
+      3.2,
+      0
+     ],
+     [
+      3.2,
+      6.0
+     ],
+     [
+      0,
+      6.0
+     ],
+     [
+      0,
+      0
+     ]
+    ]
+   },
+   "values": {
+    "top_mode": "unconnected",
+    "unconnected_height": 2.8
+   }
+  }
+ ],
+ "hosted": [
+  {
+   "folder": "library/objects/door-single-swing",
+   "at": 2.4,
+   "wall": 0,
+   "name": "door-single-swing"
+  },
+  {
+   "folder": "library/objects/window-casement",
+   "at": 6.2,
+   "wall": 0,
+   "name": "window-casement"
+  }
+ ],
+ "free": [
+  {
+   "folder": "library/templates/IfcSlab",
+   "inputs": {
+    "boundary": [
+     [
+      -0.1,
+      -0.1
+     ],
+     [
+      3.3000000000000003,
+      -0.1
+     ],
+     [
+      3.3000000000000003,
+      6.1
+     ],
+     [
+      -0.1,
+      6.1
+     ]
+    ]
+   },
+   "storey": 0,
+   "name": "Floor",
+   "values": {
+    "elevation_offset": 0.0,
+    "layers": [
+     {
+      "material": "concrete",
+      "thickness": 0.2,
+      "function": "structure",
+      "core": true
+     }
+    ]
+   }
+  },
+  {
+   "folder": "library/objects/stair-straight",
+   "at": [
+    1.0,
+    0.9
+   ],
+   "rotation": 90,
+   "storey": 0,
+   "name": "stair-straight"
+  },
+  {
+   "folder": "library/templates/IfcSlab",
+   "inputs": {
+    "boundary": [
+     [
+      -0.1,
+      -0.1
+     ],
+     [
+      3.3,
+      -0.1
+     ],
+     [
+      3.3,
+      6.1
+     ],
+     [
+      -0.1,
+      6.1
+     ]
+    ],
+    "holes": [
+     [
+      [
+       0.05,
+       0.9
+      ],
+      [
+       1.6,
+       0.9
+      ],
+      [
+       1.6,
+       5.7
+      ],
+      [
+       0.05,
+       5.7
+      ]
+     ]
+    ]
+   },
+   "storey": 1,
+   "name": "First floor slab",
+   "opening": [
+    [
+     0.05,
+     0.9
+    ],
+    [
+     1.6,
+     0.9
+    ],
+    [
+     1.6,
+     5.7
+    ],
+    [
+     0.05,
+     5.7
+    ]
+   ],
+   "values": {
+    "elevation_offset": 0.0,
+    "layers": [
+     {
+      "material": "concrete",
+      "thickness": 0.2,
+      "function": "structure",
+      "core": true
+     }
+    ]
+   }
+  },
+  {
+   "folder": "library/objects/railing-guard",
+   "name": "Guard",
+   "storey": 1,
+   "inputs": {
+    "path": [
+     [
+      0.1,
+      0.9,
+      0.0
+     ],
+     [
+      1.6,
+      0.9,
+      0.0
+     ],
+     [
+      1.6,
+      5.7,
+      0.0
+     ]
+    ]
+   }
+  }
+ ],
+ "rooms": [
+  {
+   "name": "R1",
+   "long_name": "Stair hall",
+   "storey": 0,
+   "outline": [
+    [
+     0,
+     0
+    ],
+    [
+     3.2,
+     0
+    ],
+    [
+     3.2,
+     6.0
+    ],
+    [
+     0,
+     6.0
+    ]
+   ]
+  }
+ ],
+ "area_hosted": []
+}

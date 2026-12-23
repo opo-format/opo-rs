@@ -1,0 +1,246 @@
+{
+ "name": "Kitchen",
+ "storeys": [
+  {
+   "name": "G",
+   "elevation": 0.0
+  }
+ ],
+ "walls": [
+  {
+   "folder": "library/objects/wall-stud-partition",
+   "storey": 0,
+   "name": "Walls",
+   "inputs": {
+    "path": [
+     [
+      0,
+      0
+     ],
+     [
+      4.2,
+      0
+     ],
+     [
+      4.2,
+      3.2
+     ],
+     [
+      0,
+      3.2
+     ],
+     [
+      0,
+      0
+     ]
+    ]
+   },
+   "values": {
+    "top_mode": "unconnected",
+    "unconnected_height": 2.6
+   }
+  }
+ ],
+ "hosted": [
+  {
+   "folder": "library/objects/door-single-swing",
+   "at": 0.9,
+   "wall": 0,
+   "name": "door-single-swing"
+  },
+  {
+   "folder": "library/objects/window-casement",
+   "at": 5.8,
+   "wall": 0,
+   "name": "window-casement"
+  }
+ ],
+ "free": [
+  {
+   "folder": "library/templates/IfcSlab",
+   "inputs": {
+    "boundary": [
+     [
+      -0.1,
+      -0.1
+     ],
+     [
+      4.3,
+      -0.1
+     ],
+     [
+      4.3,
+      3.3000000000000003
+     ],
+     [
+      -0.1,
+      3.3000000000000003
+     ]
+    ]
+   },
+   "storey": 0,
+   "name": "Floor",
+   "values": {
+    "elevation_offset": 0.0,
+    "layers": [
+     {
+      "material": "concrete",
+      "thickness": 0.2,
+      "function": "structure",
+      "core": true
+     }
+    ]
+   }
+  },
+  {
+   "folder": "library/objects/kitchen-run",
+   "at": [
+    3.8,
+    3.05
+   ],
+   "rotation": 180,
+   "values": {},
+   "storey": 0,
+   "name": "kitchen-run"
+  },
+  {
+   "folder": "library/objects/furniture-table",
+   "at": [
+    2.4,
+    1.5
+   ],
+   "rotation": 0,
+   "storey": 0,
+   "name": "furniture-table"
+  },
+  {
+   "folder": "library/objects/furniture-chair",
+   "at": [
+    2.0,
+    1.0
+   ],
+   "rotation": 0,
+   "storey": 0,
+   "name": "furniture-chair"
+  },
+  {
+   "folder": "library/objects/furniture-chair",
+   "at": [
+    2.8,
+    1.0
+   ],
+   "rotation": 0,
+   "storey": 0,
+   "name": "furniture-chair"
+  },
+  {
+   "folder": "library/objects/furniture-chair",
+   "at": [
+    1.1,
+    1.9
+   ],
+   "rotation": 270,
+   "storey": 0,
+   "name": "furniture-chair"
+  },
+  {
+   "folder": "library/objects/furniture-chair",
+   "at": [
+    3.7,
+    1.9
+   ],
+   "rotation": 90,
+   "storey": 0,
+   "name": "furniture-chair"
+  },
+  {
+   "folder": "library/objects/covering-suspended-ceiling",
+   "storey": 0,
+   "name": "Ceiling",
+   "inputs": {
+    "boundary": [
+     [
+      0.1,
+      0.1
+     ],
+     [
+      4.1000000000000005,
+      0.1
+     ],
+     [
+      4.1000000000000005,
+      3.1
+     ],
+     [
+      0.1,
+      3.1
+     ]
+    ]
+   },
+   "values": {
+    "height": 2.4,
+    "soffit_height": 2.6
+   }
+  }
+ ],
+ "rooms": [
+  {
+   "name": "R1",
+   "long_name": "Kitchen",
+   "storey": 0,
+   "outline": [
+    [
+     0,
+     0
+    ],
+    [
+     4.2,
+     0
+    ],
+    [
+     4.2,
+     3.2
+    ],
+    [
+     0,
+     3.2
+    ]
+   ]
+  }
+ ],
+ "area_hosted": [
+  {
+   "folder": "library/objects/light-fixture",
+   "at": [
+    1.5,
+    1.7
+   ],
+   "values": {
+    "kind": "downlight"
+   },
+   "host": 7,
+   "name": "light-fixture"
+  },
+  {
+   "folder": "library/objects/light-fixture",
+   "at": [
+    3.0,
+    1.5
+   ],
+   "values": {
+    "kind": "downlight"
+   },
+   "host": 7,
+   "name": "light-fixture"
+  },
+  {
+   "folder": "library/objects/fire-sprinkler-head",
+   "at": [
+    2.1,
+    1.9
+   ],
+   "host": 7,
+   "name": "fire-sprinkler-head"
+  }
+ ]
+}
