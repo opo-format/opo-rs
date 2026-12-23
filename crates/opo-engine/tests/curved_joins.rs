@@ -146,15 +146,14 @@ fn a_straight_wall_ends_on_a_wall_along_an_arc_as_a_t() {
         );
     }
     // `none` leaves both whole.
-    let unjoined = opo_engine::build_scene_with_joins(
-        &[&arc, &stem],
-        &[],
-        Lod::Medium,
-        &[opo_recipe::joins::JoinOverride {
-            wall: 1,
-            end: opo_recipe::joins::WallEnd::End,
-            kind: opo_recipe::joins::JoinKind::None,
-        }],
+    let unjoined = opo_engine::build_scene_with(
+        &opo_engine::SceneInput::new(Lod::Medium)
+            .with_walls(&[&arc, &stem])
+            .with_joins(&[opo_recipe::joins::JoinOverride::new(
+                1,
+                opo_recipe::joins::WallEnd::End,
+                opo_recipe::joins::JoinKind::None,
+            )]),
     )
     .unwrap();
     assert!((layer_area(&unjoined, 0) - 1.884956).abs() < 1e-6);
@@ -270,15 +269,14 @@ fn a_butt_join_with_a_wall_along_an_arc_lets_the_first_wall_run_through() {
             {"arc": {"start": [0, 0], "end": [-4, 4], "center": [-4, 0], "ccw": true}}]}),
     );
     let butt = |kind| {
-        opo_engine::build_scene_with_joins(
-            &[&a, &b],
-            &[],
-            Lod::Medium,
-            &[opo_recipe::joins::JoinOverride {
-                wall: 0,
-                end: opo_recipe::joins::WallEnd::Start,
-                kind,
-            }],
+        opo_engine::build_scene_with(
+            &opo_engine::SceneInput::new(Lod::Medium)
+                .with_walls(&[&a, &b])
+                .with_joins(&[opo_recipe::joins::JoinOverride::new(
+                    0,
+                    opo_recipe::joins::WallEnd::Start,
+                    kind,
+                )]),
         )
         .unwrap()
     };

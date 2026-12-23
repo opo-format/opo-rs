@@ -415,6 +415,53 @@ fn revolution_minus_planes(from: &Body, cutters: Vec<Vec<(V3, f64)>>) -> Result<
             }
         }
     }
+    // Turns where an edge of a cutter (two of its planes) crosses an edge of the profile: there
+    // the corners of the cut part change, and so does the formula of the moment. A point of the
+    // profile edge `p0 + s (p1 - p0)` lies on both planes where `s` from the one equals `s` from
+    // the other; that is a short trigonometric sum of the turn, whose roots are found by
+    // bisection on a fine sampling.
+    for poly in flat.iter().filter_map(|s| match s {
+        Shape::Poly(p, _) => Some(p),
+        _ => None,
+    }) {
+        for planes in &cutters {
+            for (ia, pa) in planes.iter().enumerate() {
+                for pb in &planes[ia + 1..] {
+                    for e in 0..poly.len() {
+                        let (p0, p1) = (poly[e], poly[(e + 1) % poly.len()]);
+                        let (dr, dz) = (p1[0] - p0[0], p1[1] - p0[1]);
+                        let g = |t: f64| {
+                            let (aa, ba, ka) = in_slice(pa, t);
+                            let (ab, bb, kb) = in_slice(pb, t);
+                            (ka - aa * p0[0] - ba * p0[1]) * (ab * dr + bb * dz)
+                                - (kb - ab * p0[0] - bb * p0[1]) * (aa * dr + ba * dz)
+                        };
+                        let steps = 720;
+                        let dt = (t1 - t0) / steps as f64;
+                        let mut prev = g(t0);
+                        for i in 0..steps {
+                            let (mut lo, mut hi) = (t0 + dt * i as f64, t0 + dt * (i + 1) as f64);
+                            let next = g(hi);
+                            let (glo, ghi) = (prev, next);
+                            prev = next;
+                            if glo == 0.0 || glo.signum() == ghi.signum() {
+                                continue;
+                            }
+                            for _ in 0..80 {
+                                let mid = (lo + hi) / 2.0;
+                                if g(mid).signum() == glo.signum() {
+                                    lo = mid;
+                                } else {
+                                    hi = mid;
+                                }
+                            }
+                            cuts.push((lo + hi) / 2.0);
+                        }
+                    }
+                }
+            }
+        }
+    }
     // Turns where a plane of a cutter touches a circle of the profile (the distance from the
     // centre to the line equals the radius): found by bisection on a fine sampling.
     for (cc, r) in flat.iter().filter_map(|s| match s {

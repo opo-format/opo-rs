@@ -45,5 +45,45 @@ pub fn layout(length: f64, args: &Value) -> Value {
 ///
 /// Prefer [`parse`] then [`eval`] when the same expression is evaluated many times.
 pub fn eval_str(src: &str, env: &dyn Env) -> Result<Value, Error> {
-    eval(&parse(src)?, env)
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::rc::Rc;
+    // The same formulas are evaluated again and again (every wall, every object of a type), so
+    // the parsed form is kept for the next time. The table is dropped when it grows big, as
+    // for formulas with numbers written into them.
+    thread_local! {
+        static PARSED: RefCell<HashMap<String, Rc<Expr>>> = RefCell::new(HashMap::new());
+    }
+    let hit = PARSED.with(|m| m.borrow().get(src).cloned());
+    let expr = match hit {
+        Some(e) => e,
+        None => {
+            let e = Rc::new(parse(src)?);
+            PARSED.with(|m| {
+                let mut m = m.borrow_mut();
+                if m.len() >= 20_000 {
+                    m.clear();
+                }
+                m.insert(src.to_owned(), Rc::clone(&e));
+            });
+            e
+        }
+    };
+    eval(&expr, env)
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    #[test]
+    fn a_formula_kept_for_later_gives_the_value_of_each_scope_and_errors_stay_errors() {
+        for (w, want) in [(1.0, 2.0), (3.0, 6.0), (1.0, 2.0)] {
+            let mut scope = Scope::new();
+            scope.set("w", Value::Number(w));
+            assert_eq!(eval_str("w * 2", &scope).unwrap(), Value::Number(want));
+        }
+        assert!(eval_str("w * ", &Scope::new()).is_err());
+        assert!(eval_str("w * ", &Scope::new()).is_err());
+    }
 }

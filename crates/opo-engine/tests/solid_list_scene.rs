@@ -4,7 +4,7 @@
 
 use std::path::PathBuf;
 
-use opo_engine::{Evaluated, Library, Object, Scene, build_scene, build_scene_with_elements};
+use opo_engine::{Evaluated, Library, Object, Scene, SceneInput, build_scene, build_scene_with};
 use opo_model::Lod;
 use opo_recipe::Area;
 use serde_json::{Map, Value, json};
@@ -220,7 +220,12 @@ fn the_layers_cut_between_elements_follow_the_list() {
     let s = slab(&lib, &slab_object, &doc);
     let run = |solids: &Value| {
         let w = wall(&lib, &object, &doc, solids);
-        build_scene_with_elements(&[&w], &[], &[&s], Lod::Medium, &[], &[]).unwrap()
+        build_scene_with(
+            &SceneInput::new(Lod::Medium)
+                .with_walls(&[&w])
+                .with_others(&[&s]),
+        )
+        .unwrap()
     };
     let none = run(&json!([]));
     assert_eq!(none.walls[0].cut.len(), 3);
@@ -296,7 +301,12 @@ fn a_slab_with_a_list_in_a_scene_keeps_its_layers_and_its_section() {
         )
         .unwrap();
     let run = |s: &Evaluated| {
-        build_scene_with_elements(&[&wall], &[], &[s], Lod::Medium, &[], &[]).unwrap()
+        build_scene_with(
+            &SceneInput::new(Lod::Medium)
+                .with_walls(&[&wall])
+                .with_others(&[s]),
+        )
+        .unwrap()
     };
     let (a, b) = (run(&none), run(&slab));
     let v = |s: &Scene| -> Vec<f64> { s.elements[0].layers.iter().map(|l| l.volume).collect() };

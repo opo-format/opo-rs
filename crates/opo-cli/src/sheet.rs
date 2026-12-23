@@ -15,7 +15,8 @@
 use std::path::PathBuf;
 
 use opo_engine::{
-    AreaPlacement, Context, Evaluated, Library, Object, Placement, Scene, build_scene_with_areas,
+    AreaPlacement, Context, Evaluated, Library, Object, Placement, Scene, SceneInput,
+    build_scene_with,
 };
 use opo_model::LineClass;
 use opo_recipe::joins::{difference_exact, union_exact};
@@ -43,8 +44,8 @@ pub(crate) struct Options {
     pub beams: bool,
 }
 
-/// Whether the spec has slabs, coverings or objects placed in them, which only this drawing
-/// knows.
+/// Whether the spec has slabs, coverings, objects placed in them or objects standing on the
+/// floor, which only this drawing knows.
 pub(crate) fn wants_sheet(spec: &Value, o: &Options) -> bool {
     o.ceiling
         || o.above
@@ -55,7 +56,12 @@ pub(crate) fn wants_sheet(spec: &Value, o: &Options) -> bool {
         || spec
             .get("objects")
             .and_then(Value::as_array)
-            .is_some_and(|l| l.iter().any(|o| o.get("element").is_some()))
+            .is_some_and(|l| {
+                l.iter().any(|o| {
+                    o.get("element").is_some()
+                        || (o.get("wall").is_none() && o.get("at").is_some_and(Value::is_array))
+                })
+            })
 }
 
 fn obj(v: Option<&Value>) -> V {
@@ -319,11 +325,9 @@ fn floor_above(spec: &Value) -> Result<String, String> {
             .and_then(Value::as_str)
             .ok_or("each entry needs a folder")?;
         let def = load_type(&root.join(folder))?;
-        let input = opo_recipe::Input {
-            values: obj(o.get("values")),
-            inputs: obj(o.get("inputs")),
-            ..Default::default()
-        };
+        let input = opo_recipe::Input::new()
+            .with_values(obj(o.get("values")))
+            .with_inputs(obj(o.get("inputs")));
         let ev = opo_recipe::run(&def, &input, &resolver).map_err(|e| e.to_string())?;
         Ok((def, ev))
     };
@@ -398,9 +402,14 @@ pub(crate) fn scene_sheet(spec: &Value, o: &Options) -> Result<String, String> {
             .map(|w| lib.load(&folder(w)?).map_err(|e| e.to_string()))
             .collect()
     };
-    let (area_specs, wall_object_specs): (Vec<_>, Vec<_>) = list("objects")
+    let (area_specs, other_specs): (Vec<_>, Vec<_>) = list("objects")
         .into_iter()
         .partition(|o| o.get("element").is_some());
+    // Objects in neither a wall nor an element stand on the floor: `at` [x, y], `angle`.
+    let (free_specs, wall_object_specs): (Vec<_>, Vec<_>) = other_specs
+        .into_iter()
+        .partition(|o| o.get("wall").is_none() && o.get("at").is_some_and(Value::is_array));
+
     let element_specs = list("elements");
     let element_types = load(&element_specs)?;
     let elements = evaluate(&lib, &element_types, &element_specs, &context)?;
@@ -513,6 +522,32 @@ pub(crate) fn scene_sheet(spec: &Value, o: &Options) -> Result<String, String> {
         let angle = s.get("angle").and_then(Value::as_f64).unwrap_or(0.0);
         area_at.push((element, at, angle));
     }
+    // Objects standing on the floor (fixtures, furniture, stairs): placed by `at` and `angle`.
+    let free_types = load(&free_specs)?;
+    let mut free_objects = Vec::new();
+    let mut free_at = Vec::new();
+    for (s, t) in free_specs.iter().zip(&free_types) {
+        free_objects.push(
+            t.evaluate_in(
+                &lib,
+                &obj(s.get("values")),
+                &obj(s.get("inputs")),
+                None,
+                &context,
+            )
+            .map_err(|e| e.to_string())?,
+        );
+        let at = match s.get("at").and_then(Value::as_array).map(Vec::as_slice) {
+            Some([x, y]) => [x.as_f64().unwrap_or(0.0), y.as_f64().unwrap_or(0.0)],
+            _ => return Err("an object on the floor has `at` as [x, y]".into()),
+        };
+        free_at.push((at, s.get("angle").and_then(Value::as_f64).unwrap_or(0.0)));
+    }
+    let free_refs: Vec<(&Evaluated<'_>, [f64; 2], f64)> = free_objects
+        .iter()
+        .zip(&free_at)
+        .map(|(e, (at, angle))| (e, *at, *angle))
+        .collect();
     let area_placements: Vec<_> = area_objects
         .iter()
         .zip(&area_at)
@@ -520,14 +555,12 @@ pub(crate) fn scene_sheet(spec: &Value, o: &Options) -> Result<String, String> {
         .collect();
     let wall_refs: Vec<_> = walls.iter().collect();
     let element_refs: Vec<_> = elements.iter().collect();
-    let scene = build_scene_with_areas(
-        &wall_refs,
-        &placements,
-        &element_refs,
-        &area_placements,
-        lod,
-        &[],
-        &[],
+    let scene = build_scene_with(
+        &SceneInput::new(lod)
+            .with_walls(&wall_refs)
+            .with_objects(&placements)
+            .with_others(&element_refs)
+            .with_area_objects(&area_placements),
     )
     .map_err(|e| e.to_string())?;
     let hosts: Vec<usize> = area_at.iter().map(|(e, _, _)| *e).collect();
@@ -544,6 +577,7 @@ pub(crate) fn scene_sheet(spec: &Value, o: &Options) -> Result<String, String> {
             wall_objects: &wall_objects,
             hosts: &hosts,
             area_objects: &area_refs,
+            free_objects: &free_refs,
             lod,
             cut,
         },
@@ -563,6 +597,8 @@ struct Inputs<'a> {
     hosts: &'a [usize],
     /// The objects placed in elements, with where each stands (`at`, `angle`).
     area_objects: &'a [(&'a Evaluated<'a>, [f64; 2], f64)],
+    /// The objects standing on the floor, with where each stands (`at`, `angle`).
+    free_objects: &'a [(&'a Evaluated<'a>, [f64; 2], f64)],
     lod: opo_model::Lod,
     cut: f64,
 }
@@ -589,6 +625,7 @@ impl<'a> Drawn<'a> {
             wall_objects,
             hosts,
             area_objects,
+            free_objects,
             lod,
             cut,
         } = *i;
@@ -828,6 +865,70 @@ impl<'a> Drawn<'a> {
             } else {
                 layers.extend(mine);
                 wall_lines.extend(drawn);
+            }
+        }
+        // Objects standing on the floor: what the plane cuts of them, hatched, and their plan
+        // symbols, turned and moved to where they stand. Only the floor plan draws them.
+        if !o.ceiling {
+            for (j, (ev, at, angle)) in free_objects.iter().enumerate() {
+                let (sin, cos) = angle.to_radians().sin_cos();
+                let flat = |q: [f64; 3]| {
+                    [
+                        at[0] + q[0] * cos - q[1] * sin,
+                        at[1] + q[0] * sin + q[1] * cos,
+                        q[2],
+                    ]
+                };
+                let def = ev.object().definition();
+                let element = walls.len() + elements.len() + wall_objects.len() + j;
+                let h = ev.plan_cut_height(lod).unwrap_or(cut);
+                for (k, part) in ev
+                    .plan_cut(lod)
+                    .map_err(|e| e.to_string())?
+                    .iter()
+                    .enumerate()
+                {
+                    let shape = cut_shape(pieces(&part.body.mapped(&flat)), h);
+                    if !shape.0.is_empty() {
+                        layers.push(SheetLayer {
+                            shape,
+                            def,
+                            material: part.material.clone(),
+                            element,
+                            layer: k,
+                        });
+                    }
+                }
+                for (k, s) in ev
+                    .plan_symbols(lod)
+                    .map_err(|e| e.to_string())?
+                    .iter()
+                    .enumerate()
+                {
+                    let curves: Vec<_> = s.curves.iter().map(|c| c.mapped(&flat)).collect();
+                    let mut lines: Vec<Vec<[f64; 2]>> = curves.iter().map(polyline).collect();
+                    if let Some(a) = s.area.as_ref().map(|a| a.mapped(&flat)) {
+                        match (&s.material, a.to_polygons()) {
+                            (Some(_), Some(shape)) if !shape.0.is_empty() => {
+                                layers.push(SheetLayer {
+                                    shape,
+                                    def,
+                                    material: s.material.clone(),
+                                    element,
+                                    layer: 1000 + k,
+                                });
+                            }
+                            _ => lines.extend(profile_rings(&a)),
+                        }
+                    }
+                    lines.iter().flatten().for_each(|p| extend(&mut extent, *p));
+                    wall_lines.push(SheetLines {
+                        group: Some(format!("free-object-{j}")),
+                        class: class_of(s.class.as_deref()),
+                        role: s.role.clone(),
+                        polylines: lines,
+                    });
+                }
             }
         }
         for l in &layers {

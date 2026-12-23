@@ -216,6 +216,80 @@ pub(crate) type Piece = (f64, f64, MultiPolygon<f64>);
 /// height range.
 pub(crate) type Void = (MultiPolygon<f64>, f64, f64);
 
+/// An opening of a wall as a band across the wall: the opening's extent along the wall and its
+/// heights, with no limit across. A solid that the wall's list of solids adds (proposal 0058) is
+/// cut through its whole depth by the band, also where it stands proud of the wall.
+#[derive(Debug, Clone)]
+pub(crate) struct Through {
+    /// A point of the wall's path and the direction along the wall there (a unit vector).
+    at: [f64; 2],
+    dir: [f64; 2],
+    /// Where the opening starts and ends along the wall, from `at`.
+    along: (f64, f64),
+    /// Its lowest and highest height.
+    heights: (f64, f64),
+}
+
+impl Through {
+    /// The band of an opening whose footprint is `foot`, standing at `at` of a wall running
+    /// along `dir`, between two heights. `None` for an empty footprint.
+    pub(crate) fn of(
+        foot: &MultiPolygon<f64>,
+        at: [f64; 2],
+        dir: [f64; 2],
+        low: f64,
+        high: f64,
+    ) -> Option<Through> {
+        let mut along = (f64::INFINITY, f64::NEG_INFINITY);
+        for poly in &foot.0 {
+            for c in poly.exterior().coords() {
+                let s = (c.x - at[0]) * dir[0] + (c.y - at[1]) * dir[1];
+                along = (along.0.min(s), along.1.max(s));
+            }
+        }
+        (along.0 < along.1).then_some(Through {
+            at,
+            dir,
+            along,
+            heights: (low, high),
+        })
+    }
+
+    /// The band as a prism over the plan area `room` (the added solid's footprint corners), as
+    /// the footprint to cut and its heights: wide enough across the wall to pass right through
+    /// `room`.
+    pub(crate) fn prism(&self, room: &[[f64; 2]]) -> Option<Void> {
+        let n = [-self.dir[1], self.dir[0]];
+        let mut across = (f64::INFINITY, f64::NEG_INFINITY);
+        for q in room {
+            let t = (q[0] - self.at[0]) * n[0] + (q[1] - self.at[1]) * n[1];
+            across = (across.0.min(t), across.1.max(t));
+        }
+        if across.0 > across.1 {
+            return None;
+        }
+        // A little more than the solid on both sides, so that the cut is clean.
+        let (t0, t1) = (across.0 - 0.01, across.1 + 0.01);
+        let corner = |s: f64, t: f64| {
+            (
+                self.at[0] + s * self.dir[0] + t * n[0],
+                self.at[1] + s * self.dir[1] + t * n[1],
+            )
+        };
+        let ring = vec![
+            corner(self.along.0, t0),
+            corner(self.along.1, t0),
+            corner(self.along.1, t1),
+            corner(self.along.0, t1),
+        ];
+        let rect = MultiPolygon(vec![opo_recipe::Polygon::new(
+            opo_recipe::LineString::from(ring),
+            vec![],
+        )]);
+        Some((rect, self.heights.0, self.heights.1))
+    }
+}
+
 /// The pieces with the voids taken out, split at the heights where a void starts or stops.
 pub(crate) fn with_voids(pieces: &[Piece], voids: &[Void]) -> Vec<Piece> {
     use opo_recipe::BooleanOps;

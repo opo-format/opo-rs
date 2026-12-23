@@ -883,9 +883,6 @@ pub fn write_scene_with_areas(
         let (info, wall, sw) = (&wall.info, wall.object, &scenes[g].walls[j]);
         let storey_pl = &storey_ids[s].1;
         let wcs = &shifted(&mut w, g, s);
-        if let Some(why) = &sw.listed_refusal {
-            return Err(Error(format!("wall {}: {why}", i + 1)));
-        }
         let solid = match (&sw.listed, &sw.body) {
             // The list of added and subtracted solids (proposal 0047) is in the solid; the
             // openings are elements of their own.
@@ -983,14 +980,10 @@ pub fn write_scene_with_areas(
             None
         } else {
             Some(
-                opo_engine::build_scene_with_areas(
-                    &[],
-                    &[],
-                    &[f.object],
-                    &placements,
-                    options.lod,
-                    &[],
-                    &[],
+                opo_engine::build_scene_with(
+                    &opo_engine::SceneInput::new(options.lod)
+                        .with_others(&[f.object])
+                        .with_area_objects(&placements),
                 )
                 .map_err(|e| Error(e.to_string()))?,
             )

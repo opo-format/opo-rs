@@ -417,11 +417,132 @@ pub fn scribe(
         angle: 360.0,
         rise: 0.0,
     };
+    // A board that is itself a difference (an arched or round head cut from a swept board)
+    // has no usable exact volume when a curved cutter is taken from it (opo-rs#384): the test
+    // below gave a negative number after minutes (4 min 17 s on the pavilion's IFC export, one
+    // call 146 s), so such a board stays as it is, as it always did (opo-rs#385).
+    if matches!(stretched, Body::Difference { .. }) {
+        return None;
+    }
     let result = Body::Difference {
         from: Box::new(stretched),
         minus: vec![ring],
     };
     (result.volume() > 0.2 * board.volume()).then_some(result)
+}
+
+/// The plan polygon of a straight-edged board standing on the plan (an extrusion along z), its
+/// bottom and its height.
+fn plan_board(body: &Body) -> Option<(geo::Polygon<f64>, f64, f64)> {
+    let Body::Extrusion {
+        outer,
+        holes,
+        direction,
+    } = body
+    else {
+        return None;
+    };
+    if !holes.is_empty() || direction[0].abs() > 1e-9 || direction[1].abs() > 1e-9 {
+        return None;
+    }
+    let mut ring = Vec::new();
+    let z = outer.0.first()?.points.first()?[2];
+    for c in &outer.0 {
+        if c.degree != 1 || c.points.iter().any(|p| (p[2] - z).abs() > 1e-9) {
+            return None;
+        }
+        ring.push(geo::Coord {
+            x: c.points[0][0],
+            y: c.points[0][1],
+        });
+    }
+    (ring.len() >= 3).then(|| {
+        (
+            geo::Polygon::new(geo::LineString::new(ring), Vec::new()),
+            z,
+            direction[2],
+        )
+    })
+}
+
+/// A sill board of an opening in a wall along an arc, scribed to the wall where it lies outside
+/// the notches the opening cuts for it (proposal 0013 §4). The part inside a notch stays whole
+/// (the wall is not there); the rest, which stands in the wall where its face curves towards
+/// the board, is cut by the wall's ring. Together they are one board: a union of two solids
+/// with the same material, which the IFC writes as one part. `None` if the board is not a
+/// straight-edged board on the plan, or no notch holds it, or nothing is cut.
+pub fn scribe_to_notches(
+    board: &Body,
+    voids: &Body,
+    centre: [f64; 2],
+    (r1, r2): (f64, f64),
+) -> Option<Body> {
+    use crate::joins::difference_exact;
+    let (poly, z, dz) = plan_board(board)?;
+    let (lo, hi) = (z.min(z + dz), z.max(z + dz));
+    let mut notches = Vec::new();
+    fn flat<'a>(b: &'a Body, out: &mut Vec<&'a Body>) {
+        match b {
+            Body::Union { of } => of.iter().for_each(|x| flat(x, out)),
+            other => out.push(other),
+        }
+    }
+    let mut members = Vec::new();
+    flat(voids, &mut members);
+    for m in members {
+        if let Some((q, qz, qdz)) = plan_board(m) {
+            let (a, b) = (qz.min(qz + qdz), qz.max(qz + qdz));
+            if a < hi - 1e-6 && b > lo + 1e-6 {
+                notches.push(q);
+            }
+        }
+    }
+    if notches.is_empty() {
+        return None;
+    }
+    let mine = geo::MultiPolygon(vec![poly]);
+    let cut = geo::MultiPolygon(notches);
+    let outside = difference_exact(&mine, &cut);
+    let inside = difference_exact(&mine, &outside);
+    let keep = |m: &geo::MultiPolygon<f64>| -> geo::MultiPolygon<f64> {
+        use geo::Area;
+        geo::MultiPolygon(
+            m.0.iter()
+                .filter(|p| p.unsigned_area() > 1e-8)
+                .cloned()
+                .collect(),
+        )
+    };
+    let (inside, outside) = (keep(&inside), keep(&outside));
+    if outside.0.is_empty() {
+        return None;
+    }
+    let at = |p: [f64; 3]| [p[0], p[1], z + p[2]];
+    let solid = |m: &geo::MultiPolygon<f64>| Profile::polygons(m).pulled(&at, [0.0, 0.0, dz]);
+    let ring = Body::Revolution {
+        outer: Loop::polygon(&[
+            [centre[0] + r1, centre[1], lo - 0.01],
+            [centre[0] + r2, centre[1], lo - 0.01],
+            [centre[0] + r2, centre[1], hi + 0.01],
+            [centre[0] + r1, centre[1], hi + 0.01],
+        ]),
+        holes: Vec::new(),
+        center: [centre[0], centre[1], 0.0],
+        axis: [0.0, 0.0, 1.0],
+        angle: 360.0,
+        rise: 0.0,
+    };
+    let mut of = Vec::new();
+    if !inside.0.is_empty() {
+        of.push(solid(&inside));
+    }
+    of.push(Body::Difference {
+        from: Box::new(solid(&outside)),
+        minus: vec![ring],
+    });
+    let result = Body::Union { of };
+    // The cut may take little; it must not take all of the part outside.
+    (result.volume() > 0.0).then_some(result)
 }
 
 /// The dot product of the chord's middle with a unit vector `n`.
@@ -651,6 +772,74 @@ mod tests {
         assert!(v > board.volume(), "{v} {}", board.volume());
         // It fills the gap to the wall (about 8 cm at the jamb), but is cut by the wall.
         assert!(v < 7.0 * board.volume(), "{v}");
+    }
+
+    #[test]
+    fn a_board_that_is_a_difference_is_left_alone_at_once() {
+        use crate::exact::Loop;
+        // An arched casing is a board with a curved cutter taken from it. Its volume cannot be
+        // measured exactly (opo-rs#384): asking took minutes on the pavilion, so it is skipped.
+        let c = chord(&quarter(5.0, true), 3.9, 1.8).unwrap();
+        let (d, n) = (c.direction, [-c.direction[1], c.direction[0]]);
+        let at = |x: f64, y: f64, z: f64| {
+            [
+                c.middle[0] + d[0] * x + n[0] * y,
+                c.middle[1] + d[1] * x + n[1] * y,
+                z,
+            ]
+        };
+        let y0 = c.sagitta - 0.115;
+        let from = Body::Extrusion {
+            outer: Loop::polygon(&[
+                at(0.9, y0 - 0.02, 0.0),
+                at(1.2, y0 - 0.02, 0.0),
+                at(1.2, y0, 0.0),
+                at(0.9, y0, 0.0),
+            ]),
+            holes: Vec::new(),
+            direction: [0.0, 0.0, 2.1],
+        };
+        let cutter = Body::Revolution {
+            outer: Loop::polygon(&[[0.1, 0.0, 0.5], [0.3, 0.0, 0.5], [0.3, 0.0, 0.9]]),
+            holes: Vec::new(),
+            center: [0.0, 0.0, 0.0],
+            axis: [0.0, 0.0, 1.0],
+            angle: 360.0,
+            rise: 0.0,
+        };
+        let board = Body::Difference {
+            from: Box::new(from),
+            minus: vec![cutter],
+        };
+        let t = std::time::Instant::now();
+        assert!(scribe(&board, &c, [0.0, 0.0], (4.885, 5.115), (-0.1, 2.3)).is_none());
+        assert!(t.elapsed().as_secs_f64() < 1.0, "{:?}", t.elapsed());
+    }
+
+    #[test]
+    fn a_sill_is_cut_by_the_wall_only_outside_its_notch() {
+        use crate::exact::Loop;
+        let slab = |x0: f64, x1: f64, y0: f64, y1: f64| Body::Extrusion {
+            outer: Loop::polygon(&[[x0, y0, 0.0], [x1, y0, 0.0], [x1, y1, 0.0], [x0, y1, 0.0]]),
+            holes: Vec::new(),
+            direction: [0.0, 0.0, 0.03],
+        };
+        // A sill 1 m long and 0.3 m deep; the notch holds its first 0.25 m of depth.
+        let board = slab(0.0, 1.0, 0.0, 0.3);
+        let notch = Body::Union {
+            of: vec![slab(0.0, 1.0, 0.0, 0.25)],
+        };
+        // The wall's face (inner radius 4.73 about (0.5, 5)) passes 0.03 m from the notch edge
+        // at the middle and 0.0035 m below the board's front edge, and the wall lies outside
+        // that circle, so it stands in the nose strip.
+        let out = scribe_to_notches(&board, &notch, [0.5, 5.0], (4.73, 5.2)).unwrap();
+        let (whole, inside) = (board.volume(), 1.0 * 0.25 * 0.03);
+        let v = out.volume();
+        assert!(v < whole - 1e-6, "{v} {whole}");
+        assert!(v > inside + 1e-6, "{v} {inside}");
+        // The part inside the notch is whole.
+        let Body::Union { of } = &out else { panic!() };
+        assert!((of[0].volume() - inside).abs() < 1e-9);
     }
 
     fn quarter(r: f64, ccw: bool) -> Curve {

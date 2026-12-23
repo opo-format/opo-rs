@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use opo_engine::{Evaluated, Library, Object, Scene, build_scene_with_elements};
+use opo_engine::{Evaluated, Library, Object, Scene, SceneInput, build_scene_with};
 use opo_model::Lod;
 use serde_json::{Map, Value, json};
 
@@ -112,7 +112,13 @@ fn element_volumes(s: &Scene, i: usize) -> Vec<f64> {
 }
 
 fn scene(w: &Evaluated, others: &[&Evaluated], whole: &[(usize, usize)]) -> Scene {
-    build_scene_with_elements(&[w], &[], others, Lod::Medium, &[], whole).unwrap()
+    build_scene_with(
+        &SceneInput::new(Lod::Medium)
+            .with_walls(&[w])
+            .with_others(others)
+            .with_whole(whole),
+    )
+    .unwrap()
 }
 
 #[test]
@@ -213,13 +219,11 @@ fn the_openings_of_a_wall_are_taken_out_of_its_cut_layers() {
         0.0,
         &[(0.06, false), (0.2, true)],
     );
-    let r = build_scene_with_elements(
-        &[&w],
-        &[Placement::new(&o, 0, 2.0)],
-        &[&s],
-        Lod::Medium,
-        &[],
-        &[],
+    let r = build_scene_with(
+        &SceneInput::new(Lod::Medium)
+            .with_walls(&[&w])
+            .with_objects(&[Placement::new(&o, 0, 2.0)])
+            .with_others(&[&s]),
     )
     .unwrap();
     // The cut wall (3.0976 m³) less the opening, 1 m wide, 1 m high and through the wall's
