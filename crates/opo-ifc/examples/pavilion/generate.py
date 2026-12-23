@@ -134,6 +134,35 @@ if THETA:
     for rr in rooms:
         rr["outline"]=Rg(rr["outline"])
         if "holes" in rr: rr["holes"]=[Rg(h) for h in rr["holes"]]
+
+# Where the wall meets a rounded roof corner the roof underside is a cone about the corner's wall
+# vertex (proposal 0041): z = TOP_PATH - tan(30 deg) * r. Each wall takes the space above the cone
+# over the turn of the corner, as a wedge of a cone in its solids list (proposal 0047, stage 4), so the
+# wall ends on the true roof underside instead of poking up to 18 cm into it.
+def _loop(pts):
+    out=[]
+    for a,b in zip(pts,pts[1:]+pts[:1]):
+        ln=math.dist(a,b); out.append({"degree":1,"knots":[0.0,0.0,ln,ln],"points":[a,b],"weights":[1.0,1.0]})
+    return out
+def cone_wedge(v,n_start,turn):
+    # The cone touches each wall's top face along the line square to the wall at the corner; the
+    # wedge reaches 0.2 degrees past it on both sides so the two surfaces cross instead of touch.
+    pad=0.2; turn+=2*pad; c,sn=math.cos(math.radians(pad)),math.sin(math.radians(pad))
+    ux,uy=n_start[0]*c+n_start[1]*sn,-n_start[0]*sn+n_start[1]*c; k=math.tan(math.radians(30)); rm=R+0.2
+    P=lambda rr,z:[round(v[0]+rr*ux,5),round(v[1]+rr*uy,5),round(z,5)]
+    prof=[P(0,TOP_PATH),P(rm,TOP_PATH-k*rm),P(rm,E+3),P(0,E+3)]
+    return {"op":"subtract","solid":{"kind":"revolution","outer":_loop(prof),"holes":[],
+            "center":[round(v[0],5),round(v[1],5),0.0],"axis":[0.0,0.0,1.0],"angle":round(turn,6),"rise":0.0}}
+if not os.environ.get("NOCONE"):
+    P6=[w["inputs"]["path"] for w in walls[:6]]
+    for i in range(6):
+        pa,pb=P6[i-1],P6[i]
+        d0=(pa[1][0]-pa[0][0],pa[1][1]-pa[0][1]); d1=(pb[1][0]-pb[0][0],pb[1][1]-pb[0][1])
+        nrm=lambda d:(-d[1]/math.hypot(*d),d[0]/math.hypot(*d))
+        n0,n1=nrm(d0),nrm(d1)
+        turn=math.degrees(math.acos(max(-1,min(1,n0[0]*n1[0]+n0[1]*n1[1]))))
+        wedge=cone_wedge(pb[0],n1,turn)
+        for w in (walls[(i-1)%6],walls[i]): w["values"].setdefault("solids",[]).append(wedge)
 # Objects in the rotunda's suspended ceiling (proposal 0048): a downlight, a diffuser and a
 # concealed sprinkler, placed in the rotated plan like the ceiling itself.
 for nm,fo,xy,vals in (("Rotunda downlight","light-fixture",(21.0,5.0),{"kind":"downlight"}),
