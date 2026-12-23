@@ -555,6 +555,16 @@ pub(crate) fn apply(op: Op, plane: Plane, a: &[Value]) -> Result<Value, Error> {
                 .collect::<Result<Vec<_>, _>>()?;
             loft(&sections)?
         }
+        Op::Polyhedron => {
+            let list = arg(0).as_list().ok_or_else(|| {
+                Error::Op("polyhedron: 'faces' must be a list of lists of 3D points".into())
+            })?;
+            let faces = list
+                .iter()
+                .map(|v| points3(op, "faces", v))
+                .collect::<Result<Vec<_>, _>>()?;
+            polyhedron(&faces)?
+        }
         Op::Revolve => {
             let (c, k) = (p3(op, "center", arg(1))?, unit(p3(op, "axis", arg(2))?));
             let angle = num(op, "angle", arg(3))?;
@@ -1033,7 +1043,7 @@ fn difference_solids(a: &Value, b: &Value) -> Result<Value, Error> {
 /// Whether a body is, or contains, a loft body.
 fn has_loft_body(b: &Body) -> bool {
     match b {
-        Body::Loft { .. } => true,
+        Body::Loft { .. } | Body::Polyhedron { .. } => true,
         Body::Union { of } => of.iter().any(has_loft_body),
         Body::Difference { from, minus } => has_loft_body(from) || minus.iter().any(has_loft_body),
         _ => false,
@@ -1708,6 +1718,46 @@ fn loft(sections: &[Vec<V3>]) -> Result<Value, Error> {
     let exact = Some(Exact::Body { body });
     Ok(list_value(vec![
         Geometry::new(Shape::Solid(Solid::new(points, faces))).with_exact(exact),
+    ]))
+}
+
+/// The polyhedron of flat faces (proposal 0060): refused, naming the reason and the face,
+/// unless the faces are flat, closed and look outwards. The mesh is the faces split into
+/// triangles by a fan, for display only.
+fn polyhedron(faces: &[Vec<V3>]) -> Result<Value, Error> {
+    let faces = crate::exact::polyhedron_check(faces)
+        .map_err(|why| Error::Op(format!("polyhedron: {why}")))?;
+    let mut points: Vec<V3> = Vec::new();
+    let mut tris: Vec<[usize; 3]> = Vec::new();
+    for f in &faces {
+        let at = points.len();
+        points.extend(f.iter().copied());
+        let flat: Vec<[f64; 2]> = {
+            let n = crate::exact::area_vector(f);
+            // Drop the axis the normal is longest along.
+            let k = (0..3)
+                .max_by(|&a, &b| n[a].abs().total_cmp(&n[b].abs()))
+                .expect("three axes");
+            let sign = if n[k] < 0.0 { -1.0 } else { 1.0 };
+            f.iter()
+                .map(|p| match k {
+                    0 => [p[1] * sign, p[2]],
+                    1 => [p[2] * sign, p[0]],
+                    _ => [p[0] * sign, p[1]],
+                })
+                .collect()
+        };
+        // The face is flat and its loop counter-clockwise in this view, so every triangle
+        // looks outwards. The loop keeps its order (it is already counter-clockwise).
+        let t = crate::mesh::triangulate(&crate::mesh::polygon(&flat))?;
+        for t in t.tris {
+            tris.push([at + t[0], at + t[1], at + t[2]]);
+        }
+    }
+    let body = Body::Polyhedron { faces };
+    Ok(list_value(vec![
+        Geometry::new(Shape::Solid(Solid::new(points, tris)))
+            .with_exact(Some(Exact::Body { body })),
     ]))
 }
 
@@ -3304,5 +3354,100 @@ mod tests {
         assert_eq!(g.len(), 2);
         let total: f64 = g.iter().map(|g| body(g).face_area().unwrap()).sum();
         assert!((total - 3.0).abs() < 1e-12);
+    }
+
+    fn faces_value(faces: &[Vec<[f64; 3]>]) -> V {
+        V::List(
+            faces
+                .iter()
+                .map(|f| V::List(f.iter().map(|p| pt(p)).collect()))
+                .collect(),
+        )
+    }
+
+    fn unit_cube() -> Vec<Vec<[f64; 3]>> {
+        let p = |x: f64, y: f64, z: f64| [x, y, z];
+        vec![
+            vec![p(0., 0., 0.), p(0., 1., 0.), p(1., 1., 0.), p(1., 0., 0.)],
+            vec![p(0., 0., 1.), p(1., 0., 1.), p(1., 1., 1.), p(0., 1., 1.)],
+            vec![p(0., 0., 0.), p(1., 0., 0.), p(1., 0., 1.), p(0., 0., 1.)],
+            vec![p(1., 0., 0.), p(1., 1., 0.), p(1., 1., 1.), p(1., 0., 1.)],
+            vec![p(1., 1., 0.), p(0., 1., 0.), p(0., 1., 1.), p(1., 1., 1.)],
+            vec![p(0., 1., 0.), p(0., 0., 0.), p(0., 0., 1.), p(0., 1., 1.)],
+        ]
+    }
+
+    #[test]
+    fn polyhedron_is_an_exact_body_with_a_closed_mesh() {
+        let v = apply(Op::Polyhedron, Plane::Xy, &[faces_value(&unit_cube())]).unwrap();
+        assert!(matches!(body_of(&v), Body::Polyhedron { .. }));
+        assert!(
+            (volume(&v) - 1.0).abs() < 1e-12,
+            "mesh volume {}",
+            volume(&v)
+        );
+        assert!((body_of(&v).volume() - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn polyhedron_mesh_of_a_concave_face_has_the_right_volume() {
+        // An L-shaped prism: area 3 (2 x 2 less 1 x 1), 1 m high: volume 3.
+        let l = [[0., 0.], [2., 0.], [2., 1.], [1., 1.], [1., 2.], [0., 2.]];
+        let at = |p: [f64; 2], z: f64| [p[0], p[1], z];
+        let mut faces = vec![
+            l.iter().rev().map(|&p| at(p, 0.0)).collect::<Vec<_>>(),
+            l.iter().map(|&p| at(p, 1.0)).collect::<Vec<_>>(),
+        ];
+        for i in 0..l.len() {
+            let (a, b) = (l[i], l[(i + 1) % l.len()]);
+            faces.push(vec![at(a, 0.), at(b, 0.), at(b, 1.), at(a, 1.)]);
+        }
+        let v = apply(Op::Polyhedron, Plane::Xy, &[faces_value(&faces)]).unwrap();
+        assert!((volume(&v) - 3.0).abs() < 1e-12, "{}", volume(&v));
+        assert!((body_of(&v).volume() - 3.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn polyhedron_refusals_name_the_step() {
+        let mut open = unit_cube();
+        open.remove(1);
+        let e = apply(Op::Polyhedron, Plane::Xy, &[faces_value(&open)]).unwrap_err();
+        assert!(e.to_string().contains("polyhedron"), "{e}");
+        assert!(apply(Op::Polyhedron, Plane::Xy, &[V::Number(1.0)]).is_err());
+    }
+
+    #[test]
+    fn a_polyhedron_is_not_cut_by_a_difference_in_this_slice() {
+        let cube = apply(Op::Polyhedron, Plane::Xy, &[faces_value(&unit_cube())]).unwrap();
+        let hole = apply(
+            Op::Box,
+            Plane::Xy,
+            &[pt(&[0.2, 0.2, 0.2]), pt(&[0.4, 0.4, 0.4])],
+        )
+        .unwrap();
+        let e = apply(Op::Difference, Plane::Xy, &[cube.clone(), hole.clone()]).unwrap_err();
+        assert!(
+            e.to_string().contains("polyhedron") || e.to_string().contains("loft"),
+            "{e}"
+        );
+        let e = apply(Op::Difference, Plane::Xy, &[hole, cube]).unwrap_err();
+        assert!(e.to_string().contains("difference"), "{e}");
+    }
+
+    #[test]
+    fn a_polyhedron_moves_and_turns_exactly() {
+        let cube = apply(Op::Polyhedron, Plane::Xy, &[faces_value(&unit_cube())]).unwrap();
+        let moved = apply(Op::Move, Plane::Xy, &[cube.clone(), pt(&[1.0, 2.0, 3.0])]).unwrap();
+        let Body::Polyhedron { faces } = body_of(&moved) else {
+            panic!()
+        };
+        assert_eq!(faces[0][0], [1.0, 2.0, 3.0]);
+        let turned = apply(
+            Op::Rotate,
+            Plane::Xy,
+            &[cube, pt(&[0.0, 0.0, 0.0]), V::Number(90.0)],
+        )
+        .unwrap();
+        assert!((body_of(&turned).volume() - 1.0).abs() < 1e-9);
     }
 }

@@ -543,7 +543,10 @@ pub fn void_outline(
                 Body::Union { of } => of.iter().for_each(|x| go(x, origin, dir, at, out)),
                 Body::Difference { from, .. } => go(from, origin, dir, at, out),
                 // A revolution is not a flat section of a wall opening: it adds no outline.
-                Body::Revolution { .. } | Body::Loft { .. } | Body::Face { .. } => {}
+                Body::Revolution { .. }
+                | Body::Loft { .. }
+                | Body::Polyhedron { .. }
+                | Body::Face { .. } => {}
             }
         }
         go(b, origin, dir, at, out)
