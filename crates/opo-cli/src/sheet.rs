@@ -86,6 +86,23 @@ fn polyline(c: &opo_recipe::exact::NurbsCurve) -> Vec<[f64; 2]> {
         .collect()
 }
 
+/// The outlines of a profile as polylines: straight edges as they are, arcs and circles
+/// drawn as chords (a profile with curved edges has no polygons).
+fn profile_rings(p: &opo_recipe::exact::Profile) -> Vec<Vec<[f64; 2]>> {
+    use opo_recipe::exact::Profile;
+    if let Some(shape) = p.to_polygons() {
+        return rings(&shape);
+    }
+    match p {
+        Profile::Area { outer, holes } => std::iter::once(outer)
+            .chain(holes)
+            .map(|l| l.0.iter().flat_map(polyline).collect())
+            .collect(),
+        Profile::Union { of } => of.iter().flat_map(profile_rings).collect(),
+        Profile::Difference { .. } => Vec::new(),
+    }
+}
+
 /// The rings of a shape as closed polylines.
 fn rings(shape: &MultiPolygon<f64>) -> Vec<Vec<[f64; 2]>> {
     shape
@@ -431,6 +448,11 @@ pub(crate) fn scene_sheet(spec: &Value, o: &Options) -> Result<String, String> {
     )
     .map_err(|e| e.to_string())?;
     let hosts: Vec<usize> = area_at.iter().map(|(e, _, _)| *e).collect();
+    let area_refs: Vec<(&Evaluated<'_>, [f64; 2], f64)> = area_objects
+        .iter()
+        .zip(&area_at)
+        .map(|(e, (_, at, angle))| (e, *at, *angle))
+        .collect();
     let sheet = Drawn::new(
         &scene,
         &Inputs {
@@ -438,6 +460,7 @@ pub(crate) fn scene_sheet(spec: &Value, o: &Options) -> Result<String, String> {
             elements: &elements,
             wall_objects: &wall_objects,
             hosts: &hosts,
+            area_objects: &area_refs,
             lod,
             cut,
         },
@@ -455,6 +478,8 @@ struct Inputs<'a> {
     wall_objects: &'a [Evaluated<'a>],
     /// The element each object placed in an element is in.
     hosts: &'a [usize],
+    /// The objects placed in elements, with where each stands (`at`, `angle`).
+    area_objects: &'a [(&'a Evaluated<'a>, [f64; 2], f64)],
     lod: opo_model::Lod,
     cut: f64,
 }
@@ -480,6 +505,7 @@ impl<'a> Drawn<'a> {
             elements,
             wall_objects,
             hosts,
+            area_objects,
             lod,
             cut,
         } = *i;
@@ -602,10 +628,27 @@ impl<'a> Drawn<'a> {
         // their outline seen from below.
         for (k, so) in scene.objects[n_wall_objects..].iter().enumerate() {
             let mut groups: Vec<(LineClass, Vec<Vec<[f64; 2]>>)> = Vec::new();
-            for s in &so.symbols {
+            // The object's own reflected ceiling symbol (`rcp.<lod>`), turned and moved to
+            // where it stands; without one, its plan symbols.
+            let (ev, at, angle) = area_objects[k];
+            let (sin, cos) = angle.to_radians().sin_cos();
+            let flat = |q: [f64; 3]| {
+                [
+                    at[0] + q[0] * cos - q[1] * sin,
+                    at[1] + q[0] * sin + q[1] * cos,
+                    q[2],
+                ]
+            };
+            let mut own = ev.rcp_symbols(lod).map_err(|e| e.to_string())?;
+            for d in &mut own {
+                d.curves = d.curves.iter().map(|c| c.mapped(&flat)).collect();
+                d.area = d.area.take().map(|x| x.mapped(&flat));
+            }
+            let symbols = if own.is_empty() { &so.symbols } else { &own };
+            for s in symbols {
                 let mut lines: Vec<Vec<[f64; 2]>> = s.curves.iter().map(polyline).collect();
-                if let Some(a) = s.area.as_ref().and_then(|a| a.to_polygons()) {
-                    lines.extend(rings(&a));
+                if let Some(a) = &s.area {
+                    lines.extend(profile_rings(a));
                 }
                 groups.push((class_of(s.class.as_deref()), lines));
             }
