@@ -104,7 +104,11 @@ fn a_stair_has_a_flight_a_landing_and_a_handrail_below_it() {
     );
     // Each part has its own material, not only the stair: the flight, the landing and the
     // handrail each get a constituent set (a part with several materials also names its solids).
-    assert_eq!(count(&f, "IFCRELASSOCIATESMATERIAL"), 4, "the stair and its three parts");
+    assert_eq!(
+        count(&f, "IFCRELASSOCIATESMATERIAL"),
+        4,
+        "the stair and its three parts"
+    );
 }
 
 #[test]
