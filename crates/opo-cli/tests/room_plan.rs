@@ -300,3 +300,46 @@ fn a_round_wall_is_in_the_plan_of_a_sheet() {
         "the round wall is missing: the drawing is {w} m wide"
     );
 }
+
+/// A section through a window cuts the wall above its head and under its sill, as the wall's own
+/// section gives it: the layers of the wall are cut in more than the two areas (front, back) of a
+/// wall with no opening where the plane passes.
+#[test]
+fn a_section_through_a_window_cuts_the_wall_above_and_below() {
+    let Some(build) = library_build() else {
+        return;
+    };
+    let regions = |at: f64| -> usize {
+        let file =
+            std::env::temp_dir().join(format!("opo-window-sec-{at}-{}.json", std::process::id()));
+        let spec = json!({
+            "root": build,
+            "walls": [{"folder": "library/objects/wall-block", "values": {"unconnected_height": 2.6, "top_mode": "unconnected"},
+                       "inputs": {"path": [[0.0, 0.0], [4.0, 0.0]]}}],
+            "objects": [{"folder": "library/objects/window-casement", "wall": 0, "at": 2.0, "height": 0.9}],
+        });
+        std::fs::write(&file, spec.to_string()).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_opo"))
+            .arg("section")
+            .arg(&file)
+            .args(["--axis", "x", "--at", &at.to_string()])
+            .output()
+            .unwrap();
+        std::fs::remove_file(&file).ok();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .matches("<clipPath")
+            .count()
+    };
+    let at_the_window = regions(2.0);
+    let away = regions(0.5);
+    assert!(
+        at_the_window > away,
+        "the wall above and under the window is not cut: {at_the_window} areas, {away} away from it"
+    );
+}
