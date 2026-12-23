@@ -830,11 +830,71 @@ fn scene_section(args: &[String]) -> Result<bool, String> {
         .iter()
         .map(|t| eval(&lib, &context, t))
         .collect::<Result<Vec<_>, _>>()?;
+    // Objects in walls (doors, windows…): each runs with its wall's values as host and cuts its
+    // opening in the wall, as in `opo exact`.
+    let obj = |v: Option<&serde_json::Value>| match v {
+        Some(serde_json::Value::Object(m)) => m.clone(),
+        _ => Default::default(),
+    };
+    let hosted_specs: Vec<&serde_json::Value> = objects
+        .iter()
+        .filter(|o| o.get("wall").is_some_and(|w| w.is_u64()))
+        .collect();
+    let hosted_types = hosted_specs
+        .iter()
+        .map(|o| {
+            let folder = o
+                .get("folder")
+                .and_then(|v| v.as_str())
+                .ok_or("each object needs a folder")?;
+            lib.load(&root.join(folder)).map_err(|e| e.to_string())
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let mut hosted_evaluated = Vec::new();
+    let mut hosted_at = Vec::new();
+    for (o, t) in hosted_specs.iter().zip(&hosted_types) {
+        let wall = o["wall"].as_u64().unwrap_or(0) as usize;
+        let host = walls
+            .get(wall)
+            .ok_or_else(|| format!("an object names wall {wall}, which is not in the scene"))?
+            .provides()
+            .map_err(|e| e.to_string())?;
+        hosted_evaluated.push(
+            t.evaluate_in(
+                &lib,
+                &obj(o.get("values")),
+                &obj(o.get("inputs")),
+                Some(&host),
+                &context,
+            )
+            .map_err(|e| e.to_string())?,
+        );
+        let f = |k: &str| o.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let from = match o.get("from").and_then(|v| v.as_str()) {
+            Some("end") => opo_engine::Anchor::End,
+            Some("vertex") => opo_engine::Anchor::Vertex(
+                o.get("vertex").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
+            ),
+            _ => opo_engine::Anchor::Start,
+        };
+        hosted_at.push((wall, f("at"), f("height"), f("offset"), from));
+    }
+    let placements: Vec<_> = hosted_evaluated
+        .iter()
+        .zip(&hosted_at)
+        .map(|(e, (wall, at, height, offset, from))| {
+            opo_engine::Placement::new(e, *wall, *at)
+                .with_from(*from)
+                .with_height(*height)
+                .with_offset(*offset)
+        })
+        .collect();
     let wall_refs: Vec<_> = walls.iter().collect();
     let element_refs: Vec<_> = elements.iter().collect();
     let scene = opo_engine::build_scene_with(
         &opo_engine::SceneInput::new(lod)
             .with_walls(&wall_refs)
+            .with_objects(&placements)
             .with_others(&element_refs),
     )
     .map_err(|e| e.to_string())?;
@@ -1071,7 +1131,80 @@ fn scene_section(args: &[String]) -> Result<bool, String> {
         }
     }
     regions.extend(free_regions);
-    let svg = opo_render::regions_section_svg(&regions, lod == opo_model::Lod::Low, scale);
+    // What the plane cuts of the objects in walls, hatched by their own materials.
+    let mut every_body: Vec<opo_recipe::exact::Body> = Vec::new();
+    for (so, ev) in scene.objects.iter().zip(&hosted_evaluated) {
+        for part in &so.parts {
+            every_body.push(part.body.clone());
+            let Some(shape) = body_section(&part.body, n, c, axis == 'x') else {
+                eprintln!(
+                    "a {} part of an object in a wall is left out of the section: it is not made of straight-edged solids",
+                    part.material.as_deref().unwrap_or("?")
+                );
+                continue;
+            };
+            if !shape.0.is_empty() {
+                regions.push(opo_render::SectionRegion::new(
+                    shape,
+                    ev.object().definition(),
+                    part.material.clone(),
+                ));
+            }
+        }
+    }
+    // What lies beyond the cut, in thin lines with the hidden ones removed: every wall, slab and
+    // object, seen from the plane (the same lines as the section of one object).
+    every_body.extend(scene.walls.iter().map(|w| w.body.clone()));
+    every_body.extend(scene.elements.iter().map(|e| e.body.clone()));
+    for (spec, ev) in free_types.iter().map(|t| &t.1).zip(&free_evals) {
+        let at: Vec<f64> = spec["at"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|v| v.as_f64()).collect())
+            .unwrap_or_default();
+        let angle = spec.get("angle").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let (sin, cos) = angle.to_radians().sin_cos();
+        let flat = |q: [f64; 3]| {
+            [
+                at[0] + q[0] * cos - q[1] * sin,
+                at[1] + q[0] * sin + q[1] * cos,
+                q[2],
+            ]
+        };
+        for part in ev.model(lod).map_err(|e| e.to_string())? {
+            every_body.push(part.body.mapped(&flat));
+        }
+    }
+    let meshes: Vec<opo_recipe::Solid> = every_body
+        .iter()
+        .filter_map(|b| {
+            let pieces = opo_recipe::solids::pieces(b)
+                .ok()
+                .or_else(|| opo_recipe::convex::from_body(&b.faceted(48)))
+                .or_else(|| audit::pieces(b))?;
+            opo_recipe::solids::drawing_mesh(&pieces)
+        })
+        .collect();
+    let turned: Vec<opo_recipe::Solid> = meshes
+        .iter()
+        .map(|s| {
+            if axis == 'x' {
+                opo_recipe::host::for_x_section(s)
+            } else {
+                opo_recipe::Solid::new(
+                    s.points.iter().map(|p| [p[0], p[2], p[1]]).collect(),
+                    s.faces.clone(),
+                )
+            }
+        })
+        .collect();
+    let refs: Vec<&opo_recipe::Solid> = turned.iter().collect();
+    let beyond = opo_recipe::derive::visible_edges_below(&refs, if axis == 'x' { -at } else { at });
+    let svg = opo_render::regions_section_svg_beyond(
+        &regions,
+        &beyond,
+        lod == opo_model::Lod::Low,
+        scale,
+    );
     match out {
         Some(f) => std::fs::write(&f, svg).map_err(|e| format!("{}: {e}", f.display()))?,
         None => print!("{svg}"),

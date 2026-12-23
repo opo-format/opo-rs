@@ -605,6 +605,13 @@ fn boundary(pieces: &[Convex]) -> Option<Solid> {
     (is_closed(&solid) && (solid.volume() - want).abs() <= tol).then_some(solid)
 }
 
+/// The convex pieces of what a body is, as one mesh to draw its edges: the boundary with the
+/// faces that pieces share left out and faces in one plane joined where it can be made closed,
+/// else the faces of every piece.
+pub fn drawing_mesh(pieces: &[Convex]) -> Option<Solid> {
+    boundary(pieces).or_else(|| mesh_of(pieces))
+}
+
 fn mesh_of(pieces: &[Convex]) -> Option<Solid> {
     struct Cluster {
         n: V,
