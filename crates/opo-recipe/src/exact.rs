@@ -827,7 +827,35 @@ impl Body {
         // Cutters that share no space (the slices of one cutter never do) take out the sum of
         // what each takes: nothing is cut into fragments, so a curved opening faceted into
         // hundreds of slices stays quick.
-        if cutters_are_disjoint(&groups) {
+        // A curved cutter whose box meets that of a straight cutter or of another curved one may
+        // share space with it: that goes the slower way below, which counts the shared space once.
+        let curved_boxes: Vec<Option<([f64; 3], [f64; 3])>> =
+            curved.iter().map(|m| crate::chord::bounds(m)).collect();
+        let curved_apart = curved_boxes.iter().enumerate().all(|(i, a)| {
+            let Some((lo, hi)) = a else { return false };
+            let own = [*lo, *hi];
+            groups
+                .iter()
+                .flatten()
+                .all(|c| boxes_apart(&own, &c.bounds()))
+                && curved_boxes
+                    .iter()
+                    .skip(i + 1)
+                    .all(|b| b.is_some_and(|(lo2, hi2)| boxes_apart(&own, &[lo2, hi2])))
+        });
+        for (i, a) in curved_boxes.iter().enumerate() {
+            for b in curved_boxes.iter().skip(i + 1) {
+                if let (Some((lo, hi)), Some((lo2, hi2))) = (a, b) {
+                    if !boxes_apart(&[*lo, *hi], &[*lo2, *hi2]) {
+                        return Err(
+                            "two cutters with curved edges that may share space are not measured exactly"
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+        }
+        if cutters_are_disjoint(&groups) && curved_apart {
             let mut v: f64 = pieces.iter().map(crate::convex::Convex::volume).sum();
             for c in groups.iter().flatten() {
                 let cb = c.bounds();
@@ -861,9 +889,7 @@ impl Body {
         let mut v: f64 = left.iter().map(crate::convex::Convex::volume).sum();
         // The cutters cut the body into `left`, so a curved cutter that meets one of them takes
         // out only what is still there: its whole volume (taken right through the body, which
-        // is checked) times the share of its faceted form that `left` holds. Each curved cutter
-        // is taken out of `left` in turn, so two curved cutters do not count their overlap twice.
-        let many = curved.len() > 1;
+        // is checked) less what the others already took from its faceted form.
         for m in curved {
             let whole = through_or_cylinder(from, &pieces, m)?;
             let Some(parts) = crate::convex::from_body(&m.faceted(96)) else {
@@ -886,29 +912,10 @@ impl Body {
             };
             let all = meets(&pieces);
             let kept = meets(&left);
-            if all > 0.0 {
-                v -= whole * (kept / all).min(1.0);
-            }
-            if many {
-                let mut next = Vec::with_capacity(left.len() + 8);
-                for p in left {
-                    let mut rest = vec![p];
-                    for c in &parts {
-                        let cb = c.bounds();
-                        let mut again = Vec::with_capacity(rest.len() + 4);
-                        for q in rest {
-                            if boxes_apart(&q.bounds(), &cb) {
-                                again.push(q);
-                            } else {
-                                again.extend(q.minus(c));
-                            }
-                        }
-                        rest = again;
-                    }
-                    next.extend(rest);
-                }
-                left = next;
-            }
+            // What the straight cutters took out of the faceted form is taken off the whole: the
+            // two agree wherever the straight edges lie inside the circle, and differ by a
+            // sliver only where they cross it.
+            v -= (whole - (all - kept)).max(0.0);
         }
         Ok(v)
     }
