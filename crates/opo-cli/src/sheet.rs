@@ -319,11 +319,9 @@ fn floor_above(spec: &Value) -> Result<String, String> {
             .and_then(Value::as_str)
             .ok_or("each entry needs a folder")?;
         let def = load_type(&root.join(folder))?;
-        let input = opo_recipe::Input {
-            values: obj(o.get("values")),
-            inputs: obj(o.get("inputs")),
-            ..Default::default()
-        };
+        let input = opo_recipe::Input::new()
+            .with_values(obj(o.get("values")))
+            .with_inputs(obj(o.get("inputs")));
         let ev = opo_recipe::run(&def, &input, &resolver).map_err(|e| e.to_string())?;
         Ok((def, ev))
     };

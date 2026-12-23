@@ -654,6 +654,35 @@
      ]
     ]
    }
+  },
+  {
+   "folder": "library/objects/covering-suspended-ceiling",
+   "storey": 0,
+   "name": "Kitchen ceiling",
+   "inputs": {
+    "boundary": [
+     [
+      5.08,
+      0.28
+     ],
+     [
+      9.72,
+      0.28
+     ],
+     [
+      9.72,
+      3.92
+     ],
+     [
+      5.08,
+      3.92
+     ]
+    ]
+   },
+   "values": {
+    "height": 2.3,
+    "soffit_height": 2.71
+   }
   }
  ],
  "rooms": [
@@ -814,6 +843,44 @@
      ]
     ]
    ]
+  }
+ ],
+ "area_hosted": [
+  {
+   "folder": "library/objects/light-fixture",
+   "name": "Kitchen downlight",
+   "host": 13,
+   "at": [
+    7.4,
+    2.1
+   ],
+   "values": {
+    "kind": "downlight"
+   }
+  },
+  {
+   "folder": "library/objects/air-terminal",
+   "name": "Kitchen diffuser",
+   "host": 13,
+   "at": [
+    6.2,
+    2.1
+   ],
+   "values": {
+    "kind": "diffuser"
+   }
+  },
+  {
+   "folder": "library/objects/fire-sprinkler-head",
+   "name": "Kitchen sprinkler",
+   "host": 13,
+   "at": [
+    8.6,
+    2.1
+   ],
+   "values": {
+    "kind": "concealed"
+   }
   }
  ]
 }

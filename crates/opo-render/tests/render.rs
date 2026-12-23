@@ -325,10 +325,7 @@ fn a_hosted_door_cuts_its_wall() {
     let wev = run(&wall, &win, &opo_recipe::NoNesting).unwrap();
     let host = opo_recipe::host::provides(&wall, &wev).unwrap();
     let door = load_type(&spec.join("examples/door/single-swing-door")).unwrap();
-    let din = Input {
-        context: opo_recipe::host::hosted_context(&host),
-        ..Input::default()
-    };
+    let din = Input::new().with_context(opo_recipe::host::hosted_context(&host));
     let dev = run(&door, &din, &resolver).unwrap();
     let regions =
         opo_recipe::host::cut_host_plan(&wall, &wev, "layer_solids", &door, &dev, 0.0, false)
@@ -372,10 +369,7 @@ fn a_hosted_door_shows_in_elevation_section_and_3d() {
     let wev = run(&wall, &win, &opo_recipe::NoNesting).unwrap();
     let host = opo_recipe::host::provides(&wall, &wev).unwrap();
     let door = load_type(&spec.join("examples/door/single-swing-door")).unwrap();
-    let din = Input {
-        context: opo_recipe::host::hosted_context(&host),
-        ..Input::default()
-    };
+    let din = Input::new().with_context(opo_recipe::host::hosted_context(&host));
     let dev = run(&door, &din, &resolver).unwrap();
     let parts = opo_recipe::host::hosted_model(
         &wall,
@@ -440,10 +434,7 @@ fn the_lines_beyond_a_section_are_those_of_the_wall_as_one_solid() {
     let wev = run(&wall, &win, &opo_recipe::NoNesting).unwrap();
     let host = opo_recipe::host::provides(&wall, &wev).unwrap();
     let door = load_type(&spec.join("examples/door/single-swing-door")).unwrap();
-    let din = Input {
-        context: opo_recipe::host::hosted_context(&host),
-        ..Input::default()
-    };
+    let din = Input::new().with_context(opo_recipe::host::hosted_context(&host));
     let dev = run(&door, &din, &resolver).unwrap();
     let section = |step: &str| {
         let svg = opo_render::hosted_view_svg(
@@ -525,11 +516,9 @@ fn a_door_flipped_on_y_cuts_the_wall_as_the_unflipped_one_does() {
         if let Some(f) = flip {
             values.insert("flip".into(), f);
         }
-        let input = Input {
-            context: opo_recipe::host::hosted_context_for(&door, &values, &host),
-            values,
-            ..Input::default()
-        };
+        let input = Input::new()
+            .with_context(opo_recipe::host::hosted_context_for(&door, &values, &host))
+            .with_values(values);
         let dev = run(&door, &input, &resolver).unwrap();
         let parts = opo_recipe::host::hosted_model(
             &wall,
@@ -616,10 +605,7 @@ fn a_scene_places_doors_in_joined_walls() {
     .collect();
     let host = opo_recipe::host::provides(&wall, &evs[1]).unwrap();
     let door = load_type(&spec.join("examples/door/single-swing-door")).unwrap();
-    let din = Input {
-        context: opo_recipe::host::hosted_context(&host),
-        ..Input::default()
-    };
+    let din = Input::new().with_context(opo_recipe::host::hosted_context(&host));
     let dev = run(&door, &din, &resolver).unwrap();
     let walls: Vec<_> = evs.iter().map(|e| (&wall, e)).collect();
     let bare = walls_plan_svg(&walls, opo_model::Lod::Medium, 50.0).unwrap();
@@ -641,11 +627,9 @@ fn a_scene_places_doors_in_joined_walls() {
         "flip".into(),
         serde_json::json!({"x": "right", "y": "back"}),
     );
-    let fin = Input {
-        context: opo_recipe::host::hosted_context_for(&door, &values, &host),
-        values,
-        ..Input::default()
-    };
+    let fin = Input::new()
+        .with_context(opo_recipe::host::hosted_context_for(&door, &values, &host))
+        .with_values(values);
     let fev = run(&door, &fin, &resolver).unwrap();
     let flipped = [opo_render::PlacedObject::new(
         placed[0].def,
@@ -744,10 +728,7 @@ fn the_plan_of_a_floor_draws_what_lies_under_a_slab_dashed() {
         root: spec.clone(),
     };
     let slab = load_type(&spec.join("library/templates/IfcSlab")).unwrap();
-    let input = |b: serde_json::Value| Input {
-        inputs: serde_json::from_value(b).unwrap(),
-        ..Default::default()
-    };
+    let input = |b: serde_json::Value| Input::new().with_inputs(serde_json::from_value(b).unwrap());
     let floor = run(
         &slab,
         &input(serde_json::json!({

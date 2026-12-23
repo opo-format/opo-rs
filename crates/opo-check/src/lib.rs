@@ -800,11 +800,9 @@ fn evaluation(
     let all = cases(docs, comp, def);
     r.cases = all.len();
     for (label, values) in all {
-        let input = Input {
-            values: values.clone(),
-            inputs: sample.clone(),
-            context: Map::new(),
-        };
+        let input = Input::new()
+            .with_values(values.clone())
+            .with_inputs(sample.clone());
         let ev = match run(def, &input, opts.resolver) {
             Ok(ev) => ev,
             Err(e) => {
