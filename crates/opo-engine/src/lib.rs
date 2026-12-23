@@ -2940,7 +2940,15 @@ pub fn build_scene_with(input: &SceneInput<'_>) -> Result<Scene, Error> {
                     minus: minus.clone(),
                 }
             };
-            let mut net = left.volume();
+            // Only a volume that is measured counts: a difference whose volume cannot be
+            // measured leaves the layers unmeasured rather than approximated (proposal 0021, §4).
+            let mut net = match left.try_volume() {
+                Ok(v) => v.value,
+                Err(_) => {
+                    volumes.clear();
+                    break;
+                }
+            };
             // The list (proposal 0047): the layer loses every entry that overlaps it, and the
             // core layer (or the only one) gains what is added, as the wall's solid does. The
             // volume is exact, or the layers are not measured (the list says why in the notes).

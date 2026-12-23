@@ -1,5 +1,5 @@
 //! Wall quantities measured from the solid (proposal 0021): the cases of
-//! `joins/wall-quantities.json`. Each wall's six quantities are read back from the IFC file the
+//! `joins/wall-quantities.json` and `joins/wall-quantities-densities.json`. Each wall's six quantities are read back from the IFC file the
 //! writer makes; `null` in a case means the writer does not write that quantity.
 
 use std::path::PathBuf;
@@ -34,7 +34,19 @@ fn quantity(f: &str, names: &[&str]) -> Vec<f64> {
 
 #[test]
 fn wall_quantities_follow_the_conformance_cases() {
-    let file = spec().join("conformance/joins/wall-quantities.json");
+    run_cases("wall-quantities.json");
+}
+
+/// Weights by layer with two densities (proposal 0021, test 7): a door takes its share from
+/// each layer, a niche from the front only from the front layer.
+#[test]
+fn wall_weights_with_two_densities_follow_the_conformance_cases() {
+    run_cases("wall-quantities-densities.json");
+}
+
+/// The cases of one file of the form of `joins/wall-quantities.json`.
+fn run_cases(name: &str) {
+    let file = spec().join("conformance/joins").join(name);
     let doc: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
     let tol = doc["tolerance"].as_f64().unwrap();
     let dir = file.parent().unwrap();

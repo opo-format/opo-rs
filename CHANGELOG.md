@@ -28,6 +28,7 @@ Upgrade from 0.5.0 straight to this version: the move is described, with before 
 - Drawings: the cut face hides the edges behind it (#351); edges on a cut's outline are not covered (#358); one outline where same-material parts touch in a section (#370); smooth round parts, such as rails and balusters, are drawn by their outline (#380).
 - Sections: `opo section` draws free objects and curved, hollow and joined parts, and says what it leaves out (#393, #396, #401).
 - IFC: round walls as arcs (#367); IfcSpace keeps all its attributes (#409).
+- IFC wall weights (proposal 0021): a wall whose layers have different densities and which has a niche now gets its weights; the niche takes weight only from the layers it cuts. A layer whose volume after the openings cannot be measured exactly leaves the weights unwritten, where before it was approximated.
 - Added solids in a wall are cut with their host (proposal 0058, #379, breaking in effect).
 
 ### Breaking for applications (next release, 0.6.0)
