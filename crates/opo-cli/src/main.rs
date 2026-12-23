@@ -84,6 +84,12 @@ Commands:
           An object's \"values\" may flip it: {\"flip\": {\"x\": \"right\", \"y\": \"back\"}}
           mirrors a door to hinge on the other side and swing to the back.
           ('opo walls' is the same command.)
+  floor   Draw the plan of a floor seen from above with the stairs that arrive at it
+          (proposal 0057): each object's plan_above, its lines under a slab dashed, the slab's
+          edges and the edges of its holes. SPEC.json: {\"root\": DIR, \"lod\": \"medium\",
+          \"scale\": N, \"floor_z\": M (top of the slabs above the objects' base),
+          \"slabs\": [{\"folder\": DIR, \"values\": {...}, \"inputs\": {...}}],
+          \"objects\": [{\"folder\": DIR, \"values\": {...}, \"at\": [x, y], \"angle\": DEG}]}
   exact   Build the same scene with the engine for applications and write its exact
           geometry as JSON: walls as one solid each with openings cut, layer areas, and
           each object's parts and plan symbols, all as NURBS curves and extrusions.
@@ -544,6 +550,108 @@ fn rest_is_out(args: &[String], arg: &String) -> bool {
         .position(|a| a == "-o")
         .and_then(|i| args.get(i + 1))
         .is_some_and(|f| std::ptr::eq(f, arg))
+}
+
+/// `opo floor SPEC.json [-o FILE]`: the plan of a floor seen from above with the stairs that
+/// arrive at it (proposal 0057). SPEC.json: `{"root": DIR, "lod": "medium", "scale": 50,
+/// "floor_z": METRES, "slabs": [{"folder", "values", "inputs"}], "objects": [{"folder",
+/// "values", "inputs", "at": [x, y], "angle": DEGREES}]}`; each slab's top is at `floor_z`,
+/// measured from the base of the objects.
+fn floor(args: &[String]) -> Result<bool, String> {
+    let (mut spec, mut out) = (None::<PathBuf>, None::<PathBuf>);
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "-o" => out = Some(it.next().ok_or("-o needs a file")?.into()),
+            s if s.starts_with('-') => return Err(format!("unknown option {s}")),
+            s if spec.is_none() => spec = Some(s.into()),
+            s => return Err(format!("unexpected argument {s}")),
+        }
+    }
+    let spec = spec.ok_or("floor needs a SPEC.json")?;
+    let text = std::fs::read_to_string(&spec).map_err(|e| format!("{}: {e}", spec.display()))?;
+    let j: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("{}: {e}", spec.display()))?;
+    let root = PathBuf::from(j.get("root").and_then(|v| v.as_str()).unwrap_or("."));
+    let resolver = DirResolver {
+        prefix: "opo-format.org/".into(),
+        root: root.clone(),
+    };
+    let lod = match j.get("lod").and_then(|v| v.as_str()).unwrap_or("medium") {
+        "low" => opo_model::Lod::Low,
+        "high" => opo_model::Lod::High,
+        _ => opo_model::Lod::Medium,
+    };
+    let scale = j.get("scale").and_then(|v| v.as_f64()).unwrap_or(50.0);
+    let floor_z = j
+        .get("floor_z")
+        .and_then(|v| v.as_f64())
+        .ok_or("SPEC.json needs floor_z")?;
+    let obj = |v: Option<&serde_json::Value>| match v {
+        Some(serde_json::Value::Object(m)) => m.clone(),
+        _ => Default::default(),
+    };
+    let load = |o: &serde_json::Value| -> Result<_, String> {
+        let folder = o
+            .get("folder")
+            .and_then(|v| v.as_str())
+            .ok_or("each entry needs a folder")?;
+        let def = opo_check::load_type(&root.join(folder))?;
+        let input = opo_recipe::Input {
+            values: obj(o.get("values")),
+            inputs: obj(o.get("inputs")),
+            ..Default::default()
+        };
+        let ev = opo_recipe::run(&def, &input, &resolver).map_err(|e| e.to_string())?;
+        Ok((def, ev))
+    };
+    let mut slabs = Vec::new();
+    for o in j
+        .get("slabs")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+    {
+        slabs.push(load(o)?);
+    }
+    let mut objects = Vec::new();
+    for o in j
+        .get("objects")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+    {
+        let (def, ev) = load(o)?;
+        let at = o
+            .get("at")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                [
+                    a.first().and_then(|x| x.as_f64()).unwrap_or(0.0),
+                    a.get(1).and_then(|x| x.as_f64()).unwrap_or(0.0),
+                ]
+            })
+            .unwrap_or([0.0, 0.0]);
+        let angle = o.get("angle").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        objects.push((def, ev, at, angle));
+    }
+    let slab_refs: Vec<_> = slabs.iter().map(|(d, e)| (d, e)).collect();
+    let placed: Vec<_> = objects
+        .iter()
+        .map(|(def, ev, at, angle)| opo_render::FloorObject {
+            def,
+            ev,
+            at: *at,
+            angle: *angle,
+        })
+        .collect();
+    let svg = opo_render::floor_plan_above_svg(&slab_refs, &placed, floor_z, lod, scale)
+        .map_err(|e| e.to_string())?;
+    match out {
+        Some(f) => std::fs::write(&f, svg).map_err(|e| format!("{}: {e}", f.display()))?,
+        None => print!("{svg}"),
+    }
+    Ok(true)
 }
 
 /// `opo walls SPEC.json [-o FILE]`: several walls joined in plan.
@@ -1642,6 +1750,7 @@ fn main() -> ExitCode {
         Some("render") => render(&args[1..]),
         Some("scene") => scene(&args[1..]),
         Some("walls") => walls(&args[1..]),
+        Some("floor") => floor(&args[1..]),
         Some("section") => scene_section(&args[1..]),
         Some("exact") => exact(&args[1..]),
         Some("audit") => audit(&args[1..]),
