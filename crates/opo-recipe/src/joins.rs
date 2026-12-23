@@ -578,6 +578,26 @@ pub fn difference_exact(a: &MultiPolygon<f64>, b: &MultiPolygon<f64>) -> MultiPo
     lines.snapped(&a.difference(b), tol)
 }
 
+/// Whether the bounding boxes of two shapes are apart (an empty shape has none).
+pub fn boxes_apart(a: &MultiPolygon<f64>, b: &MultiPolygon<f64>) -> bool {
+    use geo::BoundingRect;
+    match (a.bounding_rect(), b.bounding_rect()) {
+        (Some(p), Some(q)) => {
+            p.max().x < q.min().x
+                || q.max().x < p.min().x
+                || p.max().y < q.min().y
+                || q.max().y < p.min().y
+        }
+        _ => true,
+    }
+}
+
+/// `a` with every vertex put back on the lines of its own edges (see [`difference_exact`]):
+/// what it returns for a shape that nothing is cut from.
+pub fn snapped_exact(a: &MultiPolygon<f64>) -> MultiPolygon<f64> {
+    difference_exact(a, &MultiPolygon::new(Vec::new()))
+}
+
 /// `a` united with `b`, with every vertex put back on the lines of the two shapes' edges (see
 /// [`difference_exact`]).
 pub fn union_exact(a: &MultiPolygon<f64>, b: &MultiPolygon<f64>) -> MultiPolygon<f64> {
