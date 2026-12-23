@@ -674,6 +674,171 @@ fn walls(args: &[String]) -> Result<bool, String> {
     Ok(true)
 }
 
+/// The cut of a closed solid of flat faces by the plane `n . p = c`, seen as the view does: each
+/// face gives a segment where it meets the plane; the segments are chained into rings, and a
+/// ring inside an odd number of others is a hole.
+fn polyhedron_section(
+    faces: &[Vec<[f64; 3]>],
+    n: [f64; 3],
+    c: f64,
+    looking_x: bool,
+) -> opo_recipe::MultiPolygon<f64> {
+    let view = |p: [f64; 3]| -> [f64; 2] {
+        if looking_x {
+            [-p[1], p[2]]
+        } else {
+            [p[0], p[2]]
+        }
+    };
+    let key = |q: [f64; 2]| ((q[0] * 1e6).round() as i64, (q[1] * 1e6).round() as i64);
+    let mut segs: Vec<([f64; 2], [f64; 2])> = Vec::new();
+    for f in faces {
+        let d: Vec<f64> = f
+            .iter()
+            .map(|p| n[0] * p[0] + n[1] * p[1] + n[2] * p[2] - c)
+            .collect();
+        let mut hits: Vec<[f64; 2]> = Vec::new();
+        for i in 0..f.len() {
+            let j = (i + 1) % f.len();
+            if d[i].abs() < 1e-9 {
+                hits.push(view(f[i]));
+            } else if d[i] * d[j] < 0.0 {
+                let t = d[i] / (d[i] - d[j]);
+                hits.push(view([
+                    f[i][0] + t * (f[j][0] - f[i][0]),
+                    f[i][1] + t * (f[j][1] - f[i][1]),
+                    f[i][2] + t * (f[j][2] - f[i][2]),
+                ]));
+            }
+        }
+        hits.dedup_by(|a, b| key(*a) == key(*b));
+        // A face in the plane itself, or one that only touches it, gives no wall of the cut.
+        if hits.len() == 2 && d.iter().any(|v| v.abs() >= 1e-9) && key(hits[0]) != key(hits[1]) {
+            segs.push((hits[0], hits[1]));
+        }
+    }
+    let mut used = vec![false; segs.len()];
+    let mut rings: Vec<Vec<[f64; 2]>> = Vec::new();
+    for start in 0..segs.len() {
+        if used[start] {
+            continue;
+        }
+        used[start] = true;
+        let mut ring = vec![segs[start].0, segs[start].1];
+        loop {
+            let end = key(*ring.last().unwrap());
+            if end == key(ring[0]) {
+                break;
+            }
+            let next = (0..segs.len())
+                .find(|&i| !used[i] && (key(segs[i].0) == end || key(segs[i].1) == end));
+            let Some(i) = next else { break };
+            used[i] = true;
+            ring.push(if key(segs[i].0) == end {
+                segs[i].1
+            } else {
+                segs[i].0
+            });
+        }
+        if ring.len() >= 4 && key(*ring.last().unwrap()) == key(ring[0]) {
+            ring.pop();
+            rings.push(ring);
+        }
+    }
+    let area = |r: &[[f64; 2]]| {
+        (0..r.len())
+            .map(|i| {
+                let j = (i + 1) % r.len();
+                r[i][0] * r[j][1] - r[j][0] * r[i][1]
+            })
+            .sum::<f64>()
+            .abs()
+            / 2.0
+    };
+    let inside = |p: [f64; 2], r: &[[f64; 2]]| {
+        let mut yes = false;
+        for i in 0..r.len() {
+            let j = (i + 1) % r.len();
+            if (r[i][1] > p[1]) != (r[j][1] > p[1])
+                && p[0] < (r[j][0] - r[i][0]) * (p[1] - r[i][1]) / (r[j][1] - r[i][1]) + r[i][0]
+            {
+                yes = !yes;
+            }
+        }
+        yes
+    };
+    rings.sort_by(|a, b| area(b).total_cmp(&area(a)));
+    let line = |r: &[[f64; 2]]| {
+        opo_recipe::LineString::from(r.iter().map(|p| (p[0], p[1])).collect::<Vec<_>>())
+    };
+    let depth: Vec<usize> = (0..rings.len())
+        .map(|i| (0..i).filter(|&j| inside(rings[i][0], &rings[j])).count())
+        .collect();
+    let mut out = opo_recipe::MultiPolygon(Vec::new());
+    for i in 0..rings.len() {
+        if depth[i] % 2 == 0 {
+            let holes = (0..rings.len())
+                .filter(|&j| depth[j] == depth[i] + 1 && inside(rings[j][0], &rings[i]))
+                .map(|j| line(&rings[j]))
+                .collect();
+            out.0.push(opo_recipe::Polygon::new(line(&rings[i]), holes));
+        }
+    }
+    out
+}
+
+/// A turned profile with holes as quads: each edge of the outline and of every hole, turned in
+/// steps of 5 degrees (a drawing, not a measure).
+fn revolution_faces(b: &opo_recipe::exact::Body) -> Option<Vec<Vec<[f64; 3]>>> {
+    let opo_recipe::exact::Body::Revolution {
+        outer,
+        holes,
+        center,
+        axis,
+        angle,
+        rise,
+    } = b
+    else {
+        return None;
+    };
+    let l = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
+    let a = [axis[0] / l, axis[1] / l, axis[2] / l];
+    let steps = ((angle.abs() / 5.0).ceil() as usize).max(2);
+    let at = |p: [f64; 3], f: f64| {
+        let th = angle.to_radians() * f;
+        let d = [p[0] - center[0], p[1] - center[1], p[2] - center[2]];
+        let k = [
+            a[1] * d[2] - a[2] * d[1],
+            a[2] * d[0] - a[0] * d[2],
+            a[0] * d[1] - a[1] * d[0],
+        ];
+        let dot = a[0] * d[0] + a[1] * d[1] + a[2] * d[2];
+        let (s, c) = th.sin_cos();
+        [
+            center[0] + d[0] * c + k[0] * s + a[0] * dot * (1.0 - c) + a[0] * rise * f,
+            center[1] + d[1] * c + k[1] * s + a[1] * dot * (1.0 - c) + a[1] * rise * f,
+            center[2] + d[2] * c + k[2] * s + a[2] * dot * (1.0 - c) + a[2] * rise * f,
+        ]
+    };
+    let mut faces = Vec::new();
+    for lp in std::iter::once(outer).chain(holes.iter()) {
+        let pts: Vec<[f64; 3]> = lp
+            .faceted(24)
+            .0
+            .iter()
+            .flat_map(|c| c.points.iter().copied())
+            .collect();
+        for i in 0..pts.len() {
+            let (p, q) = (pts[i], pts[(i + 1) % pts.len()]);
+            for k in 0..steps {
+                let (f0, f1) = (k as f64 / steps as f64, (k + 1) as f64 / steps as f64);
+                faces.push(vec![at(p, f0), at(q, f0), at(q, f1), at(p, f1)]);
+            }
+        }
+    }
+    Some(faces)
+}
+
 /// What the plane `n · p = c` cuts of a body, in view coordinates (for the x view, (-y, z), else
 /// (x, z)): curved edges as small chords, a revolution as small straight pieces, a union as the
 /// union of its members and a difference as the first body less the others' sections. `None`
@@ -774,6 +939,18 @@ fn body_section(
                 out = difference_exact(&out, &body_section(m, n, c, looking_x)?);
             }
             Some(out)
+        }
+        // A hollow profile turned about an axis (a bend of a pipe), as small flat faces.
+        Body::Revolution { holes, .. } if !holes.is_empty() => Some(polyhedron_section(
+            &revolution_faces(body)?,
+            n,
+            c,
+            looking_x,
+        )),
+        // A closed solid of flat faces (a swept hollow pipe): the plane's cut through every face,
+        // joined into rings.
+        Body::Polyhedron { faces } if opo_recipe::convex::from_body(body).is_none() => {
+            Some(polyhedron_section(faces, n, c, looking_x))
         }
         _ => {
             let pieces = opo_recipe::convex::from_body(body)

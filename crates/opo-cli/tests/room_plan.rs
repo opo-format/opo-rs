@@ -378,3 +378,35 @@ fn a_stair_section_is_one_area_with_no_line_between_its_steps() {
         .sum();
     assert_eq!(rings, 1, "the stair's cut is {rings} areas, not one");
 }
+
+/// A roof on its own is drawn in plan, seen from above (its outline and the line where its
+/// slopes meet), not as an empty sheet.
+#[test]
+fn a_roof_on_its_own_has_a_plan() {
+    let Some(build) = library_build() else {
+        return;
+    };
+    let file = std::env::temp_dir().join(format!("opo-roof-plan-{}.json", std::process::id()));
+    let spec = json!({
+        "root": build,
+        "elements": [{"folder": "library/objects/roof-pitched",
+                      "inputs": {"boundary": [[0.0, 0.0], [6.0, 0.0], [6.0, 5.0], [0.0, 5.0]]}}],
+    });
+    std::fs::write(&file, spec.to_string()).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_opo"))
+        .arg("scene")
+        .arg(&file)
+        .output()
+        .unwrap();
+    std::fs::remove_file(&file).ok();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let svg = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        svg.matches("<polyline").count() >= 1,
+        "the plan of a roof on its own is empty"
+    );
+}
