@@ -150,16 +150,18 @@ fn revolution_pieces_by(b: &Body, step: f64) -> Option<Vec<Convex>> {
     else {
         return None;
     };
-    if !holes.is_empty() {
-        return None;
-    }
-    let pts: Vec<[f64; 3]> = outer
-        .faceted(24)
-        .0
-        .iter()
-        .flat_map(|c| c.points.iter().copied())
-        .collect();
-    let tris = convex::flat_triangles(&pts)?;
+    let triangles = |l: &opo_recipe::exact::Loop| {
+        let pts: Vec<[f64; 3]> = l
+            .faceted(24)
+            .0
+            .iter()
+            .flat_map(|c| c.points.iter().copied())
+            .collect();
+        convex::flat_triangles(&pts)
+    };
+    let tris = triangles(outer)?;
+    // A hollow profile (a duct): each step of the outer solid less the same step of each hole.
+    let hole_tris: Vec<_> = holes.iter().map(triangles).collect::<Option<_>>()?;
     let steps = ((angle.abs() / step).ceil() as usize).max(2);
     let a = {
         let l = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
@@ -184,15 +186,21 @@ fn revolution_pieces_by(b: &Body, step: f64) -> Option<Vec<Convex>> {
     let mut out = Vec::new();
     for i in 0..steps {
         let (f0, f1) = (i as f64 / steps as f64, (i + 1) as f64 / steps as f64);
-        for t in &tris {
+        let step_hull = |t: &[[f64; 3]; 3]| {
             let six: Vec<[f64; 3]> = t
                 .iter()
                 .map(|p| at(*p, f0))
                 .chain(t.iter().map(|p| at(*p, f1)))
                 .collect();
-            if let Some(h) = Convex::hull(&six) {
-                out.push(h);
+            Convex::hull(&six)
+        };
+        let cutters: Vec<Convex> = hole_tris.iter().flatten().filter_map(step_hull).collect();
+        for h in tris.iter().filter_map(step_hull) {
+            let mut left = vec![h];
+            for c in &cutters {
+                left = left.iter().flat_map(|p| p.minus(c)).collect();
             }
+            out.extend(left);
         }
     }
     Some(out)
@@ -1921,6 +1929,36 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bend_with_a_hollow_section_is_cut_into_pieces_of_its_own_volume() {
+        // A rectangular duct bend: a 0.3 x 0.2 section with a 2 mm wall, turned 90 degrees about
+        // an upright axis 0.45 m from it (the duct-bend object's sheet metal).
+        let rect = |x0: f64, x1: f64, z0: f64, z1: f64| {
+            opo_recipe::exact::Loop::polygon(&[
+                [0.0, x0, z0],
+                [0.0, x1, z0],
+                [0.0, x1, z1],
+                [0.0, x0, z1],
+            ])
+        };
+        let bend = Body::Revolution {
+            outer: rect(-0.15, 0.15, 2.5, 2.7),
+            holes: vec![rect(-0.148, 0.148, 2.502, 2.698)],
+            center: [0.0, 0.45, 2.6],
+            axis: [0.0, 0.0, 1.0],
+            angle: 90.0,
+            rise: 0.0,
+        };
+        let pieces = revolution_pieces(&bend).expect("a hollow bend is cut into pieces");
+        let by_pieces: f64 = pieces.iter().map(Convex::volume).sum();
+        let exact = bend.volume();
+        assert!(exact > 0.0, "{exact}");
+        assert!(
+            (by_pieces - exact).abs() < 0.03 * exact,
+            "{by_pieces} against {exact}"
+        );
+    }
 
     #[test]
     fn the_pieces_measure_agrees_with_the_engines_exact_volume() {
