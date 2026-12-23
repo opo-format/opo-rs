@@ -915,11 +915,11 @@ fn baked(base: &Document, def: &TypeDefinition, opts: &Options, errs: &mut Vec<S
             return;
         }
     };
-    let mut expect: Vec<[f64; 3]> = model_meshes(def, &ev)
+    let expect: Vec<[f64; 3]> = model_meshes(def, &ev)
         .into_iter()
         .flat_map(|s| s.points)
         .collect();
-    let mut baked: Vec<[f64; 3]> = base
+    let baked: Vec<[f64; 3]> = base
         .data
         .iter()
         .filter_map(|n| {
@@ -942,7 +942,7 @@ fn baked(base: &Document, def: &TypeDefinition, opts: &Options, errs: &mut Vec<S
             ]
         })
         .collect();
-    if !same_points(&mut baked, &mut expect) {
+    if !same_points(&baked, &expect) {
         errs.push(format!(
             "baked mesh differs from the recipe ({} baked points, {} recipe points)",
             baked.len(),
@@ -954,14 +954,39 @@ fn baked(base: &Document, def: &TypeDefinition, opts: &Options, errs: &mut Vec<S
 /// The same distinct points within 1e-6 m, in any order and grouping. Baked meshes may group
 /// solids (one mesh per part) or repeat corners per face, and polygon libraries start rings
 /// at different vertices, so the check compares sets of points rather than meshes.
-fn same_points(a: &mut Vec<[f64; 3]>, b: &mut Vec<[f64; 3]>) -> bool {
-    let key = |p: &[f64; 3]| p.map(|x| (x * 1e6).round() as i64);
-    let close = |p: &[f64; 3], q: &[f64; 3]| p.iter().zip(q).all(|(x, y)| (x - y).abs() <= 1e-6);
-    for v in [&mut *a, &mut *b] {
-        v.sort_by_key(key);
-        v.dedup_by(|p, q| close(p, q));
-    }
-    a.len() == b.len() && a.iter().zip(b.iter()).all(|(p, q)| close(p, q))
+fn same_points(a: &[[f64; 3]], b: &[[f64; 3]]) -> bool {
+    use std::collections::HashMap;
+    const TOL: f64 = 1e-6;
+    let cell = |p: &[f64; 3]| p.map(|x| (x / TOL).floor() as i64);
+    let close = |p: &[f64; 3], q: &[f64; 3]| p.iter().zip(q).all(|(x, y)| (x - y).abs() <= TOL);
+    // Points in cells of one tolerance: one with a point within the tolerance is in the same
+    // cell or the next (a sort along one axis would miss points that interleave).
+    type Grid = HashMap<[i64; 3], Vec<[f64; 3]>>;
+    let near = |grid: &Grid, p: &[f64; 3]| {
+        let c = cell(p);
+        (-1..=1).any(|i| {
+            (-1..=1).any(|j| {
+                (-1..=1).any(|k| {
+                    grid.get(&[c[0] + i, c[1] + j, c[2] + k])
+                        .is_some_and(|v| v.iter().any(|q| close(p, q)))
+                })
+            })
+        })
+    };
+    let distinct = |v: &[[f64; 3]]| -> (Grid, usize) {
+        let mut grid = Grid::new();
+        let mut n = 0;
+        for p in v {
+            if !near(&grid, p) {
+                grid.entry(cell(p)).or_default().push(*p);
+                n += 1;
+            }
+        }
+        (grid, n)
+    };
+    let (ga, na) = distinct(a);
+    let (gb, nb) = distinct(b);
+    na == nb && ga.values().flatten().all(|p| near(&gb, p))
 }
 
 #[cfg(test)]
@@ -993,16 +1018,32 @@ mod tests {
     }
 
     #[test]
+    fn points_within_a_micrometre_of_each_other_are_one_point_wherever_they_sort() {
+        // Points that lie within the tolerance across a rounding boundary of the sort key, with
+        // others between them in the sort order, were counted twice.
+        let a = vec![
+            [1.0000004, 0.0, 0.0],
+            [1.0000001, 5.0, 0.0],
+            [0.9999999, 0.0, 0.0],
+            [1.0000001, 3.0, 0.0],
+        ];
+        let b = vec![[1.0, 0.0, 0.0], [1.0, 5.0, 0.0], [1.0, 3.0, 0.0]];
+        assert!(same_points(&a, &b));
+        let c = vec![[1.0, 0.0, 0.0], [1.0, 5.0, 0.0]];
+        assert!(!same_points(&a, &c));
+    }
+
+    #[test]
     fn points_compare_in_any_order() {
-        let mut a = vec![[0.0, 0.0, 0.0], [1.0, 2.0, 3.0]];
-        let mut b = vec![[1.0, 2.0, 3.0 + 1e-9], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]];
+        let a = vec![[0.0, 0.0, 0.0], [1.0, 2.0, 3.0]];
+        let b = vec![[1.0, 2.0, 3.0 + 1e-9], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]];
         assert!(
-            same_points(&mut a, &mut b),
+            same_points(&a, &b),
             "order and repeated corners do not matter"
         );
-        let mut c = vec![[1.0, 2.0, 3.1], [0.0, 0.0, 0.0]];
-        assert!(!same_points(&mut a, &mut c));
-        assert!(!same_points(&mut a, &mut vec![[0.0, 0.0, 0.0]]));
+        let c = vec![[1.0, 2.0, 3.1], [0.0, 0.0, 0.0]];
+        assert!(!same_points(&a, &c));
+        assert!(!same_points(&a, &[[0.0, 0.0, 0.0]]));
     }
 
     #[test]
