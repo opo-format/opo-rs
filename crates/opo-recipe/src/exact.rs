@@ -946,8 +946,13 @@ impl Body {
                 outer: outer.faceted(per_curve),
                 holes: holes.iter().map(|h| h.faceted(per_curve)).collect(),
             },
-            // A revolution has curved faces, not only curved edges: it stays as it is.
-            Body::Revolution { .. } | Body::Loft { .. } | Body::Polyhedron { .. } => self.clone(),
+            // A revolution has curved faces, not only curved edges: it stays as it is, except a
+            // full turn of a rectangle about an upright axis (a ring or a round post), which is
+            // the same solid as a round extrusion.
+            Body::Revolution { .. } => self
+                .upright_ring()
+                .map_or_else(|| self.clone(), |b| b.faceted(per_curve)),
+            Body::Loft { .. } | Body::Polyhedron { .. } => self.clone(),
             Body::Union { of } => Body::Union {
                 of: of.iter().map(|b| b.faceted(per_curve)).collect(),
             },
@@ -956,6 +961,91 @@ impl Body {
                 minus: minus.iter().map(|b| b.faceted(per_curve)).collect(),
             },
         }
+    }
+
+    /// A full turn of an axis-aligned rectangle about an upright axis (a ring, or a round post
+    /// when the rectangle touches the axis), as the round extrusion or the difference of two it
+    /// is. `None` for any other revolution.
+    fn upright_ring(&self) -> Option<Body> {
+        let Body::Revolution {
+            outer,
+            holes,
+            center,
+            axis,
+            angle,
+            rise,
+        } = self
+        else {
+            return None;
+        };
+        let tiny = 1e-9;
+        if !holes.is_empty()
+            || rise.abs() > tiny
+            || (angle.abs() - 360.0).abs() > tiny
+            || axis[0].abs() > tiny
+            || axis[1].abs() > tiny
+            || axis[2].abs() < 1.0 - tiny
+        {
+            return None;
+        }
+        let mut pts = Vec::new();
+        for c in &outer.0 {
+            if c.degree != 1 {
+                return None;
+            }
+            pts.extend(c.points.iter().copied());
+        }
+        // The rectangle lies in a plane through the axis, along x or along y.
+        let along_x = pts.iter().all(|p| (p[1] - center[1]).abs() < tiny);
+        let along_y = pts.iter().all(|p| (p[0] - center[0]).abs() < tiny);
+        if pts.len() < 4 || !(along_x || along_y) {
+            return None;
+        }
+        let radius = |p: &[f64; 3]| {
+            if along_x {
+                p[0] - center[0]
+            } else {
+                p[1] - center[1]
+            }
+        };
+        let (mut r0, mut r1) = (f64::INFINITY, f64::NEG_INFINITY);
+        let (mut z0, mut z1) = (f64::INFINITY, f64::NEG_INFINITY);
+        for p in &pts {
+            r0 = r0.min(radius(p));
+            r1 = r1.max(radius(p));
+            z0 = z0.min(p[2]);
+            z1 = z1.max(p[2]);
+        }
+        // Every point is a corner of the box.
+        let corner = |r: f64, z: f64| {
+            pts.iter()
+                .any(|p| (radius(p) - r).abs() < tiny && (p[2] - z).abs() < tiny)
+        };
+        if r0 < -tiny
+            || r1 - r0 < tiny
+            || z1 - z0 < tiny
+            || !(corner(r0, z0) && corner(r0, z1) && corner(r1, z0) && corner(r1, z1))
+            || !pts.iter().all(|p| {
+                ((radius(p) - r0).abs() < tiny || (radius(p) - r1).abs() < tiny)
+                    && ((p[2] - z0).abs() < tiny || (p[2] - z1).abs() < tiny)
+            })
+        {
+            return None;
+        }
+        let c = [center[0], center[1]];
+        let post = |r: f64| Body::Extrusion {
+            outer: Loop::circle(c, r, z0),
+            holes: Vec::new(),
+            direction: [0.0, 0.0, z1 - z0],
+        };
+        Some(if r0 < tiny {
+            post(r1)
+        } else {
+            Body::Difference {
+                from: Box::new(post(r1)),
+                minus: vec![post(r0)],
+            }
+        })
     }
 
     /// The volume of the solid, exactly, or why the engine cannot give it (proposal 0017).
