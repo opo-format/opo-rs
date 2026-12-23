@@ -17,7 +17,7 @@ Known faults, reported to the threads that own them (not hidden by this example)
   circular slabs have no layers in sections.
 - The covered link has no side walls: a straight wall T-joined onto the full round wall is still
   refused ("lies along") after opo-rs#314. Set SIDEWALLS=1 for generate.py to try it.
-- A wall under a conical (rounded-corner) roof cannot be cut to the cone, only to a flat top.
+- A wall under a conical (rounded-corner) roof is cut to the cone with a cone wedge in its `solids` list (proposal 0047, stage 4) at all six corners. The four walls with arched or round openings (North, East, South, South-west) do not take a list yet: the engine reports it and they keep the flat cut, up to 18 cm into the roof at each corner. West and North-west walls follow the cone.
 - Arched and round openings are slow to build (about 5 s for this building).
 
 ## Ceiling objects and ceiling plan
