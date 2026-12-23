@@ -789,10 +789,7 @@ impl Evaluated<'_> {
                 };
                 let material = match (&area, &item.hatch) {
                     (Some(_), Some(h)) => {
-                        let probe = opo_model::RepresentationItem {
-                            material: Some(h.clone()),
-                            ..item.clone()
-                        };
+                        let probe = item.clone().with_material(h.clone());
                         material_key(&probe, &self.ev, &g)?
                     }
                     _ => None,
