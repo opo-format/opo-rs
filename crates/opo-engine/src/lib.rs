@@ -787,6 +787,38 @@ impl Evaluated<'_> {
         })
     }
 
+    /// The main opening of this object in the plane of a curtain wall it is hosted in (proposal
+    /// 0059): the outline of its void as `[distance along the run, height]`, the object's origin
+    /// standing `at` along the run and its z = 0 at `height`. Of the solids of the void the one
+    /// with the largest outline is taken: the notches a window's void has for sill boards and
+    /// reveals are left out, because a curtain wall has no wall depth for them. Arcs are
+    /// sampled finely, so an arched head keeps its shape. An error that names the problem
+    /// where the object has no void.
+    pub fn curtain_hole(&self, at: f64, height: f64) -> Result<Vec<[f64; 2]>, Error> {
+        let Some(void) = self.void()? else {
+            return Err(Error(
+                "the object declares no void, so it cannot be hosted in a curtain wall".into(),
+            ));
+        };
+        let polys = opo_recipe::wrap::void_outline(&void, [0.0, 0.0], [1.0, 0.0], at);
+        let area = |p: &Vec<[f64; 2]>| {
+            let n = p.len();
+            (0..n)
+                .map(|i| p[i][0] * p[(i + 1) % n][1] - p[(i + 1) % n][0] * p[i][1])
+                .sum::<f64>()
+                .abs()
+                / 2.0
+        };
+        let best = polys
+            .into_iter()
+            .filter(|p| p.len() >= 3)
+            .max_by(|a, b| area(a).total_cmp(&area(b)))
+            .ok_or_else(|| {
+                Error("the object's void has no outline in the plane of the run".into())
+            })?;
+        Ok(best.into_iter().map(|q| [q[0], q[1] + height]).collect())
+    }
+
     /// The symbols and areas of the plan at a level of detail that are not cut from the 3D:
     /// the object's own 2D items, and the overlay items the level-of-detail table draws (a
     /// door's swing, opening lines, its open leaf as a hatched area). Where the plan is derived

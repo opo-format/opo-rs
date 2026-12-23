@@ -1165,8 +1165,19 @@ pub fn write_scene_with_areas(
             &Measured::of_parts(a.object, &so.parts),
         )?;
         w.material(&path, a.object, &id, &so.parts)?;
-        contained[f.storey].push(id.clone());
         occurrences.push((a.object, id.clone()));
+        // A door or window in a curtain wall (proposal 0059) is a part of it: the curtain wall
+        // has no solid to open, so no opening is written.
+        if f.object.object().definition().ifc.class == "IfcCurtainWall" {
+            w.relate(
+                &format!("{path}/in-curtain-wall"),
+                "IFCRELAGGREGATES",
+                &free_ids[a.host],
+                std::slice::from_ref(&id),
+            );
+            continue;
+        }
+        contained[f.storey].push(id.clone());
         // A void that takes nothing from the host (the object is not in it, or beside it) is
         // no opening.
         let cuts_host = so.void.as_ref().is_some_and(|void| {

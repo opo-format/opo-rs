@@ -652,7 +652,12 @@ impl<'a> Drawn<'a> {
         // Where each area object is: its hole in its host.
         let mut holes: Vec<(usize, MultiPolygon<f64>)> = Vec::new();
         for (k, so) in scene.objects[n_wall_objects..].iter().enumerate() {
-            if let Some(v) = &so.void {
+            // A curtain wall has the hole in its own grid (proposal 0059), not cut from outside.
+            let in_curtain_wall = scene
+                .elements
+                .get(hosts[k])
+                .is_some_and(|e| e.class == "IfcCurtainWall");
+            if let Some(v) = so.void.as_ref().filter(|_| !in_curtain_wall) {
                 let shape = footprint(v, None);
                 if !shape.0.is_empty() {
                     holes.push((hosts[k], shape));
@@ -790,6 +795,37 @@ impl<'a> Drawn<'a> {
                     role: None,
                     polylines,
                 });
+            }
+        }
+        // A door or window in a curtain wall (proposal 0059) is drawn on the floor plan as in a
+        // wall: the parts the plane cuts, hatched.
+        if !o.ceiling {
+            for (k, so) in scene.objects[n_wall_objects..].iter().enumerate() {
+                if !scene
+                    .elements
+                    .get(hosts[k])
+                    .is_some_and(|e| e.class == "IfcCurtainWall")
+                {
+                    continue;
+                }
+                let (ev, _, _) = area_objects[k];
+                let def = ev.object().definition();
+                let h = ev.plan_cut_height(lod).unwrap_or(cut);
+                for (n, part) in so.plan_cut.iter().enumerate() {
+                    let shape = cut_shape(pieces(&part.body), h);
+                    if !shape.0.is_empty() {
+                        for p in rings(&shape).iter().flatten() {
+                            extend(&mut extent, *p);
+                        }
+                        layers.push(SheetLayer {
+                            shape,
+                            def,
+                            material: part.material.clone(),
+                            element: walls.len() + elements.len() + wall_objects.len() + k,
+                            layer: n,
+                        });
+                    }
+                }
             }
         }
         // The sides of the openings of walls, which the ceiling sheet draws (the head of a door

@@ -2,6 +2,7 @@
 
 mod audit;
 mod changes;
+mod hosting;
 mod sheet;
 
 use std::path::{Path, PathBuf};
@@ -512,10 +513,10 @@ fn scene(args: &[String]) -> Result<bool, String> {
     let spec_json = match file {
         Some(f) => {
             let text = std::fs::read_to_string(f).map_err(|e| format!("{f}: {e}"))?;
-            Some(
-                serde_json::from_str::<serde_json::Value>(&text)
-                    .map_err(|e| format!("{f}: {e}"))?,
-            )
+            let mut j = serde_json::from_str::<serde_json::Value>(&text)
+                .map_err(|e| format!("{f}: {e}"))?;
+            hosting::resolve(&mut j)?;
+            Some(j)
         }
         None => None,
     };
@@ -561,8 +562,9 @@ fn walls(args: &[String]) -> Result<bool, String> {
     }
     let spec = spec.ok_or("walls needs a SPEC.json")?;
     let text = std::fs::read_to_string(&spec).map_err(|e| format!("{}: {e}", spec.display()))?;
-    let j: serde_json::Value =
+    let mut j: serde_json::Value =
         serde_json::from_str(&text).map_err(|e| format!("{}: {e}", spec.display()))?;
+    hosting::resolve(&mut j)?;
     let root = PathBuf::from(j.get("root").and_then(|v| v.as_str()).unwrap_or("."));
     let resolver = DirResolver {
         prefix: "opo-format.org/".into(),
@@ -769,8 +771,9 @@ fn scene_section(args: &[String]) -> Result<bool, String> {
     }
     let spec = spec.ok_or("section needs a SPEC.json")?;
     let text = std::fs::read_to_string(&spec).map_err(|e| format!("{}: {e}", spec.display()))?;
-    let j: serde_json::Value =
+    let mut j: serde_json::Value =
         serde_json::from_str(&text).map_err(|e| format!("{}: {e}", spec.display()))?;
+    hosting::resolve(&mut j)?;
     let root = PathBuf::from(j.get("root").and_then(|v| v.as_str()).unwrap_or("."));
     let lib = opo_engine::Library::new(&root);
     let lod = match j.get("lod").and_then(|v| v.as_str()).unwrap_or("medium") {
@@ -1101,8 +1104,9 @@ fn exact(args: &[String]) -> Result<bool, String> {
     }
     let spec = spec.ok_or("exact needs a SPEC.json")?;
     let text = std::fs::read_to_string(&spec).map_err(|e| format!("{}: {e}", spec.display()))?;
-    let j: serde_json::Value =
+    let mut j: serde_json::Value =
         serde_json::from_str(&text).map_err(|e| format!("{}: {e}", spec.display()))?;
+    hosting::resolve(&mut j)?;
     let root = PathBuf::from(j.get("root").and_then(|v| v.as_str()).unwrap_or("."));
     let lib = opo_engine::Library::new(&root);
     let lod = match j.get("lod").and_then(|v| v.as_str()).unwrap_or("medium") {

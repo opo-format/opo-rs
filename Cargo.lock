@@ -460,6 +460,7 @@ dependencies = [
 name = "opo-cli"
 version = "0.6.0"
 dependencies = [
+ "geo",
  "opo-build",
  "opo-check",
  "opo-engine",
