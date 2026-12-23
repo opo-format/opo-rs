@@ -462,7 +462,33 @@ pub fn union_welded<'a>(
         .into_iter()
         .flat_map(|m| m.0.iter().cloned())
         .collect();
-    geo::unary_union(weld(&polys, WELD).iter())
+    drop_slivers(geo::unary_union(weld(&polys, WELD).iter()))
+}
+
+/// Holes this thin (twice their area over their length round: the mean width, in metres) are
+/// not drawn: they are the gaps that meshes of one face leave between two parts, never
+/// something built.
+const SLIVER: f64 = 1e-3;
+
+/// The area without the holes in it that are thinner than [`SLIVER`].
+fn drop_slivers(m: MultiPolygon<f64>) -> MultiPolygon<f64> {
+    use geo::{Euclidean, Length};
+    MultiPolygon(
+        m.0.into_iter()
+            .map(|p| {
+                let (outer, holes) = p.into_inner();
+                let holes = holes
+                    .into_iter()
+                    .filter(|h| {
+                        let area = Polygon::new(h.clone(), Vec::new()).unsigned_area();
+                        let round = Euclidean.length(h);
+                        round < 1e-12 || 2.0 * area / round >= SLIVER
+                    })
+                    .collect();
+                Polygon::new(outer, holes)
+            })
+            .collect(),
+    )
 }
 
 /// Corners closer than this (m) are one corner when the pieces of an area are united.

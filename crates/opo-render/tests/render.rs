@@ -436,6 +436,71 @@ fn a_hosted_door_shows_in_elevation_section_and_3d() {
 }
 
 #[test]
+fn the_lines_beyond_a_section_are_those_of_the_wall_as_one_solid() {
+    // Layers are a hatch on the cut (decision 0028): beyond it the jamb of an opening is one
+    // plain face, with no line where two layers of the wall meet.
+    let spec = spec_dir().join("conformance/fixtures");
+    let resolver = DirResolver {
+        prefix: "opo-format.org/".into(),
+        root: spec.clone(),
+    };
+    let wall = load_type(&spec.join("library/templates/IfcWall")).unwrap();
+    let mut win = Input::default();
+    win.inputs
+        .insert("path".into(), serde_json::json!([[-1.5, 0], [1.5, 0]]));
+    let wev = run(&wall, &win, &opo_recipe::NoNesting).unwrap();
+    let host = opo_recipe::host::provides(&wall, &wev).unwrap();
+    let door = load_type(&spec.join("examples/door/single-swing-door")).unwrap();
+    let din = Input {
+        context: opo_recipe::host::hosted_context(&host),
+        ..Input::default()
+    };
+    let dev = run(&door, &din, &resolver).unwrap();
+    let section = |step: &str| {
+        let svg = opo_render::hosted_view_svg(
+            &wall,
+            &wev,
+            step,
+            &door,
+            &dev,
+            "model.medium",
+            0.0,
+            opo_render::HostedView::Section,
+            50.0,
+        )
+        .unwrap();
+        // The paths that are not closed are the lines beyond the cut.
+        svg.split("<path d=\"")
+            .skip(1)
+            .filter_map(|t| t.split('"').next())
+            .filter(|d| !d.contains('Z'))
+            .collect::<Vec<_>>()
+            .join("|")
+    };
+    let lines = section("layer_solids");
+    let mut xs: Vec<i64> = Vec::new();
+    for seg in lines.split('M').skip(1) {
+        let nums: Vec<f64> = seg
+            .split(['L', ' '])
+            .filter_map(|v| v.parse().ok())
+            .collect();
+        if let [x0, _, x1, _] = nums[..] {
+            if (x0 - x1).abs() < 1e-9 {
+                xs.push((x0 * 1e4).round() as i64);
+            }
+        }
+    }
+    xs.sort();
+    xs.dedup();
+    assert!(!xs.is_empty(), "there are lines beyond the cut");
+    // The template wall's layers meet at 0.1 m either side of its path.
+    assert!(
+        !xs.contains(&1000) && !xs.contains(&-1000),
+        "no line where two layers of the wall meet: {xs:?}"
+    );
+}
+
+#[test]
 fn a_door_flipped_on_y_cuts_the_wall_as_the_unflipped_one_does() {
     // opo-rs#319: the drawing path seated a flipped door's void on the wrong side, so most
     // of its opening was not cut. A through opening takes the same volume out either way.
