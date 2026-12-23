@@ -149,6 +149,37 @@ fn main() {
         })
         .collect();
 
+    // Objects placed in a slab, covering or roof of the free objects (ceiling lights,
+    // diffusers, sprinklers): `host` is the host's place in `free`.
+    let area_specs = list("area_hosted");
+    let area_types: Vec<Object> = area_specs.iter().map(load).collect();
+    let area_evs: Vec<Evaluated<'_>> = area_specs
+        .iter()
+        .zip(&area_types)
+        .map(|(s, t)| {
+            let h = index(s, "host");
+            let z = num(&free_specs[h], "level")
+                .unwrap_or(storeys[index(&free_specs[h], "storey")].elevation);
+            t.evaluate_in(
+                &lib,
+                &obj(s, "values"),
+                &Map::new(),
+                Some(&free_evs[h].provides().unwrap()),
+                &level(z),
+            )
+            .unwrap_or_else(|e| panic!("{}: {e}", s["name"]))
+        })
+        .collect();
+    let areas: Vec<opo_ifc::AreaHosted> = area_specs
+        .iter()
+        .zip(&area_evs)
+        .map(|(s, e)| opo_ifc::AreaHosted {
+            angle: num(s, "angle").unwrap_or(0.0),
+            info: named(s),
+            ..opo_ifc::AreaHosted::new(e, index(s, "host"), point(&s["at"]))
+        })
+        .collect();
+
     // Rooms.
     let rooms: Vec<Room> = list("rooms")
         .iter()
@@ -191,7 +222,9 @@ fn main() {
         } else {
             opo_ifc::Schema::Ifc4x3
         });
-    let file = opo_ifc::write_scene(&wall_list, &hosted, &free, &rooms, &options).unwrap();
+    let file =
+        opo_ifc::write_scene_with_areas(&wall_list, &hosted, &free, &rooms, &areas, &options)
+            .unwrap();
     std::fs::write(&a[2], file).unwrap();
     println!("OK {}", a[2]);
 }
