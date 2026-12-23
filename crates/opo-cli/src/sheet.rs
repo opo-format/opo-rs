@@ -112,6 +112,36 @@ fn profile_rings(p: &opo_recipe::exact::Profile) -> Vec<Vec<[f64; 2]>> {
     }
 }
 
+/// A profile as polygons, its arcs and circles drawn as small chords (the plan of a round wall).
+fn chord_polygons(p: &opo_recipe::exact::Profile) -> Option<MultiPolygon<f64>> {
+    use opo_recipe::exact::Profile;
+    const CHORDS: usize = 96;
+    if let Some(shape) = p.to_polygons() {
+        return Some(shape);
+    }
+    match p {
+        Profile::Area { outer, holes } => Profile::Area {
+            outer: outer.faceted(CHORDS),
+            holes: holes.iter().map(|h| h.faceted(CHORDS)).collect(),
+        }
+        .to_polygons(),
+        Profile::Union { of } => {
+            let mut all = MultiPolygon(Vec::new());
+            for q in of {
+                all = union_exact(&all, &chord_polygons(q)?);
+            }
+            Some(all)
+        }
+        Profile::Difference { from, minus } => {
+            let mut all = chord_polygons(from)?;
+            for q in minus {
+                all = difference_exact(&all, &chord_polygons(q)?);
+            }
+            Some(all)
+        }
+    }
+}
+
 /// The rings of a shape as closed polylines.
 fn rings(shape: &MultiPolygon<f64>) -> Vec<Vec<[f64; 2]>> {
     shape
@@ -164,7 +194,15 @@ fn hull(mut pts: Vec<[f64; 2]>) -> Vec<[f64; 2]> {
 fn pieces(body: &opo_recipe::exact::Body) -> Vec<opo_recipe::convex::Convex> {
     opo_recipe::convex::from_body(body)
         .or_else(|| opo_recipe::convex::from_body(&body.faceted(SAMPLES)))
-        .unwrap_or_default()
+        // A solid cut by another (a frame with an arched opening), or turned, as the overlap
+        // check cuts it into pieces.
+        .or_else(|| crate::audit::pieces(body))
+        .unwrap_or_else(|| {
+            eprintln!(
+                "a solid is left out of the sheet: it is not made of solids this drawing can cut"
+            );
+            Vec::new()
+        })
 }
 
 /// What a body covers in plan, seen from below: the part of it at or above `from` (all of it
@@ -636,7 +674,11 @@ impl<'a> Drawn<'a> {
         // Walls, cut at the height of the sheet with their layer hatches.
         for (wi, (w, ev)) in scene.walls.iter().zip(walls).enumerate() {
             for (li, (profile, material)) in w.layers.iter().enumerate() {
-                let Some(shape) = profile.to_polygons().filter(|s| !s.0.is_empty()) else {
+                let Some(shape) = chord_polygons(profile).filter(|s| !s.0.is_empty()) else {
+                    eprintln!(
+                        "a layer of wall {wi} ({}) is left out of the plan: its outline cannot be drawn",
+                        material.as_deref().unwrap_or("?")
+                    );
                     continue;
                 };
                 layers.push(SheetLayer {

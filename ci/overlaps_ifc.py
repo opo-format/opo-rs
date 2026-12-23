@@ -17,14 +17,8 @@ import numpy as np
 import trimesh
 
 LIMIT = 1e-4  # m3 (100 cm3: tessellation noise stays below it)
-# The casings of a door or window in a wall that runs along an arc are scribed to the wall's
-# faces by the engine (proposal 0013 §4, opo-rs#385); the scribe is made on a straight-edged
-# form of the curves, so a little may remain. Accepted up to this much (200 cm3: the arched
-# double door in the wall of radius 5.25 m shares under 100 cm3, it shared 2,735 cm3 before).
-# Only for the parts the IFC names as boards (its shape aspects): a frame, leaf, sash, glazing
-# or any other part must not overlap the wall at all.
-CURVED_WALL_TRIM = 2e-4
-BOARD_PARTS = {"Casing", "Sill"}
+# No allowance: the casings and sill boards in a wall along an arc are scribed to the wall by the
+# engine (opo-rs#385, #410), and no piece of one shares more than LIMIT with it.
 
 
 def top(e):
@@ -33,12 +27,6 @@ def top(e):
         if up is None:
             return e
         e = up
-
-
-def on_arc(e):
-    """Whether an element's shape has an arc in it (a wall along an arc)."""
-    f = e.file
-    return any(x.is_a("IfcArcIndex") or x.is_a("IfcCircle") for x in f.traverse(e.Representation))
 
 
 def mesh_of(shape):
@@ -150,20 +138,8 @@ def main(path):
             both = trimesh.boolean.intersection([ma, mb], engine="manifold")
             vol = 0.0 if both is None or len(both.faces) == 0 else abs(both.volume)
             if vol > LIMIT:
-                # Overlap of a board of a door or window with a wall along an arc is kept apart.
-                for wall, other, part in ((a, b, nb), (b, a, na)):
-                    if wall.is_a("IfcWall") and other.is_a() in ("IfcDoor", "IfcWindow") and on_arc(wall) and part in BOARD_PARTS:
-                        found.setdefault((a.id(), b.id()), [a, b, 0.0, 0.0])[3] += vol
-                        break
-                else:
-                    found.setdefault((a.id(), b.id()), [a, b, 0.0, 0.0])[2] += vol
-    for a, b, vol, boards in found.values():
-        if boards:
-            wall, other = (a, b) if a.is_a("IfcWall") else (b, a)
-            if boards <= CURVED_WALL_TRIM:
-                print(f"accepted (trim on a wall along an arc): {other.is_a()} {other.Name} in {wall.Name}, {boards * 1e6:.0f} cm3")
-            else:
-                vol += boards
+                found.setdefault((a.id(), b.id()), [a, b, 0.0])[2] += vol
+    for a, b, vol in found.values():
         if vol > 0:
             problems.append(f"{a.is_a()} {a.Name} and {b.is_a()} {b.Name} share {vol * 1e6:.0f} cm3")
     for s in sorted(set(skipped)):
