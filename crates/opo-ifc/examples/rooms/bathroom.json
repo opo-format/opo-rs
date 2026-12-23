@@ -1,0 +1,236 @@
+{
+ "name": "Bathroom",
+ "storeys": [
+  {
+   "name": "G",
+   "elevation": 0.0
+  }
+ ],
+ "walls": [
+  {
+   "folder": "library/objects/wall-stud-partition",
+   "storey": 0,
+   "name": "Walls",
+   "inputs": {
+    "path": [
+     [
+      0,
+      0
+     ],
+     [
+      3.0,
+      0
+     ],
+     [
+      3.0,
+      2.4
+     ],
+     [
+      0,
+      2.4
+     ],
+     [
+      0,
+      0
+     ]
+    ]
+   },
+   "values": {
+    "top_mode": "unconnected",
+    "unconnected_height": 2.6
+   }
+  }
+ ],
+ "hosted": [
+  {
+   "folder": "library/objects/door-single-swing",
+   "at": 2.3,
+   "wall": 0,
+   "name": "door-single-swing"
+  },
+  {
+   "folder": "library/objects/window-casement",
+   "at": 1.0,
+   "wall": 0,
+   "name": "window-casement"
+  },
+  {
+   "folder": "library/objects/electrical-socket-outlet",
+   "at": 1.7,
+   "height": 1.2,
+   "values": {
+    "recess_wall": true
+   },
+   "wall": 0,
+   "name": "electrical-socket-outlet"
+  },
+  {
+   "folder": "library/objects/electrical-switch",
+   "at": 2.88,
+   "height": 1.0,
+   "values": {
+    "recess_wall": true
+   },
+   "wall": 0,
+   "name": "electrical-switch"
+  }
+ ],
+ "free": [
+  {
+   "folder": "library/templates/IfcSlab",
+   "inputs": {
+    "boundary": [
+     [
+      -0.1,
+      -0.1
+     ],
+     [
+      3.1,
+      -0.1
+     ],
+     [
+      3.1,
+      2.5
+     ],
+     [
+      -0.1,
+      2.5
+     ]
+    ]
+   },
+   "storey": 0,
+   "name": "Floor",
+   "values": {
+    "elevation_offset": 0.0,
+    "layers": [
+     {
+      "material": "concrete",
+      "thickness": 0.2,
+      "function": "structure",
+      "core": true
+     }
+    ]
+   }
+  },
+  {
+   "folder": "library/objects/sanitary-wc",
+   "at": [
+    2.4,
+    2.33
+   ],
+   "rotation": 180,
+   "storey": 0,
+   "name": "sanitary-wc"
+  },
+  {
+   "folder": "library/objects/sanitary-washbasin",
+   "at": [
+    1.3,
+    2.288
+   ],
+   "rotation": 180,
+   "storey": 0,
+   "name": "sanitary-washbasin"
+  },
+  {
+   "folder": "library/objects/sanitary-bathtub",
+   "at": [
+    0.065,
+    1.15
+   ],
+   "rotation": 270,
+   "storey": 0,
+   "name": "sanitary-bathtub"
+  },
+  {
+   "folder": "library/objects/heating-radiator",
+   "at": [
+    2.93,
+    1.3
+   ],
+   "rotation": 90,
+   "storey": 0,
+   "name": "heating-radiator"
+  },
+  {
+   "folder": "library/objects/covering-suspended-ceiling",
+   "storey": 0,
+   "name": "Ceiling",
+   "inputs": {
+    "boundary": [
+     [
+      0.1,
+      0.1
+     ],
+     [
+      2.9,
+      0.1
+     ],
+     [
+      2.9,
+      2.3
+     ],
+     [
+      0.1,
+      2.3
+     ]
+    ]
+   },
+   "values": {
+    "height": 2.4,
+    "soffit_height": 2.6
+   }
+  }
+ ],
+ "rooms": [
+  {
+   "name": "R1",
+   "long_name": "Bathroom",
+   "storey": 0,
+   "outline": [
+    [
+     0,
+     0
+    ],
+    [
+     3.0,
+     0
+    ],
+    [
+     3.0,
+     2.4
+    ],
+    [
+     0,
+     2.4
+    ]
+   ]
+  }
+ ],
+ "area_hosted": [
+  {
+   "folder": "library/objects/light-fixture",
+   "at": [
+    1.5,
+    1.8
+   ],
+   "values": {
+    "kind": "downlight"
+   },
+   "host": 5,
+   "name": "light-fixture"
+  },
+  {
+   "folder": "library/objects/air-terminal",
+   "at": [
+    2.1,
+    1.2
+   ],
+   "values": {
+    "kind": "diffuser"
+   },
+   "host": 5,
+   "name": "air-terminal"
+  }
+ ]
+}
