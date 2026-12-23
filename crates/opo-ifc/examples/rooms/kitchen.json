@@ -99,9 +99,7 @@
     3.05
    ],
    "rotation": 180,
-   "values": {
-    "run_length": 3.0
-   },
+   "values": {},
    "storey": 0,
    "name": "kitchen-run"
   },
@@ -119,9 +117,9 @@
    "folder": "library/objects/furniture-chair",
    "at": [
     2.0,
-    1.45
+    1.0
    ],
-   "rotation": 180,
+   "rotation": 0,
    "storey": 0,
    "name": "furniture-chair"
   },
@@ -129,29 +127,29 @@
    "folder": "library/objects/furniture-chair",
    "at": [
     2.8,
-    1.45
+    1.0
    ],
-   "rotation": 180,
+   "rotation": 0,
    "storey": 0,
    "name": "furniture-chair"
   },
   {
    "folder": "library/objects/furniture-chair",
    "at": [
-    1.55,
-    1.9
-   ],
-   "rotation": 90,
-   "storey": 0,
-   "name": "furniture-chair"
-  },
-  {
-   "folder": "library/objects/furniture-chair",
-   "at": [
-    3.25,
+    1.1,
     1.9
    ],
    "rotation": 270,
+   "storey": 0,
+   "name": "furniture-chair"
+  },
+  {
+   "folder": "library/objects/furniture-chair",
+   "at": [
+    3.7,
+    1.9
+   ],
+   "rotation": 90,
    "storey": 0,
    "name": "furniture-chair"
   },

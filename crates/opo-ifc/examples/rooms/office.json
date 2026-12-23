@@ -127,9 +127,9 @@
    "folder": "library/objects/furniture-chair",
    "at": [
     1.5,
-    2.7
+    2.35
    ],
-   "rotation": 180,
+   "rotation": 0,
    "storey": 0,
    "name": "furniture-chair"
   },
@@ -147,9 +147,9 @@
    "folder": "library/objects/furniture-chair",
    "at": [
     3.0,
-    2.7
+    2.35
    ],
-   "rotation": 180,
+   "rotation": 0,
    "storey": 0,
    "name": "furniture-chair"
   },
@@ -167,9 +167,9 @@
    "folder": "library/objects/furniture-chair",
    "at": [
     4.5,
-    2.7
+    2.35
    ],
-   "rotation": 180,
+   "rotation": 0,
    "storey": 0,
    "name": "furniture-chair"
   },
