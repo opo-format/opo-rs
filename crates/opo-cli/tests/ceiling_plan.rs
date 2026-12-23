@@ -17,17 +17,46 @@ fn fixtures() -> PathBuf {
         .join("conformance/fixtures")
 }
 
+/// The conformance fixtures, when this checkout of the standard has the ones these tests use
+/// (an older `opo-spec` does not): otherwise the test is skipped with a message.
+fn fixtures_ready() -> Option<PathBuf> {
+    let root = fixtures();
+    if root.join("examples/hosted/ceiling-terminal").exists() {
+        Some(root)
+    } else {
+        eprintln!("skipped: no hosted ceiling fixtures in {}", root.display());
+        None
+    }
+}
+
 /// The built library next to this repository (`OPO_LIBRARY_BUILD`, or `../library/build`),
-/// when there is one with the objects these tests use.
+/// when there is one that these tests can use: the ceiling objects must exist and declare
+/// that they hang under a host (proposal 0048). An older build is skipped with a message,
+/// not failed, because the tests would then fail for a reason that is not in this code.
 fn library_build() -> Option<PathBuf> {
     let dir = std::env::var_os("OPO_LIBRARY_BUILD")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../library/build")
         });
-    dir.join("library/objects/covering-suspended-ceiling/object.ifcx")
+    let objects = dir.join("library/objects");
+    let hung_under_host = |id: &str| {
+        std::fs::read_to_string(objects.join(id).join("object.ifcx"))
+            .is_ok_and(|text| text.contains("underside"))
+    };
+    let ready = objects
+        .join("covering-suspended-ceiling/object.ifcx")
         .exists()
-        .then_some(dir)
+        && ["light-fixture", "air-terminal", "fire-sprinkler-head"]
+            .into_iter()
+            .all(hung_under_host);
+    if !ready {
+        eprintln!(
+            "skipped: no library build with ceiling objects at {} (set OPO_LIBRARY_BUILD)",
+            dir.display()
+        );
+    }
+    ready.then_some(dir)
 }
 
 /// Draw `spec` with `args` and return the SVG.
@@ -123,7 +152,9 @@ fn room(root: &Path, wall: &str, ceiling: Value, objects: Vec<Value>) -> Value {
 fn the_ceiling_plan_lies_over_the_floor_plan_with_the_fixtures() {
     // A slab for the ceiling (its underside at 2.74 m) and the terminal fixture of proposal
     // 0048, which has no plan of its own: it is drawn by its outline seen from below.
-    let root = fixtures();
+    let Some(root) = fixtures_ready() else {
+        return;
+    };
     let objects = vec![
         json!({"folder": "examples/hosted/ceiling-terminal", "element": 0, "at": [1.5, 1.2],
                "angle": 30, "values": {"through": true}}),
@@ -177,7 +208,9 @@ fn the_ceiling_plan_lies_over_the_floor_plan_with_the_fixtures() {
 
 #[test]
 fn the_ceiling_is_cut_just_below_its_underside_and_can_be_cut_elsewhere() {
-    let root = fixtures();
+    let Some(root) = fixtures_ready() else {
+        return;
+    };
     let spec = room(
         &root,
         "library/templates/IfcWall",
@@ -337,7 +370,9 @@ fn a_beam_above_the_ceiling_shows_dashed_only_when_asked() {
 fn an_object_with_a_reflected_plan_draws_it_in_the_ceiling_view() {
     // The sprinkler head of the library has `rcp.*` symbols (a circle with a cross): the
     // ceiling sheet draws them, circle included, and the floor plan keeps its own symbols.
-    let Some(build) = library_build() else { return };
+    let Some(build) = library_build() else {
+        return;
+    };
     let sprinkler = build.join("library/objects/fire-sprinkler-head");
     let Ok(text) = std::fs::read_to_string(sprinkler.join("object.ifcx")) else {
         return;
