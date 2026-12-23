@@ -155,6 +155,41 @@ pub fn feature_edges(s: &Solid, angle: f64) -> Vec<[V3; 2]> {
     out
 }
 
+/// The edges of a solid where it turns from facing up to facing down (or sideways): the outline
+/// of a smooth round body (a tube, a rail) seen from above, which has no edge where its faces
+/// meet at an angle. Edges already drawn by [`feature_edges`] are left out.
+pub fn silhouette_edges(s: &Solid, angle: f64) -> Vec<[V3; 2]> {
+    let cos_max = angle.to_radians().cos();
+    let mut edges: HashMap<(Key3, Key3), EdgeFaces> = HashMap::new();
+    for f in &s.faces {
+        let p = [s.points[f[0]], s.points[f[1]], s.points[f[2]]];
+        let n = normal(p[0], p[1], p[2]);
+        if n == [0.0; 3] {
+            continue;
+        }
+        for i in 0..3 {
+            let (a, b) = (p[i], p[(i + 1) % 3]);
+            let (ka, kb) = (key3(a), key3(b));
+            if ka == kb {
+                continue;
+            }
+            let k = if ka < kb { (ka, kb) } else { (kb, ka) };
+            edges.entry(k).or_insert((a, b, vec![])).2.push(n);
+        }
+    }
+    let mut out: Vec<[V3; 2]> = edges
+        .into_values()
+        .filter(|(_, _, ns)| {
+            ns.len() == 2
+                && ns[0][0] * ns[1][0] + ns[0][1] * ns[1][1] + ns[0][2] * ns[1][2] >= cos_max
+                && ns[0][2] * ns[1][2] < 0.0
+        })
+        .map(|(a, b, _)| [a, b])
+        .collect();
+    out.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
+    out
+}
+
 /// A height map of the geometry below a cut, seen from above.
 struct DepthMap {
     min: [f64; 2],
@@ -324,7 +359,10 @@ pub fn visible_edges_below(solids: &[&Solid], h: f64) -> Vec<[[f64; 2]; 2]> {
     let tol = 1e-3 + 2.0 * depth.px;
     let mut out = Vec::new();
     for s in solids {
-        for [mut a, mut b] in feature_edges(s, 20.0) {
+        let edges = feature_edges(s, 20.0)
+            .into_iter()
+            .chain(silhouette_edges(s, 20.0));
+        for [mut a, mut b] in edges {
             // Clip to the part below the cut.
             if a[2] > h && b[2] > h {
                 continue;
@@ -632,6 +670,37 @@ mod tests {
         );
         let no_cut = visible_edges_below(&[&small], 10.0);
         assert!(!no_cut.is_empty(), "alone, the small cube is seen");
+    }
+
+    #[test]
+    fn a_smooth_round_rail_is_drawn_by_its_outline() {
+        // A rail of 32 flat sides (11 degrees between them, so no edge of its own is drawn), 1 m
+        // long along x: seen from above it is the two lines of its outline, 0.1 m apart.
+        let (n, r) = (32, 0.05);
+        let mut points = Vec::new();
+        for end in [0.0, 1.0] {
+            for i in 0..n {
+                let a = std::f64::consts::TAU * i as f64 / n as f64;
+                points.push([end, r * a.cos(), 1.0 + r * a.sin()]);
+            }
+        }
+        let mut faces = Vec::new();
+        for i in 0..n {
+            let j = (i + 1) % n;
+            faces.push([i, j, n + i]);
+            faces.push([j, n + j, n + i]);
+        }
+        let rail = Solid::new(points, faces);
+        let lines = visible_edges_below(&[&rail], 10.0);
+        let along: f64 = lines
+            .iter()
+            .filter(|[p, q]| (p[1] - q[1]).abs() < 1e-9 && p[1].abs() > r * 0.99)
+            .map(|[p, q]| (p[0] - q[0]).abs())
+            .sum();
+        assert!(
+            (along - 2.0).abs() < 0.05,
+            "two outline lines of 1 m: {along}"
+        );
     }
 
     #[test]
