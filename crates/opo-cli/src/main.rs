@@ -711,6 +711,7 @@ fn scene_section(args: &[String]) -> Result<bool, String> {
     };
     let wall_types = load("walls")?;
     let element_types = load("elements")?;
+    let objects = list("objects");
     fn eval<'a>(
         lib: &opo_engine::Library,
         context: &opo_engine::Context,
@@ -914,6 +915,93 @@ fn scene_section(args: &[String]) -> Result<bool, String> {
             material,
         ));
     }
+    // Free objects (furniture, fittings): what the plane cuts of their 3D model, turned about
+    // `at` by `angle` and set on the floor, hatched by their own materials. A solid the plane
+    // does not reach is not drawn, as for every other element.
+    let free_specs: Vec<&serde_json::Value> = objects
+        .iter()
+        .filter(|o| o.get("wall").is_none() && o.get("at").is_some_and(|a| a.is_array()))
+        .collect();
+    let free_types = free_specs
+        .iter()
+        .map(|o| {
+            let folder = o
+                .get("folder")
+                .and_then(|v| v.as_str())
+                .ok_or("each object needs a folder")?;
+            let t = lib.load(&root.join(folder)).map_err(|e| e.to_string())?;
+            Ok((t, (*o).clone()))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let free_evals = free_types
+        .iter()
+        .map(|t| eval(&lib, &context, t))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut free_regions = Vec::new();
+    for (spec, ev) in free_types.iter().map(|t| &t.1).zip(&free_evals) {
+        let at: Vec<f64> = spec["at"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|v| v.as_f64()).collect())
+            .unwrap_or_default();
+        if at.len() < 2 {
+            return Err("an object's `at` needs [x, y]".to_owned());
+        }
+        let angle = spec.get("angle").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let (sin, cos) = angle.to_radians().sin_cos();
+        let flat = |q: [f64; 3]| {
+            [
+                at[0] + q[0] * cos - q[1] * sin,
+                at[1] + q[0] * sin + q[1] * cos,
+                q[2],
+            ]
+        };
+        for part in ev.model(lod).map_err(|e| e.to_string())? {
+            let body = part.body.mapped(&flat);
+            let Some(pieces) = opo_recipe::convex::from_body(&body)
+                .or_else(|| opo_recipe::convex::from_body(&body.faceted(CHORDS)))
+            else {
+                continue;
+            };
+            let mut polys = Vec::new();
+            for piece in &pieces {
+                let Some(corners) = piece.section(n, c) else {
+                    continue;
+                };
+                let mut pts: Vec<[f64; 2]> = corners
+                    .iter()
+                    .map(|p| {
+                        if axis == 'x' {
+                            [-p[1], p[2]]
+                        } else {
+                            [p[0], p[2]]
+                        }
+                    })
+                    .collect();
+                let (cx, cy) = (
+                    pts.iter().map(|p| p[0]).sum::<f64>() / pts.len() as f64,
+                    pts.iter().map(|p| p[1]).sum::<f64>() / pts.len() as f64,
+                );
+                pts.sort_by(|a, b| {
+                    (a[1] - cy)
+                        .atan2(a[0] - cx)
+                        .total_cmp(&(b[1] - cy).atan2(b[0] - cx))
+                });
+                let ring: Vec<(f64, f64)> = pts.iter().map(|p| (p[0], p[1])).collect();
+                polys.push(opo_recipe::Polygon::new(
+                    opo_recipe::LineString::from(ring),
+                    vec![],
+                ));
+            }
+            if !polys.is_empty() {
+                free_regions.push(opo_render::SectionRegion::new(
+                    opo_recipe::MultiPolygon(polys),
+                    ev.object().definition(),
+                    part.material.clone(),
+                ));
+            }
+        }
+    }
+    regions.extend(free_regions);
     let svg = opo_render::regions_section_svg(&regions, lod == opo_model::Lod::Low, scale);
     match out {
         Some(f) => std::fs::write(&f, svg).map_err(|e| format!("{}: {e}", f.display()))?,
