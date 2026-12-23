@@ -23,6 +23,7 @@ opo-ifc.workspace = true
 opo-render.workspace = true
 opo-source.workspace = true
 serde_json.workspace = true
+geo = "0.33"
 
 [lints]
 workspace = true

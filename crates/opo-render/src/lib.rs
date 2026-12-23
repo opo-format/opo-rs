@@ -1359,7 +1359,28 @@ impl<'a> SectionRegion<'a> {
 /// the cut hatch of its material, so the hatch follows the layer set-up. With `poche`, regions of
 /// mass construction (concrete, masonry, earth) are filled solid and nothing is hatched.
 pub fn regions_section_svg(regions: &[SectionRegion<'_>], poche: bool, scale: f64) -> String {
+    regions_section_svg_beyond(regions, &[], poche, scale)
+}
+
+/// [`regions_section_svg`] with the lines of what lies beyond the cut, seen from the cut: thin
+/// projected lines in the view's coordinates (x to the right, z up), drawn under the cut areas.
+pub fn regions_section_svg_beyond(
+    regions: &[SectionRegion<'_>],
+    beyond: &[[[f64; 2]; 2]],
+    poche: bool,
+    scale: f64,
+) -> String {
     let (mut defs, mut body, mut bounds) = (String::new(), String::new(), Bounds::new());
+    let mut path = String::new();
+    for [a, b] in beyond {
+        bounds.add(*a);
+        bounds.add(*b);
+        write!(path, "M{} {}L{} {}", n(a[0]), n(-a[1]), n(b[0]), n(-b[1])).unwrap();
+    }
+    if !path.is_empty() {
+        let pp = pen(Some(LineClass::Projected), None);
+        writeln!(body, "<path d=\"{path}\" {}/>", stroke(&pp, scale)).unwrap();
+    }
     let p = pen(Some(LineClass::Cut), None);
     let mut clip = 9000usize;
     for r in regions {

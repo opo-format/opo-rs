@@ -203,3 +203,50 @@ fn a_section_draws_a_hollow_curved_part() {
     let svg = String::from_utf8(out.stdout).unwrap();
     assert!(svg.matches("<path").count() + svg.matches("<polygon").count() > 0);
 }
+
+/// A section through a scene draws what lies beyond the cut in thin lines: a table past the
+/// cut shows although the plane does not reach it, and the lines of a wall do not cross it.
+#[test]
+fn a_section_draws_what_lies_beyond_the_cut() {
+    let Some(build) = library_build() else {
+        return;
+    };
+    let section = |name: &str, objects: Value| -> String {
+        let file =
+            std::env::temp_dir().join(format!("opo-beyond-{name}-{}.json", std::process::id()));
+        let spec = json!({
+            "root": build,
+            "walls": [{"folder": "library/objects/wall-block", "inputs": {"path": [[0.0, 0.0], [0.0, 3.0]]}}],
+            "objects": objects,
+        });
+        std::fs::write(&file, spec.to_string()).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_opo"))
+            .arg("section")
+            .arg(&file)
+            .args(["--axis", "x", "--at", "0.0"])
+            .output()
+            .unwrap();
+        std::fs::remove_file(&file).ok();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let without = section("without", json!([]));
+    let with = section(
+        "with",
+        json!([{"folder": "library/objects/furniture-table", "at": [2.0, 1.5], "angle": 0}]),
+    );
+    // The table stands beyond the cut: its lines are in the drawing, and are not hatched.
+    assert!(
+        with.len() > without.len() + 200,
+        "the table beyond the cut is not drawn"
+    );
+    assert_eq!(
+        with.matches("<pattern").count(),
+        without.matches("<pattern").count(),
+        "nothing beyond the cut is cut or hatched"
+    );
+}

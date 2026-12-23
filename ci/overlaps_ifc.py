@@ -17,14 +17,13 @@ import numpy as np
 import trimesh
 
 LIMIT = 1e-4  # m3 (100 cm3: tessellation noise stays below it)
-# The casings and sill boards of a door or window are flat boards; in a wall that runs along an
-# arc the wall's faces curve away from them (8 cm at 90 cm from the middle in a wall of radius
-# 5 m) and the boards stand in the wall. Accepted up to this much (3,000 cm3: the arched double
-# door in the wall of radius 5.25 m shares 2,735 cm3) until the engine scribes trim to a curved
-# wall (opo-rs issue "Scribe trim boards to curved walls"). Only for the parts the IFC names as
-# boards (its shape aspects): a frame, leaf, sash, glazing or any other part must not overlap
-# the wall at all.
-CURVED_WALL_TRIM = 3e-3
+# The casings of a door or window in a wall that runs along an arc are scribed to the wall's
+# faces by the engine (proposal 0013 §4, opo-rs#385); the scribe is made on a straight-edged
+# form of the curves, so a little may remain. Accepted up to this much (200 cm3: the arched
+# double door in the wall of radius 5.25 m shares under 100 cm3, it shared 2,735 cm3 before).
+# Only for the parts the IFC names as boards (its shape aspects): a frame, leaf, sash, glazing
+# or any other part must not overlap the wall at all.
+CURVED_WALL_TRIM = 2e-4
 BOARD_PARTS = {"Casing", "Sill"}
 
 
