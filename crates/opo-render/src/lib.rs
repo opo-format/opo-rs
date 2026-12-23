@@ -10,6 +10,9 @@
 //! SVG are model metres; line widths and hatch spacing are given on paper (millimetres and
 //! paper metres) and multiplied by the scale.
 
+mod sheet;
+pub use sheet::{PlanSheet, SheetLayer, SheetLines, plan_sheet_svg};
+
 use std::fmt::Write as _;
 
 use opo_feel::Value;

@@ -932,6 +932,14 @@ pub struct SceneWall {
     /// elements (proposal 0021, weights by layer). Empty when it is not measured exactly: a
     /// wall along an arc, or one whose joins differ with height.
     pub layer_volumes: Vec<[f64; 2]>,
+    /// For a wall with a list of added and subtracted solids (proposal 0047): the wall's solid as
+    /// an IFC file holds it, which is the solid before its openings (they are elements of their
+    /// own) with the list applied. `None` for a wall without an effective list: the file holds
+    /// the solid of `body` before its openings, as always.
+    pub listed: Option<Body>,
+    /// Why `listed` cannot be written to IFC exactly, if so (an added solid that reaches into an
+    /// opening: the opening of an IFC file voids the whole wall, the added solid too).
+    pub listed_refusal: Option<String>,
 }
 
 /// The layers of a wall and its voids, as a vertical section across the wall needs them
@@ -1845,6 +1853,8 @@ pub fn build_scene_with_areas(
                 section: None,
                 notes: std::mem::take(&mut notes[wi]),
                 layer_volumes: Vec::new(),
+                listed: None,
+                listed_refusal: None,
             });
             layer_areas.push(Vec::new());
             continue;
@@ -1915,6 +1925,8 @@ pub fn build_scene_with_areas(
             section: None,
             notes: std::mem::take(&mut notes[wi]),
             layer_volumes: Vec::new(),
+            listed: None,
+            listed_refusal: None,
         });
         let mut areas: Vec<_> = j
             .layers
@@ -2511,10 +2523,25 @@ pub fn build_scene_with_areas(
             Body::Difference { minus, .. } => minus.clone(),
             _ => Vec::new(),
         };
+        // The solid of an IFC file: before the openings, with the list.
+        let leaf = match &sw.body {
+            Body::Difference { from, .. } => from.as_ref().clone(),
+            b => b.clone(),
+        };
+        let kept = entries.clone();
         if let Some((body, worked)) =
             opo_recipe::solids::apply_to_body(entries, &sw.body, &mut problems)
         {
             sw.body = body;
+            sw.listed = opo_recipe::solids::apply_to_body(kept, &leaf, &mut Vec::new())
+                .map(|(b, _)| b)
+                .or(Some(leaf));
+            if worked.adds_reach_into(&before) {
+                sw.listed_refusal = Some(
+                    "an added solid reaches into an opening of the wall; an IFC opening voids the                      whole wall, so the file cannot hold the wall as the engine builds it"
+                        .into(),
+                );
+            }
             let z = opo_recipe::derive::cut_height(&walls[i].ev);
             let core = walls[i]
                 .value("core_index")
