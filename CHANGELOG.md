@@ -10,10 +10,6 @@ For a longer walk through a move, see [upgrading-the-engine.md](https://github.c
 
 ### Breaking for applications (next release, 0.6.0)
 
-- `opo_check::Report`, `opo_check::Options`, `opo_check::compare::CompareOptions`, `opo_build::BakeReport` and `opo_build::Error` are now `#[non_exhaustive]`, so that a new report field, option or error case does not break an application again. `Report` and `BakeReport` are read, not built, and `Default` still works. **Do:** `Options::new(&resolver)` and, to check property names, `.with_ifc(&templates)`, in place of `Options { resolver, ifc }`; `CompareOptions::new().with_ignore_generator(true)` in place of the literal; a `match` on `opo_build::Error` needs a catch-all arm that reports the error (its `Display` text), never skips it.
-
-### Breaking for applications (next release, 0.6.0)
-
 These types are now `#[non_exhaustive]`, so that adding a field or a variant later does not break an application again. You can no longer write them out in full, and `..Default::default()` or `..Free::new(..)` after a field list does not work either (Rust refuses it for these types outside their crate). Each has a constructor and `with_*` methods that give the same result.
 
 - `opo_ifc::Info`. **Do:** `Info::new().with_name(..).with_description(..).with_tag(..).with_key(..).with_property(..)`. Fields can still be read, and changed on a value you hold.
@@ -25,6 +21,7 @@ These types are now `#[non_exhaustive]`, so that adding a field or a variant lat
 - `opo_ifc::Wall`, `opo_ifc::Hosted`, `opo_ifc::Free`. **Do:** keep `Wall::new(..)`, `Hosted::new(..)`, `Free::new(..)` and add `.with_storey()`, `.with_join_storey()` (wall), `.with_rotation()`, `.with_height()` (free), `.with_info()`, and `Free::with_transform()` as before; replace `Free { storey: 1, ..Free::new(..) }` with `Free::new(..).with_storey(1)`.
 - `opo_engine::Context`. **Do:** `Context::new()` then `.with_level_elevation()`, `.with_level_height()`, `.with_cut_height()`. It can still be read, copied, serialised and deserialised as before.
 - `opo_render::PlacedObject` and `opo_render::SectionRegion`. **Do:** `PlacedObject::new(def, ev, wall, at)` and `SectionRegion::new(shape, def, material)`.
+- `opo_check::Report`, `opo_check::Options`, `opo_check::compare::CompareOptions`, `opo_build::BakeReport` and `opo_build::Error` are now `#[non_exhaustive]`, so that a new report field, option or error case does not break an application again. `Report` and `BakeReport` are read, not built, and `Default` still works. **Do:** `Options::new(&resolver)` and, to check property names, `.with_ifc(&templates)`, in place of `Options { resolver, ifc }`; `CompareOptions::new().with_ignore_generator(true)` in place of the literal; a `match` on `opo_build::Error` needs a catch-all arm that reports the error (its `Display` text), never skips it.
 
 No function changed its arguments between 0.1.0 and now, and none was removed.
 
