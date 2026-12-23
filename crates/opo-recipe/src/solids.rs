@@ -346,6 +346,11 @@ pub fn strict_volume(body: &Body) -> Result<f64, String> {
                 let rp = pieces(r)?;
                 for (j, o) in cutters.iter().enumerate().filter(|(j, _)| *j != i) {
                     let _ = j;
+                    // A wedge of a cone may share space with a straight cutter: it takes out
+                    // only what the straight cutters leave (measured exactly in `exact_volume`).
+                    if matches!(r, Body::Revolution { .. }) && !has_round(o) {
+                        continue;
+                    }
                     if overlap(&rp, &pieces(o)?) {
                         return Err(
                             "a round solid that shares space with another cutter is not \
