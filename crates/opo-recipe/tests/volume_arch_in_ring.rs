@@ -66,3 +66,39 @@ fn a_board_with_a_curved_cut_taken_by_a_ring_is_never_negative_and_quick() {
     );
     assert!(v <= board().volume() + 1e-9, "{v} more than the board");
 }
+
+#[test]
+fn a_heavy_body_gives_up_after_a_fixed_number_of_steps_not_seconds() {
+    // Two wall rings crossing a long board: many chords of many curves. Whatever the answer is
+    // (measured, or not measured), it comes in a few seconds and is the same each time.
+    let board = Body::cuboid([-6.0, -0.5, 0.0], [6.0, 0.5, 2.0]);
+    let ring = |c: [f64; 2], r0: f64, r1: f64| Body::Difference {
+        from: Box::new(Body::Extrusion {
+            outer: Loop::circle(c, r1, -0.1),
+            holes: vec![],
+            direction: [0.0, 0.0, 2.2],
+        }),
+        minus: vec![Body::Extrusion {
+            outer: Loop::circle(c, r0, -0.2),
+            holes: vec![],
+            direction: [0.0, 0.0, 2.4],
+        }],
+    };
+    let cut = Body::Difference {
+        from: Box::new(board),
+        minus: vec![ring([0.0, 5.0], 4.8, 5.1), ring([0.5, -5.0], 4.8, 5.1)],
+    };
+    let start = Instant::now();
+    let a = cut.try_volume();
+    let b = cut.try_volume();
+    eprintln!("{a:?} {b:?} in {:?}", start.elapsed());
+    assert_eq!(format!("{a:?}"), format!("{b:?}"));
+    if let Ok(m) = a {
+        assert!(m.value >= 0.0);
+    }
+    assert!(
+        start.elapsed().as_secs_f64() < 20.0,
+        "{:?}",
+        start.elapsed()
+    );
+}

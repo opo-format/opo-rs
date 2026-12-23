@@ -899,9 +899,15 @@ pub fn write_scene_with_areas(
         let pl = w.add(format!("IFCLOCALPLACEMENT({storey_pl},{wcs})"));
         let path = element_path("wall", i, info);
         let id = w.element(&path, wall, info, i, &pl, shape.as_deref())?;
-        let net = sw.body.volume();
         let gross = solid.volume();
-        let measured = Measured::of_wall(wall, sw, solid, gross, net);
+        // A net volume the engine could not measure is left out, with everything derived from it.
+        let measured = match sw.body.try_volume() {
+            Ok(net) => Measured::of_wall(wall, sw, solid, gross, net.value),
+            Err(_) => Measured {
+                gross_volume: Some(gross),
+                ..Measured::default()
+            },
+        };
         w.psets(&path, wall, info, &id, &measured)?;
         w.material(&path, wall, &id, &[])?;
         contained[s].push(id.clone());
@@ -1049,8 +1055,17 @@ pub fn write_scene_with_areas(
         // area and net weight are then not known exactly, so they are not written.
         if let Some(scene) = &area_scenes[i] {
             if let Some(element) = scene.elements.first() {
-                let net = element.body.volume();
-                if (measured.gross_volume.unwrap_or(net) - net).abs() > 1e-12 {
+                // Not measured: no NetVolume is written, rather than a bound given as a volume.
+                let net = element.body.try_volume().map(|m| m.value).ok();
+                if net.is_none() {
+                    measured.net_volume = None;
+                    measured.net_weight = None;
+                    measured.net_footprint_area = None;
+                    measured.overrides.push(("NetVolume", f64::NAN));
+                }
+                if let Some(net) = net
+                    && (measured.gross_volume.unwrap_or(net) - net).abs() > 1e-12
+                {
                     measured.net_volume = Some(net);
                     measured.net_weight = None;
                     measured.net_footprint_area = None;
@@ -2911,9 +2926,13 @@ impl Writer {
                     .iter()
                     .find(|(n, _)| n == name)
                     .map(|(_, x)| *x);
+                // A NaN override says "not measured": the quantity is left out.
                 let Some(x) = given.or_else(|| feel(ev, expr).and_then(|v| v.as_f64())) else {
                     continue;
                 };
+                if x.is_nan() {
+                    continue;
+                }
                 let (class, unit_value) = quantity_kind(name, x);
                 items.push(self.add(format!("{class}({},$,$,{unit_value},$)", text(name))));
             }

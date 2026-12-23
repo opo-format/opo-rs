@@ -793,34 +793,49 @@ impl Body {
             Body::Union { of } => of.iter().map(Body::volume).sum(),
             // Not measurable exactly (curved edges): the straight-edged body with 512 chords
             // to a curve, within a few parts in a million, else the plain difference.
-            Body::Difference { from, minus } => self.try_volume().unwrap_or_else(|why| {
-                if std::env::var_os("OPO_VOLUME_REPORT").is_some() {
-                    eprintln!("opo: volume not measured exactly: {why}");
-                }
-                // The plain difference, kept between nothing and the body cut from (cutters that
-                // share space are counted twice there): a bound, and never a negative volume.
-                let whole = from.volume();
-                (whole - minus.iter().map(Body::volume).sum::<f64>()).clamp(0.0, whole.max(0.0))
-            }),
+            Body::Difference { from, minus } => {
+                self.try_volume().map(|m| m.value).unwrap_or_else(|why| {
+                    if std::env::var_os("OPO_VOLUME_REPORT").is_some() {
+                        eprintln!("opo: volume not measured exactly: {why}");
+                    }
+                    // For a caller that has nowhere to say "not measured" (use `try_volume` where
+                    // there is): the plain difference, kept between nothing and the body cut from
+                    // (cutters that share space are counted twice there), never a negative volume.
+                    let whole = from.volume();
+                    (whole - minus.iter().map(Body::volume).sum::<f64>()).clamp(0.0, whole.max(0.0))
+                })
+            }
         }
     }
 
-    /// The volume, measured exactly where that can be done: [`Body::exact_volume`], else the
-    /// straight-edged form with 512, then 128, then 48 chords to a curve (a few parts in a
-    /// million, then in ten thousand, then in a thousand), each given two seconds. `Err` with
-    /// the reason when none could be measured: [`Body::volume`] then gives a bound that is
-    /// never negative, and says so only when `OPO_VOLUME_REPORT` is set (opo-rs#385).
-    pub fn try_volume(&self) -> Result<f64, String> {
+    /// The volume and how well it is known: [`Body::exact_volume`] where that can be done (no
+    /// tolerance), else the straight-edged form with 512, then 128, then 48 chords to a curve,
+    /// each within a fixed number of cutting steps (so the answer is the same on every machine),
+    /// with the tolerance of the chords. `Err` with the reason when none could be measured: the
+    /// volume is then *not measured*, and a quantity list must leave it empty (opo-rs#385).
+    pub fn try_volume(&self) -> Result<MeasuredVolume, String> {
         let Body::Difference { .. } = self else {
-            return Ok(self.volume());
+            return Ok(MeasuredVolume {
+                value: self.volume(),
+                tolerance: 0.0,
+            });
         };
         let why = match self.exact_volume() {
-            Ok(v) => return Ok(v),
+            Ok(value) => {
+                return Ok(MeasuredVolume {
+                    value,
+                    tolerance: 0.0,
+                });
+            }
             Err(why) => why,
         };
-        for chords in [512, 128, 48] {
-            if let Some(v) = with_time_limit(2.0, || self.faceted(chords).exact_volume()) {
-                return Ok(v);
+        // Relative errors of straight chords for a curve (about (pi / n)^2 / 6 of a circle's
+        // area, rounded up).
+        for (chords, tolerance) in [(512, 1e-5), (128, 2e-4), (48, 2e-3)] {
+            if let Some(value) =
+                with_work_limit(WORK_PER_FORM, || self.faceted(chords).exact_volume())
+            {
+                return Ok(MeasuredVolume { value, tolerance });
             }
         }
         Err(why)
@@ -1041,17 +1056,16 @@ impl Body {
             return Ok(v);
         }
         for c in groups.iter().flatten() {
-            if out_of_time() {
-                return Err("measuring took too long".to_string());
-            }
             // Pieces that do not reach this slice are kept as they are.
             let cb = c.bounds();
             let mut next = Vec::with_capacity(left.len() + 8);
             for p in left {
                 if boxes_apart(&p.bounds(), &cb) {
                     next.push(p);
-                } else {
+                } else if spend_work() {
                     next.extend(p.minus(c));
+                } else {
+                    return Err("measuring took too many steps".to_string());
                 }
             }
             left = next;
@@ -1565,28 +1579,51 @@ fn through_or_cylinder(
     })
 }
 
+/// The cutting steps allowed to each chord form in [`Body::try_volume`].
+const WORK_PER_FORM: u64 = 300_000;
+
+/// A volume with how well it is known.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MeasuredVolume {
+    /// The volume, in cubic metres.
+    pub value: f64,
+    /// The relative error it may have: 0 for an exact volume, else that of the straight chords
+    /// the curves were measured with.
+    pub tolerance: f64,
+}
+
 thread_local! {
-    /// When the measuring started by [`with_time_limit`] must be over, if one is running.
-    static DEADLINE: std::cell::Cell<Option<std::time::Instant>> =
-        const { std::cell::Cell::new(None) };
+    /// How many cutting steps are left to the measuring started by [`with_work_limit`], if one
+    /// is running. Counted in steps, not seconds, so the answer is the same on every machine.
+    static WORK: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
-/// Whether the time limit of [`with_time_limit`] has passed.
-fn out_of_time() -> bool {
-    DEADLINE.with(|d| d.get().is_some_and(|t| std::time::Instant::now() > t))
+/// Count one cutting step against the limit of [`with_work_limit`]; `false` once it is spent.
+fn spend_work() -> bool {
+    WORK.with(|w| match w.get() {
+        None => true,
+        Some(0) => false,
+        Some(n) => {
+            w.set(Some(n - 1));
+            true
+        }
+    })
 }
 
-/// Run `measure` with `seconds` to finish: `Some(volume)` if it did within the time and
-/// measured, `None` if it was refused or ran out of time (the slow loops of
-/// [`Body::exact_volume`] give up when the time is over). Nested calls keep the nearest limit.
-fn with_time_limit(seconds: f64, measure: impl FnOnce() -> Result<f64, String>) -> Option<f64> {
-    let before = DEADLINE.with(|d| d.get());
-    let mine = std::time::Instant::now() + std::time::Duration::from_secs_f64(seconds);
-    DEADLINE.with(|d| d.set(Some(before.map_or(mine, |b| b.min(mine)))));
+/// Whether the limit of [`with_work_limit`] has been spent.
+fn out_of_work() -> bool {
+    WORK.with(|w| w.get() == Some(0))
+}
+
+/// Run `measure` with at most `steps` cutting steps: `Some(volume)` if it finished inside the
+/// limit and measured, `None` if it was refused or the steps ran out.
+fn with_work_limit(steps: u64, measure: impl FnOnce() -> Result<f64, String>) -> Option<f64> {
+    let before = WORK.with(|w| w.get());
+    WORK.with(|w| w.set(Some(before.map_or(steps, |b| b.min(steps)))));
     let result = measure();
-    let late = out_of_time();
-    DEADLINE.with(|d| d.set(before));
-    if late {
+    let spent = out_of_work();
+    WORK.with(|w| w.set(before));
+    if spent {
         return None;
     }
     result.ok()
@@ -1601,16 +1638,15 @@ fn convex_pieces(body: &Body) -> Option<Vec<crate::convex::Convex>> {
             let mut left = convex_pieces(from)?;
             for m in minus {
                 for c in convex_pieces(m)? {
-                    if out_of_time() {
-                        return None;
-                    }
                     let cb = c.bounds();
                     let mut next = Vec::with_capacity(left.len() + 4);
                     for p in left {
                         if boxes_apart(&p.bounds(), &cb) {
                             next.push(p);
-                        } else {
+                        } else if spend_work() {
                             next.extend(p.minus(&c));
+                        } else {
+                            return None;
                         }
                     }
                     left = next;
