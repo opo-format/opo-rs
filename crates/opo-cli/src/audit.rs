@@ -970,6 +970,90 @@ fn curtain_corner_scene(lib: &Library, built: &Path, report: &mut impl FnMut((bo
 /// whose top is at 3 m, with an opening the size of the stair's plan (the application's job;
 /// the stair only names it). No part of the stair, railings included, may share space with the
 /// slab outside that opening, or with a wall standing 5 cm clear of the stair's sides.
+/// Stairs with a handrail on a wall (`railing_*_fixing` = wall): a wall stands along each side
+/// of the flight, its face on the outer edge of the steps. The handrail's brackets must reach
+/// the wall and no part may share space with it.
+fn stair_wall_scene(lib: &Library, built: &Path, report: &mut impl FnMut((bool, Value))) {
+    let ctx = opo_engine::Context::new().with_level_elevation(0.0);
+    for id in ["stair-straight", "stair-l-shaped", "stair-u-shaped"] {
+        let Ok(stair_t) = lib.load(&built.join(id)) else {
+            continue;
+        };
+        let params: Map<String, Value> = [
+            ("railing_left", json!(true)),
+            ("railing_left_fixing", json!("wall")),
+            ("railing_right", json!(true)),
+            ("railing_right_fixing", json!("wall")),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+        let none = Map::new();
+        let stair = match stair_t.evaluate_in(lib, &params, &none, None, &ctx) {
+            Ok(e) => e,
+            Err(e) => {
+                report((
+                    false,
+                    json!({"kind": "scene-stair-error", "scene": "stair-wall", "id": id, "message": e.to_string()}),
+                ));
+                continue;
+            }
+        };
+        let Ok(parts) = stair.model(Lod::High) else {
+            continue;
+        };
+        let solids: Vec<&Part> = parts.iter().filter(|p| p.kind() == "solid").collect();
+        let is_railing = |p: &Part| {
+            let n = name(p).to_lowercase();
+            n.contains("rail")
+                || n.contains("baluster")
+                || n.contains("post")
+                || n.contains("bracket")
+        };
+        let mut lo = [f64::MAX; 3];
+        let mut hi = [f64::MIN; 3];
+        for p in solids.iter().filter(|p| !is_railing(p)) {
+            if let Some((a, b)) = bounds(&p.body) {
+                for k in 0..3 {
+                    lo[k] = lo[k].min(a[k]);
+                    hi[k] = hi[k].max(b[k]);
+                }
+            }
+        }
+        if lo[0] > hi[0] {
+            continue;
+        }
+        // The stair's long side is the one with the wall (a flight runs along its longer extent).
+        let across = if hi[0] - lo[0] < hi[1] - lo[1] { 0 } else { 1 };
+        for side in 0..2 {
+            let mut wl = [lo[0] - 1.0, lo[1] - 1.0, lo[2]];
+            let mut wh = [hi[0] + 1.0, hi[1] + 1.0, hi[2] + 3.0];
+            if side == 0 {
+                wl[across] = lo[across] - 0.2;
+                wh[across] = lo[across];
+            } else {
+                wl[across] = hi[across];
+                wh[across] = hi[across] + 0.2;
+            }
+            let wall = Body::cuboid(wl, wh);
+            for p in &solids {
+                let part = name(p);
+                match shared(&wall, &p.body) {
+                    Some(v) if v > OVERLAP => report((
+                        true,
+                        json!({"kind": "stair-in-wall", "scene": "stair-wall", "id": id, "side": side, "part": part, "m3": v}),
+                    )),
+                    Some(_) => {}
+                    None => report((
+                        true,
+                        json!({"kind": "unmeasured", "scene": "stair-wall", "id": id, "part": part}),
+                    )),
+                }
+            }
+        }
+    }
+}
+
 fn stair_scene(lib: &Library, built: &Path, report: &mut impl FnMut((bool, Value))) {
     let Ok(slab_t) = lib.load(&built.join("../templates/IfcSlab")) else {
         return;
@@ -1822,6 +1906,7 @@ pub fn run(
         roof_scene(&lib, &built, &mut report);
         curtain_scene(&lib, &built, &mut report);
         stair_scene(&lib, &built, &mut report);
+        stair_wall_scene(&lib, &built, &mut report);
         curtain_corner_scene(&lib, &built, &mut report);
         gable_curtain_scene(&lib, &built, &mut report);
         println!(
