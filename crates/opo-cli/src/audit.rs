@@ -43,6 +43,10 @@ fn points(b: &Body, out: &mut Vec<[f64; 3]>) -> bool {
             sections.iter().for_each(|s| out.extend(s.iter().copied()));
             true
         }
+        Body::Polyhedron { faces } => {
+            faces.iter().for_each(|f| out.extend(f.iter().copied()));
+            true
+        }
         Body::Union { of } => of.iter().all(|x| points(x, out)),
         Body::Difference { from, .. } => points(from, out),
         Body::Revolution { .. } => match revolution_pieces(b) {
