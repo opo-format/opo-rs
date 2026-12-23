@@ -44,7 +44,9 @@ fn points(b: &Body, out: &mut Vec<[f64; 3]>) -> bool {
             true
         }
         Body::Polyhedron { faces } => {
-            faces.iter().for_each(|f| out.extend(f.iter().copied()));
+            faces
+                .iter()
+                .for_each(|f| out.extend(f.outer.iter().copied()));
             true
         }
         Body::Union { of } => of.iter().all(|x| points(x, out)),

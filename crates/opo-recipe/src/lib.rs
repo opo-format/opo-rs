@@ -20,6 +20,7 @@ mod curve_ops;
 pub mod cuts;
 pub mod derive;
 pub mod exact;
+pub mod flat;
 mod geometry;
 mod grid;
 mod holes;
@@ -37,6 +38,7 @@ pub mod wrap;
 
 use std::fmt;
 
+pub use flat::FlatSolids;
 pub use geo::{Area, BooleanOps, LineString, MultiPolygon, Polygon};
 pub use geometry::{Geometry, Plane, Shape, Solid, flatten};
 pub use run::{Evaluation, Input, MAX_DEPTH, NoNesting, Resolver, resolve_material, run};

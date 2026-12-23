@@ -229,6 +229,13 @@ fn check_case(def: &TypeDefinition, ev: &Evaluation, expected: &Json, out: &mut 
     for (rep, items) in obj(expected.get("geometry")) {
         for item in items.as_array().unwrap() {
             let step = item["geometry"].as_str().unwrap();
+            // `flat` (proposal 0060): what the option `flat_solids` makes of the item's exact
+            // bodies, in order: `parts` (kind, and for a polyhedron `faces`, `inner_loops`,
+            // `corners` and `volume`) and `warnings`. The usual `solids` and `volume` of the item
+            // stay those of the recipe, whatever the option.
+            if let Some(want) = item.get("flat") {
+                check_flat(ev, &rep, step, want, out);
+            }
             // `exact_curves`: the exact curves of a curve item, counted by kind (proposal 0012):
             // `{"line": n, "arc": m}`, a line being degree 1 and an arc degree 2.
             if let Some(want) = item.get("exact_curves") {
@@ -412,6 +419,99 @@ fn check_case(def: &TypeDefinition, ev: &Evaluation, expected: &Json, out: &mut 
     }
 }
 
+/// The bodies of a step after the option `flat_solids`, and the `flat_solids` warnings of the
+/// run, against what a case expects (proposal 0060).
+fn check_flat(ev: &Evaluation, rep: &str, step: &str, want: &Json, out: &mut Vec<String>) {
+    use opo_recipe::exact::{Body, Exact};
+    let items = match ev.items(step) {
+        Ok(g) => g,
+        Err(e) => {
+            out.push(format!("{rep} {step}: {e}"));
+            return;
+        }
+    };
+    let mut got: Vec<Body> = Vec::new();
+    for (i, g) in items.iter().enumerate() {
+        if let Some(Exact::Body { body }) = &g.exact {
+            got.extend(ev.flat_bodies(step, i, body));
+        }
+    }
+    if let Some(Json::Array(parts)) = want.get("parts") {
+        if got.len() != parts.len() {
+            out.push(format!(
+                "{rep} {step}: {} parts, want {}",
+                got.len(),
+                parts.len()
+            ));
+        }
+        for (k, (b, w)) in got.iter().zip(parts).enumerate() {
+            let kind = match b {
+                Body::Polyhedron { .. } => "polyhedron",
+                Body::Difference { .. } => "difference",
+                Body::Union { .. } => "union",
+                Body::Extrusion { .. } => "extrusion",
+                _ => "other",
+            };
+            if w["kind"].as_str() != Some(kind) {
+                out.push(format!(
+                    "{rep} {step} part {}: kind {kind}, want {}",
+                    k + 1,
+                    w["kind"]
+                ));
+            }
+            if let Some(tol) = w.get("volume").and_then(Json::as_f64) {
+                let v = b.volume();
+                if (v - tol).abs() > 1e-9 * tol.abs().max(1.0) {
+                    out.push(format!(
+                        "{rep} {step} part {}: volume {v}, want {tol}",
+                        k + 1
+                    ));
+                }
+            }
+            if let Body::Polyhedron { faces } = b {
+                let loops: usize = faces.iter().map(|f| f.inner.len()).sum();
+                let mut pts: Vec<[f64; 3]> = Vec::new();
+                for p in faces.iter().flat_map(|f| f.loops().flatten()) {
+                    if !pts
+                        .iter()
+                        .any(|q| (0..3).all(|i| (p[i] - q[i]).abs() < 1e-9))
+                    {
+                        pts.push(*p);
+                    }
+                }
+                for (name, n) in [
+                    ("faces", faces.len()),
+                    ("inner_loops", loops),
+                    ("corners", pts.len()),
+                ] {
+                    if let Some(w) = w.get(name).and_then(Json::as_u64)
+                        && w != n as u64
+                    {
+                        out.push(format!("{rep} {step} part {}: {n} {name}, want {w}", k + 1));
+                    }
+                }
+            }
+        }
+    }
+    if let Some(Json::Array(texts)) = want.get("warnings") {
+        let mine: Vec<&String> = ev
+            .warnings
+            .iter()
+            .filter(|w| w.starts_with("flat_solids:") && w.contains(&format!("\"{step}\"")))
+            .collect();
+        let ok = mine.len() == texts.len()
+            && mine
+                .iter()
+                .zip(texts)
+                .all(|(g, w)| g.contains(w.as_str().unwrap()));
+        if !ok {
+            out.push(format!(
+                "{rep} {step}: warnings {mine:?}, want texts {texts:?}"
+            ));
+        }
+    }
+}
+
 #[test]
 fn object_cases() {
     let spec = spec_dir();
@@ -439,7 +539,17 @@ fn object_cases() {
             let input = Input::new()
                 .with_values(obj(case.get("values")))
                 .with_inputs(obj(case.get("inputs")))
-                .with_context(obj(case.get("context")));
+                .with_context(obj(case.get("context")))
+                .with_flat_solids(
+                    case.get("options")
+                        .and_then(|o| o.get("flat_solids"))
+                        .and_then(Json::as_str)
+                        .map(|n| {
+                            opo_recipe::FlatSolids::from_name(n)
+                                .unwrap_or_else(|| panic!("flat_solids: {n}"))
+                        })
+                        .unwrap_or_default(),
+                );
             let mut problems = Vec::new();
             // A case may say the input is refused: `error: true`, or `error` as a text the message
             // contains.

@@ -19,8 +19,11 @@ mod areas;
 mod elements;
 mod shaped;
 pub use elements::{CutPart, SceneElement, merge_by_layer, merge_by_material};
+pub use opo_recipe::FlatSolids;
 use opo_recipe::exact::Exact;
-pub use opo_recipe::exact::{Body, LoftFace, Loop, NurbsCurve, Profile, area_vector, loft_faces};
+pub use opo_recipe::exact::{
+    Body, LoftFace, Loop, NurbsCurve, PolyFace, Profile, area_vector, loft_faces,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as Json};
 
@@ -102,6 +105,11 @@ pub struct Context {
     pub level_height: f64,
     /// Height of the plan cut above the storey (`view.cut_height`).
     pub cut_height: f64,
+    /// The evaluation option `flat_solids` (proposal 0060): with [`FlatSolids::Closed`] a
+    /// difference or union of solids with flat faces only comes back as closed polyhedra
+    /// ([`Body::Polyhedron`]), one for each connected piece, from [`Evaluated::model`]. The
+    /// default, [`FlatSolids::AsGiven`], changes nothing.
+    pub flat_solids: FlatSolids,
 }
 
 impl Default for Context {
@@ -111,6 +119,7 @@ impl Default for Context {
             level_elevation: 0.0,
             level_height: 3.0,
             cut_height: 1.2,
+            flat_solids: FlatSolids::AsGiven,
         }
     }
 }
@@ -120,6 +129,12 @@ impl Context {
     /// [`Context::default`]).
     pub fn new() -> Context {
         Context::default()
+    }
+
+    /// The same context with the evaluation option `flat_solids` (proposal 0060).
+    pub fn with_flat_solids(mut self, flat_solids: FlatSolids) -> Context {
+        self.flat_solids = flat_solids;
+        self
     }
 
     /// The same context at another elevation of the storey, in metres.
@@ -270,7 +285,8 @@ impl Object {
         let input = opo_recipe::Input::new()
             .with_values(values.clone())
             .with_inputs(inputs.clone())
-            .with_context(ctx);
+            .with_context(ctx)
+            .with_flat_solids(context.flat_solids);
         let ev = opo_recipe::run(&self.def, &input, &library.resolver).map_err(err)?;
         Ok(Evaluated { object: self, ev })
     }
@@ -668,7 +684,13 @@ impl Evaluated<'_> {
             {
                 continue;
             }
-            for g in self.ev.items(&item.geometry).map_err(err)? {
+            for (index, g) in self
+                .ev
+                .items(&item.geometry)
+                .map_err(err)?
+                .into_iter()
+                .enumerate()
+            {
                 if g.solid().is_none() && !matches!(g.shape, opo_recipe::Shape::Face(_)) {
                     continue;
                 }
@@ -684,12 +706,16 @@ impl Evaluated<'_> {
                 if is_nothing(&body) {
                     continue;
                 }
-                out.push(Part {
-                    body: self.mirrored(&body),
-                    material: material_key(item, &self.ev, &g)?,
-                    part: item.part.clone(),
-                    category: item.category,
-                });
+                // With `flat_solids: closed` a difference of flat solids is one closed solid
+                // for each connected piece, all parts of this item (proposal 0060).
+                for body in self.ev.flat_bodies(&item.geometry, index, &body) {
+                    out.push(Part {
+                        body: self.mirrored(&body),
+                        material: material_key(item, &self.ev, &g)?,
+                        part: item.part.clone(),
+                        category: item.category,
+                    });
+                }
             }
         }
         Ok(out)

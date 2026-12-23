@@ -1718,27 +1718,37 @@ impl Writer {
 
     /// A polyhedron (proposal 0060) as an `IfcFacetedBrep`: one `IfcFace` of one polyloop for
     /// each face, the points written once each.
-    fn faceted_brep(&mut self, faces: &[Vec<[f64; 3]>]) -> Result<String, Error> {
-        // Each face is one polyloop; the points are written once each and shared.
+    fn faceted_brep(&mut self, faces: &[opo_engine::PolyFace]) -> Result<String, Error> {
+        // Each loop is one polyloop; the points are written once each and shared. A face with
+        // holes is one `IfcFace` with an outer bound and one `IfcFaceBound` for each inner loop
+        // (proposal 0060).
         let mut points: Vec<([f64; 3], String)> = Vec::new();
         let mut shell = Vec::new();
         for f in faces {
-            let mut refs = Vec::new();
-            for &p in f {
-                let known = points.iter().find(|(q, _)| norm(sub(p, *q)) <= 1e-9);
-                let r = match known {
-                    Some((_, r)) => r.clone(),
-                    None => {
-                        let r = self.point3(p);
-                        points.push((p, r.clone()));
-                        r
-                    }
+            let mut bounds = Vec::new();
+            for (k, l) in f.loops().enumerate() {
+                let mut refs = Vec::new();
+                for &p in l {
+                    let known = points.iter().find(|(q, _)| norm(sub(p, *q)) <= 1e-9);
+                    let r = match known {
+                        Some((_, r)) => r.clone(),
+                        None => {
+                            let r = self.point3(p);
+                            points.push((p, r.clone()));
+                            r
+                        }
+                    };
+                    refs.push(r);
+                }
+                let poly = self.add(format!("IFCPOLYLOOP(({}))", refs.join(",")));
+                let kind = if k == 0 {
+                    "IFCFACEOUTERBOUND"
+                } else {
+                    "IFCFACEBOUND"
                 };
-                refs.push(r);
+                bounds.push(self.add(format!("{kind}({poly},.T.)")));
             }
-            let poly = self.add(format!("IFCPOLYLOOP(({}))", refs.join(",")));
-            let bound = self.add(format!("IFCFACEOUTERBOUND({poly},.T.)"));
-            shell.push(self.add(format!("IFCFACE(({bound}))")));
+            shell.push(self.add(format!("IFCFACE(({}))", bounds.join(","))));
         }
         let closed = self.add(format!("IFCCLOSEDSHELL(({}))", shell.join(",")));
         Ok(self.add(format!("IFCFACETEDBREP({closed})")))
@@ -4351,12 +4361,67 @@ mod tests {
             vec![p(1., 0., 0.), p(1., 1., 0.), p(1., 1., 1.), p(1., 0., 1.)],
             vec![p(1., 1., 0.), p(0., 1., 0.), p(0., 1., 1.), p(1., 1., 1.)],
             vec![p(0., 1., 0.), p(0., 0., 0.), p(0., 0., 1.), p(0., 1., 1.)],
-        ];
+        ]
+        .into_iter()
+        .map(opo_engine::PolyFace::new)
+        .collect();
         let f = file_of(&[Body::Polyhedron { faces }]);
         assert_eq!(f.matches("IFCFACETEDBREP(").count(), 1, "{f}");
         assert_eq!(f.matches("IFCFACE((").count(), 6, "{f}");
         assert_eq!(f.matches("IFCPOLYLOOP(").count(), 6, "{f}");
         assert!(f.matches("IFCCARTESIANPOINT(").count() >= 8);
         assert!(f.contains("'Brep'"), "{f}");
+    }
+
+    #[test]
+    fn a_face_with_a_hole_has_an_inner_bound() {
+        use opo_engine::PolyFace;
+        // A slab 4 x 4 x 0.2 with a hole 1 x 1 through it.
+        let r = |x0: f64, y0: f64, x1: f64, y1: f64, z: f64| {
+            vec![[x0, y0, z], [x1, y0, z], [x1, y1, z], [x0, y1, z]]
+        };
+        let rev = |mut v: Vec<[f64; 3]>| {
+            v.reverse();
+            v
+        };
+        let q = |a: [f64; 3], b: [f64; 3], c: [f64; 3], d: [f64; 3]| vec![a, b, c, d];
+        let faces = vec![
+            PolyFace::new(rev(r(0., 0., 4., 4., 0.))).with_inner(r(1.5, 1.5, 2.5, 2.5, 0.)),
+            PolyFace::new(r(0., 0., 4., 4., 0.2)).with_inner(rev(r(1.5, 1.5, 2.5, 2.5, 0.2))),
+            PolyFace::new(q([0., 0., 0.], [4., 0., 0.], [4., 0., 0.2], [0., 0., 0.2])),
+            PolyFace::new(q([4., 0., 0.], [4., 4., 0.], [4., 4., 0.2], [4., 0., 0.2])),
+            PolyFace::new(q([4., 4., 0.], [0., 4., 0.], [0., 4., 0.2], [4., 4., 0.2])),
+            PolyFace::new(q([0., 4., 0.], [0., 0., 0.], [0., 0., 0.2], [0., 4., 0.2])),
+            PolyFace::new(q(
+                [1.5, 1.5, 0.],
+                [1.5, 1.5, 0.2],
+                [2.5, 1.5, 0.2],
+                [2.5, 1.5, 0.],
+            )),
+            PolyFace::new(q(
+                [2.5, 1.5, 0.],
+                [2.5, 1.5, 0.2],
+                [2.5, 2.5, 0.2],
+                [2.5, 2.5, 0.],
+            )),
+            PolyFace::new(q(
+                [2.5, 2.5, 0.],
+                [2.5, 2.5, 0.2],
+                [1.5, 2.5, 0.2],
+                [1.5, 2.5, 0.],
+            )),
+            PolyFace::new(q(
+                [1.5, 2.5, 0.],
+                [1.5, 2.5, 0.2],
+                [1.5, 1.5, 0.2],
+                [1.5, 1.5, 0.],
+            )),
+        ];
+        let f = file_of(&[Body::Polyhedron { faces }]);
+        assert_eq!(f.matches("IFCFACETEDBREP(").count(), 1, "{f}");
+        assert_eq!(f.matches("IFCFACE((").count(), 10, "{f}");
+        assert_eq!(f.matches("IFCFACEOUTERBOUND(").count(), 10, "{f}");
+        assert_eq!(f.matches("IFCFACEBOUND(").count(), 2, "{f}");
+        assert_eq!(f.matches("IFCPOLYLOOP(").count(), 12, "{f}");
     }
 }
