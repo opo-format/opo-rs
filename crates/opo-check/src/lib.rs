@@ -1016,11 +1016,7 @@ mod tests {
             .get_or_insert_with(Default::default)
             .derived
             .get_or_insert_with(Vec::new)
-            .push(opo_model::Derived {
-                name: "pitched".into(),
-                expr: serde_json::from_value(json!("tube_pitch * 2")).unwrap(),
-                note: None,
-            });
+            .push(opo_model::Derived::new("pitched", "tube_pitch * 2"));
         let mut errs = Vec::new();
         names(&def, &mut errs);
         assert!(errs.iter().any(|e| e.contains("tube_pitch")), "{errs:?}");
@@ -1043,19 +1039,11 @@ mod tests {
             .get_or_insert_with(Default::default)
             .derived
             .get_or_insert_with(Vec::new)
-            .push(opo_model::Derived {
-                name: "corner".into(),
-                expr: serde_json::from_value(json!("left_cell != null")).unwrap(),
-                note: None,
-            });
+            .push(opo_model::Derived::new("corner", "left_cell != null"));
         let mut errs = Vec::new();
         names(&def, &mut errs);
         assert!(errs.iter().any(|e| e.contains("left_cell")), "{errs:?}");
-        def.interface = Some(opo_model::Interface {
-            name: "frame".into(),
-            inputs: vec!["left_cell".into()],
-            reports: vec![],
-        });
+        def.interface = Some(opo_model::Interface::new("frame").with_inputs(["left_cell"]));
         let mut errs = Vec::new();
         names(&def, &mut errs);
         assert!(!errs.iter().any(|e| e.contains("left_cell")), "{errs:?}");

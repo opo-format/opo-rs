@@ -1003,15 +1003,7 @@ mod tests {
         let items = ev.items("posts").unwrap();
         assert_eq!(items.len(), 2);
         assert_eq!(items[1].index, Some(2));
-        let item = RepresentationItem {
-            geometry: "posts".into(),
-            material: Some("each.m".into()),
-            hatch: None,
-            class: None,
-            role: None,
-            part: None,
-            category: None,
-        };
+        let item = RepresentationItem::new("posts").with_material("each.m");
         assert_eq!(
             resolve_material(&item, &ev.env, &items[1]).unwrap(),
             Some(Value::String("ash".into()))

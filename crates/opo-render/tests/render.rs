@@ -185,13 +185,10 @@ fn derived_plan_is_cut_from_the_model() {
     rep.items = None;
     rep.overlay = None;
     rep.source = opo_model::RepresentationSource::Derived;
-    rep.derive = Some(opo_model::Derive {
-        from: "model.medium".into(),
-        method: opo_model::DeriveMethod::CutOrProject,
-        exclude_parts: None,
-        lod_exceptions: None,
-        cut_height: None,
-    });
+    rep.derive = Some(opo_model::Derive::new(
+        "model.medium",
+        opo_model::DeriveMethod::CutOrProject,
+    ));
     let svg = plan_svg(&def, &ev, "plan.medium", 50.0).unwrap();
     if let Some(dir) = std::env::var_os("OPO_RENDER_OUT") {
         std::fs::write(PathBuf::from(dir).join("door-derived-plan.svg"), &svg).unwrap();
@@ -234,13 +231,10 @@ fn low_detail_plans_fill_masonry_and_concrete() {
     rep.overlay = None;
     rep.lod = opo_model::Lod::Low;
     rep.source = opo_model::RepresentationSource::Derived;
-    rep.derive = Some(opo_model::Derive {
-        from: "model.medium".into(),
-        method: opo_model::DeriveMethod::Cut,
-        exclude_parts: None,
-        lod_exceptions: None,
-        cut_height: None,
-    });
+    rep.derive = Some(opo_model::Derive::new(
+        "model.medium",
+        opo_model::DeriveMethod::Cut,
+    ));
     let svg = plan_svg(&def, &ev, "plan.medium", 100.0).unwrap();
     assert!(svg.contains("fill=\"#3c3c3c\""), "the wall is filled solid");
 }
@@ -274,12 +268,10 @@ fn part_categories_follow_the_lod_table() {
         rep.items = None;
         rep.overlay = None;
         rep.source = opo_model::RepresentationSource::Derived;
-        rep.derive = Some(opo_model::Derive {
-            from: from.into(),
-            method: opo_model::DeriveMethod::Cut,
-            exclude_parts: None,
-            lod_exceptions: exc,
-            cut_height: None,
+        rep.derive = Some({
+            let mut d = opo_model::Derive::new(from, opo_model::DeriveMethod::Cut);
+            d.lod_exceptions = exc;
+            d
         });
         plan_svg(def, &ev, "plan.medium", 50.0).unwrap()
     };
@@ -306,14 +298,11 @@ fn part_categories_follow_the_lod_table() {
 fn def_items_with_finish(
     _items: &Option<Vec<opo_model::RepresentationItem>>,
 ) -> Option<Vec<opo_model::RepresentationItem>> {
-    let item = |cat| opo_model::RepresentationItem {
-        geometry: "layer_solids".into(),
-        material: Some("each.material".into()),
-        hatch: None,
-        class: None,
-        role: None,
-        part: Some("Layer".into()),
-        category: Some(cat),
+    let item = |cat| {
+        opo_model::RepresentationItem::new("layer_solids")
+            .with_material("each.material")
+            .with_part("Layer")
+            .with_category(cat)
     };
     Some(vec![
         item(opo_model::PartCategory::Structure),
@@ -699,13 +688,10 @@ fn a_derived_plan_may_set_its_own_cut_height() {
     rep.items = None;
     rep.overlay = None;
     rep.source = opo_model::RepresentationSource::Derived;
-    rep.derive = Some(opo_model::Derive {
-        from: "model.medium".into(),
-        method: opo_model::DeriveMethod::CutOrProject,
-        exclude_parts: None,
-        lod_exceptions: None,
-        cut_height: None,
-    });
+    rep.derive = Some(opo_model::Derive::new(
+        "model.medium",
+        opo_model::DeriveMethod::CutOrProject,
+    ));
     let plain = plan_svg(&def, &ev, "plan.medium", 50.0).unwrap();
     let set = |def: &mut opo_model::TypeDefinition, e: Option<&str>| {
         let rep = def
