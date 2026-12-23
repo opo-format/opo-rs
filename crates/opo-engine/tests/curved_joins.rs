@@ -546,3 +546,58 @@ fn a_stem_meets_a_full_round_wall_the_same_on_every_side_of_it() {
         }
     }
 }
+
+/// The number of lines and of arcs in the boundaries of a profile, and of its holes.
+fn count_curves(p: &opo_engine::Profile, lines: &mut usize, arcs: &mut usize, holes: &mut usize) {
+    use opo_engine::Profile;
+    match p {
+        Profile::Area { outer, holes: hs } => {
+            *holes += hs.len();
+            for l in std::iter::once(outer).chain(hs) {
+                for c in &l.0 {
+                    if c.degree == 1 {
+                        *lines += 1;
+                    } else {
+                        *arcs += 1;
+                    }
+                }
+            }
+        }
+        Profile::Union { of } => of.iter().for_each(|q| count_curves(q, lines, arcs, holes)),
+        Profile::Difference { from, minus } => {
+            count_curves(from, lines, arcs, holes);
+            minus
+                .iter()
+                .for_each(|q| count_curves(q, lines, arcs, holes));
+        }
+    }
+}
+
+#[test]
+fn a_round_wall_with_stems_stays_a_few_arcs_and_lines() {
+    // The join of a stem with a full round wall is done on polygons (arcs tessellated at 10 µm).
+    // The wall was then written as thousands of short lines with twenty slivers for holes,
+    // which IfcOpenShell took minutes over or never finished. It is arcs and lines again.
+    let lib = Library::new(&fixtures());
+    let wall = load(&lib);
+    let ring = json!({"type": "path", "closed": true, "segments": [
+        {"arc": {"start": [5, 0], "end": [5, 0], "center": [0, 0], "ccw": true}}]});
+    let along = (4.97_f64 * 4.97 - 1.6 * 1.6).sqrt();
+    let circle = wall_along(&lib, &wall, ring);
+    let south = wall_along(&lib, &wall, json!([[along, -1.6], [12.0, -1.6]]));
+    let north = wall_along(&lib, &wall, json!([[12.0, 1.6], [along, 1.6]]));
+    let scene = build_scene(&[&circle, &south, &north], &[], Lod::Medium).unwrap();
+    for (w, wall) in scene.walls.iter().enumerate() {
+        let (mut lines, mut arcs, mut holes) = (0, 0, 0);
+        for (profile, _) in &wall.layers {
+            count_curves(profile, &mut lines, &mut arcs, &mut holes);
+        }
+        // (The stems end on the circle's faces, which they keep as short lines.)
+        if w == 0 {
+            assert!(
+                lines + arcs < 150 && holes < 8 && arcs > 0,
+                "round wall: {lines} lines, {arcs} arcs, {holes} holes"
+            );
+        }
+    }
+}

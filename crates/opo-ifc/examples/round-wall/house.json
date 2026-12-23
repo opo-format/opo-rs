@@ -1,0 +1,97 @@
+{
+ "name": "Round wall with two side walls",
+ "storeys": [
+  {
+   "name": "Ground",
+   "elevation": 0.0
+  },
+  {
+   "name": "Gallery",
+   "elevation": 3.6
+  }
+ ],
+ "walls": [
+  {
+   "folder": "library/objects/wall-brick-cavity",
+   "storey": 0,
+   "name": "Round wall",
+   "inputs": {
+    "path": {
+     "type": "path",
+     "closed": true,
+     "segments": [
+      {
+       "arc": {
+        "start": [
+         26.32401,
+         11.66939
+        ],
+        "end": [
+         26.32401,
+         11.66939
+        ],
+        "center": [
+         21.62554,
+         9.95929
+        ],
+        "ccw": false
+       }
+      }
+     ]
+    }
+   },
+   "values": {
+    "is_external": true,
+    "top_mode": "unconnected",
+    "unconnected_height": 3.61
+   }
+  },
+  {
+   "folder": "library/objects/wall-brick-cavity",
+   "storey": 0,
+   "name": "Side wall south",
+   "inputs": {
+    "path": [
+     [
+      17.75113,
+      6.84644
+     ],
+     [
+      15.12508,
+      5.89063
+     ]
+    ]
+   },
+   "values": {
+    "is_external": true,
+    "top_mode": "unconnected",
+    "unconnected_height": 3.61
+   }
+  },
+  {
+   "folder": "library/objects/wall-brick-cavity",
+   "storey": 0,
+   "name": "Side wall north",
+   "inputs": {
+    "path": [
+     [
+      14.03062,
+      8.89765
+     ],
+     [
+      16.65667,
+      9.85345
+     ]
+    ]
+   },
+   "values": {
+    "is_external": true,
+    "top_mode": "unconnected",
+    "unconnected_height": 3.61
+   }
+  }
+ ],
+ "hosted": [],
+ "free": [],
+ "rooms": []
+}
