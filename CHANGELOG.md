@@ -6,7 +6,9 @@ The rules for what is listed and when it may break are in [BREAKING-CHANGES.md](
 
 For a longer walk through a move, see [upgrading-the-engine.md](https://github.com/opo-format/opo/blob/main/docs/applications/upgrading-the-engine.md) in the standard.
 
-## Unreleased
+## 0.6.0 (breaking)
+
+Upgrade from 0.5.0 straight to this version: the move is described, with before and after lines, in [upgrading-the-engine.md](https://github.com/opo-format/opo/blob/main/docs/applications/upgrading-the-engine.md). Results, file formats and drawings do not change.
 
 `opo section` now cuts free objects (furniture, fittings: `objects` entries with `at` [x, y] and `angle`, no `wall`), hatched by their own materials. Curved edges, revolutions, unions and differences are drawn too (17 library objects had parts missing before); a part that still cannot be drawn is named on stderr.
 - New recipe step `polyhedron(faces)` and `Body::Polyhedron { faces }` (`#[non_exhaustive]`, so a `match` with a catch-all still compiles): a closed solid of flat faces, each a counter-clockwise loop seen from outside (proposal 0060, opo-rs#369). `opo_recipe::exact::polyhedron_check` refuses a shell that is open, not flat or inward, and `polyhedron_volume` gives the exact volume. It is written to IFC as an `IfcFacetedBrep`. First slice: it is not the body or the cutter of a `difference`. **Do:** build it with your kernel's solid from faces, and sew each loop as given.
