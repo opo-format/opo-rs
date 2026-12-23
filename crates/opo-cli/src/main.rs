@@ -678,6 +678,12 @@ fn walls(args: &[String]) -> Result<bool, String> {
 /// (x, z)): curved edges as small chords, a revolution as small straight pieces, a union as the
 /// union of its members and a difference as the first body less the others' sections. `None`
 /// when some part cannot be made of straight-edged solids, so that nothing is left out unseen.
+/// A part name and a material, with the section area their pieces make.
+type PartKey = (
+    (Option<String>, Option<String>),
+    opo_recipe::MultiPolygon<f64>,
+);
+
 fn body_section(
     body: &opo_recipe::exact::Body,
     n: [f64; 3],
@@ -1149,12 +1155,8 @@ fn scene_section(args: &[String]) -> Result<bool, String> {
         .map(|t| eval(&lib, &context, t))
         .collect::<Result<Vec<_>, _>>()?;
     let mut free_regions = Vec::new();
-    for (spec_index, (spec, ev)) in free_types.iter().map(|t| &t.1).zip(&free_evals).enumerate() {
-        let mut merged: Vec<(
-            usize,
-            (Option<String>, Option<String>),
-            opo_recipe::MultiPolygon<f64>,
-        )> = Vec::new();
+    for (spec, ev) in free_types.iter().map(|t| &t.1).zip(&free_evals) {
+        let mut merged: Vec<PartKey> = Vec::new();
         let at: Vec<f64> = spec["at"]
             .as_array()
             .map(|a| a.iter().filter_map(|v| v.as_f64()).collect())
@@ -1188,17 +1190,13 @@ fn scene_section(args: &[String]) -> Result<bool, String> {
             // Pieces of one part with one material (the blocks of a concrete stair) are one
             // area: no line is drawn where they touch.
             let key = (part.part.clone(), part.material.clone());
-            if let Some((_, _, joined)) = merged
-                .iter_mut()
-                .find(|(i, k, _)| *i == spec_index && *k == key)
-            {
+            if let Some((_, joined)) = merged.iter_mut().find(|(k, _)| *k == key) {
                 *joined = opo_recipe::joins::union_exact(joined, &shape);
             } else {
-                merged.push((spec_index, key, shape));
+                merged.push((key, shape));
             }
         }
-        for (i, key, shape) in merged.drain(..) {
-            let _ = i;
+        for (key, shape) in merged.drain(..) {
             free_regions.push(opo_render::SectionRegion::new(
                 shape,
                 ev.object().definition(),
