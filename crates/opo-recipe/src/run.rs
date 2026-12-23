@@ -36,6 +36,8 @@ pub struct Input {
     /// Host, level, view, rule-set and flip context on top of the defaults. A context value
     /// that is an object is merged into the default of the same name; others replace it.
     pub context: Map<String, Json>,
+    /// The evaluation option `flat_solids` (proposal 0060). Default: as given.
+    pub flat_solids: crate::flat::FlatSolids,
 }
 
 impl Input {
@@ -64,6 +66,16 @@ impl Input {
         self.context = context;
         self
     }
+
+    /// Set the evaluation option `flat_solids` (proposal 0060): with
+    /// [`FlatSolids::Closed`](crate::flat::FlatSolids::Closed) a difference or union of solids
+    /// with flat faces only is handed over as closed polyhedra. The default,
+    /// [`FlatSolids::AsGiven`](crate::flat::FlatSolids::AsGiven), changes nothing.
+    #[must_use]
+    pub fn with_flat_solids(mut self, flat_solids: crate::flat::FlatSolids) -> Self {
+        self.flat_solids = flat_solids;
+        self
+    }
 }
 
 /// The result of running an object.
@@ -78,9 +90,31 @@ pub struct Evaluation {
     /// declare (`unknown_arguments`). Filled on the outermost evaluation only, and covers
     /// every nested object it ran.
     pub warnings: Vec<String>,
+    /// The option `flat_solids` this evaluation was made with.
+    pub flat_solids: crate::flat::FlatSolids,
+    /// With `flat_solids` `closed`: the bodies that replace the exact body of an item, by the
+    /// recipe step and the position of the item in it (see [`Evaluation::flat_bodies`]).
+    closed: BTreeMap<(String, usize), Vec<crate::exact::Body>>,
 }
 
 impl Evaluation {
+    /// The exact bodies of item number `index` (from 0) of a recipe step, after the option
+    /// `flat_solids` (proposal 0060): `body`, the exact body of the item, as it is with
+    /// `as_given`, and with `closed` one closed polyhedron for each connected piece where the
+    /// item is a difference or union of solids with flat faces only. Items are numbered as in
+    /// [`Evaluation::items`].
+    pub fn flat_bodies(
+        &self,
+        step: &str,
+        index: usize,
+        body: &crate::exact::Body,
+    ) -> Vec<crate::exact::Body> {
+        self.closed
+            .get(&(step.to_string(), index))
+            .cloned()
+            .unwrap_or_else(|| vec![body.clone()])
+    }
+
     /// Evaluate a FEEL expression against the parameters, context and derived values, and
     /// the result of each recipe step by its id (`g.cells` reads the cells of a `grid` step
     /// `g`). A parameter, slot or derived value of the same name comes first, so a step never
@@ -130,7 +164,103 @@ pub fn run(
     let mut found = warnings.into_inner();
     found.dedup();
     ev.warnings = found;
+    ev.flat_solids = input.flat_solids;
+    if input.flat_solids == crate::flat::FlatSolids::Closed {
+        close_flat_solids(def, &mut ev)?;
+    }
     Ok(ev)
+}
+
+/// The option `flat_solids: closed` (proposal 0060): every item of the 3D model that is a
+/// difference or union of solids with flat faces only is worked out as closed polyhedra, and
+/// the ones that cannot be are named in the warnings with the reason.
+fn close_flat_solids(def: &TypeDefinition, ev: &mut Evaluation) -> Result<(), Error> {
+    use crate::exact::{Body, Exact};
+    use crate::flat::{Closing, close};
+    let mut steps: Vec<&str> = Vec::new();
+    for rep in def
+        .representations
+        .iter()
+        .filter(|r| r.context == opo_model::Context::Model)
+    {
+        for item in rep.items.iter().flatten() {
+            if !steps.contains(&item.geometry.as_str()) {
+                steps.push(&item.geometry);
+            }
+        }
+    }
+    for step in steps {
+        let items = ev.items(step)?;
+        // The solids of a `union` step are one solid: they are worked out together (proposal
+        // 0060); a collection made another way (a `for_each`) stays a list of separate parts.
+        let is_union = def
+            .recipe
+            .iter()
+            .any(|r| r.id == step && r.op == opo_model::Op::Union);
+        if is_union {
+            let bodies: Option<Vec<Body>> = items
+                .iter()
+                .map(|g| match &g.exact {
+                    Some(Exact::Body { body }) if !matches!(body, Body::Face { .. }) => {
+                        Some(body.clone())
+                    }
+                    _ => None,
+                })
+                .collect();
+            if let Some(of) = bodies.filter(|b| b.len() > 1) {
+                let at = format!("body \"{step}\"");
+                let union = Body::Union { of };
+                match close(&union).map_err(|e| Error::Op(format!("flat_solids: {at}: {e}")))? {
+                    Closing::Closed(bodies) => {
+                        // The first item carries the solids, the others are taken into them.
+                        ev.closed.insert((step.to_string(), 0), bodies);
+                        for i in 1..items.len() {
+                            ev.closed.insert((step.to_string(), i), Vec::new());
+                        }
+                    }
+                    Closing::Stays(why) => {
+                        let w = format!("flat_solids: {at} stays a union: {why}");
+                        if !ev.warnings.contains(&w) {
+                            ev.warnings.push(w);
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+        }
+        let several = items.len() > 1;
+        for (i, g) in items.iter().enumerate() {
+            let Some(Exact::Body { body }) = &g.exact else {
+                continue;
+            };
+            let kind = match body {
+                Body::Difference { .. } => "difference",
+                Body::Union { of } if !of.is_empty() => "union",
+                _ => continue,
+            };
+            let at = if several {
+                format!("body \"{step}\" (item {})", i + 1)
+            } else {
+                format!("body \"{step}\"")
+            };
+            match close(body).map_err(|e| Error::Op(format!("flat_solids: {at}: {e}")))? {
+                Closing::Closed(bodies) => {
+                    ev.closed.insert((step.to_string(), i), bodies);
+                }
+                Closing::Empty => {}
+                Closing::Stays(why) => {
+                    let w = format!("flat_solids: {at} stays a {kind}: {why}");
+                    if !ev.warnings.contains(&w) {
+                        ev.warnings.push(w);
+                    }
+                }
+                #[allow(unreachable_patterns)]
+                _ => {}
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The declared name closest to `name` (edit distance of at most 2, or one containing the
@@ -630,6 +760,8 @@ impl Runner<'_> {
             env,
             geometry,
             warnings: Vec::new(),
+            flat_solids: crate::flat::FlatSolids::AsGiven,
+            closed: BTreeMap::new(),
         })
     }
 

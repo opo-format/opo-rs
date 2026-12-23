@@ -696,6 +696,54 @@ impl Profile {
     }
 }
 
+/// A flat face of a polyhedron (proposal 0060): an outer loop, counter-clockwise seen from
+/// outside the solid, and zero or more inner loops (holes), clockwise seen from outside, all in
+/// the plane of the face and inside the outer loop. Loops have no closing point; metres.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct PolyFace {
+    /// The outer loop, at least three points.
+    pub outer: Vec<[f64; 3]>,
+    /// The inner loops (holes), each at least three points. They may touch each other, or the
+    /// outer loop, at a point.
+    pub inner: Vec<Vec<[f64; 3]>>,
+}
+
+impl PolyFace {
+    /// A face with no hole.
+    pub fn new(outer: Vec<[f64; 3]>) -> PolyFace {
+        PolyFace {
+            outer,
+            inner: Vec::new(),
+        }
+    }
+
+    /// The same face with a hole.
+    #[must_use]
+    pub fn with_inner(mut self, inner: Vec<[f64; 3]>) -> PolyFace {
+        self.inner.push(inner);
+        self
+    }
+
+    /// Every loop of the face, the outer one first.
+    pub fn loops(&self) -> impl Iterator<Item = &Vec<[f64; 3]>> {
+        std::iter::once(&self.outer).chain(self.inner.iter())
+    }
+
+    /// The area vector of the face (its outward normal times its area): the outer loop's
+    /// minus the holes' (they run the other way round, so they add negatively).
+    pub fn area_vector(&self) -> [f64; 3] {
+        let mut a = area_vector(&self.outer);
+        for h in &self.inner {
+            let b = area_vector(h);
+            for k in 0..3 {
+                a[k] += b[k];
+            }
+        }
+        a
+    }
+}
+
 /// A solid.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -745,12 +793,12 @@ pub enum Body {
         /// Holes, in the same plane.
         holes: Vec<Loop>,
     },
-    /// A closed solid of flat faces (proposal 0060): each face is a loop of points, counter-clockwise
-    /// seen from outside. Build it with [`polyhedron_check`], which refuses what is not closed,
-    /// flat or outward.
+    /// A closed solid of flat faces (proposal 0060), as the engine hands it over when the
+    /// evaluation option `flat_solids` is `closed`: only the engine makes one, an author cannot
+    /// type faces. Every face has an outer loop and may have inner loops (holes).
     Polyhedron {
-        /// The faces: loops of at least three points, in metres.
-        faces: Vec<Vec<[f64; 3]>>,
+        /// The faces, in metres.
+        faces: Vec<PolyFace>,
     },
     /// The union of bodies.
     Union {
@@ -1329,15 +1377,19 @@ impl Body {
                 let det = a[0] * (b[1] * c[2] - b[2] * c[1]) - b[0] * (a[1] * c[2] - a[2] * c[1])
                     + c[0] * (a[1] * b[2] - a[2] * b[1]);
                 // A mirror reverses every loop, so the faces keep looking outwards.
+                let map = |r: &Vec<[f64; 3]>| {
+                    let mut m: Vec<[f64; 3]> = r.iter().map(|p| f(*p)).collect();
+                    if det < 0.0 {
+                        m.reverse();
+                    }
+                    m
+                };
                 Body::Polyhedron {
                     faces: faces
                         .iter()
-                        .map(|r| {
-                            let mut m: Vec<[f64; 3]> = r.iter().map(|p| f(*p)).collect();
-                            if det < 0.0 {
-                                m.reverse();
-                            }
-                            m
+                        .map(|face| PolyFace {
+                            outer: map(&face.outer),
+                            inner: face.inner.iter().map(&map).collect(),
                         })
                         .collect(),
                 }
@@ -1988,114 +2040,14 @@ pub fn loft_faces(sections: &[Vec<[f64; 3]>]) -> Vec<LoftFace> {
 }
 
 /// The volume of a polyhedron, exactly (proposal 0060): by the divergence theorem, a third of
-/// the sum over the faces of the area vector of the face dotted with one of its points. Faces
-/// that look outwards give a positive volume.
-pub fn polyhedron_volume(faces: &[Vec<[f64; 3]>]) -> f64 {
+/// the sum over the faces of the area vector of the face (outer loop minus the holes) dotted
+/// with one of its points. Faces that look outwards give a positive volume.
+pub fn polyhedron_volume(faces: &[PolyFace]) -> f64 {
     faces
         .iter()
-        .filter_map(|r| r.first().map(|&p| v_dot(p, area_vector(r))))
+        .filter_map(|f| f.outer.first().map(|&p| v_dot(p, f.area_vector())))
         .sum::<f64>()
         / 3.0
-}
-
-/// Checks the faces of a polyhedron (proposal 0060) and returns them with a closing point
-/// equal to the first dropped. The reason names the face (from 1) it is about. Refused: a loop
-/// of fewer than three distinct points (closer than 1e-9 m are one point) or with no area; a
-/// face that is not flat to 1e-9 m; an open shell, or an edge used twice the same way or by
-/// three faces (every directed edge needs its reverse in exactly one other face); a volume
-/// that is not above 1e-12 m3 (faces that look inwards).
-pub fn polyhedron_check(faces: &[Vec<[f64; 3]>]) -> Result<Vec<Vec<[f64; 3]>>, String> {
-    const TOL: f64 = 1e-9;
-    if faces.len() < 4 {
-        return Err(format!(
-            "a closed solid has at least 4 faces, got {}",
-            faces.len()
-        ));
-    }
-    let same = |a: [f64; 3], b: [f64; 3]| dist(a, b) < TOL;
-    let mut out: Vec<Vec<[f64; 3]>> = Vec::new();
-    for (i, f) in faces.iter().enumerate() {
-        let mut r = f.clone();
-        if r.len() > 1 && same(r[0], r[r.len() - 1]) {
-            r.pop();
-        }
-        for a in 0..r.len() {
-            for b in a + 1..r.len() {
-                if same(r[a], r[b]) {
-                    return Err(format!(
-                        "face {}: points {} and {} are the same point",
-                        i + 1,
-                        a + 1,
-                        b + 1
-                    ));
-                }
-            }
-        }
-        if r.len() < 3 {
-            return Err(format!(
-                "face {}: a loop needs at least 3 distinct points, got {}",
-                i + 1,
-                r.len()
-            ));
-        }
-        let n = area_vector(&r);
-        if v_dot(n, n).sqrt() < 1e-12 {
-            return Err(format!("face {}: the points are on a line, no area", i + 1));
-        }
-        if !is_flat(&r, TOL) {
-            return Err(format!(
-                "face {}: not flat (a point is more than 1e-9 m off its plane)",
-                i + 1
-            ));
-        }
-        out.push(r);
-    }
-    // Weld the points: the index of the first point within TOL.
-    let mut verts: Vec<[f64; 3]> = Vec::new();
-    let mut id = |p: [f64; 3]| -> usize {
-        match verts.iter().position(|&q| same(p, q)) {
-            Some(k) => k,
-            None => {
-                verts.push(p);
-                verts.len() - 1
-            }
-        }
-    };
-    let mut edges: std::collections::BTreeMap<(usize, usize), (usize, usize)> =
-        std::collections::BTreeMap::new();
-    for (i, r) in out.iter().enumerate() {
-        let ids: Vec<usize> = r.iter().map(|&p| id(p)).collect();
-        for k in 0..ids.len() {
-            let e = (ids[k], ids[(k + 1) % ids.len()]);
-            if let Some((other, _)) = edges.insert(e, (i, k)) {
-                return Err(format!(
-                    "faces {} and {} run the same way along an edge (a face is doubled or looks inwards)",
-                    other + 1,
-                    i + 1
-                ));
-            }
-        }
-    }
-    for (&(a, b), &(i, k)) in &edges {
-        if !edges.contains_key(&(b, a)) {
-            return Err(format!(
-                "the shell is open: edge {} of face {} has no face on its other side",
-                k + 1,
-                i + 1
-            ));
-        }
-    }
-    let volume = polyhedron_volume(&out);
-    if volume < -1e-12 {
-        return Err(
-            "the faces look inwards: counter-clockwise seen from outside is required (volume would be negative)"
-                .into(),
-        );
-    }
-    if volume <= 1e-12 {
-        return Err("the solid has no volume".into());
-    }
-    Ok(out)
 }
 
 /// The volume of a loft body, exactly (proposal 0027): by the divergence theorem, a third of
@@ -2684,110 +2636,5 @@ mod cone_wedge_tests {
         let (a, b) = (both.exact_volume().unwrap(), low.exact_volume().unwrap());
         assert!((a - b).abs() < 1e-9, "{a} vs {b}");
         assert!(a < 0.8 - 1e-3);
-    }
-
-    /// The six faces of a box of `dx` x `dy` x `dz` from the origin, outward.
-    fn cube_faces(dx: f64, dy: f64, dz: f64) -> Vec<Vec<[f64; 3]>> {
-        let p = |x: f64, y: f64, z: f64| [x * dx, y * dy, z * dz];
-        vec![
-            vec![p(0., 0., 0.), p(0., 1., 0.), p(1., 1., 0.), p(1., 0., 0.)], // bottom
-            vec![p(0., 0., 1.), p(1., 0., 1.), p(1., 1., 1.), p(0., 1., 1.)], // top
-            vec![p(0., 0., 0.), p(1., 0., 0.), p(1., 0., 1.), p(0., 0., 1.)], // y = 0
-            vec![p(1., 0., 0.), p(1., 1., 0.), p(1., 1., 1.), p(1., 0., 1.)], // x = 1
-            vec![p(1., 1., 0.), p(0., 1., 0.), p(0., 1., 1.), p(1., 1., 1.)], // y = 1
-            vec![p(0., 1., 0.), p(0., 0., 0.), p(0., 0., 1.), p(0., 1., 1.)], // x = 0
-        ]
-    }
-
-    #[test]
-    fn a_unit_cube_polyhedron_has_volume_one() {
-        let f = polyhedron_check(&cube_faces(1.0, 1.0, 1.0)).unwrap();
-        assert!((Body::Polyhedron { faces: f }.volume() - 1.0).abs() < 1e-12);
-    }
-
-    #[test]
-    fn a_triangular_prism_has_volume_twelve() {
-        // Triangle with legs 3 and 4 (area 6), 2 m high.
-        let (a, b, c) = ([0., 0.], [3., 0.], [0., 4.]);
-        let at = |p: [f64; 2], z: f64| [p[0], p[1], z];
-        let faces = vec![
-            vec![at(a, 0.), at(c, 0.), at(b, 0.)],
-            vec![at(a, 2.), at(b, 2.), at(c, 2.)],
-            vec![at(a, 0.), at(b, 0.), at(b, 2.), at(a, 2.)],
-            vec![at(b, 0.), at(c, 0.), at(c, 2.), at(b, 2.)],
-            vec![at(c, 0.), at(a, 0.), at(a, 2.), at(c, 2.)],
-        ];
-        let f = polyhedron_check(&faces).unwrap();
-        assert!((Body::Polyhedron { faces: f }.volume() - 12.0).abs() < 1e-12);
-    }
-
-    #[test]
-    fn a_square_pyramid_has_volume_four() {
-        let apex = [1., 1., 3.];
-        let faces = vec![
-            vec![[0., 0., 0.], [0., 2., 0.], [2., 2., 0.], [2., 0., 0.]],
-            vec![[0., 0., 0.], [2., 0., 0.], apex],
-            vec![[2., 0., 0.], [2., 2., 0.], apex],
-            vec![[2., 2., 0.], [0., 2., 0.], apex],
-            vec![[0., 2., 0.], [0., 0., 0.], apex],
-        ];
-        let f = polyhedron_check(&faces).unwrap();
-        assert!((Body::Polyhedron { faces: f }.volume() - 4.0).abs() < 1e-12);
-    }
-
-    #[test]
-    fn a_polyhedron_that_is_open_looks_inwards_or_is_bent_is_refused() {
-        let cube = cube_faces(1.0, 1.0, 1.0);
-        // An open shell: no top.
-        let mut open = cube.clone();
-        open.remove(1);
-        let e = polyhedron_check(&open).unwrap_err();
-        assert!(e.contains("open") || e.contains("at least 4"), "{e}");
-        let mut open = cube.clone();
-        open.remove(1);
-        open.push(vec![[5., 5., 5.], [6., 5., 5.], [5., 6., 5.]]);
-        assert!(polyhedron_check(&open).unwrap_err().contains("open"));
-        // Every face reversed: inward.
-        let inward: Vec<Vec<[f64; 3]>> = cube
-            .iter()
-            .map(|f| f.iter().rev().copied().collect())
-            .collect();
-        assert!(polyhedron_check(&inward).unwrap_err().contains("inwards"));
-        // One face reversed: two faces run the same way along an edge.
-        let mut one = cube.clone();
-        one[1].reverse();
-        assert!(polyhedron_check(&one).unwrap_err().contains("same way"));
-        // A face doubled.
-        let mut twice = cube.clone();
-        twice.push(cube[0].clone());
-        assert!(polyhedron_check(&twice).is_err());
-        // A bent face.
-        let mut bent = cube.clone();
-        bent[1][2][2] += 1e-6;
-        assert!(polyhedron_check(&bent).unwrap_err().contains("not flat"));
-        // A loop of two points, and one on a line.
-        let mut two = cube.clone();
-        two[0] = vec![[0., 0., 0.], [1., 0., 0.]];
-        assert!(polyhedron_check(&two).unwrap_err().contains("face 1"));
-        let mut line = cube;
-        line[0] = vec![[0., 0., 0.], [1., 0., 0.], [2., 0., 0.]];
-        assert!(polyhedron_check(&line).unwrap_err().contains("line"));
-    }
-
-    #[test]
-    fn a_closing_point_is_dropped_and_a_mirror_keeps_the_faces_outward() {
-        let mut faces = cube_faces(1.0, 2.0, 3.0);
-        let first = faces[0][0];
-        faces[0].push(first);
-        let f = polyhedron_check(&faces).unwrap();
-        assert_eq!(f[0].len(), 4);
-        let body = Body::Polyhedron { faces: f };
-        assert!((body.volume() - 6.0).abs() < 1e-12);
-        let m = body.mapped_with(&|p| [-p[0], p[1], p[2]], &|v| [-v[0], v[1], v[2]]);
-        let Body::Polyhedron { faces } = &m else {
-            panic!()
-        };
-        assert!((m.volume() - 6.0).abs() < 1e-12);
-        assert!(polyhedron_check(faces).is_ok());
     }
 }
