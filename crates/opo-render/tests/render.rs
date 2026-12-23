@@ -717,3 +717,82 @@ fn a_derived_plan_may_set_its_own_cut_height() {
         "an expression that gives no number falls back to the view's height"
     );
 }
+
+#[test]
+fn the_plan_of_a_floor_draws_what_lies_under_a_slab_dashed() {
+    // Proposal 0057: an object's `plan_above` is drawn whole; under a slab its lines are dashed,
+    // seen through the slab's opening they stay solid.
+    let spec = spec_dir().join("conformance/fixtures");
+    let resolver = DirResolver {
+        prefix: "opo-format.org/".into(),
+        root: spec.clone(),
+    };
+    let slab = load_type(&spec.join("library/templates/IfcSlab")).unwrap();
+    let input = |b: serde_json::Value| Input {
+        inputs: serde_json::from_value(b).unwrap(),
+        ..Default::default()
+    };
+    let floor = run(
+        &slab,
+        &input(serde_json::json!({
+            "boundary": [[0.0, 0.0], [6.0, 0.0], [6.0, 4.0], [0.0, 4.0]],
+            "holes": [[[1.0, 1.0], [2.0, 1.0], [2.0, 3.0], [1.0, 3.0]]]
+        })),
+        &resolver,
+    )
+    .unwrap();
+    // A second slab stands for the object: it gets a `plan_above` of its own.
+    let mut thing = slab.clone();
+    let mut rep = thing
+        .representations
+        .iter()
+        .find(|r| r.id == "model.medium")
+        .unwrap()
+        .clone();
+    rep.id = "plan_above.medium".into();
+    rep.context = opo_model::Context::PlanAbove;
+    rep.source = opo_model::RepresentationSource::Derived;
+    rep.items = None;
+    rep.overlay = None;
+    rep.derive = Some(opo_model::Derive::new(
+        "model.medium",
+        opo_model::DeriveMethod::Project,
+    ));
+    thing.representations.push(rep);
+    let mk = |t: &opo_model::TypeDefinition| {
+        run(
+            t,
+            &input(serde_json::json!({
+                "boundary": [[0.0, 0.0], [3.0, 0.0], [3.0, 1.0], [0.0, 1.0]]
+            })),
+            &resolver,
+        )
+        .unwrap()
+    };
+    let plain = mk(&slab);
+    let ev = mk(&thing);
+    let at = |t: &opo_model::TypeDefinition, e: &opo_recipe::Evaluation, x: f64| {
+        let objects = [opo_render::FloorObject {
+            def: t,
+            ev: e,
+            at: [x, 1.5],
+            angle: 0.0,
+        }];
+        opo_render::floor_plan_above_svg(
+            &[(&slab, &floor)],
+            &objects,
+            0.0,
+            opo_model::Lod::Medium,
+            50.0,
+        )
+    };
+    // Without a `plan_above` the error names it.
+    let err = at(&slab, &plain, 0.0).unwrap_err().to_string();
+    assert!(err.contains("plan_above.medium"), "{err}");
+    let svg = at(&thing, &ev, 0.0).unwrap();
+    assert!(balanced(&svg));
+    assert!(
+        svg.contains("stroke-dasharray"),
+        "the part under the slab is dashed"
+    );
+}

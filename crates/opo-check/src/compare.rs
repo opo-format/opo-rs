@@ -7,10 +7,25 @@ use serde_json::Value as Json;
 
 /// What [`compare_dirs`] leaves out.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct CompareOptions {
     /// Ignore the `generator` entry of `opo::object.references` (its name changes with the
     /// tool that generated the object).
     pub ignore_generator: bool,
+}
+
+impl CompareOptions {
+    /// Options that leave nothing out.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Ignore the `generator` entry of `opo::object.references`.
+    #[must_use]
+    pub fn with_ignore_generator(mut self, ignore: bool) -> Self {
+        self.ignore_generator = ignore;
+        self
+    }
 }
 
 fn close(a: &Json, b: &Json) -> bool {

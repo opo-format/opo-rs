@@ -146,8 +146,68 @@ pub fn feature_edges(s: &Solid, angle: f64) -> Vec<[V3; 2]> {
     let mut out: Vec<[V3; 2]> = edges
         .into_values()
         .filter(|(_, _, ns)| {
-            ns.len() != 2
-                || ns[0][0] * ns[1][0] + ns[0][1] * ns[1][1] + ns[0][2] * ns[1][2] < cos_max
+            let dot = |u: &[f64; 3], v: &[f64; 3]| u[0] * v[0] + u[1] * v[1] + u[2] * v[2];
+            // Two faces turned back to back on one plane are a zero-thickness wall inside the
+            // solid (a seam where two parts meet): they cancel and the edge is not shown.
+            let mut left: Vec<[f64; 3]> = ns.clone();
+            let mut cancelled = false;
+            'cancel: loop {
+                for i in 0..left.len() {
+                    for j in i + 1..left.len() {
+                        if dot(&left[i], &left[j]) < -cos_max {
+                            left.swap_remove(j);
+                            left.swap_remove(i);
+                            cancelled = true;
+                            continue 'cancel;
+                        }
+                    }
+                }
+                break;
+            }
+            if cancelled {
+                // What remains: two faces that bend, or any other count, is an edge.
+                return match left.len() {
+                    0 => false,
+                    2 => dot(&left[0], &left[1]) < cos_max,
+                    _ => true,
+                };
+            }
+            ns.len() != 2 || dot(&ns[0], &ns[1]) < cos_max
+        })
+        .map(|(a, b, _)| [a, b])
+        .collect();
+    out.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
+    out
+}
+
+/// The edges of a solid where it turns from facing up to facing down (or sideways): the outline
+/// of a smooth round body (a tube, a rail) seen from above, which has no edge where its faces
+/// meet at an angle. Edges already drawn by [`feature_edges`] are left out.
+pub fn silhouette_edges(s: &Solid, angle: f64) -> Vec<[V3; 2]> {
+    let cos_max = angle.to_radians().cos();
+    let mut edges: HashMap<(Key3, Key3), EdgeFaces> = HashMap::new();
+    for f in &s.faces {
+        let p = [s.points[f[0]], s.points[f[1]], s.points[f[2]]];
+        let n = normal(p[0], p[1], p[2]);
+        if n == [0.0; 3] {
+            continue;
+        }
+        for i in 0..3 {
+            let (a, b) = (p[i], p[(i + 1) % 3]);
+            let (ka, kb) = (key3(a), key3(b));
+            if ka == kb {
+                continue;
+            }
+            let k = if ka < kb { (ka, kb) } else { (kb, ka) };
+            edges.entry(k).or_insert((a, b, vec![])).2.push(n);
+        }
+    }
+    let mut out: Vec<[V3; 2]> = edges
+        .into_values()
+        .filter(|(_, _, ns)| {
+            ns.len() == 2
+                && ns[0][0] * ns[1][0] + ns[0][1] * ns[1][1] + ns[0][2] * ns[1][2] >= cos_max
+                && ns[0][2] * ns[1][2] < 0.0
         })
         .map(|(a, b, _)| [a, b])
         .collect();
@@ -324,7 +384,10 @@ pub fn visible_edges_below(solids: &[&Solid], h: f64) -> Vec<[[f64; 2]; 2]> {
     let tol = 1e-3 + 2.0 * depth.px;
     let mut out = Vec::new();
     for s in solids {
-        for [mut a, mut b] in feature_edges(s, 20.0) {
+        let edges = feature_edges(s, 20.0)
+            .into_iter()
+            .chain(silhouette_edges(s, 20.0));
+        for [mut a, mut b] in edges {
             // Clip to the part below the cut.
             if a[2] > h && b[2] > h {
                 continue;
@@ -575,6 +638,30 @@ mod tests {
     use super::*;
     use geo::Area;
 
+    #[test]
+    fn a_seam_inside_a_flat_face_is_not_a_feature_edge() {
+        // A square sheet of two triangles with a zero-thickness wall standing on its diagonal
+        // (two faces back to back): the diagonal is not an edge of the shape.
+        let s = Solid {
+            points: vec![
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [1.0, 1.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.5, 0.5, 1.0],
+            ],
+            faces: vec![[0, 1, 2], [0, 2, 3], [0, 2, 4], [2, 0, 4]],
+        };
+        let edges = feature_edges(&s, 20.0);
+        let diagonal = |e: &[[f64; 3]; 2]| {
+            e.iter().any(|p| p[0] == 0.0 && p[1] == 0.0)
+                && e.iter().any(|p| p[0] == 1.0 && p[1] == 1.0)
+        };
+        assert!(!edges.iter().any(diagonal), "{edges:?}");
+        // The sheet's own border is still there.
+        assert!(edges.iter().any(|e| e.iter().all(|p| p[1] == 0.0)));
+    }
+
     fn cube(x0: f64, z0: f64, size: f64) -> Solid {
         let p = |x: f64, y: f64, z: f64| [x0 + x * size, x0 + y * size, z0 + z * size];
         let points = vec![
@@ -632,6 +719,37 @@ mod tests {
         );
         let no_cut = visible_edges_below(&[&small], 10.0);
         assert!(!no_cut.is_empty(), "alone, the small cube is seen");
+    }
+
+    #[test]
+    fn a_smooth_round_rail_is_drawn_by_its_outline() {
+        // A rail of 32 flat sides (11 degrees between them, so no edge of its own is drawn), 1 m
+        // long along x: seen from above it is the two lines of its outline, 0.1 m apart.
+        let (n, r) = (32, 0.05);
+        let mut points = Vec::new();
+        for end in [0.0, 1.0] {
+            for i in 0..n {
+                let a = std::f64::consts::TAU * i as f64 / n as f64;
+                points.push([end, r * a.cos(), 1.0 + r * a.sin()]);
+            }
+        }
+        let mut faces = Vec::new();
+        for i in 0..n {
+            let j = (i + 1) % n;
+            faces.push([i, j, n + i]);
+            faces.push([j, n + j, n + i]);
+        }
+        let rail = Solid::new(points, faces);
+        let lines = visible_edges_below(&[&rail], 10.0);
+        let along: f64 = lines
+            .iter()
+            .filter(|[p, q]| (p[1] - q[1]).abs() < 1e-9 && p[1].abs() > r * 0.99)
+            .map(|[p, q]| (p[0] - q[0]).abs())
+            .sum();
+        assert!(
+            (along - 2.0).abs() < 0.05,
+            "two outline lines of 1 m: {along}"
+        );
     }
 
     #[test]

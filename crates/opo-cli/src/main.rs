@@ -28,12 +28,13 @@ Usage:
   opo render FOLDER [--root DIR] [--view plan|model|elevation|section] [--axis x|y] [--representation ID]
              [--side front|back] [--scale N] [--values JSON] [--inputs JSON] [-o FILE.svg]
              [--in HOST_FOLDER [--at X] [--host-values JSON] [--host-inputs JSON]]
-  opo scene SPEC.json [--view plan|ceiling] [--cut-height M] [--beams] [-o FILE.svg]
+  opo scene SPEC.json [--view plan|ceiling|above] [--cut-height M] [--beams] [-o FILE.svg]
   opo section SPEC.json [--axis x|y] [--at N] [-o FILE.svg]
   opo exact SPEC.json [-o FILE.json|FILE.ifc] [--schema ifc4x3|ifc4]
   opo fingerprint BUILT_ROOT [-o FILE.json] [OBJECT...]
   opo changes BEFORE.json AFTER.json [-o FILE.md]
   opo audit [--plans] [--sizes] [--scenes] [--known FILE] BUILT_ROOT [OBJECT...]
+  opo audit --floor SPEC.json
 
 Commands:
   check   Validate unpacked object folders (object.ifcx + layers/): schema, names,
@@ -145,10 +146,10 @@ fn check(args: &[String]) -> Result<bool, String> {
         prefix: "opo-format.org/".into(),
         root: a.root.clone(),
     };
-    let opts = Options {
-        resolver: &resolver,
-        ifc: ifc.as_ref(),
-    };
+    let mut opts = Options::new(&resolver);
+    if let Some(ifc) = ifc.as_ref() {
+        opts = opts.with_ifc(ifc);
+    }
     let mut all_ok = true;
     for f in &a.folders {
         let r = check_dir(Path::new(f), &opts);
@@ -476,7 +477,7 @@ fn render(args: &[String]) -> Result<bool, String> {
     Ok(true)
 }
 
-/// `opo scene SPEC.json [--view plan|ceiling] [--cut-height M] [--beams] [-o FILE.svg]`: the plan
+/// `opo scene SPEC.json [--view plan|ceiling|above] [--cut-height M] [--beams] [-o FILE.svg]`: the plan
 /// of a scene. A scene with slabs, coverings or objects placed in them, or `--view ceiling`, is
 /// drawn as a sheet (see [`sheet`]); any other scene as `opo walls`.
 fn scene(args: &[String]) -> Result<bool, String> {
@@ -488,7 +489,8 @@ fn scene(args: &[String]) -> Result<bool, String> {
             "--view" => match it.next().map(String::as_str) {
                 Some("plan") => o.ceiling = false,
                 Some("ceiling") => o.ceiling = true,
-                _ => return Err("--view of a scene is plan or ceiling".into()),
+                Some("above") => o.above = true,
+                _ => return Err("--view of a scene is plan, ceiling or above".into()),
             },
             "--cut-height" => {
                 o.cut_height = Some(
@@ -1605,6 +1607,10 @@ fn audit(args: &[String]) -> Result<bool, String> {
             .collect(),
         None => args,
     };
+    if let Some(i) = args.iter().position(|a| a == "--floor") {
+        let spec = args.get(i + 1).ok_or("--floor needs a scene SPEC.json")?;
+        return audit::floor(Path::new(spec));
+    }
     let root = args.first().ok_or("audit needs the built library folder")?;
     audit::run(
         Path::new(root),

@@ -154,13 +154,7 @@ fn export_compile_round_trip() {
             std::fs::write(out.join("layers").join(f), d.to_json()).unwrap();
         }
         let ifc = IfcTemplates::read(&ifc_psets()).unwrap();
-        let r = check_dir(
-            &out,
-            &Options {
-                resolver: &resolver,
-                ifc: Some(&ifc),
-            },
-        );
+        let r = check_dir(&out, &Options::new(&resolver).with_ifc(&ifc));
         problems.extend(r.errors.iter().map(|e| format!("{base} (built): {e}")));
     }
     assert!(

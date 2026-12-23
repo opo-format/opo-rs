@@ -332,3 +332,34 @@ fn a_beam_above_the_ceiling_shows_dashed_only_when_asked() {
     close(middle(&beam), [3.0, 2.0], "the beam");
     assert!(with.contains("stroke-dasharray"));
 }
+
+#[test]
+fn an_object_with_a_reflected_plan_draws_it_in_the_ceiling_view() {
+    // The sprinkler head of the library has `rcp.*` symbols (a circle with a cross): the
+    // ceiling sheet draws them, circle included, and the floor plan keeps its own symbols.
+    let Some(build) = library_build() else { return };
+    let sprinkler = build.join("library/objects/fire-sprinkler-head");
+    let Ok(text) = std::fs::read_to_string(sprinkler.join("object.ifcx")) else {
+        return;
+    };
+    if !text.contains("rcp.medium") {
+        return;
+    }
+    let spec = room(
+        &build,
+        "library/objects/wall-block",
+        json!({
+            "folder": "library/objects/covering-suspended-ceiling",
+            "values": {"height": 2.7},
+            "inputs": {"boundary": [[0.108, 0.108], [5.892, 0.108], [5.892, 3.892], [0.108, 3.892]]}
+        }),
+        vec![
+            json!({"folder": "library/objects/fire-sprinkler-head", "element": 0, "at": [2.1, 1.7]}),
+        ],
+    );
+    let ceiling = draw("rcp-sprinkler", &spec, &["--view", "ceiling"]);
+    let pts = group_points(&ceiling, "object-0");
+    // A circle is drawn as many short chords: more points than a cross and a box have.
+    assert!(pts.len() > 16, "no circle drawn: {} points", pts.len());
+    close(middle(&pts), [2.1, 1.7], "sprinkler");
+}

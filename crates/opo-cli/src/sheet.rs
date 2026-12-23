@@ -35,6 +35,8 @@ const SAMPLES: usize = 48;
 pub(crate) struct Options {
     /// `--view ceiling`: the reflected ceiling plan.
     pub ceiling: bool,
+    /// `--view above`: the plan of the floor above, seen from above (proposal 0057).
+    pub above: bool,
     /// `--cut-height M`: where the sheet is cut, above the storey.
     pub cut_height: Option<f64>,
     /// `--beams`: draw the beams above the ceiling, dashed.
@@ -45,6 +47,7 @@ pub(crate) struct Options {
 /// knows.
 pub(crate) fn wants_sheet(spec: &Value, o: &Options) -> bool {
     o.ceiling
+        || o.above
         || spec
             .get("elements")
             .and_then(Value::as_array)
@@ -84,6 +87,23 @@ fn polyline(c: &opo_recipe::exact::NurbsCurve) -> Vec<[f64; 2]> {
             [p[0], p[1]]
         })
         .collect()
+}
+
+/// The outlines of a profile as polylines: straight edges as they are, arcs and circles
+/// drawn as chords (a profile with curved edges has no polygons).
+fn profile_rings(p: &opo_recipe::exact::Profile) -> Vec<Vec<[f64; 2]>> {
+    use opo_recipe::exact::Profile;
+    if let Some(shape) = p.to_polygons() {
+        return rings(&shape);
+    }
+    match p {
+        Profile::Area { outer, holes } => std::iter::once(outer)
+            .chain(holes)
+            .map(|l| l.0.iter().flat_map(polyline).collect())
+            .collect(),
+        Profile::Union { of } => of.iter().flat_map(profile_rings).collect(),
+        Profile::Difference { .. } => Vec::new(),
+    }
 }
 
 /// The rings of a shape as closed polylines.
@@ -265,9 +285,89 @@ fn evaluate<'a>(
         .collect()
 }
 
+/// `--view above`: the plan of the floor above, seen from above (proposal 0057). The spec's
+/// `elements` that are slabs, coverings or roofs are the floor above, its top at `floor_z`
+/// (metres above the base of the objects); its `objects` without `wall` or `element` are the
+/// free objects (stairs) that arrive at it, each with `at` [x, y] and `angle`. Each object's
+/// `plan_above` is drawn whole, solid seen through an opening and dashed under a slab.
+fn floor_above(spec: &Value) -> Result<String, String> {
+    use opo_check::{DirResolver, load_type};
+    let root = PathBuf::from(spec.get("root").and_then(Value::as_str).unwrap_or("."));
+    let resolver = DirResolver {
+        prefix: "opo-format.org/".into(),
+        root: root.clone(),
+    };
+    let lod = match spec.get("lod").and_then(Value::as_str).unwrap_or("medium") {
+        "low" => opo_model::Lod::Low,
+        "high" => opo_model::Lod::High,
+        _ => opo_model::Lod::Medium,
+    };
+    let scale = spec.get("scale").and_then(Value::as_f64).unwrap_or(50.0);
+    let floor_z = spec
+        .get("floor_z")
+        .and_then(Value::as_f64)
+        .ok_or("--view above needs `floor_z` in the spec: the top of the floor above, in metres above the base of the stairs")?;
+    let list = |k: &str| {
+        spec.get(k)
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    };
+    let load = |o: &Value| -> Result<_, String> {
+        let folder = o
+            .get("folder")
+            .and_then(Value::as_str)
+            .ok_or("each entry needs a folder")?;
+        let def = load_type(&root.join(folder))?;
+        let input = opo_recipe::Input {
+            values: obj(o.get("values")),
+            inputs: obj(o.get("inputs")),
+            ..Default::default()
+        };
+        let ev = opo_recipe::run(&def, &input, &resolver).map_err(|e| e.to_string())?;
+        Ok((def, ev))
+    };
+    let mut slabs = Vec::new();
+    for o in list("elements") {
+        let (def, ev) = load(&o)?;
+        if kind_of(&def.ifc.class) == Kind::Ceiling {
+            slabs.push((def, ev));
+        }
+    }
+    let mut objects = Vec::new();
+    for o in list("objects") {
+        if o.get("wall").is_some() || o.get("element").is_some() {
+            continue;
+        }
+        let (def, ev) = load(&o)?;
+        let at = match o.get("at").and_then(Value::as_array).map(Vec::as_slice) {
+            Some([x, y]) => [x.as_f64().unwrap_or(0.0), y.as_f64().unwrap_or(0.0)],
+            None => [0.0, 0.0],
+            _ => return Err("an object has `at` as [x, y]".into()),
+        };
+        let angle = o.get("angle").and_then(Value::as_f64).unwrap_or(0.0);
+        objects.push((def, ev, at, angle));
+    }
+    let slab_refs: Vec<_> = slabs.iter().map(|(d, e)| (d, e)).collect();
+    let placed: Vec<_> = objects
+        .iter()
+        .map(|(def, ev, at, angle)| opo_render::FloorObject {
+            def,
+            ev,
+            at: *at,
+            angle: *angle,
+        })
+        .collect();
+    opo_render::floor_plan_above_svg(&slab_refs, &placed, floor_z, lod, scale)
+        .map_err(|e| e.to_string())
+}
+
 /// Draw the sheet of the scene in `spec`: its floor plan, or with `o.ceiling` its reflected
 /// ceiling plan. Returns the SVG.
 pub(crate) fn scene_sheet(spec: &Value, o: &Options) -> Result<String, String> {
+    if o.above {
+        return floor_above(spec);
+    }
     let root = PathBuf::from(spec.get("root").and_then(Value::as_str).unwrap_or("."));
     let lib = Library::new(&root);
     let lod = match spec.get("lod").and_then(Value::as_str).unwrap_or("medium") {
@@ -431,6 +531,11 @@ pub(crate) fn scene_sheet(spec: &Value, o: &Options) -> Result<String, String> {
     )
     .map_err(|e| e.to_string())?;
     let hosts: Vec<usize> = area_at.iter().map(|(e, _, _)| *e).collect();
+    let area_refs: Vec<(&Evaluated<'_>, [f64; 2], f64)> = area_objects
+        .iter()
+        .zip(&area_at)
+        .map(|(e, (_, at, angle))| (e, *at, *angle))
+        .collect();
     let sheet = Drawn::new(
         &scene,
         &Inputs {
@@ -438,6 +543,7 @@ pub(crate) fn scene_sheet(spec: &Value, o: &Options) -> Result<String, String> {
             elements: &elements,
             wall_objects: &wall_objects,
             hosts: &hosts,
+            area_objects: &area_refs,
             lod,
             cut,
         },
@@ -455,6 +561,8 @@ struct Inputs<'a> {
     wall_objects: &'a [Evaluated<'a>],
     /// The element each object placed in an element is in.
     hosts: &'a [usize],
+    /// The objects placed in elements, with where each stands (`at`, `angle`).
+    area_objects: &'a [(&'a Evaluated<'a>, [f64; 2], f64)],
     lod: opo_model::Lod,
     cut: f64,
 }
@@ -480,6 +588,7 @@ impl<'a> Drawn<'a> {
             elements,
             wall_objects,
             hosts,
+            area_objects,
             lod,
             cut,
         } = *i;
@@ -602,10 +711,27 @@ impl<'a> Drawn<'a> {
         // their outline seen from below.
         for (k, so) in scene.objects[n_wall_objects..].iter().enumerate() {
             let mut groups: Vec<(LineClass, Vec<Vec<[f64; 2]>>)> = Vec::new();
-            for s in &so.symbols {
+            // The object's own reflected ceiling symbol (`rcp.<lod>`), turned and moved to
+            // where it stands; without one, its plan symbols.
+            let (ev, at, angle) = area_objects[k];
+            let (sin, cos) = angle.to_radians().sin_cos();
+            let flat = |q: [f64; 3]| {
+                [
+                    at[0] + q[0] * cos - q[1] * sin,
+                    at[1] + q[0] * sin + q[1] * cos,
+                    q[2],
+                ]
+            };
+            let mut own = ev.rcp_symbols(lod).map_err(|e| e.to_string())?;
+            for d in &mut own {
+                d.curves = d.curves.iter().map(|c| c.mapped(&flat)).collect();
+                d.area = d.area.take().map(|x| x.mapped(&flat));
+            }
+            let symbols = if own.is_empty() { &so.symbols } else { &own };
+            for s in symbols {
                 let mut lines: Vec<Vec<[f64; 2]>> = s.curves.iter().map(polyline).collect();
-                if let Some(a) = s.area.as_ref().and_then(|a| a.to_polygons()) {
-                    lines.extend(rings(&a));
+                if let Some(a) = &s.area {
+                    lines.extend(profile_rings(a));
                 }
                 groups.push((class_of(s.class.as_deref()), lines));
             }

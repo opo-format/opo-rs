@@ -742,6 +742,85 @@ fn curtain_scene(lib: &Library, built: &Path, report: &mut impl FnMut((bool, Val
     }
 }
 
+/// A curtain wall that turns a corner (and one set at an angle) on its own: no part of it may
+/// share space with another part of it, or with the slab it stands on. The straight run is
+/// checked with the default audit; here the members, panels and corner posts meet at the turn.
+fn curtain_corner_scene(lib: &Library, built: &Path, report: &mut impl FnMut((bool, Value))) {
+    let (Ok(curtain_t), Ok(slab_t)) = (
+        lib.load(&built.join("curtain-wall-stick")),
+        lib.load(&built.join("../templates/IfcSlab")),
+    ) else {
+        return;
+    };
+    let none = Map::new();
+    let ctx = opo_engine::Context::default();
+    let slab = slab_t.evaluate_in(
+        lib,
+        &none,
+        json!({ "boundary": [[-1, -1], [9, -1], [9, 8], [-1, 8]] })
+            .as_object()
+            .unwrap_or(&none),
+        None,
+        &ctx,
+    );
+    let slab_parts = slab
+        .as_ref()
+        .ok()
+        .and_then(|s| s.model(Lod::High).ok())
+        .unwrap_or_default();
+    let slab_solids: Vec<&Part> = slab_parts.iter().filter(|p| p.kind() == "solid").collect();
+    let runs = [
+        (
+            "right-angle corner",
+            json!([[0.5, 0.5], [0.5, 5.0], [4.0, 5.0]]),
+        ),
+        (
+            "two corners",
+            json!([[0.5, 0.5], [0.5, 5.0], [4.0, 5.0], [4.0, 1.0]]),
+        ),
+        ("obtuse corner", json!([[0.5, 0.5], [2.0, 4.0], [6.0, 5.0]])),
+        ("acute corner", json!([[0.5, 0.5], [4.0, 4.0], [0.5, 5.0]])),
+    ];
+    for (what, baseline) in runs {
+        let inputs = json!({"surface": {"baseline": baseline, "base": 0.03, "top": 2.68}});
+        let curtain = match curtain_t.evaluate_in(
+            lib,
+            &none,
+            inputs.as_object().unwrap_or(&none),
+            None,
+            &ctx,
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                report((
+                    false,
+                    json!({"kind": "scene-curtain-error", "scene": "curtain-corner", "run": what, "message": e.to_string()}),
+                ));
+                continue;
+            }
+        };
+        let Ok(parts) = curtain.model(Lod::High) else {
+            continue;
+        };
+        let base = json!({"scene": "curtain-corner", "run": what});
+        for (is_error, f) in check_parts(&parts, &base) {
+            report((is_error, f));
+        }
+        for sp in &slab_solids {
+            for p in parts.iter().filter(|p| p.kind() == "solid") {
+                if let Some(v) = shared(&sp.body, &p.body) {
+                    if v > OVERLAP {
+                        report((
+                            true,
+                            json!({"kind": "curtain-in-slab", "scene": "curtain-corner", "run": what, "part": name(p), "m3": v}),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// A stair with its railings between two floors of a 3 m storey: the upper floor is a slab
 /// whose top is at 3 m, with an opening the size of the stair's plan (the application's job;
 /// the stair only names it). No part of the stair, railings included, may share space with the
@@ -1398,6 +1477,99 @@ fn parse_known(text: &str) -> Result<Vec<Known>, String> {
     Ok(out)
 }
 
+/// `opo audit --floor SPEC.json`: the slabs and objects of a `opo scene --view above` spec as
+/// solids, checked for shared space. Each slab is built with its top at `floor_z`, each object
+/// at its base (placement `at`/`angle` must be zero: the objects stand where they were built).
+/// Prints every pair that shares more than a numerical sliver; returns whether none does.
+pub fn floor(spec: &Path) -> Result<bool, String> {
+    let text = std::fs::read_to_string(spec).map_err(|e| format!("{}: {e}", spec.display()))?;
+    let j: Value = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", spec.display()))?;
+    let root = Path::new(j.get("root").and_then(Value::as_str).unwrap_or("."));
+    let floor_z = j
+        .get("floor_z")
+        .and_then(Value::as_f64)
+        .ok_or("the spec needs floor_z")?;
+    let lib = Library::new(root);
+    let obj = |v: Option<&Value>| match v {
+        Some(Value::Object(m)) => m.clone(),
+        _ => Map::new(),
+    };
+    let list = |k: &str| {
+        j.get(k)
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    };
+    let build = |e: &Value, z: f64| -> Result<Vec<Part>, String> {
+        // A slab's top is its origin: it is lifted to `z`.
+        let folder = e
+            .get("folder")
+            .and_then(Value::as_str)
+            .ok_or("each entry needs a folder")?;
+        let t = lib.load(&root.join(folder)).map_err(|e| e.to_string())?;
+        let ctx = opo_engine::Context::new();
+        let ev = t
+            .evaluate_in(
+                &lib,
+                &obj(e.get("values")),
+                &obj(e.get("inputs")),
+                None,
+                &ctx,
+            )
+            .map_err(|e| e.to_string())?;
+        let lift = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, z],
+        ];
+        let mut parts: Vec<Part> = ev
+            .model(Lod::High)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .filter(|p| p.kind() == "solid")
+            .collect();
+        for p in &mut parts {
+            p.body = p.body.transformed(&lift);
+        }
+        Ok(parts)
+    };
+    let mut slabs = Vec::new();
+    for e in list("elements") {
+        slabs.extend(build(&e, floor_z)?);
+    }
+    let mut clean = true;
+    for o in list("objects") {
+        if o.get("wall").is_some() || o.get("element").is_some() {
+            continue;
+        }
+        let parts = build(&o, 0.0)?;
+        for sp in &slabs {
+            for p in &parts {
+                match shared(&sp.body, &p.body) {
+                    Some(v) if v > OVERLAP => {
+                        clean = false;
+                        println!("{}: shares {:.3} cm3 with a slab", name(p), v * 1e6);
+                    }
+                    Some(_) => {}
+                    None => {
+                        clean = false;
+                        println!("{}: could not be measured", name(p));
+                    }
+                }
+            }
+        }
+    }
+    println!(
+        "{}",
+        if clean {
+            "no object shares space with a slab"
+        } else {
+            "overlaps found"
+        }
+    );
+    Ok(clean)
+}
+
 /// Audit the built objects under `root/library/objects` (all, or those named).
 /// With `in_scenes`, instead try the hosted objects in walls of several kinds ([`scenes`]).
 /// With `sizes`, build only each length at half and twice its default instead.
@@ -1505,6 +1677,7 @@ pub fn run(
         roof_scene(&lib, &built, &mut report);
         curtain_scene(&lib, &built, &mut report);
         stair_scene(&lib, &built, &mut report);
+        curtain_corner_scene(&lib, &built, &mut report);
         println!(
             "audited {} hosted objects in scenes: {errors} errors, {warnings} warnings",
             hosted.len()

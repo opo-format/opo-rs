@@ -514,6 +514,164 @@ pub struct PlacedObject<'a> {
     pub at: f64,
 }
 
+/// A stair (or any object with a `plan_above`) placed on a floor for [`floor_plan_above_svg`].
+#[derive(Debug, Clone, Copy)]
+pub struct FloorObject<'a> {
+    /// The object's definition.
+    pub def: &'a TypeDefinition,
+    /// Its evaluation.
+    pub ev: &'a Evaluation,
+    /// Where its origin stands on the floor, in metres.
+    pub at: [f64; 2],
+    /// How far it is turned about its origin, in degrees (counter-clockwise).
+    pub angle: f64,
+}
+
+/// The plan of one floor seen from above, with the objects that arrive at it (proposal 0057).
+/// `slabs` are the slabs of the floor (their definitions and evaluations); the top of each slab
+/// is at `floor_z`, measured from the base of the objects, which stand at height 0. Each
+/// object's `plan_above.<lod>` is drawn on its place: its lines seen from above are solid, its
+/// lines that lie under a slab (outside the slab's holes) are in the `hidden` class, and the
+/// edges of the slabs, with the edges of their holes, are drawn as the floor's own lines. An
+/// object that has no `plan_above` at this level of detail is an error that names it.
+pub fn floor_plan_above_svg(
+    slabs: &[(&TypeDefinition, &Evaluation)],
+    objects: &[FloorObject<'_>],
+    floor_z: f64,
+    lod: opo_model::Lod,
+    scale: f64,
+) -> Result<String, Error> {
+    let suffix = match lod {
+        opo_model::Lod::Low => "low",
+        opo_model::Lod::Medium => "medium",
+        _ => "high",
+    };
+    let table = opo_model::LodTable::default();
+    let rec = |e: opo_recipe::Error| Error::Recipe(e.to_string());
+    // The slabs, with their top at `floor_z`.
+    let mut slab_solids: Vec<opo_recipe::Solid> = Vec::new();
+    for (def, ev) in slabs {
+        // A slab's own plan may be authored (edges only): its solids come from its model.
+        let id = format!("plan.{suffix}");
+        let rep = representation(def, &id)?;
+        let d = match &rep.derive {
+            Some(d) => d.clone(),
+            None => {
+                opo_model::Derive::new(format!("model.{suffix}"), opo_model::DeriveMethod::Project)
+            }
+        };
+        let solids = opo_recipe::derive::source_solids(
+            def,
+            ev,
+            &d,
+            Some(opo_model::DrawingView::Plan),
+            &table,
+        )
+        .map_err(rec)?;
+        let top = solids
+            .iter()
+            .flat_map(|(s, _)| s.points.iter().map(|p| p[2]))
+            .fold(f64::NEG_INFINITY, f64::max);
+        for (s, _) in solids {
+            slab_solids.push(opo_recipe::host::translated(&s, [0.0, 0.0, floor_z - top]));
+        }
+    }
+    let (mut defs, mut body, mut bounds) = (String::new(), String::new(), Bounds::new());
+    let hidden = pen(Some(LineClass::Hidden), None);
+    let solid = pen(Some(LineClass::Projected), None);
+    // The slabs' own edges: their outlines and the edges of their holes.
+    if !slab_solids.is_empty() {
+        let refs: Vec<&opo_recipe::Solid> = slab_solids.iter().collect();
+        let p = pen(Some(LineClass::Projected), None);
+        let mut path = String::new();
+        for [a, b] in opo_recipe::derive::visible_edges_below(&refs, 1.0e6) {
+            bounds.add(a);
+            bounds.add(b);
+            write!(path, "M{} {}L{} {}", n(a[0]), n(-a[1]), n(b[0]), n(-b[1])).unwrap();
+        }
+        if !path.is_empty() {
+            writeln!(body, "<path d=\"{path}\" {}/>", stroke(&p, scale)).unwrap();
+        }
+    }
+    let occluders: Vec<&opo_recipe::Solid> = slab_solids.iter().collect();
+    for o in objects {
+        let id = format!("plan_above.{suffix}");
+        let rep = o.def.representation(&id).ok_or_else(|| {
+            Error::Recipe(format!(
+                "the object has no representation {id} (the plan of the floor it arrives at)"
+            ))
+        })?;
+        let (sin, cos) = o.angle.to_radians().sin_cos();
+        let place = |p: [f64; 3]| {
+            [
+                o.at[0] + p[0] * cos - p[1] * sin,
+                o.at[1] + p[0] * sin + p[1] * cos,
+                p[2],
+            ]
+        };
+        // Its edges from above, split into seen and under a slab.
+        if let Some(d) = &rep.derive {
+            let solids = opo_recipe::derive::source_solids(
+                o.def,
+                o.ev,
+                d,
+                Some(opo_model::DrawingView::Plan),
+                &table,
+            )
+            .map_err(rec)?;
+            let mut edges: Vec<[[f64; 3]; 2]> = Vec::new();
+            for (s, _) in &solids {
+                for [a, b] in opo_recipe::derive::feature_edges(s, 20.0) {
+                    edges.push([place(a), place(b)]);
+                }
+            }
+            let (seen, covered) = opo_recipe::derive::split_edges_by_cover(&edges, &occluders);
+            let mut path = String::new();
+            for [a, b] in &seen {
+                bounds.add(*a);
+                bounds.add(*b);
+                write!(path, "M{} {}L{} {}", n(a[0]), n(-a[1]), n(b[0]), n(-b[1])).unwrap();
+            }
+            if !path.is_empty() {
+                writeln!(body, "<path d=\"{path}\" {}/>", stroke(&solid, scale)).unwrap();
+            }
+            for [a, b] in &covered {
+                bounds.add(*a);
+                bounds.add(*b);
+                dashed_polyline(&[*a, *b], &hidden, scale, &mut body);
+            }
+        }
+        // Its arrow, numbers and labels, on its place.
+        let (d2, b2, bb) = draw_2d(o.def, o.ev, rep, scale, false)?;
+        defs.push_str(&d2);
+        writeln!(
+            body,
+            "<g transform=\"translate({} {}) rotate({})\">{b2}</g>",
+            n(o.at[0]),
+            n(-o.at[1]),
+            n(-o.angle)
+        )
+        .unwrap();
+        if bb.min[0] <= bb.max[0] {
+            for c in [
+                [bb.min[0], bb.min[1]],
+                [bb.min[0], bb.max[1]],
+                [bb.max[0], bb.min[1]],
+                [bb.max[0], bb.max[1]],
+            ] {
+                let q = place([c[0], -c[1], 0.0]);
+                bounds.add([q[0], q[1]]);
+            }
+        }
+    }
+    let mut all = String::new();
+    if !defs.is_empty() {
+        writeln!(all, "<defs>\n{defs}</defs>").unwrap();
+    }
+    all.push_str(&body);
+    Ok(svg_document(bounds, &all, true))
+}
+
 impl<'a> PlacedObject<'a> {
     /// An object placed in the wall at index `wall`, `at` metres along its path.
     pub fn new(
