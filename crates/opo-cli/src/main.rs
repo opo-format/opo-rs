@@ -1953,7 +1953,7 @@ fn beyond_pieces(body: &opo_recipe::exact::Body) -> Option<Vec<opo_recipe::conve
     let straight = |b: &Body| opo_recipe::convex::from_body(b).is_some();
     let exact = match body {
         Body::Difference { from, minus } => {
-            straight(from) && minus.iter().all(|m| straight(m)) && minus.len() <= 60
+            straight(from) && minus.iter().all(straight) && minus.len() <= 60
         }
         _ => true,
     };
