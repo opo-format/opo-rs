@@ -124,3 +124,37 @@ fn what_cannot_be_hosted_is_refused_with_a_message() {
     let e = run(&["scene", "--view", "plan"], &spec, "hosts").unwrap_err();
     assert!(e.contains("IfcCurtainWall"), "{e}");
 }
+
+#[test]
+fn a_door_close_to_a_corner_post_gives_a_warning() {
+    let Some(root) = library_build() else { return };
+    let dir = std::env::temp_dir().join(format!("opo-hosting-{}-post", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let say = |at: f64| {
+        let spec = scene(
+            &root,
+            json!([[0, 0], [3.6, 0], [3.6, 3.6]]),
+            json!([door(at)]),
+        );
+        let file = dir.join(format!("spec-{at}.json"));
+        std::fs::write(&file, spec.to_string()).unwrap();
+        let r = opo()
+            .args(["scene", "--view", "plan"])
+            .arg(&file)
+            .arg("-o")
+            .arg(dir.join("out.svg"))
+            .output()
+            .unwrap();
+        assert!(r.status.success());
+        String::from_utf8_lossy(&r.stderr).into_owned()
+    };
+    // A door 0.9 m wide whose frame ends 0.03 m from the corner, and one well clear of it.
+    assert!(
+        say(3.12).contains("corner post"),
+        "no warning near the corner"
+    );
+    assert!(
+        !say(2.0).contains("corner post"),
+        "warning far from the corner"
+    );
+}
