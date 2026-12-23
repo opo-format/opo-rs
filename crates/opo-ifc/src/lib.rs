@@ -2463,6 +2463,9 @@ impl Writer {
                 let operation = self.attribute(ev, operation_name(&class), AttrKind::Enum);
                 format!("{class}({head},{height},{width},{predefined},{operation},$)")
             }
+            // A space: long name (the tag's place), composition type, predefined type,
+            // elevation with flooring.
+            "IFCSPACE" => format!("{class}({head},.ELEMENT.,{predefined},$)"),
             // Assembly place, predefined type.
             "IFCELEMENTASSEMBLY" => format!("{class}({head},$,{predefined})"),
             _ => format!("{class}({head},{predefined})"),
