@@ -1173,6 +1173,12 @@ impl Body {
         // out only what is still there: its whole volume (taken right through the body, which
         // is checked) less what the others already took from its faceted form.
         for m in curved {
+            // A wedge of a cone takes out exactly what is still there: its share of the pieces
+            // the straight cutters left, which are convex and do not overlap.
+            if matches!(m, Body::Revolution { .. }) {
+                v -= crate::arc_cut::revolution_inside_volume(m, &left)?;
+                continue;
+            }
             let whole = curved_cut_volume(from, &pieces, m)?;
             let Some(parts) = crate::convex::from_body(&m.faceted(96)) else {
                 return Err("a cutter with curved edges is measured only in one extrusion".into());
@@ -2571,6 +2577,37 @@ mod cone_wedge_tests {
             "{got} vs {}",
             1.0 - removed
         );
+    }
+
+    /// A cone wedge and a straight cutter that share space: the space is taken once, exactly.
+    #[test]
+    fn a_cone_wedge_that_shares_space_with_a_straight_cutter_is_exact() {
+        let wedge = |h: f64| Body::Revolution {
+            outer: Loop::polygon(&[
+                [0.0, 0.0, 1.0],
+                [2.0, 0.0, 0.0],
+                [2.0, 0.0, h],
+                [0.0, 0.0, h],
+            ]),
+            holes: vec![],
+            center: [0.0; 3],
+            axis: [0.0, 0.0, 1.0],
+            angle: 90.0,
+            rise: 0.0,
+        };
+        // A body 2 high with everything above 0.8 cut off, and the cone cut too.
+        let both = Body::Difference {
+            from: Box::new(Body::cuboid([0.0, 0.0, 0.0], [1.0, 1.0, 2.0])),
+            minus: vec![Body::cuboid([-1.0, -1.0, 0.8], [3.0, 3.0, 2.0]), wedge(3.0)],
+        };
+        // The same, with the body 0.8 high to begin with.
+        let low = Body::Difference {
+            from: Box::new(Body::cuboid([0.0, 0.0, 0.0], [1.0, 1.0, 0.8])),
+            minus: vec![wedge(3.0)],
+        };
+        let (a, b) = (both.exact_volume().unwrap(), low.exact_volume().unwrap());
+        assert!((a - b).abs() < 1e-9, "{a} vs {b}");
+        assert!(a < 0.8 - 1e-3);
     }
 
     /// The six faces of a box of `dx` x `dy` x `dz` from the origin, outward.
