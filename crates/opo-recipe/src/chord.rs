@@ -417,17 +417,18 @@ pub fn scribe(
         angle: 360.0,
         rise: 0.0,
     };
-    // A board that is itself a difference (an arched or round head cut from a swept board)
-    // has no usable exact volume when a curved cutter is taken from it (opo-rs#384): the test
-    // below gave a negative number after minutes (4 min 17 s on the pavilion's IFC export, one
-    // call 146 s), so such a board stays as it is, as it always did (opo-rs#385).
-    if matches!(stretched, Body::Difference { .. }) {
-        return None;
-    }
+    // A board that is itself a difference (an arched or round head cut from a swept board) is
+    // cut by the ring without measuring it: the volume of a difference with a curved cutter
+    // took minutes on the pavilion (opo-rs#384), so the guard below (a casing that lies wholly
+    // inside the wall is left alone) is not applied to it (opo-rs#385, #417).
+    let is_difference = matches!(stretched, Body::Difference { .. });
     let result = Body::Difference {
         from: Box::new(stretched),
         minus: vec![ring],
     };
+    if is_difference {
+        return Some(result);
+    }
     (result.volume() > 0.2 * board.volume()).then_some(result)
 }
 
@@ -785,10 +786,11 @@ mod tests {
     }
 
     #[test]
-    fn a_board_that_is_a_difference_is_left_alone_at_once() {
+    fn a_board_that_is_a_difference_is_scribed_at_once() {
         use crate::exact::Loop;
         // An arched casing is a board with a curved cutter taken from it. Its volume cannot be
-        // measured exactly (opo-rs#384): asking took minutes on the pavilion, so it is skipped.
+        // measured exactly (opo-rs#384): asking took minutes on the pavilion, so it is cut by
+        // the ring without measuring.
         let c = chord(&quarter(5.0, true), 3.9, 1.8).unwrap();
         let (d, n) = (c.direction, [-c.direction[1], c.direction[0]]);
         let at = |x: f64, y: f64, z: f64| {
@@ -822,7 +824,7 @@ mod tests {
             minus: vec![cutter],
         };
         let t = std::time::Instant::now();
-        assert!(scribe(&board, &c, [0.0, 0.0], (4.885, 5.115), (-0.1, 2.3)).is_none());
+        assert!(scribe(&board, &c, [0.0, 0.0], (4.885, 5.115), (-0.1, 2.3)).is_some());
         assert!(t.elapsed().as_secs_f64() < 1.0, "{:?}", t.elapsed());
     }
 
