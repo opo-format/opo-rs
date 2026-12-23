@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check the IFC files that `library_ifc` wrote for the library's objects.
+"""Check the IFC files that `opo ifc-objects` wrote for the library's objects.
 
     python3 -I ci/validate_library_ifc.py RUN_LOG OUT_DIR
 

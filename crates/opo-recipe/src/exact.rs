@@ -1700,14 +1700,59 @@ fn through_volume(
         return Err("a body or cutter without a face".into());
     }
     let n = [n[0] / nl, n[1] / nl, n[2] / nl];
-    let t = (da[0] * n[0] + da[1] * n[1] + da[2] * n[2]).abs();
-    let cos = (db[0] * n[0] + db[1] * n[1] + db[2] * n[2]).abs() / dl;
-    if cos < 1e-9 {
+    // The pairs of parallel faces the cutter may pass through: the caps (thickness along the
+    // extrusion), then each pair of parallel straight side faces (a wall's two faces, which an
+    // arched opening goes through).
+    let mut faces: Vec<(f64, f64)> = Vec::new();
+    let cos_cap = (db[0] * n[0] + db[1] * n[1] + db[2] * n[2]).abs() / dl;
+    if cos_cap >= 1e-9 {
+        faces.push(((da[0] * n[0] + da[1] * n[1] + da[2] * n[2]).abs(), cos_cap));
+    }
+    let edges: Vec<([f64; 3], [f64; 3])> =
+        fo.0.iter()
+            .filter(|c| c.degree == 1 && c.points.len() == 2)
+            .map(|c| (c.points[0], c.points[1]))
+            .collect();
+    let unit = |v: [f64; 3]| {
+        let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        (l > 1e-12).then(|| [v[0] / l, v[1] / l, v[2] / l])
+    };
+    let cross = |a: [f64; 3], b: [f64; 3]| {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
+    for (i, (a0, a1)) in edges.iter().enumerate() {
+        let Some(e) = unit([a1[0] - a0[0], a1[1] - a0[1], a1[2] - a0[2]]) else {
+            continue;
+        };
+        let Some(m) = unit(cross(e, *da)) else {
+            continue;
+        };
+        for (b0, b1) in edges.iter().skip(i + 1) {
+            let Some(f) = unit([b1[0] - b0[0], b1[1] - b0[1], b1[2] - b0[2]]) else {
+                continue;
+            };
+            let c = cross(e, f);
+            if c[0] * c[0] + c[1] * c[1] + c[2] * c[2] > 1e-18 {
+                continue;
+            }
+            let w =
+                ((b0[0] - a0[0]) * m[0] + (b0[1] - a0[1]) * m[1] + (b0[2] - a0[2]) * m[2]).abs();
+            let cos = (db[0] * m[0] + db[1] * m[1] + db[2] * m[2]).abs() / dl;
+            if w > 1e-9
+                && cos >= 1e-9
+                && !faces.iter().any(|(t, c2)| (t / c2 - w / cos).abs() < 1e-12)
+            {
+                faces.push((w, cos));
+            }
+        }
+    }
+    if faces.is_empty() {
         return Err("the cutter runs along the faces of the body".into());
     }
-    // Per unit of length along the cutter: its volume over its length is the cross-section
-    // square to its direction.
-    let through = |b: &Body| b.volume() / dl * t / cos;
     // The faceted cutter must lose exactly what passing through takes: then it does.
     let faceted = cutter.faceted(48);
     let Some(parts) = crate::convex::from_body(&faceted) else {
@@ -1723,11 +1768,16 @@ fn through_volume(
                 .sum::<f64>()
         })
         .sum();
-    let want = through(&faceted);
-    if (inside - want).abs() > 1e-9 * want.abs().max(1.0) {
-        return Err("a cutter with curved edges does not pass right through the body".into());
+    // Per unit of length along the cutter: its volume over its length is the cross-section
+    // square to its direction.
+    for (t, cos) in faces {
+        let through = |b: &Body| b.volume() / dl * t / cos;
+        let want = through(&faceted);
+        if (inside - want).abs() <= 1e-9 * want.abs().max(1.0) {
+            return Ok(through(cutter));
+        }
     }
-    Ok(through(cutter))
+    Err("a cutter with curved edges does not pass right through the body".into())
 }
 
 /// [`through_volume`], and for a right circular cylinder that does not pass through the caps of
@@ -1737,6 +1787,32 @@ fn through_or_cylinder(
     pieces: &[crate::convex::Convex],
     cutter: &Body,
 ) -> Result<f64, String> {
+    // A body of several extrusions (a wall in parts): the cutter goes through each part it
+    // meets, and the parts it does not meet take nothing.
+    if let Body::Union { of } = from {
+        let faceted = cutter.faceted(48);
+        let Some(parts) = crate::convex::from_body(&faceted) else {
+            return Err("a cutter with curved edges is measured only in one extrusion".into());
+        };
+        let mut total = 0.0;
+        for member in of {
+            let Some(mp) = crate::convex::from_body(member) else {
+                return Err(
+                    "a body of several parts is measured only in extrusions of straight edges"
+                        .into(),
+                );
+            };
+            let meets = mp.iter().any(|p| {
+                parts
+                    .iter()
+                    .any(|c| !boxes_apart(&p.bounds(), &c.bounds()) && p.meet(c).is_some())
+            });
+            if meets {
+                total += through_or_cylinder(member, &mp, cutter)?;
+            }
+        }
+        return Ok(total);
+    }
     through_volume(from, pieces, cutter).or_else(|why| {
         let Body::Extrusion {
             outer,

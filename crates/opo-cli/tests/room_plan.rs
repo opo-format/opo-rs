@@ -250,3 +250,163 @@ fn a_section_draws_what_lies_beyond_the_cut() {
         "nothing beyond the cut is cut or hatched"
     );
 }
+
+/// A round wall is in the plan of a sheet (a scene with a slab or objects on the floor); a wall
+/// with curved edges used to drop out of it without a word.
+#[test]
+fn a_round_wall_is_in_the_plan_of_a_sheet() {
+    let Some(build) = library_build() else {
+        return;
+    };
+    let file = std::env::temp_dir().join(format!("opo-round-sheet-{}.json", std::process::id()));
+    let spec = json!({
+        "root": build,
+        "walls": [{
+            "folder": "library/objects/wall-block",
+            "values": {"unconnected_height": 3.0, "top_mode": "unconnected"},
+            "inputs": {"path": {"type": "path", "closed": true, "segments": [
+                {"arc": {"start": [3.0, 0.0], "end": [3.0, 0.0], "center": [0.0, 0.0], "ccw": true}}]}},
+        }],
+        "objects": [{"folder": "library/objects/furniture-table", "at": [0.0, 0.0], "angle": 0}],
+    });
+    std::fs::write(&file, spec.to_string()).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_opo"))
+        .arg("scene")
+        .arg(&file)
+        .output()
+        .unwrap();
+    std::fs::remove_file(&file).ok();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let svg = String::from_utf8(out.stdout).unwrap();
+    // The wall's hatch and outline reach the whole circle: the drawing is about 6 m wide.
+    assert!(
+        svg.contains("<pattern") || svg.matches("<path").count() > 3,
+        "{svg:.400}"
+    );
+    let vb = svg
+        .split("viewBox=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
+    let w: f64 = vb.split_whitespace().nth(2).unwrap().parse().unwrap();
+    assert!(
+        w > 5.5,
+        "the round wall is missing: the drawing is {w} m wide"
+    );
+}
+
+/// A section through a window cuts the wall above its head and under its sill, as the wall's own
+/// section gives it: the layers of the wall are cut in more than the two areas (front, back) of a
+/// wall with no opening where the plane passes.
+#[test]
+fn a_section_through_a_window_cuts_the_wall_above_and_below() {
+    let Some(build) = library_build() else {
+        return;
+    };
+    let regions = |at: f64| -> usize {
+        let file =
+            std::env::temp_dir().join(format!("opo-window-sec-{at}-{}.json", std::process::id()));
+        let spec = json!({
+            "root": build,
+            "walls": [{"folder": "library/objects/wall-block", "values": {"unconnected_height": 2.6, "top_mode": "unconnected"},
+                       "inputs": {"path": [[0.0, 0.0], [4.0, 0.0]]}}],
+            "objects": [{"folder": "library/objects/window-casement", "wall": 0, "at": 2.0, "height": 0.9}],
+        });
+        std::fs::write(&file, spec.to_string()).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_opo"))
+            .arg("section")
+            .arg(&file)
+            .args(["--axis", "x", "--at", &at.to_string()])
+            .output()
+            .unwrap();
+        std::fs::remove_file(&file).ok();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .matches("<clipPath")
+            .count()
+    };
+    let at_the_window = regions(2.0);
+    let away = regions(0.5);
+    assert!(
+        at_the_window > away,
+        "the wall above and under the window is not cut: {at_the_window} areas, {away} away from it"
+    );
+}
+
+/// A stair cut along its flight is one area in one material: no line between the waist and the
+/// steps, also where a step's corner lies on the middle of the edge of the next piece.
+#[test]
+fn a_stair_section_is_one_area_with_no_line_between_its_steps() {
+    let Some(build) = library_build() else {
+        return;
+    };
+    let file = std::env::temp_dir().join(format!("opo-stair-sec-{}.json", std::process::id()));
+    let spec = json!({
+        "root": build,
+        "objects": [{"folder": "library/objects/stair-straight", "at": [1.0, 0.9], "angle": 90.0}],
+    });
+    std::fs::write(&file, spec.to_string()).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_opo"))
+        .arg("section")
+        .arg(&file)
+        .args(["--axis", "x", "--at", "1.0"])
+        .output()
+        .unwrap();
+    std::fs::remove_file(&file).ok();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let svg = String::from_utf8(out.stdout).unwrap();
+    // The outline of the cut (the heavy stroke) is one closed ring.
+    let rings: usize = svg
+        .split("<path ")
+        .filter(|p| p.contains("stroke-width=\"0.0175\""))
+        .map(|p| p.split("stroke-width").next().unwrap().matches('Z').count())
+        .sum();
+    assert_eq!(rings, 1, "the stair's cut is {rings} areas, not one");
+}
+
+/// A roof on its own is drawn in plan, seen from above (its outline and the line where its
+/// slopes meet), not as an empty sheet.
+#[test]
+fn a_roof_on_its_own_has_a_plan() {
+    let Some(build) = library_build() else {
+        return;
+    };
+    let file = std::env::temp_dir().join(format!("opo-roof-plan-{}.json", std::process::id()));
+    let spec = json!({
+        "root": build,
+        "elements": [{"folder": "library/objects/roof-pitched",
+                      "inputs": {"boundary": [[0.0, 0.0], [6.0, 0.0], [6.0, 5.0], [0.0, 5.0]]}}],
+    });
+    std::fs::write(&file, spec.to_string()).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_opo"))
+        .arg("scene")
+        .arg(&file)
+        .output()
+        .unwrap();
+    std::fs::remove_file(&file).ok();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let svg = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        svg.matches("<polyline").count() >= 1,
+        "the plan of a roof on its own is empty"
+    );
+}

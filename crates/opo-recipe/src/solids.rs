@@ -419,10 +419,18 @@ pub fn pieces(body: &Body) -> Result<Vec<Convex>, String> {
             }
             // A right circular cylinder, as chords: one convex piece.
             if has_round(body) {
-                let (ring, d) = cylinder(outer, holes, direction)?;
-                return crate::convex::Convex::polygon_prism(&ring, d)
-                    .map(|c| vec![c])
-                    .ok_or_else(|| "the round solid has no volume".to_string());
+                if let Ok((ring, d)) = cylinder(outer, holes, direction) {
+                    return crate::convex::Convex::polygon_prism(&ring, d)
+                        .map(|c| vec![c])
+                        .ok_or_else(|| "the round solid has no volume".to_string());
+                }
+            }
+            // Any other outline with curved edges (an arch, say): chords, for its overlap with
+            // the entries and its drawing; its volume stays the exact one.
+            if has_round(body) {
+                if let Some(p) = crate::convex::from_body(&body.faceted(CHORDS)) {
+                    return Ok(p);
+                }
             }
             Err(
                 "it has an outline that is not flat; only extrusions of flat loops of straight \
@@ -1151,7 +1159,10 @@ fn select(
                 continue;
             }
         }
-        if next.is_empty() || boundary(&next).is_none() {
+        // A body with an arch (many small pieces) may have faces that cannot be joined into one
+        // closed mesh; its exact solid is what counts, and it is drawn as the faces of its pieces.
+        let drawn_in_pieces = parts.iter().any(|(b, _)| has_round(b));
+        if next.is_empty() || (!drawn_in_pieces && boundary(&next).is_none()) {
             warnings.push(format!(
                 "solids: entry {} ({}): the result would not be one closed solid (nothing would \
                  be left, or the engine cannot close the faces); the entry is left out",
@@ -2068,6 +2079,84 @@ mod tests {
         assert!(v < 1.0 && v > 0.5, "{v}");
         let drawn = volume(&pieces(&cut).unwrap());
         assert!((drawn - v).abs() < 5e-3, "{drawn} vs {v}");
+    }
+
+    /// An arched door cut through a wall (an extrusion of an outline with an arc), from side to
+    /// side: in the xy plane first, then turned so that y is the height and z the depth.
+    fn arched_door(x0: f64, width: f64, height: f64) -> Body {
+        use crate::exact::{Loop, NurbsCurve};
+        let r = width / 2.0;
+        let top = height - r;
+        let loop_ = Loop(vec![
+            NurbsCurve::line([x0, 0.0, -0.5], [x0 + width, 0.0, -0.5]),
+            NurbsCurve::line([x0 + width, 0.0, -0.5], [x0 + width, top, -0.5]),
+            NurbsCurve::arc([x0 + r, top], r, 0.0, std::f64::consts::PI, -0.5),
+            NurbsCurve::line([x0, top, -0.5], [x0, 0.0, -0.5]),
+        ]);
+        Body::Extrusion {
+            outer: loop_,
+            holes: vec![],
+            direction: [0.0, 0.0, 1.0],
+        }
+        .transformed(&[
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+        ])
+    }
+
+    /// The common case outside the pavilion: a wall with an arched door and a niche beside it,
+    /// under a roof corner. The list is applied, the wall is measured exactly, and the door's
+    /// arch is the true arch.
+    #[test]
+    fn a_wall_with_an_arched_door_and_a_niche_takes_a_cone_wedge() {
+        let wall = cuboid([0.0, -0.115, 0.0], [5.0, 0.115, 3.0]);
+        let door = arched_door(2.0, 0.9, 2.2);
+        let niche = cuboid([3.2, -0.115, 0.9], [4.0, 0.0, 1.9]);
+        let body = Body::Difference {
+            from: Box::new(wall.clone()),
+            minus: vec![door, niche],
+        };
+        let wedge = cone_wedge();
+        let list = serde_json::json!([{"op": "subtract", "solid": as_json(&wedge)}]);
+        let (entries, mut problems) = parse(&list);
+        assert!(problems.is_empty(), "{problems:?}");
+        let worked = work_out(entries, &body, &mut problems).expect("the wedge is applied");
+        assert!(problems.is_empty(), "{problems:?}");
+        let mut warnings = Vec::new();
+        let result = worked.apply_to_body(&body, &mut warnings).expect("a body");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        // The wall less the arched door (a rectangle and a half circle), the niche and the wedge.
+        let door_area = 0.9 * (2.2 - 0.45) + std::f64::consts::PI * 0.45 * 0.45 / 2.0;
+        let plain = 5.0 * 0.23 * 3.0 - door_area * 0.23 - 0.8 * 0.115 * 1.0;
+        let wedge_only = strict_volume(&Body::Difference {
+            from: Box::new(wall.clone()),
+            minus: vec![wedge],
+        })
+        .unwrap();
+        let wedge_takes = 5.0 * 0.23 * 3.0 - wedge_only;
+        assert!(wedge_takes > 1e-4);
+        let got = strict_volume(&result).unwrap();
+        assert!(
+            (got - (plain - wedge_takes)).abs() < 1e-9,
+            "{got} vs {}",
+            plain - wedge_takes
+        );
+    }
+
+    /// A wedge over an arched door's wall, in a wall made of two extrusions (the parts of a
+    /// wall at a join): the arch goes through the part it meets.
+    #[test]
+    fn an_arch_through_one_part_of_a_wall_in_parts_is_measured_exactly() {
+        let a = cuboid([0.0, -0.115, 0.0], [3.0, 0.115, 3.0]);
+        let b = cuboid([3.0, -0.115, 0.0], [5.0, 0.115, 3.0]);
+        let body = Body::Difference {
+            from: Box::new(Body::Union { of: vec![a, b] }),
+            minus: vec![arched_door(1.0, 0.9, 2.2)],
+        };
+        let door_area = 0.9 * (2.2 - 0.45) + std::f64::consts::PI * 0.45 * 0.45 / 2.0;
+        let want = 5.0 * 0.23 * 3.0 - door_area * 0.23;
+        assert!((strict_volume(&body).unwrap() - want).abs() < 1e-9);
     }
 
     #[test]
