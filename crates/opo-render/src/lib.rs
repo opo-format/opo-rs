@@ -624,7 +624,7 @@ pub fn floor_plan_above_svg(
             let refs: Vec<&opo_recipe::Solid> = solids.iter().map(|(s, _)| s).collect();
             let edges: Vec<[[f64; 3]; 2]> = opo_recipe::derive::visible_edges_below(&refs, 1.0e6)
                 .into_iter()
-                .map(|[a, b]| [place([a[0], a[1], 0.0]), place([b[0], b[1], 0.0])])
+                .map(|[a, b]| [place([a[0], a[1], -1.0e6]), place([b[0], b[1], -1.0e6])])
                 .collect();
             let (seen, covered) = opo_recipe::derive::split_edges_by_cover(&edges, &occluders);
             let mut path = String::new();
