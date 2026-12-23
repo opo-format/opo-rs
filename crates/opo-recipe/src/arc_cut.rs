@@ -233,6 +233,54 @@ fn circle_in_prism(
 /// The volume of the revolution `from` less the union of the prisms `minus` (which must not
 /// overlap each other), or why it cannot be given.
 pub(crate) fn revolution_minus_volume(from: &Body, minus: &[Body]) -> Result<f64, String> {
+    let cutters = minus
+        .iter()
+        .map(prism_planes)
+        .collect::<Result<Vec<_>, _>>()?;
+    revolution_minus_planes(from, cutters)
+}
+
+/// The planes (unit outward normal and offset: a point is inside where `n · p <= k` for every
+/// plane) of a convex piece.
+fn convex_planes(c: &crate::convex::Convex) -> Vec<(V3, f64)> {
+    c.faces()
+        .iter()
+        .filter_map(|f| {
+            let mut n = [0.0; 3];
+            for i in 0..f.len() {
+                let (a, b) = (f[i], f[(i + 1) % f.len()]);
+                n[0] += (a[1] - b[1]) * (a[2] + b[2]);
+                n[1] += (a[2] - b[2]) * (a[0] + b[0]);
+                n[2] += (a[0] - b[0]) * (a[1] + b[1]);
+            }
+            let l = dot(n, n).sqrt();
+            (l > 1e-12 && !f.is_empty()).then(|| {
+                let n = scale(n, 1.0 / l);
+                (n, dot(n, f[0]))
+            })
+        })
+        .collect()
+}
+
+/// The volume the revolution `rev` shares with the convex pieces `pieces` (which must not
+/// overlap each other): the volume of `rev` less what is left of it outside each piece.
+pub(crate) fn revolution_inside_volume(
+    rev: &Body,
+    pieces: &[crate::convex::Convex],
+) -> Result<f64, String> {
+    let whole = revolution_minus_planes(rev, Vec::new())?;
+    let mut inside = 0.0;
+    for p in pieces {
+        let planes = convex_planes(p);
+        if planes.len() < 4 {
+            continue;
+        }
+        inside += whole - revolution_minus_planes(rev, vec![planes])?;
+    }
+    Ok(inside)
+}
+
+fn revolution_minus_planes(from: &Body, cutters: Vec<Vec<(V3, f64)>>) -> Result<f64, String> {
     let Body::Revolution {
         outer,
         holes,
@@ -297,10 +345,6 @@ pub(crate) fn revolution_minus_volume(from: &Body, minus: &[Body]) -> Result<f64
             _ => Err(curved()),
         })
         .collect::<Result<_, String>>()?;
-    let mut cutters: Vec<Vec<(V3, f64)>> = Vec::new();
-    for m in minus {
-        cutters.push(prism_planes(m)?);
-    }
     // A plane in the slice at turn `t`: (a, b, c) with a·radius + b·along <= c.
     let in_slice = |(n, k): &(V3, f64), t: f64| {
         let a = dot(*n, er) * t.cos() + dot(*n, e2) * t.sin();
