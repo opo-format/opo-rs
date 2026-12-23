@@ -382,6 +382,148 @@ impl Profile {
         }
     }
 
+    /// As [`Profile::polygons`], but where three or more edges in a row lie on one circle about
+    /// one of the `centres`, they are one arc of it again, not many short lines. Polygon work on
+    /// arcs (tessellated finely) leaves thousands of lines, which is slow to build and makes
+    /// some kernels fail or hang; the arc is what the wall is.
+    pub fn polygons_on_arcs(shape: &MultiPolygon<f64>, centres: &[[f64; 2]]) -> Profile {
+        use std::f64::consts::{PI, TAU};
+        // The mesh of an arc is off it by up to its sag (10 µm), more at the points where
+        // polygon work cut it.
+        const ON: f64 = 2.5e-5;
+        let wrap = |x: f64| (x + PI).rem_euclid(TAU) - PI;
+        let loop_of = |ls: &geo::LineString<f64>| -> Loop {
+            let mut pts: Vec<[f64; 2]> = Vec::new();
+            for c in ls.coords() {
+                let q = [c.x, c.y];
+                if pts
+                    .last()
+                    .is_none_or(|l| (l[0] - q[0]).hypot(l[1] - q[1]) > 1e-6)
+                {
+                    pts.push(q);
+                }
+            }
+            if pts.len() > 1
+                && (pts[0][0] - pts[pts.len() - 1][0]).hypot(pts[0][1] - pts[pts.len() - 1][1])
+                    <= 1e-6
+            {
+                pts.pop();
+            }
+            let n = pts.len();
+            let line =
+                |a: [f64; 2], b: [f64; 2]| NurbsCurve::line([a[0], a[1], 0.0], [b[0], b[1], 0.0]);
+            if n < 3 {
+                return Loop(Vec::new());
+            }
+            let rad = |q: [f64; 2], k: usize| (q[0] - centres[k][0]).hypot(q[1] - centres[k][1]);
+            // The centre that edge i (from point i to the next) is on a circle about, if any.
+            let label: Vec<Option<usize>> = (0..n)
+                .map(|i| {
+                    (0..centres.len()).find(|&k| {
+                        (rad(pts[i], k) - rad(pts[(i + 1) % n], k)).abs() < ON
+                            && rad(pts[i], k) > 1e-3
+                    })
+                })
+                .collect();
+            // Edges i and j are on one circle if they share the centre and the radius.
+            let same = |i: usize, j: usize| match (label[i], label[j]) {
+                (Some(k), Some(l)) => k == l && (rad(pts[i], k) - rad(pts[j], k)).abs() < ON,
+                (None, None) => true,
+                _ => false,
+            };
+            let turn = |k: usize, from: [f64; 2], to: [f64; 2]| {
+                let c = centres[k];
+                wrap((to[1] - c[1]).atan2(to[0] - c[0]) - (from[1] - c[1]).atan2(from[0] - c[0]))
+            };
+            // Start where the circle changes, so that no run is split by the ring's start.
+            let Some(start) = (0..n).find(|&i| !same(i, (i + n - 1) % n)) else {
+                if let Some(k) = label[0] {
+                    let c = centres[k];
+                    let sweep: f64 = (0..n).map(|i| turn(k, pts[i], pts[(i + 1) % n])).sum();
+                    // A ring on one circle that does not go all the way round is a sliver.
+                    if sweep.abs() < TAU - 1e-3 {
+                        return Loop((0..n).map(|i| line(pts[i], pts[(i + 1) % n])).collect());
+                    }
+                    let a0 = (pts[0][1] - c[1]).atan2(pts[0][0] - c[0]);
+                    let full = if sweep >= 0.0 { TAU } else { -TAU };
+                    return Loop(vec![NurbsCurve::arc(c, rad(pts[0], k), a0, full, 0.0)]);
+                }
+                return Loop((0..n).map(|i| line(pts[i], pts[(i + 1) % n])).collect());
+            };
+            let mut runs: Vec<(usize, usize)> = Vec::new();
+            let mut i = 0;
+            while i < n {
+                let a = (start + i) % n;
+                let mut len = 1;
+                while i + len < n && same(a, (start + i + len) % n) {
+                    len += 1;
+                }
+                runs.push((a, len));
+                i += len;
+            }
+            // The points of an arc are put on one circle (the widest of them), ends included,
+            // so that the arc and the lines next to it meet exactly.
+            let mut radii = vec![0.0; runs.len()];
+            for (ri, &(a, len)) in runs.iter().enumerate() {
+                if let (Some(k), true) = (label[a], len >= 3) {
+                    let c = centres[k];
+                    let r = (0..=len)
+                        .map(|j| rad(pts[(a + j) % n], k))
+                        .fold(0.0, f64::max);
+                    for j in 0..=len {
+                        let q = &mut pts[(a + j) % n];
+                        let d = rad(*q, k);
+                        *q = [c[0] + (q[0] - c[0]) * r / d, c[1] + (q[1] - c[1]) * r / d];
+                    }
+                    radii[ri] = r;
+                }
+            }
+            let mut curves = Vec::new();
+            for (ri, &(a, len)) in runs.iter().enumerate() {
+                match label[a] {
+                    Some(k) if len >= 3 => {
+                        let c = centres[k];
+                        let sweep: f64 = (0..len)
+                            .map(|j| turn(k, pts[(a + j) % n], pts[(a + j + 1) % n]))
+                            .sum();
+                        let a0 = (pts[a][1] - c[1]).atan2(pts[a][0] - c[0]);
+                        curves.push(NurbsCurve::arc(c, radii[ri], a0, sweep, 0.0));
+                    }
+                    _ => {
+                        for j in 0..len {
+                            curves.push(line(pts[(a + j) % n], pts[(a + j + 1) % n]));
+                        }
+                    }
+                }
+            }
+            Loop(curves)
+        };
+        let area = |p: &Polygon<f64>| {
+            use geo::orient::{Direction, Orient};
+            let p = p.orient(Direction::Default);
+            Profile::Area {
+                outer: loop_of(p.exterior()),
+                // Holes of a square millimetre or less are specks that polygon work leaves
+                // (some twenty on a joined round wall): not drawn, not built.
+                holes: p
+                    .interiors()
+                    .iter()
+                    .filter(|h| {
+                        use geo::Area;
+                        Polygon::new((*h).clone(), Vec::new()).unsigned_area() > 1e-6
+                    })
+                    .map(&loop_of)
+                    .collect(),
+            }
+        };
+        match shape.0.as_slice() {
+            [one] => area(one),
+            many => Profile::Union {
+                of: many.iter().map(area).collect(),
+            },
+        }
+    }
+
     /// The profile as polygons, if all its edges are straight lines; `None` if a curve is not.
     pub fn to_polygons(&self) -> Option<MultiPolygon<f64>> {
         use geo::BooleanOps;
