@@ -985,41 +985,15 @@ fn scene_section(args: &[String]) -> Result<bool, String> {
         };
         for part in ev.model(lod).map_err(|e| e.to_string())? {
             let body = part.body.mapped(&flat);
-            let Some(pieces) = opo_recipe::convex::from_body(&body)
-                .or_else(|| opo_recipe::convex::from_body(&body.faceted(CHORDS)))
-            else {
+            let Some(shape) = body_section(&body, n, c, axis) else {
+                eprintln!(
+                    "a {} part of {} is left out of the section: it is not made of solids this drawing can cut",
+                    part.material.as_deref().unwrap_or("?"),
+                    spec["folder"].as_str().unwrap_or("an object")
+                );
                 continue;
             };
-            let mut polys = Vec::new();
-            for piece in &pieces {
-                let Some(corners) = piece.section(n, c) else {
-                    continue;
-                };
-                let mut pts: Vec<[f64; 2]> = corners
-                    .iter()
-                    .map(|p| {
-                        if axis == 'x' {
-                            [-p[1], p[2]]
-                        } else {
-                            [p[0], p[2]]
-                        }
-                    })
-                    .collect();
-                let (cx, cy) = (
-                    pts.iter().map(|p| p[0]).sum::<f64>() / pts.len() as f64,
-                    pts.iter().map(|p| p[1]).sum::<f64>() / pts.len() as f64,
-                );
-                pts.sort_by(|a, b| {
-                    (a[1] - cy)
-                        .atan2(a[0] - cx)
-                        .total_cmp(&(b[1] - cy).atan2(b[0] - cx))
-                });
-                let ring: Vec<(f64, f64)> = pts.iter().map(|p| (p[0], p[1])).collect();
-                polys.push(opo_recipe::Polygon::new(
-                    opo_recipe::LineString::from(ring),
-                    vec![],
-                ));
-            }
+            let polys = shape.0;
             if !polys.is_empty() {
                 free_regions.push(opo_render::SectionRegion::new(
                     opo_recipe::MultiPolygon(polys),
@@ -1772,6 +1746,93 @@ fn main() -> ExitCode {
         Err(e) => {
             eprintln!("opo: {e}\n\n{USAGE}");
             ExitCode::from(2)
+        }
+    }
+}
+
+/// What the plane through `c` along `n` cuts of a solid, as an area in the view (for `x`,
+/// `(-y, z)`; for `y`, `(x, z)`). A difference takes its cutters off the area, a union adds its
+/// members, and curved edges are drawn as small straight chords (a drawing, not a measure).
+/// `None` where a part is not made of solids that can be cut this way.
+fn body_section(
+    body: &opo_recipe::exact::Body,
+    n: [f64; 3],
+    c: f64,
+    axis: char,
+) -> Option<opo_recipe::MultiPolygon<f64>> {
+    use opo_recipe::BooleanOps;
+    use opo_recipe::exact::Body;
+    const CHORDS: usize = 96;
+    // Straight-edged solids (or ones whose curves are small chords): the pieces' sections side
+    // by side, as before.
+    let pieces = opo_recipe::convex::from_body(body)
+        .or_else(|| opo_recipe::convex::from_body(&body.faceted(CHORDS)));
+    let Some(pieces) = pieces else {
+        return match body {
+            Body::Union { of } => {
+                let parts = of
+                    .iter()
+                    .map(|b| body_section(b, n, c, axis))
+                    .collect::<Option<Vec<_>>>()?;
+                Some(opo_recipe::cuts::union_welded(parts.iter()))
+            }
+            Body::Difference { from, minus } => {
+                let mut shape = body_section(from, n, c, axis)?;
+                for m in minus {
+                    shape = shape.difference(&body_section(m, n, c, axis)?);
+                }
+                Some(shape)
+            }
+            _ => None,
+        }
+        // A revolution or a loft, or a solid whose parts cannot be cut apart one by one: cut
+        // into small convex pieces, as the overlap check does.
+        .or_else(|| audit::pieces(body).map(|pieces| pieces_section(&pieces, n, c, axis)));
+    };
+    Some(pieces_section(&pieces, n, c, axis))
+}
+
+/// The sections of convex pieces, side by side.
+fn pieces_section(
+    pieces: &[opo_recipe::convex::Convex],
+    n: [f64; 3],
+    c: f64,
+    axis: char,
+) -> opo_recipe::MultiPolygon<f64> {
+    {
+        {
+            let mut polys = Vec::new();
+            for piece in pieces {
+                let Some(corners) = piece.section(n, c) else {
+                    continue;
+                };
+                let mut pts: Vec<[f64; 2]> = corners
+                    .iter()
+                    .map(|p| {
+                        if axis == 'x' {
+                            [-p[1], p[2]]
+                        } else {
+                            [p[0], p[2]]
+                        }
+                    })
+                    .collect();
+                let (cx, cy) = (
+                    pts.iter().map(|p| p[0]).sum::<f64>() / pts.len() as f64,
+                    pts.iter().map(|p| p[1]).sum::<f64>() / pts.len() as f64,
+                );
+                pts.sort_by(|a, b| {
+                    (a[1] - cy)
+                        .atan2(a[0] - cx)
+                        .total_cmp(&(b[1] - cy).atan2(b[0] - cx))
+                });
+                let ring: Vec<(f64, f64)> = pts.iter().map(|p| (p[0], p[1])).collect();
+                polys.push(opo_recipe::Polygon::new(
+                    opo_recipe::LineString::from(ring),
+                    vec![],
+                ));
+            }
+            // One body is one area: the pieces it is cut into leave no line between them.
+            opo_recipe::cuts::union_welded([&opo_recipe::MultiPolygon(polys)])
         }
     }
 }
