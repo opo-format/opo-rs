@@ -29,6 +29,7 @@ pub const BAKED: [&str; 2] = ["model.medium", "plan.medium"];
 
 /// An error building an object.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum Error {
     /// The document has no type node or its definition does not read.
     Definition(String),
@@ -64,6 +65,7 @@ fn r9(x: f64) -> f64 {
 
 /// What [`bake`] did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct BakeReport {
     /// Mesh nodes written.
     pub meshes: usize,

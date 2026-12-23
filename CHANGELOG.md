@@ -10,6 +10,10 @@ For a longer walk through a move, see [upgrading-the-engine.md](https://github.c
 
 ### Breaking for applications (next release, 0.6.0)
 
+- `opo_check::Report`, `opo_check::Options`, `opo_check::compare::CompareOptions`, `opo_build::BakeReport` and `opo_build::Error` are now `#[non_exhaustive]`, so that a new report field, option or error case does not break an application again. `Report` and `BakeReport` are read, not built, and `Default` still works. **Do:** `Options::new(&resolver)` and, to check property names, `.with_ifc(&templates)`, in place of `Options { resolver, ifc }`; `CompareOptions::new().with_ignore_generator(true)` in place of the literal; a `match` on `opo_build::Error` needs a catch-all arm that reports the error (its `Display` text), never skips it.
+
+### Breaking for applications (next release, 0.6.0)
+
 These types are now `#[non_exhaustive]`, so that adding a field or a variant later does not break an application again. You can no longer write them out in full, and `..Default::default()` or `..Free::new(..)` after a field list does not work either (Rust refuses it for these types outside their crate). Each has a constructor and `with_*` methods that give the same result.
 
 - `opo_ifc::Info`. **Do:** `Info::new().with_name(..).with_description(..).with_tag(..).with_key(..).with_property(..)`. Fields can still be read, and changed on a value you hold.

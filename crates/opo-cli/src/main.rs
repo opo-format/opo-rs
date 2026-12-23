@@ -145,10 +145,10 @@ fn check(args: &[String]) -> Result<bool, String> {
         prefix: "opo-format.org/".into(),
         root: a.root.clone(),
     };
-    let opts = Options {
-        resolver: &resolver,
-        ifc: ifc.as_ref(),
-    };
+    let mut opts = Options::new(&resolver);
+    if let Some(ifc) = ifc.as_ref() {
+        opts = opts.with_ifc(ifc);
+    }
     let mut all_ok = true;
     for f in &a.folders {
         let r = check_dir(Path::new(f), &opts);

@@ -80,6 +80,7 @@ impl IfcTemplates {
 pub use opo_recipe::load::{DirResolver, load_type, load_type_json};
 
 /// What [`check_dir`] needs besides the folder.
+#[non_exhaustive]
 pub struct Options<'a> {
     /// Finds nested objects.
     pub resolver: &'a dyn Resolver,
@@ -87,8 +88,26 @@ pub struct Options<'a> {
     pub ifc: Option<&'a IfcTemplates>,
 }
 
+impl<'a> Options<'a> {
+    /// Options that find nested objects with `resolver` and skip the property-name check.
+    pub fn new(resolver: &'a dyn Resolver) -> Self {
+        Options {
+            resolver,
+            ifc: None,
+        }
+    }
+
+    /// Check property names against these IFC templates.
+    #[must_use]
+    pub fn with_ifc(mut self, ifc: &'a IfcTemplates) -> Self {
+        self.ifc = Some(ifc);
+        self
+    }
+}
+
 /// The result of checking one object.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct Report {
     /// The object id (or the folder when it cannot be read).
     pub object: String,
@@ -1067,10 +1086,7 @@ mod tests {
     fn missing_folder_is_reported() {
         let r = check_dir(
             Path::new("/nonexistent/object"),
-            &Options {
-                resolver: &opo_recipe::NoNesting,
-                ifc: None,
-            },
+            &Options::new(&opo_recipe::NoNesting),
         );
         assert!(!r.ok());
     }
