@@ -649,7 +649,8 @@ mod tests {
         assert!(t.elapsed().as_secs_f64() < 3.0, "{:?}", t.elapsed());
         // The board keeps its flat face and reaches the wall: it is longer than it was in y.
         assert!(v > board.volume(), "{v} {}", board.volume());
-        assert!(v < 3.0 * board.volume(), "{v}");
+        // It fills the gap to the wall (about 8 cm at the jamb), but is cut by the wall.
+        assert!(v < 7.0 * board.volume(), "{v}");
     }
 
     fn quarter(r: f64, ccw: bool) -> Curve {
