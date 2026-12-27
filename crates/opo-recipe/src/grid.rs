@@ -801,8 +801,8 @@ fn move_borders(
     let near = |x: f64| -> Option<f64> {
         // Distance from the outline of the nearer moved border, less the frame (twice the
         // inset) and half the member's own width.
-        let ds = (a > 0.0).then(|| x - 2.0 * a - member / 2.0);
-        let de = (b > 0.0).then(|| end - x - 2.0 * b - member / 2.0);
+        let ds = (a > 0.0).then_some(x - 2.0 * a - member / 2.0);
+        let de = (b > 0.0).then_some(end - x - 2.0 * b - member / 2.0);
         match (ds, de) {
             (Some(p), Some(q)) => Some(p.min(q)),
             (p, q) => p.or(q),
