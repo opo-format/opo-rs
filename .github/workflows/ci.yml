@@ -79,6 +79,7 @@ jobs:
           .venv/bin/python -I ci/validate_house_ifc.py house.ifc
           .venv/bin/python -I ci/overlaps_ifc.py house.ifc
           .venv/bin/python -I ci/check_shape_aspects.py house.ifc
+          .venv/bin/python -I ci/check_material_colours.py house.ifc
           # The file must read right in both of IfcOpenShell's geometry kernels (OpenCascade and
           # CGAL): each element's volume and each wall's height as read against the engine's.
           # Walls with a sloped top under a roof once read uncut (6 m high) in OpenCascade.
