@@ -916,6 +916,11 @@ impl Body {
     /// volume is then *not measured*, and a quantity list must leave it empty (opo-rs#385).
     pub fn try_volume(&self) -> Result<MeasuredVolume, String> {
         if let Body::Union { .. } = self {
+            // Round tubes that cross at right angles: measured, the space they share counted
+            // once (opo-rs#441).
+            if let Some(m) = self.tube_volume() {
+                return Ok(m);
+            }
             // Straight-edged members that share space are counted once; curved members keep
             // their plain sum, as before (what they share is not measured: opo-rs#441).
             return Ok(MeasuredVolume {
@@ -938,6 +943,10 @@ impl Body {
             }
             Err(why) => why,
         };
+        // Round tubes crossing at right angles, one cut from another (a tee and its bore).
+        if let Some(m) = self.tube_volume() {
+            return Ok(m);
+        }
         // A board of curved outline cut by an upright ring (a casing scribed to a curved wall):
         // measured by slices, in milliseconds.
         if let Some(m) = crate::board_ring::board_in_ring_volume(self) {
@@ -953,6 +962,20 @@ impl Body {
             }
         }
         Err(why)
+    }
+
+    /// The volume of round tubes that cross at right angles (a union of cylinders, or one such
+    /// union less others), with the tolerance of the integral that measures it; `None` for any
+    /// other body.
+    pub fn tube_volume(&self) -> Option<MeasuredVolume> {
+        match self {
+            Body::Difference { from, minus } => {
+                let minus: Vec<&Body> = minus.iter().collect();
+                crate::tube_cut::volume(from, &minus)
+            }
+            Body::Union { .. } | Body::Extrusion { .. } => crate::tube_cut::volume(self, &[]),
+            _ => None,
+        }
     }
 
     /// Whether this is a face (a surface with no volume, proposal 0033) or a union of faces
@@ -2071,6 +2094,10 @@ fn union_volume(of: &[Body]) -> Option<f64> {
 /// it take. `None` where bodies that may share space cannot be cut into straight-edged pieces,
 /// or the cutting would take more than a fixed number of steps.
 pub fn union_shares(members: &[&Body]) -> Option<Vec<f64>> {
+    // Round tubes crossing at right angles, each cut by the same bore (a tee).
+    if let Some(s) = crate::tube_cut::shares(members) {
+        return Some(s);
+    }
     let boxes: Vec<Option<[[f64; 3]; 2]>> = members
         .iter()
         .map(|m| crate::chord::bounds(m).map(|(lo, hi)| [lo, hi]))

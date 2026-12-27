@@ -4717,6 +4717,61 @@ mod tests {
     }
 
     #[test]
+    fn a_pipe_tee_with_its_bore_is_exact_in_both_schemas() {
+        // A run and a branch of round bars, less the bore of each: the solid is a boolean result
+        // of round extrusions, and its volume is the measured one.
+        let c = |s: [f64; 3], e: [f64; 3], r: f64| Body::cylinder(s, e, r).unwrap();
+        let tee = Body::Difference {
+            from: Box::new(Body::Union {
+                of: vec![
+                    c([0.0, 0.0, 0.0], [0.4, 0.0, 0.0], 0.05),
+                    c([0.2, 0.0, 0.0], [0.2, 0.3, 0.0], 0.03),
+                ],
+            }),
+            minus: vec![Body::Union {
+                of: vec![
+                    c([-0.01, 0.0, 0.0], [0.41, 0.0, 0.0], 0.045),
+                    c([0.2, 0.0, 0.0], [0.2, 0.31, 0.0], 0.025),
+                ],
+            }],
+        };
+        assert!(tee.try_volume().unwrap().tolerance < 1e-9);
+        for schema in [Schema::Ifc4, Schema::Ifc4x3] {
+            let mut w = Writer::new("test");
+            let o = w.point3([0.0; 3]);
+            let wcs = w.add(format!("IFCAXIS2PLACEMENT3D({o},$,$)"));
+            let ctx = w.add(format!(
+                "IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-05,{wcs},$)"
+            ));
+            let shape = w.shape(&ctx, std::slice::from_ref(&tee)).unwrap().unwrap();
+            let pl = w.add(format!("IFCLOCALPLACEMENT($,{wcs})"));
+            let gid = w.gid("tee");
+            w.add(format!(
+                "IFCBUILDINGELEMENTPROXY({gid},$,'Tee',$,$,{pl},{shape},$,$)"
+            ));
+            let f = w.finish(&Options {
+                schema,
+                ..Options::default()
+            });
+            // Four round extrusions, a union in each of the two groups, one difference: nothing
+            // is a mesh.
+            assert_eq!(f.matches("IFCEXTRUDEDAREASOLID(").count(), 4, "{f}");
+            assert_eq!(f.matches("IFCARBITRARYCLOSEDPROFILEDEF(").count(), 4, "{f}");
+            assert!(
+                f.contains("IFCINDEXEDPOLYCURVE(") && f.contains("IFCARCINDEX("),
+                "{f}"
+            );
+            assert_eq!(f.matches("IFCBOOLEANRESULT(.UNION.,").count(), 2, "{f}");
+            assert_eq!(
+                f.matches("IFCBOOLEANRESULT(.DIFFERENCE.,").count(),
+                1,
+                "{f}"
+            );
+            assert!(!f.contains("IFCFACETEDBREP"), "{f}");
+        }
+    }
+
+    #[test]
     fn a_spiral_step_is_the_screw_solid_less_a_half_space() {
         let step = opo_recipe::exact::spiral_step_check(
             [0.0, 0.0],
