@@ -1150,13 +1150,74 @@ fn scene_section(args: &[String]) -> Result<bool, String> {
                 .with_offset(*offset)
         })
         .collect();
+    // Objects in a roof, slab or covering (proposals 0048 and 0061): they cut their host.
+    let area_specs: Vec<&serde_json::Value> = objects
+        .iter()
+        .filter(|o| o.get("element").is_some_and(|w| w.is_u64()))
+        .collect();
+    let mut area_evaluated = Vec::new();
+    let mut area_frames = Vec::new();
+    let mut area_meta = Vec::new();
+    let area_types = area_specs
+        .iter()
+        .map(|o| {
+            let folder = o
+                .get("folder")
+                .and_then(|v| v.as_str())
+                .ok_or("each object needs a folder")?;
+            lib.load(&root.join(folder)).map_err(|e| e.to_string())
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    for (o, t) in area_specs.iter().zip(&area_types) {
+        let element = o["element"].as_u64().unwrap_or(0) as usize;
+        let roof = elements.get(element).ok_or_else(|| {
+            format!("an object names element {element}, which is not in the scene")
+        })?;
+        let mut host = roof.provides().map_err(|e| e.to_string())?;
+        let frame = sheet::area_frame(o, roof, t)?;
+        if let Some(f) = &frame {
+            host.extend(f.provides());
+        }
+        area_evaluated.push(
+            t.evaluate_in(
+                &lib,
+                &obj(o.get("values")),
+                &obj(o.get("inputs")),
+                Some(&host),
+                &context,
+            )
+            .map_err(|e| e.to_string())?,
+        );
+        let at = match o.get("at").and_then(|v| v.as_array()).map(Vec::as_slice) {
+            Some([x, y]) => [x.as_f64().unwrap_or(0.0), y.as_f64().unwrap_or(0.0)],
+            _ => [0.0, 0.0],
+        };
+        area_meta.push((
+            element,
+            at,
+            o.get("angle").and_then(|v| v.as_f64()).unwrap_or(0.0),
+        ));
+        area_frames.push(frame);
+    }
+    let area_placements: Vec<_> = area_evaluated
+        .iter()
+        .zip(&area_meta)
+        .zip(&area_frames)
+        .map(|((e, (element, at, angle)), frame)| match frame {
+            Some(f) => {
+                opo_engine::AreaPlacement::in_roof(e, *element, f.clone()).with_angle(*angle)
+            }
+            None => opo_engine::AreaPlacement::new(e, *element, *at).with_angle(*angle),
+        })
+        .collect();
     let wall_refs: Vec<_> = walls.iter().collect();
     let element_refs: Vec<_> = elements.iter().collect();
     let scene = opo_engine::build_scene_with(
         &opo_engine::SceneInput::new(lod)
             .with_walls(&wall_refs)
             .with_objects(&placements)
-            .with_others(&element_refs),
+            .with_others(&element_refs)
+            .with_area_objects(&area_placements),
     )
     .map_err(|e| e.to_string())?;
     // The view: for x, (u, v) = (-y, z) looking towards +x; for y, (x, z).
