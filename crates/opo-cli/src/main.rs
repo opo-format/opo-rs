@@ -30,7 +30,7 @@ Usage:
   opo render FOLDER [--root DIR] [--view plan|model|elevation|section] [--axis x|y] [--representation ID]
              [--side front|back] [--scale N] [--values JSON] [--inputs JSON] [-o FILE.svg]
              [--in HOST_FOLDER [--at X] [--host-values JSON] [--host-inputs JSON]]
-  opo scene SPEC.json [--view plan|ceiling|above] [--cut-height M] [--beams] [-o FILE.svg]
+  opo scene SPEC.json [--view plan|ceiling|above|roof] [--cut-height M] [--beams] [-o FILE.svg]
   opo section SPEC.json [--axis x|y] [--at N] [-o FILE.svg]
   opo exact SPEC.json [-o FILE.json|FILE.ifc] [--schema ifc4x3|ifc4]
   opo ifc-objects BUILT_ROOT -o OUT_DIR [--schema ifc4x3|ifc4] [--lod low|medium|high] [--variants] [--free] [ID...]
@@ -488,7 +488,7 @@ fn render(args: &[String]) -> Result<bool, String> {
     Ok(true)
 }
 
-/// `opo scene SPEC.json [--view plan|ceiling|above] [--cut-height M] [--beams] [-o FILE.svg]`: the plan
+/// `opo scene SPEC.json [--view plan|ceiling|above|roof] [--cut-height M] [--beams] [-o FILE.svg]`: the plan
 /// of a scene. A scene with slabs, coverings or objects placed in them, or `--view ceiling`, is
 /// drawn as a sheet (see [`sheet`]); any other scene as `opo walls`.
 fn scene(args: &[String]) -> Result<bool, String> {
@@ -501,7 +501,8 @@ fn scene(args: &[String]) -> Result<bool, String> {
                 Some("plan") => o.ceiling = false,
                 Some("ceiling") => o.ceiling = true,
                 Some("above") => o.above = true,
-                _ => return Err("--view of a scene is plan, ceiling or above".into()),
+                Some("roof") => o.roof = true,
+                _ => return Err("--view of a scene is plan, ceiling, above or roof".into()),
             },
             "--cut-height" => {
                 o.cut_height = Some(

@@ -38,6 +38,8 @@ pub(crate) struct Options {
     pub ceiling: bool,
     /// `--view above`: the plan of the floor above, seen from above (proposal 0057).
     pub above: bool,
+    /// `--view roof`: the roofs and what stands in them, seen from above.
+    pub roof: bool,
     /// `--cut-height M`: where the sheet is cut, above the storey.
     pub cut_height: Option<f64>,
     /// `--beams`: draw the beams above the ceiling, dashed.
@@ -49,6 +51,7 @@ pub(crate) struct Options {
 pub(crate) fn wants_sheet(spec: &Value, o: &Options) -> bool {
     o.ceiling
         || o.above
+        || o.roof
         || spec
             .get("elements")
             .and_then(Value::as_array)
@@ -686,6 +689,41 @@ impl<'a> Drawn<'a> {
             lod,
             cut,
         } = *i;
+        if o.roof {
+            // The roof plan: the roofs and the objects in them seen from above, as lines: the
+            // eaves, ridges, hips and valleys, and the outline of a roof window, a chimney or a
+            // pipe. What is cut at a floor does not belong to it.
+            let n_in_walls = scene.objects.len() - hosts.len();
+            let mut meshes: Vec<opo_recipe::Solid> = Vec::new();
+            for e in scene.elements.iter().filter(|e| e.class == "IfcRoof") {
+                meshes.extend(opo_recipe::solids::drawing_mesh(&pieces(&e.body)));
+            }
+            for so in &scene.objects[n_in_walls..] {
+                for part in &so.parts {
+                    meshes.extend(opo_recipe::solids::drawing_mesh(&pieces(&part.body)));
+                }
+            }
+            let refs: Vec<&opo_recipe::Solid> = meshes.iter().collect();
+            let lines: Vec<Vec<[f64; 2]>> = opo_recipe::derive::visible_edges_below(&refs, 1e6)
+                .into_iter()
+                .map(|[a, b]| vec![a, b])
+                .collect();
+            let mut extent = None;
+            lines.iter().flatten().for_each(|p| extend(&mut extent, *p));
+            return Ok(Drawn {
+                layers: Vec::new(),
+                ceiling: vec![SheetLines {
+                    group: Some("roof".into()),
+                    class: LineClass::Projected,
+                    role: None,
+                    polylines: lines,
+                }],
+                wall_lines: Vec::new(),
+                objects: Vec::new(),
+                texts: Vec::new(),
+                extent,
+            });
+        }
         let mut layers = Vec::new();
         let mut texts: Vec<opo_render::SheetText> = Vec::new();
         let mut ceiling = Vec::new();

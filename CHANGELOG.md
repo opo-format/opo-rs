@@ -12,6 +12,7 @@ A patch for 0.6.0: no change to the Rust API that breaks a build. Go from 0.6.0 
 
 ### Fixed
 
+- `opo scene --view roof` draws the roofs and what stands in them seen from above (eaves, ridges, hips, valleys, roof windows, chimneys). Sections and plans no longer draw a line where two bodies of one smooth surface meet (the joints between steps of a smooth stair underside).
 - Casings of arched and round heads on a curved wall are fitted to the wall again (#432). In 0.6.0 an early return added for speed (#402) stopped them being fitted: the arched double door shared about 2,700 cm³ with its wall. If you use arched or round doors and windows in curved walls, take this version.
 
 ### Visible changes since 0.6.0 (results, not the API)

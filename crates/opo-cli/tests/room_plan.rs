@@ -812,3 +812,42 @@ fn an_object_above_the_cut_is_dashed_in_plan() {
     let group = &svg[start..start + svg[start..].find("</g>").unwrap()];
     assert!(group.contains("stroke-dasharray"), "{group}");
 }
+
+/// `--view roof` draws the roof seen from above: its edges and ridge, and what stands in it.
+#[test]
+fn the_roof_plan_has_the_roof_and_the_chimney() {
+    let Some(build) = library_build() else {
+        return;
+    };
+    let spec = json!({
+        "root": build,
+        "elements": [{"folder": "library/objects/roof-pitched",
+                      "values": {"form": "gable", "slope_mode": "angle", "slope": 30},
+                      "inputs": {"boundary": [[0, 0], [10, 0], [10, 6], [0, 6]]}}],
+        "objects": [{"folder": "library/objects/chimney-fireplace", "element": 0,
+                     "at": [7.5, 2.7],
+                     "values": {"rise": 2.1, "height_above_roof": 0.9, "fireplace": "none"}}],
+    });
+    let file = std::env::temp_dir().join(format!("opo-roof-plan-{}.json", std::process::id()));
+    std::fs::write(&file, spec.to_string()).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_opo"))
+        .arg("scene")
+        .arg(&file)
+        .args(["--view", "roof"])
+        .output()
+        .unwrap();
+    std::fs::remove_file(&file).ok();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let svg = String::from_utf8(out.stdout).unwrap();
+    let points = group_points(&svg, "roof");
+    // The eaves (10 by 6 m, and a little more for the overhang) and the chimney's stack.
+    let (min_x, max_x) = points
+        .iter()
+        .fold((f64::MAX, f64::MIN), |(a, b), p| (a.min(p[0]), b.max(p[0])));
+    assert!(max_x - min_x > 9.9, "the eaves are not drawn: {points:?}");
+    assert!(points.len() > 12, "the ridge and the chimney are not drawn");
+}
