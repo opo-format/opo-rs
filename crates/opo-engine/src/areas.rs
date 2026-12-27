@@ -100,6 +100,9 @@ pub(crate) fn place(
                 warnings.push(why);
             } else {
                 cut_host(a, host, void)?;
+                if let Some(why) = short_void(a, host, void) {
+                    warnings.push(why);
+                }
             }
         } else {
             cut_host(a, host, void)?;

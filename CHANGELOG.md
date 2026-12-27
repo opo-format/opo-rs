@@ -42,7 +42,7 @@ A patch for 0.6.0: no change to the Rust API that breaks a build. Go from 0.6.0 
 
 Upgrade from 0.5.0 straight to this version: the move is described, with before and after lines, in [upgrading-the-engine.md](https://github.com/opo-format/opo/blob/main/docs/applications/upgrading-the-engine.md). Some results and drawings do change, because this release also holds the fixes made since 0.5.0; they are listed below under "Visible changes since 0.5.0".
 
-- An object placed in a roof face now answers for the checks of its own rules: every check that does not hold at its place is a warning on the object, and one of error severity leaves the object out and the roof uncut. Before, a check was only reported for objects in walls.
+- An object placed in a roof face now answers for the checks of its own rules: every check that does not hold at its place is a warning on the object, and one of error severity leaves the object out and the roof uncut. Before, a check was only reported for objects in walls. The warning for a vertical opening that stops below the top of the roof now also covers an object placed by face and distances, not only one standing where it is.
 - An object in a roof face reads two more values from it: `run_up` and `run_down`, the distances along the slope from its place to the upper edge (ridge, hip or valley) and to the lower edge (eaves) of the face (proposal 0061 §3). Nothing else changes.
 - A vertical object (`host.direction: vertical`) in a roof whose opening stops below the top of the roof over its place now gives a warning that names the object (`SceneObject::warnings`).
 - `opo section` of a scene cuts the host of objects placed in a roof, slab or covering (`element` objects, `face`/`face_at`), as `opo exact` does.

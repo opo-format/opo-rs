@@ -281,6 +281,22 @@ fn a_chimney_void_that_stops_below_the_roof_warns() {
             "{rise}: {:?}",
             s.objects[0].warnings
         );
+        // The same standing on the roof by face and distances (a vertical frame).
+        let f = roof_frame(&r, RoofFace::Edge(1), 1.0, 7.5, true).unwrap();
+        let g = chim
+            .evaluate(
+                &lib,
+                &map(json!({"rise": if warns { 0.3 } else { 3.0 }, "height_above_roof": 0.9, "fireplace": "none"})),
+                &Map::new(),
+                Some(&f.provides()),
+            )
+            .unwrap();
+        let s = scene_of(&r, &[AreaPlacement::in_roof(&g, 0, f)]);
+        let short = s.objects[0]
+            .warnings
+            .iter()
+            .any(|w| w.contains("stops below the top of the roof"));
+        assert_eq!(short, warns, "framed {rise}: {:?}", s.objects[0].warnings);
     }
 }
 
