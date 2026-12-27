@@ -1069,7 +1069,15 @@ fn difference_solids(a: &Value, b: &Value) -> Result<Value, Error> {
                 minus: cutters,
             },
         };
-        let volume = body.exact_volume().map_err(|why| refuse(&why))?;
+        let volume = match body.exact_volume() {
+            Ok(v) => v,
+            // Round tubes that cross at right angles are cut exactly too: the volume is an
+            // integral to a stated tolerance.
+            Err(why) => body
+                .tube_volume()
+                .map(|m| m.value)
+                .ok_or_else(|| refuse(&why))?,
+        };
         if volume <= 1e-12 {
             continue;
         }
@@ -2815,6 +2823,53 @@ mod tests {
     }
     fn cut(a: &V, b: &V) -> Result<V, Error> {
         apply(Op::Difference, Plane::Xy, &[a.clone(), b.clone()])
+    }
+
+    #[test]
+    fn the_bore_of_a_round_tee_is_cut_exactly() {
+        // A run and a branch of round bars, and the bore of each: cut one from the other (opo-rs
+        // round tees). The step is no longer refused, and the volume is the measured one.
+        let bar = |s: [f64; 3], e: [f64; 3], r: f64| {
+            apply(Op::Cylinder, Plane::Xy, &[pt(&s), pt(&e), Value::Number(r)]).unwrap()
+        };
+        let outer = apply(
+            Op::Union,
+            Plane::Xy,
+            &[V::List(vec![
+                bar([0.0, 0.0, 0.0], [0.4, 0.0, 0.0], 0.05),
+                bar([0.2, 0.0, 0.0], [0.2, 0.3, 0.0], 0.03),
+            ])],
+        )
+        .unwrap();
+        let bore = apply(
+            Op::Union,
+            Plane::Xy,
+            &[V::List(vec![
+                bar([-0.01, 0.0, 0.0], [0.41, 0.0, 0.0], 0.045),
+                bar([0.2, 0.0, 0.0], [0.2, 0.31, 0.0], 0.025),
+            ])],
+        )
+        .unwrap();
+        let tee = cut(&outer, &bore).expect("round tubes crossing at right angles are cut");
+        // The list holds each bar cut by the bore; the wall they share is counted once.
+        let g = flatten(&tee).unwrap();
+        let bodies: Vec<&crate::exact::Body> = g
+            .iter()
+            .map(|g| match &g.exact {
+                Some(Exact::Body { body }) => body,
+                _ => panic!("no exact body"),
+            })
+            .collect();
+        let shares = crate::exact::union_shares(&bodies).expect("measured");
+        let whole: f64 = shares.iter().sum();
+        // Worked by hand (the integral of the crossing over the height): 8.0620103e-4 m3.
+        assert!((whole - 8.0620103e-4).abs() < 1e-11, "{whole}");
+        let plain: f64 = bodies.iter().map(|b| b.volume()).sum();
+        assert!(plain > whole, "{plain} {whole}");
+        // A bar that is not square to the others is still refused, with the reason.
+        let slanted = bar([0.1, 0.0, 0.0], [0.3, 0.2, 0.0], 0.01);
+        let e = cut(&outer, &slanted).unwrap_err().to_string();
+        assert!(e.contains("difference"), "{e}");
     }
 
     #[test]

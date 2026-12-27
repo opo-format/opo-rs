@@ -1725,11 +1725,21 @@ impl Writer {
                 let Some((mut acc, mut kind)) = self.solid(from)? else {
                     return Ok(None);
                 };
+                // One cut with the union of all cutters, not a chain of cuts: a cutter that
+                // touches the result of an earlier cut makes OpenCascade return the wall
+                // uncut (a round pavilion wall read 9 m high instead of 7.4 m).
+                let mut cutters: Option<String> = None;
                 for x in minus {
                     if let Some((r, _)) = self.solid(x)? {
-                        acc = self.add(format!("IFCBOOLEANRESULT(.DIFFERENCE.,{acc},{r})"));
-                        kind = SolidKind::Csg;
+                        cutters = Some(match cutters {
+                            None => r,
+                            Some(c) => self.add(format!("IFCBOOLEANRESULT(.UNION.,{c},{r})")),
+                        });
                     }
+                }
+                if let Some(c) = cutters {
+                    acc = self.add(format!("IFCBOOLEANRESULT(.DIFFERENCE.,{acc},{c})"));
+                    kind = SolidKind::Csg;
                 }
                 Some((acc, kind))
             }
@@ -3839,13 +3849,12 @@ fn merge_collinear(points: &mut Vec<[f64; 2]>, segments: &mut Vec<Vec<usize>>) {
                 continue;
             }
             let u = [points[b][0] - points[a][0], points[b][1] - points[a][1]];
-            let v = [points[c][0] - points[b][0], points[c][1] - points[b][1]];
             let ac = [points[c][0] - points[a][0], points[c][1] - points[a][1]];
             let len = ac[0].hypot(ac[1]);
             let off = (ac[0] * u[1] - ac[1] * u[0]).abs();
-            let dot = u[0] * v[0] + u[1] * v[1];
-            // b lies within 0.01 mm of the line from a to c, and between them.
-            if len > 0.0 && off <= 1e-5 * len && dot > 0.0 {
+            // b lies within 0.01 mm of the line from a to c: between them, or past one of
+            // them (a spike of no width, where the outline runs out and back on one line).
+            if len > 0.0 && off <= 1e-5 * len {
                 found = Some((i, j, c));
                 break;
             }
@@ -4345,6 +4354,11 @@ mod tests {
         let mut segments = vec![vec![0, 1], vec![1, 2], vec![2, 3], vec![3, 0]];
         merge_collinear(&mut points, &mut segments);
         assert_eq!((points.len(), segments.len()), (4, 4));
+        // A spike (the outline runs out along a line and back) is dropped.
+        let mut points = vec![[0.0, 0.0], [2.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        let mut segments = vec![vec![0, 1], vec![1, 2], vec![2, 3], vec![3, 4], vec![4, 0]];
+        merge_collinear(&mut points, &mut segments);
+        assert_eq!((points.len(), segments.len()), (4, 4));
         // A segment from a point to itself is dropped.
         let mut points = vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
         let mut segments = vec![vec![0, 1], vec![1, 1], vec![1, 2], vec![2, 3], vec![3, 0]];
@@ -4700,6 +4714,61 @@ mod tests {
         let f = file_of(&[Body::Polyhedron { faces }]);
         assert_eq!(f.matches("IFCFACETEDBREP(").count(), 1, "{f}");
         assert_eq!(f.matches("IFCFACE((").count(), 6, "{f}");
+    }
+
+    #[test]
+    fn a_pipe_tee_with_its_bore_is_exact_in_both_schemas() {
+        // A run and a branch of round bars, less the bore of each: the solid is a boolean result
+        // of round extrusions, and its volume is the measured one.
+        let c = |s: [f64; 3], e: [f64; 3], r: f64| Body::cylinder(s, e, r).unwrap();
+        let tee = Body::Difference {
+            from: Box::new(Body::Union {
+                of: vec![
+                    c([0.0, 0.0, 0.0], [0.4, 0.0, 0.0], 0.05),
+                    c([0.2, 0.0, 0.0], [0.2, 0.3, 0.0], 0.03),
+                ],
+            }),
+            minus: vec![Body::Union {
+                of: vec![
+                    c([-0.01, 0.0, 0.0], [0.41, 0.0, 0.0], 0.045),
+                    c([0.2, 0.0, 0.0], [0.2, 0.31, 0.0], 0.025),
+                ],
+            }],
+        };
+        assert!(tee.try_volume().unwrap().tolerance < 1e-9);
+        for schema in [Schema::Ifc4, Schema::Ifc4x3] {
+            let mut w = Writer::new("test");
+            let o = w.point3([0.0; 3]);
+            let wcs = w.add(format!("IFCAXIS2PLACEMENT3D({o},$,$)"));
+            let ctx = w.add(format!(
+                "IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-05,{wcs},$)"
+            ));
+            let shape = w.shape(&ctx, std::slice::from_ref(&tee)).unwrap().unwrap();
+            let pl = w.add(format!("IFCLOCALPLACEMENT($,{wcs})"));
+            let gid = w.gid("tee");
+            w.add(format!(
+                "IFCBUILDINGELEMENTPROXY({gid},$,'Tee',$,$,{pl},{shape},$,$)"
+            ));
+            let f = w.finish(&Options {
+                schema,
+                ..Options::default()
+            });
+            // Four round extrusions, a union in each of the two groups, one difference: nothing
+            // is a mesh.
+            assert_eq!(f.matches("IFCEXTRUDEDAREASOLID(").count(), 4, "{f}");
+            assert_eq!(f.matches("IFCARBITRARYCLOSEDPROFILEDEF(").count(), 4, "{f}");
+            assert!(
+                f.contains("IFCINDEXEDPOLYCURVE(") && f.contains("IFCARCINDEX("),
+                "{f}"
+            );
+            assert_eq!(f.matches("IFCBOOLEANRESULT(.UNION.,").count(), 2, "{f}");
+            assert_eq!(
+                f.matches("IFCBOOLEANRESULT(.DIFFERENCE.,").count(),
+                1,
+                "{f}"
+            );
+            assert!(!f.contains("IFCFACETEDBREP"), "{f}");
+        }
     }
 
     #[test]

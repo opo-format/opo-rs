@@ -6,9 +6,16 @@ The rules for what is listed and when it may break are in [BREAKING-CHANGES.md](
 
 For a longer walk through a move, see [upgrading-the-engine.md](https://github.com/opo-format/opo/blob/main/docs/applications/upgrading-the-engine.md) in the standard.
 
-## Unreleased
+## 0.6.3
 
-Added only; nothing breaks a build.
+Added and fixed only; nothing breaks a build. Go from 0.6.0, 0.6.1 or 0.6.2 to this version by changing the version number.
+
+**Upgrade for this one: IFC walls under roofs (#477, opo-ifc).** In 0.6.2 and earlier, a wall whose outline had a needless vertex on a straight line (or two corners 3 micrometres apart) could be read by other programs as a wall 6 m high instead of its true height: IfcOpenShell's OpenCascade kernel failed the cut of the sloped top and returned the wall uncut. The file was valid and the engine's own volumes were right, but Rhino, Revit and other readers may show a taller wall than the one drawn. 0.6.3 writes the profile without those vertices (corners closer than 0.01 mm merge, a vertex within 0.01 mm of the line between its neighbours is dropped); the geometry does not change. If you write IFC for walls under pitched roofs, take this version and write the files again.
+
+**What an application will notice since 0.6.2:**
+
+- `falls_solid` (proposal 0064): a flat roof whose top falls to drain points or lines, as exact flat faces; the library's `roof-flat` 0.3.0 uses it through `fall_mode: drains` (#481).
+- One middle-floor stair plan, and a warning when an opening does not fit its wall (#475). `opo audit` no longer audits a size or option the object's own rules refuse (#483). The roof house is read with both IfcOpenShell kernels in CI (#479).
 
 - `Object::unknown_names(values, inputs)` (and `opo_recipe::unknown_names`): the values and inputs an application gives an object that it does not declare, as warnings that name the object, the wrong name and the closest declared one. An evaluation carries the same warnings in `Evaluated::warnings()`; before, a misspelt value (`top_shape` for `outline_mode`) was ignored without a word at the top level (a nested object already got the warning). `opo scene`, `section`, `render --in` and `exact` print them on standard error.
 
@@ -23,6 +30,7 @@ No change to the Rust API that breaks a build: everything below is added, and wh
 - Speed: the volume of an arched casing cut by a curved wall takes milliseconds (#447).
 - Volumes: a union counts shared space once (#450, in 0.6.1) with tests (#455).
 - Roofs over arcs: `roof_planes` takes concave arcs (a niche, a bite, a concave end, an inner corner rounded by an arc) when every corner turns left or is smooth (proposal 0041, stage 3c). A concave slope is a cone with `concave: true`, a negative `apex_height` and a negative `sweep`; every cone gets the new key `concave` (false for the convex ones). Existing boundaries give the same results.
+- Round tubes that cross at right angles can be cut one from another: a pipe or duct tee with its bore, a cross, an elbow of two runs. The volume is exact to a stated tolerance (1e-12 of the volume, `MeasuredVolume::tolerance`), the union of such tubes counts the shared space once, and the IFC file holds the same solids as a boolean of round extrusions (IFC 4 and 4.3). Before, `difference` refused the pair. Other pairs of curved solids are still refused.
 
 **New: the evaluation option `flat_solids`** (proposal 0060, opo-rs#369). With `Context::new().with_flat_solids(FlatSolids::Closed)` (or `Input::with_flat_solids` in `opo-recipe`, or `"context": {"flat_solids": "closed"}` in the spec of `opo exact`), a `difference`, or the solids of one `union` step, whose faces are all flat comes back from `Evaluated::model` as closed solids in place of the boolean: one new `Body::FlatSolid` for each connected piece (a cut that splits the solid gives several parts, with the material, part and category of the item, ordered by the lowest corner). Its `faces` are `Vec<PolyFace>` (an outer loop and inner loops each); coplanar faces are merged, a face with an opening is one face with inner loops, and only real corners are vertices. The standard calls this a "polyhedron body"; in Rust and in the JSON of `opo exact` its name is `FlatSolid` / `"kind": "flat_solid"`, so the `Body::Polyhedron` of 0.6.0 keeps its name and its shape. A body with a curved face, or that cannot be cut exactly, stays as it is and `Evaluated::warnings` says so, naming the body and the reason. The default, `FlatSolids::AsGiven`, changes no result. Volumes with `closed` equal those as given (a `union` step whose solids overlap counts the shared space once). Flatness and welding are 1e-8 m. **Do:** nothing, unless you want it; if you do, build each `Body::FlatSolid` with your kernel's solid from faces (outer loop counter-clockwise, inner loops clockwise, as seen from outside) and sew the loops as given. `Body`, `Context` and `Input` are `#[non_exhaustive]`, so the new variant and field break no code that has a catch-all arm. IFC writes a `FlatSolid` as an `IfcFacetedBrep` with an `IfcFaceBound` for each inner loop.
 

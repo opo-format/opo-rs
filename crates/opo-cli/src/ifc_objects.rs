@@ -158,7 +158,15 @@ pub fn run(args: &[String]) -> Result<bool, String> {
                 let opts = options();
                 let vol: f64 = ev
                     .model(opts.lod)
-                    .map(|p| p.iter().map(|x| x.body.volume()).sum())
+                    .map(|p| {
+                        // Parts set into each other share space: counted once, as the file's
+                        // quantities count it.
+                        let bodies: Vec<&opo_recipe::exact::Body> =
+                            p.iter().map(|x| &x.body).collect();
+                        opo_recipe::exact::union_shares(&bodies)
+                            .map(|s| s.iter().sum())
+                            .unwrap_or_else(|| bodies.iter().map(|b| b.volume()).sum())
+                    })
                     .unwrap_or(f64::NAN);
                 std::fs::write(out.join(format!("{id}__{n:02}.vol")), format!("{vol}")).unwrap();
                 if hosted {
