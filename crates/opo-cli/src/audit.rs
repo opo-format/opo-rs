@@ -703,7 +703,27 @@ fn check_parts(parts: &[Part], base: &Value) -> Vec<(bool, Value)> {
     if groups.len() > 1 {
         let mut all: Vec<Vec<String>> = groups.into_values().collect();
         all.sort_by_key(Vec::len);
-        let f = json!({ "groups": all.len(), "smallest": all[0] });
+        // The closest two parts that lie in different groups: how far the floating part is
+        // from the rest, so it can be told from a part that is meant to stand apart.
+        let mut nearest: Option<(f64, String, String)> = None;
+        for &a in &known {
+            for &b in &known {
+                let (Some(ba), Some(bb)) = (&solids[a].1, &solids[b].1) else {
+                    continue;
+                };
+                if a < b && group[a] != group[b] {
+                    let g = gap(ba, bb);
+                    if nearest.as_ref().is_none_or(|n| g < n.0) {
+                        nearest = Some((g, name(solids[a].0), name(solids[b].0)));
+                    }
+                }
+            }
+        }
+        let mut f = json!({ "groups": all.len(), "smallest": all[0] });
+        if let Some((g, a, b)) = nearest {
+            f["nearest_gap_m"] = json!(g);
+            f["nearest_parts"] = json!([a, b]);
+        }
         out.push((false, add("floating", f)));
     }
     out
@@ -2879,6 +2899,8 @@ mod tests {
         ];
         let f = check_parts(&apart, &base);
         assert!(f.len() == 1 && !f[0].0 && f[0].1["kind"] == "floating");
+        // The finding says how far apart the closest two groups are.
+        assert!((f[0].1["nearest_gap_m"].as_f64().unwrap() - 1.0).abs() < 1e-9);
         let over = [
             part([0.0; 3], [1.0; 3]),
             part([0.5, 0.0, 0.0], [1.5, 1.0, 1.0]),
