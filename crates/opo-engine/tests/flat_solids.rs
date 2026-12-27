@@ -36,7 +36,7 @@ fn closed_hands_over_one_polyhedron_with_inner_loops() {
     let (parts, warnings) = model("hole", FlatSolids::Closed);
     assert!(warnings.is_empty(), "{warnings:?}");
     assert_eq!(parts.len(), 1);
-    let Body::Polyhedron { faces } = &parts[0].body else {
+    let Body::FlatSolid { faces } = &parts[0].body else {
         panic!("{:?}", parts[0].body)
     };
     assert_eq!(faces.len(), 10);
@@ -59,7 +59,7 @@ fn a_cut_that_splits_gives_parts_with_the_same_material_in_order() {
 fn a_union_step_is_one_solid_and_touching_boxes_stay_two() {
     let (parts, _) = model("shared", FlatSolids::Closed);
     assert_eq!(parts.len(), 1);
-    assert!(matches!(parts[0].body, Body::Polyhedron { .. }));
+    assert!(matches!(parts[0].body, Body::FlatSolid { .. }));
     let (parts, _) = model("edge_touch", FlatSolids::Closed);
     assert_eq!(parts.len(), 2);
 }
@@ -100,7 +100,7 @@ fn as_given_is_the_default_and_changes_nothing() {
         assert!(
             !given
                 .iter()
-                .any(|p| matches!(p.body, Body::Polyhedron { .. })),
+                .any(|p| matches!(p.body, Body::FlatSolid { .. })),
             "{mode}"
         );
     }

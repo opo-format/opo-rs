@@ -596,7 +596,10 @@ impl Env for StepEnv<'_> {
                 args.get(2).unwrap_or(&Value::Null),
                 args.get(3).unwrap_or(&Value::Null),
             ),
-            _ => ops::apply(op, self.plane, &args),
+            _ => {
+                self.runner.deprecated(op);
+                ops::apply(op, self.plane, &args)
+            }
         };
         Some(result.map_err(|e| opo_feel::Error::Eval(e.to_string())))
     }
@@ -622,6 +625,22 @@ fn to_json_map(v: &Value) -> Map<String, Json> {
 }
 
 impl Runner<'_> {
+    /// Notes in the warnings that a step is deprecated, once: `polyhedron(faces)` slipped into
+    /// 0.6.0 and is not part of the standard; it still evaluates as released.
+    fn deprecated(&self, op: Op) {
+        if op == Op::Polyhedron {
+            let w = format!(
+                "{}: use evaluation option flat_solids: closed; the step polyhedron(faces) is \
+                 deprecated and may be removed in a later release",
+                self.owner
+            );
+            let mut all = self.warnings.borrow_mut();
+            if !all.contains(&w) {
+                all.push(w);
+            }
+        }
+    }
+
     fn run(
         &self,
         def: &TypeDefinition,
@@ -745,6 +764,7 @@ impl Runner<'_> {
                             None => Value::Null,
                         });
                     }
+                    self.deprecated(op);
                     ops::apply(op, plane, &values)
                         .map_err(|e| Error::Op(format!("{}: {e}", at(""))))?
                 }
@@ -1054,6 +1074,32 @@ mod tests {
 
     fn body() -> Json {
         json!({"id": "body", "op": "box", "args": {"min": "[0, 0, 0]", "max": "[size, size, size]"}})
+    }
+
+    #[test]
+    fn the_released_polyhedron_step_still_runs_and_is_deprecated_in_the_warnings() {
+        let cube = "[[[0,0,0],[0,1,0],[1,1,0],[1,0,0]], [[0,0,1],[1,0,1],[1,1,1],[0,1,1]], \
+            [[0,0,0],[1,0,0],[1,0,1],[0,0,1]], [[1,0,0],[1,1,0],[1,1,1],[1,0,1]], \
+            [[1,1,0],[0,1,0],[0,1,1],[1,1,1]], [[0,1,0],[0,0,0],[0,0,1],[0,1,1]]]";
+        let d = def(json!([{"id": "p", "op": "polyhedron", "args": {"faces": cube}}]));
+        let ev = run(&d, &Input::default(), &NoNesting).unwrap();
+        assert!((volume(&ev, "p") - 1.0).abs() < 1e-12);
+        assert_eq!(ev.warnings.len(), 1, "{:?}", ev.warnings);
+        assert!(
+            ev.warnings[0].contains("use evaluation option flat_solids: closed")
+                && ev.warnings[0].contains("polyhedron(faces) is deprecated")
+                && ev.warnings[0].contains("may be removed in a later release"),
+            "{:?}",
+            ev.warnings
+        );
+        // The body is the released one.
+        let g = ev.items("p").unwrap();
+        assert!(matches!(
+            g[0].exact,
+            Some(crate::exact::Exact::Body {
+                body: crate::exact::Body::Polyhedron { .. }
+            })
+        ));
     }
 
     #[test]

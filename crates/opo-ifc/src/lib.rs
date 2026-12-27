@@ -1685,7 +1685,15 @@ impl Writer {
                 ))
             }
             Body::Loft { sections } => Some((self.loft_brep(sections)?, SolidKind::Brep)),
-            Body::Polyhedron { faces } => Some((self.faceted_brep(faces)?, SolidKind::Faceted)),
+            Body::Polyhedron { faces } => {
+                let faces: Vec<_> = faces
+                    .iter()
+                    .cloned()
+                    .map(opo_engine::PolyFace::new)
+                    .collect();
+                Some((self.faceted_brep(&faces)?, SolidKind::Faceted))
+            }
+            Body::FlatSolid { faces } => Some((self.faceted_brep(faces)?, SolidKind::Faceted)),
             // A face is no solid: `shape_and` writes it as a surface model.
             Body::Face { .. } => None,
             Body::Union { of } => {
@@ -4472,7 +4480,7 @@ mod tests {
         .into_iter()
         .map(opo_engine::PolyFace::new)
         .collect();
-        let f = file_of(&[Body::Polyhedron { faces }]);
+        let f = file_of(&[Body::FlatSolid { faces }]);
         assert_eq!(f.matches("IFCFACETEDBREP(").count(), 1, "{f}");
         assert_eq!(f.matches("IFCFACE((").count(), 6, "{f}");
         assert_eq!(f.matches("IFCPOLYLOOP(").count(), 6, "{f}");
@@ -4524,11 +4532,27 @@ mod tests {
                 [1.5, 1.5, 0.],
             )),
         ];
-        let f = file_of(&[Body::Polyhedron { faces }]);
+        let f = file_of(&[Body::FlatSolid { faces }]);
         assert_eq!(f.matches("IFCFACETEDBREP(").count(), 1, "{f}");
         assert_eq!(f.matches("IFCFACE((").count(), 10, "{f}");
         assert_eq!(f.matches("IFCFACEOUTERBOUND(").count(), 10, "{f}");
         assert_eq!(f.matches("IFCFACEBOUND(").count(), 2, "{f}");
         assert_eq!(f.matches("IFCPOLYLOOP(").count(), 12, "{f}");
+    }
+
+    #[test]
+    fn the_released_polyhedron_is_still_a_faceted_brep() {
+        let p = |x: f64, y: f64, z: f64| [x, y, z];
+        let faces = vec![
+            vec![p(0., 0., 0.), p(0., 1., 0.), p(1., 1., 0.), p(1., 0., 0.)],
+            vec![p(0., 0., 1.), p(1., 0., 1.), p(1., 1., 1.), p(0., 1., 1.)],
+            vec![p(0., 0., 0.), p(1., 0., 0.), p(1., 0., 1.), p(0., 0., 1.)],
+            vec![p(1., 0., 0.), p(1., 1., 0.), p(1., 1., 1.), p(1., 0., 1.)],
+            vec![p(1., 1., 0.), p(0., 1., 0.), p(0., 1., 1.), p(1., 1., 1.)],
+            vec![p(0., 1., 0.), p(0., 0., 0.), p(0., 0., 1.), p(0., 1., 1.)],
+        ];
+        let f = file_of(&[Body::Polyhedron { faces }]);
+        assert_eq!(f.matches("IFCFACETEDBREP(").count(), 1, "{f}");
+        assert_eq!(f.matches("IFCFACE((").count(), 6, "{f}");
     }
 }

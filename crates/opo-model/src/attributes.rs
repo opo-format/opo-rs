@@ -695,6 +695,8 @@ pub enum Op {
     Sweep,
     /// Solid through closed 3D sections with the same number of points (proposal 0003).
     Loft,
+    /// A closed solid of flat faces, each a list of 3D points (proposal 0060).
+    Polyhedron,
     /// A flat surface with no thickness from a region (proposal 0033).
     Face,
     Revolve,
@@ -712,7 +714,7 @@ pub enum Op {
 
 impl Op {
     /// Every operation.
-    pub const ALL: [Op; 29] = [
+    pub const ALL: [Op; 30] = [
         Op::Rectangle,
         Op::Polygon,
         Op::Region,
@@ -730,6 +732,7 @@ impl Op {
         Op::Extrude,
         Op::Sweep,
         Op::Loft,
+        Op::Polyhedron,
         Op::Face,
         Op::Revolve,
         Op::Box,
@@ -764,6 +767,7 @@ impl Op {
             Op::Extrude => "extrude",
             Op::Sweep => "sweep",
             Op::Loft => "loft",
+            Op::Polyhedron => "polyhedron",
             Op::Face => "face",
             Op::Revolve => "revolve",
             Op::Box => "box",
@@ -815,6 +819,7 @@ impl Op {
                 ],
             ),
             Op::Loft => (&["sections"], &[]),
+            Op::Polyhedron => (&["faces"], &[]),
             Op::Face => (&["region"], &["holes"]),
             Op::Revolve => (
                 &["profile", "center", "axis", "angle"],

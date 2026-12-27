@@ -446,7 +446,7 @@ fn check_flat(ev: &Evaluation, rep: &str, step: &str, want: &Json, out: &mut Vec
         }
         for (k, (b, w)) in got.iter().zip(parts).enumerate() {
             let kind = match b {
-                Body::Polyhedron { .. } => "polyhedron",
+                Body::FlatSolid { .. } => "polyhedron",
                 Body::Difference { .. } => "difference",
                 Body::Union { .. } => "union",
                 Body::Extrusion { .. } => "extrusion",
@@ -468,7 +468,7 @@ fn check_flat(ev: &Evaluation, rep: &str, step: &str, want: &Json, out: &mut Vec
                     ));
                 }
             }
-            if let Body::Polyhedron { faces } = b {
+            if let Body::FlatSolid { faces } = b {
                 let loops: usize = faces.iter().map(|f| f.inner.len()).sum();
                 let mut pts: Vec<[f64; 3]> = Vec::new();
                 for p in faces.iter().flat_map(|f| f.loops().flatten()) {

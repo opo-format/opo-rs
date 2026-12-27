@@ -545,6 +545,7 @@ pub fn void_outline(
                 // A revolution is not a flat section of a wall opening: it adds no outline.
                 Body::Revolution { .. }
                 | Body::Loft { .. }
+                | Body::FlatSolid { .. }
                 | Body::Polyhedron { .. }
                 | Body::Face { .. } => {}
             }

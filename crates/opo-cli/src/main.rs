@@ -957,6 +957,14 @@ fn body_section(
         // A closed solid of flat faces (a swept hollow pipe): the plane's cut through every face,
         // joined into rings.
         Body::Polyhedron { faces } if opo_recipe::convex::from_body(body).is_none() => {
+            let faces: Vec<_> = faces
+                .iter()
+                .cloned()
+                .map(opo_recipe::exact::PolyFace::new)
+                .collect();
+            Some(polyhedron_section(&faces, n, c, looking_x))
+        }
+        Body::FlatSolid { faces } if opo_recipe::convex::from_body(body).is_none() => {
             Some(polyhedron_section(faces, n, c, looking_x))
         }
         _ => {

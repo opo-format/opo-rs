@@ -44,6 +44,10 @@ fn points(b: &Body, out: &mut Vec<[f64; 3]>) -> bool {
             true
         }
         Body::Polyhedron { faces } => {
+            faces.iter().for_each(|f| out.extend(f.iter().copied()));
+            true
+        }
+        Body::FlatSolid { faces } => {
             faces
                 .iter()
                 .for_each(|f| out.extend(f.outer.iter().copied()));

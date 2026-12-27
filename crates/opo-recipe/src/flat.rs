@@ -2,7 +2,7 @@
 //!
 //! With the evaluation option `flat_solids` set to `closed` ([`FlatSolids::Closed`]), a
 //! `difference` or `union` body whose faces are all flat is worked out by the engine and
-//! returned as closed polyhedra ([`Body::Polyhedron`]) in place of the boolean. The work is
+//! returned as closed polyhedra ([`Body::FlatSolid`]) in place of the boolean. The work is
 //! done on the convex pieces the engine already cuts exactly ([`exact_pieces`]):
 //!
 //! 1. pieces that share a face area of positive size are one connected piece; pieces that
@@ -23,7 +23,7 @@ use std::collections::HashMap;
 use geo::{Area, BooleanOps, Coord, LineString, MultiPolygon, Polygon};
 
 use crate::convex::{Convex, exact_pieces};
-use crate::exact::{Body, PolyFace, area_vector, polyhedron_volume};
+use crate::exact::{Body, PolyFace, area_vector, flat_solid_volume};
 
 type V = [f64; 3];
 
@@ -128,7 +128,7 @@ fn why_not(body: &Body) -> String {
             "it holds a loft body, which the engine does not cut into flat faces".into()
         }
         Body::Face { .. } => "it holds a face, which has no volume".into(),
-        Body::Polyhedron { .. } => "it holds a polyhedron".into(),
+        Body::FlatSolid { .. } | Body::Polyhedron { .. } => "it holds a polyhedron".into(),
         Body::Union { of } => of
             .iter()
             .map(|b| (b, why_not(b)))
@@ -533,11 +533,11 @@ fn assemble(faces: Vec<(usize, Vec<Vec<V>>)>, want_volume: f64) -> Result<Body, 
         })
         .collect();
     check(&idf, &pts, &faces, want_volume)?;
-    Ok(Body::Polyhedron { faces })
+    Ok(Body::FlatSolid { faces })
 }
 
 /// The checks made on the output (proposal 0060): loops of three points at least, flat within
-/// 1e-9 m, closed, outward, the volume of the pieces. A failure is an engine error.
+/// 1e-8 m, closed, outward, the volume of the pieces. A failure is an engine error.
 fn check(idf: &[IdFace], pts: &[V], faces: &[PolyFace], want_volume: f64) -> Result<(), String> {
     for (i, f) in faces.iter().enumerate() {
         if f.loops().any(|l| l.len() < 3) {
@@ -591,7 +591,7 @@ fn check(idf: &[IdFace], pts: &[V], faces: &[PolyFace], want_volume: f64) -> Res
             return Err("the shell is not closed: an edge has no face on its other side".into());
         }
     }
-    let v = polyhedron_volume(faces);
+    let v = flat_solid_volume(faces);
     if v <= 1e-12 {
         return Err(format!(
             "the faces do not look outwards or the solid has no volume ({v} m3)"
@@ -779,7 +779,7 @@ pub fn close(body: &Body) -> Result<Closing, String> {
         }
         let body = assemble(faces, want)?;
         let low = match &body {
-            Body::Polyhedron { faces } => faces
+            Body::FlatSolid { faces } => faces
                 .iter()
                 .flat_map(|f| f.outer.iter().copied())
                 .min_by(|a, b| {
@@ -833,7 +833,7 @@ mod tests {
             Closing::Closed(v) => v
                 .into_iter()
                 .map(|b| match b {
-                    Body::Polyhedron { faces } => faces,
+                    Body::FlatSolid { faces } => faces,
                     other => panic!("{other:?}"),
                 })
                 .collect(),
@@ -859,7 +859,7 @@ mod tests {
         assert_eq!(p.len(), 1);
         assert_eq!(p[0].len(), 8, "bottom, top, six sides");
         assert!(p[0].iter().all(|f| f.inner.is_empty()));
-        assert!((polyhedron_volume(&p[0]) - 3.0).abs() < 1e-12);
+        assert!((flat_solid_volume(&p[0]) - 3.0).abs() < 1e-12);
         assert_eq!(corners(&p[0]), 12);
     }
 
@@ -873,7 +873,7 @@ mod tests {
         assert_eq!(p.len(), 1);
         assert_eq!(p[0].len(), 10);
         assert_eq!(p[0].iter().filter(|f| f.inner.len() == 1).count(), 2);
-        assert!((polyhedron_volume(&p[0]) - 3.0).abs() < 1e-12);
+        assert!((flat_solid_volume(&p[0]) - 3.0).abs() < 1e-12);
     }
 
     #[test]
@@ -888,7 +888,7 @@ mod tests {
         assert_eq!(p.len(), 1);
         assert_eq!(p[0].len(), 6);
         assert_eq!(corners(&p[0]), 8);
-        assert!((polyhedron_volume(&p[0]) - 2.0).abs() < 1e-12);
+        assert!((flat_solid_volume(&p[0]) - 2.0).abs() < 1e-12);
     }
 
     #[test]
@@ -899,8 +899,8 @@ mod tests {
         );
         let p = polys(close(&b).unwrap());
         assert_eq!(p.len(), 2);
-        assert!((polyhedron_volume(&p[0]) - 1.0).abs() < 1e-12);
-        assert!((polyhedron_volume(&p[1]) - 1.5).abs() < 1e-12);
+        assert!((flat_solid_volume(&p[0]) - 1.0).abs() < 1e-12);
+        assert!((flat_solid_volume(&p[1]) - 1.5).abs() < 1e-12);
     }
 
     #[test]
@@ -939,7 +939,7 @@ mod tests {
         assert_eq!(p.len(), 1);
         assert_eq!(p[0].len(), 14);
         assert_eq!(p[0].iter().filter(|f| f.inner.len() == 2).count(), 2);
-        assert!((polyhedron_volume(&p[0]) - 2.8).abs() < 1e-12);
+        assert!((flat_solid_volume(&p[0]) - 2.8).abs() < 1e-12);
     }
 
     #[test]
@@ -954,7 +954,7 @@ mod tests {
         assert_eq!(p.len(), 1);
         assert_eq!(p[0].len(), 8);
         assert_eq!(corners(&p[0]), 12);
-        assert!((polyhedron_volume(&p[0]) - 2.4).abs() < 1e-12);
+        assert!((flat_solid_volume(&p[0]) - 2.4).abs() < 1e-12);
     }
 
     #[test]
@@ -990,7 +990,7 @@ mod tests {
         assert_eq!(p[0].len(), 7);
         assert_eq!(corners(&p[0]), 10);
         let want = 3.2 - 0.02 * 3f64.sqrt();
-        assert!((polyhedron_volume(&p[0]) - want).abs() < 1e-9);
+        assert!((flat_solid_volume(&p[0]) - want).abs() < 1e-9);
     }
 
     #[test]
@@ -1005,7 +1005,7 @@ mod tests {
         };
         let m = body.mapped(&|p| [-p[0], p[1], p[2]]);
         assert!((m.volume() - 3.0).abs() < 1e-12);
-        let Body::Polyhedron { faces } = &m else {
+        let Body::FlatSolid { faces } = &m else {
             panic!()
         };
         let mut w = Weld::new();

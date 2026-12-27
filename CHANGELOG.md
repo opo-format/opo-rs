@@ -6,6 +6,14 @@ The rules for what is listed and when it may break are in [BREAKING-CHANGES.md](
 
 For a longer walk through a move, see [upgrading-the-engine.md](https://github.com/opo-format/opo/blob/main/docs/applications/upgrading-the-engine.md) in the standard.
 
+## Unreleased
+
+No change to the Rust API that breaks a build: everything below is added, and what slipped into 0.6.0 stays as released.
+
+**New: the evaluation option `flat_solids`** (proposal 0060, opo-rs#369). With `Context::new().with_flat_solids(FlatSolids::Closed)` (or `Input::with_flat_solids` in `opo-recipe`, or `"context": {"flat_solids": "closed"}` in the spec of `opo exact`), a `difference`, or the solids of one `union` step, whose faces are all flat comes back from `Evaluated::model` as closed solids in place of the boolean: one new `Body::FlatSolid` for each connected piece (a cut that splits the solid gives several parts, with the material, part and category of the item, ordered by the lowest corner). Its `faces` are `Vec<PolyFace>` (an outer loop and inner loops each); coplanar faces are merged, a face with an opening is one face with inner loops, and only real corners are vertices. The standard calls this a "polyhedron body"; in Rust and in the JSON of `opo exact` its name is `FlatSolid` / `"kind": "flat_solid"`, so the `Body::Polyhedron` of 0.6.0 keeps its name and its shape. A body with a curved face, or that cannot be cut exactly, stays as it is and `Evaluated::warnings` says so, naming the body and the reason. The default, `FlatSolids::AsGiven`, changes no result. Volumes with `closed` equal those as given (a `union` step whose solids overlap counts the shared space once). Flatness and welding are 1e-8 m. **Do:** nothing, unless you want it; if you do, build each `Body::FlatSolid` with your kernel's solid from faces (outer loop counter-clockwise, inner loops clockwise, as seen from outside) and sew the loops as given. `Body`, `Context` and `Input` are `#[non_exhaustive]`, so the new variant and field break no code that has a catch-all arm. IFC writes a `FlatSolid` as an `IfcFacetedBrep` with an `IfcFaceBound` for each inner loop.
+
+**Deprecated: the recipe step `polyhedron(faces)`** (added in 0.6.0 by mistake; it is not in the standard, and an author cannot type faces into an object). It still evaluates exactly as in 0.6.0, with `Body::Polyhedron { faces: Vec<Vec<[f64; 3]>> }`, `opo_recipe::exact::polyhedron_check` and `polyhedron_volume`, but each evaluation that runs it now adds an `Evaluation.warnings` entry: "use evaluation option flat_solids: closed; the step polyhedron(faces) is deprecated and may be removed in a later release". It may be removed in a later release that is listed as breaking. **Do:** if an object uses the step, build the solid from a difference or union and ask for `flat_solids: closed`.
+
 ## 0.6.1
 
 A patch for 0.6.0: no change to the Rust API that breaks a build. Go from 0.6.0 to this version by changing the version number.

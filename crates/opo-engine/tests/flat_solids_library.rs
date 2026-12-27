@@ -130,7 +130,7 @@ fn the_volume_is_the_same_with_the_option_on_and_off() {
                 }
                 closed_parts += c
                     .iter()
-                    .filter(|p| matches!(p.body, opo_engine::Body::Polyhedron { .. }))
+                    .filter(|p| matches!(p.body, opo_engine::Body::FlatSolid { .. }))
                     .count();
             }
             for w in closed

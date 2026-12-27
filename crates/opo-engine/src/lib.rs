@@ -109,7 +109,7 @@ pub struct Context {
     pub cut_height: f64,
     /// The evaluation option `flat_solids` (proposal 0060): with [`FlatSolids::Closed`] a
     /// difference or union of solids with flat faces only comes back as closed polyhedra
-    /// ([`Body::Polyhedron`]), one for each connected piece, from [`Evaluated::model`]. The
+    /// ([`Body::FlatSolid`]), one for each connected piece, from [`Evaluated::model`]. The
     /// default, [`FlatSolids::AsGiven`], changes nothing.
     pub flat_solids: FlatSolids,
 }

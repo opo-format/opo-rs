@@ -714,6 +714,15 @@ pub fn bounds(body: &Body) -> Option<([f64; 3], [f64; 3])> {
             }
             // The corners of a polyhedron bound it.
             Body::Polyhedron { faces } => {
+                for q in faces.iter().flatten() {
+                    *any = true;
+                    for k in 0..3 {
+                        lo[k] = lo[k].min(q[k]);
+                        hi[k] = hi[k].max(q[k]);
+                    }
+                }
+            }
+            Body::FlatSolid { faces } => {
                 for q in faces.iter().flat_map(|f| f.outer.iter()) {
                     *any = true;
                     for k in 0..3 {
