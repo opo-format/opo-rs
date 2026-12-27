@@ -3123,17 +3123,22 @@ impl Measured {
     /// The volume of the parts, and their weight where every part's material has a density.
     /// The solids are written uncut, so gross and net are the same.
     fn of_parts(ev: &Evaluated<'_>, parts: &[Part]) -> Measured {
-        let volume: f64 = parts.iter().map(|p| p.body.volume()).sum();
+        // What each part adds to the parts before it: parts set into each other (hardware in
+        // a sash) share space, which is counted once, with the part that comes first (opo-rs#441).
+        let bodies: Vec<&Body> = parts.iter().map(|p| &p.body).collect();
+        let shares = opo_recipe::exact::union_shares(&bodies)
+            .unwrap_or_else(|| bodies.iter().map(|b| b.volume()).collect());
+        let volume: f64 = shares.iter().sum();
         let materials = &ev.object().definition().materials;
         let mut weight = Some(0.0);
-        for p in parts {
+        for (p, share) in parts.iter().zip(&shares) {
             let density = p
                 .material
                 .as_ref()
                 .and_then(|k| materials.iter().flatten().find(|(m, _)| m == k))
                 .and_then(|(_, m)| m.density);
             weight = match (weight, density) {
-                (Some(w), Some(d)) => Some(w + d * p.body.volume()),
+                (Some(w), Some(d)) => Some(w + d * share),
                 _ => None,
             };
         }
