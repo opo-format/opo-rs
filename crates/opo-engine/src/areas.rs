@@ -255,20 +255,38 @@ fn framed_footprint(
     let (llo, lhi) = opo_recipe::chord::bounds(&local).ok_or_else(|| Error("no layer".into()))?;
     let void = a.object.void()?.ok_or_else(|| Error("no void".into()))?;
     let (vlo, vhi) = opo_recipe::chord::bounds(&void).ok_or_else(|| Error("no void".into()))?;
-    let (z0, z1) = (llo[2].max(vlo[2]), lhi[2].min(vhi[2]));
-    let section = opo_recipe::host::void_footprint(
-        &a.object.object.def,
-        &a.object.ev,
-        [0.0, 0.0],
-        [1.0, 0.0],
-        0.0,
-        (vlo[2] + vhi[2]) / 2.0,
-    )
-    .map_err(err)?;
+    // The depth runs along the object's z, or for an object drawn as for a wall along its y;
+    // the section is then the outline of the opening seen along it (its bounds).
+    let wall = frame.wall_axes;
+    let d = if wall { 1 } else { 2 };
+    let (z0, z1) = (llo[d].max(vlo[d]), lhi[d].min(vhi[d]));
+    let section = if wall {
+        let r = Polygon::new(
+            LineString::from(vec![
+                [vlo[0], vlo[2]],
+                [vhi[0], vlo[2]],
+                [vhi[0], vhi[2]],
+                [vlo[0], vhi[2]],
+            ]),
+            vec![],
+        );
+        MultiPolygon(vec![r])
+    } else {
+        opo_recipe::host::void_footprint(
+            &a.object.object.def,
+            &a.object.ev,
+            [0.0, 0.0],
+            [1.0, 0.0],
+            0.0,
+            (vlo[2] + vhi[2]) / 2.0,
+        )
+        .map_err(err)?
+    };
     let world = |p: [f64; 2], z: f64| -> [f64; 2] {
+        let q = if wall { [p[0], z, p[1]] } else { [p[0], p[1], z] };
         [
-            m[0][0] * p[0] + m[0][1] * p[1] + m[0][2] * z + m[0][3],
-            m[1][0] * p[0] + m[1][1] * p[1] + m[1][2] * z + m[1][3],
+            m[0][0] * q[0] + m[0][1] * q[1] + m[0][2] * q[2] + m[0][3],
+            m[1][0] * q[0] + m[1][1] * q[1] + m[1][2] * q[2] + m[1][3],
         ]
     };
     let mut out = MultiPolygon::<f64>(Vec::new());

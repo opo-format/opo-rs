@@ -53,9 +53,21 @@ pub struct RoofFrame {
     /// The direction of the edge, along which `pos[0]` is measured (it may be the opposite of
     /// `x`).
     pub edge_dir: [f64; 3],
+    /// The object is drawn as for a wall (`host.frame: "wall"`): its x is its width, its y its
+    /// depth through the roof, outwards, and its z up the slope. Its x then runs the other way
+    /// along the eaves, so the object is turned, not mirrored.
+    pub wall_axes: bool,
 }
 
 impl RoofFrame {
+    /// The same frame for an object drawn with the axes of a wall object (`host.frame:
+    /// "wall"`): x its width, y its depth outwards, z up the slope.
+    #[must_use]
+    pub fn with_wall_axes(mut self) -> Self {
+        self.wall_axes = true;
+        self
+    }
+
     /// The values the face gives an object placed in it (proposal 0061 §3), for the inputs of
     /// the object that read them with `from:`.
     pub fn provides(&self) -> Map<String, Json> {
@@ -73,6 +85,11 @@ impl RoofFrame {
         };
         m.insert("thickness".into(), Json::from(t));
         m.insert("curved".into(), Json::from(false));
+        // What an object drawn for a wall reads: the depth of the roof round its origin on the
+        // top surface (outwards is positive) and the slope.
+        m.insert("pitch".into(), Json::from(self.slope_angle));
+        m.insert("y_min".into(), Json::from(-self.thickness));
+        m.insert("y_max".into(), Json::from(0.0));
         // In the object's own coordinates its origin is on the top surface (a roof window
         // stands square to the slope): the top is 0 and the underside one thickness below.
         // A vertical object stands in the world's z: these two are then the roof's own heights
@@ -106,6 +123,13 @@ impl RoofFrame {
         let (s, c) = angle.to_radians().sin_cos();
         let (x, y, z) = if self.vertical {
             ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0])
+        } else if self.wall_axes {
+            // x against the eaves direction, y out of the face, z up the slope: a turn.
+            (
+                [-self.x[0], -self.x[1], -self.x[2]],
+                self.z,
+                self.y,
+            )
         } else {
             (self.x, self.y, self.z)
         };
@@ -359,5 +383,6 @@ pub fn roof_frame(
         vertical,
         pos: [along, up],
         edge_dir: a,
+        wall_axes: false,
     })
 }
