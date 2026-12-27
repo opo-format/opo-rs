@@ -1,0 +1,164 @@
+//! A slab opened by an object (proposal 0068): `opened_by` on the element and `slab_cut` on the
+//! object's placement decide whether the slab has the object's own outline cut, an edited
+//! outline, or no cut, and what the user is warned about.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde_json::{Value, json};
+
+fn spec_dir() -> PathBuf {
+    std::env::var_os("OPO_SPEC_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../opo-spec"))
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap() {
+        let e = e.unwrap();
+        let t = to.join(e.file_name());
+        if e.file_type().unwrap().is_dir() {
+            copy_dir(&e.path(), &t);
+        } else {
+            std::fs::copy(e.path(), t).unwrap();
+        }
+    }
+}
+
+/// A library root with the slab template and a door that has an upper opening, a 3 x 2 m
+/// rectangle round its origin.
+fn root(name: &str) -> PathBuf {
+    let fixtures = spec_dir().join("conformance/fixtures");
+    let root = std::env::temp_dir().join(format!("opo-slabcut-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    copy_dir(
+        &fixtures.join("library/templates/IfcSlab"),
+        &root.join("library/templates/IfcSlab"),
+    );
+    let door = fixtures.join("examples/door/single-swing-door/object.ifcx");
+    let mut doc: Value = serde_json::from_slice(&std::fs::read(door).unwrap()).unwrap();
+    let attrs = &mut doc["data"][1]["attributes"];
+    attrs["opo::recipe"].as_array_mut().unwrap().push(json!({
+        "id": "open_upper", "op": "rectangle", "plane": "xy",
+        "args": {"min": "[-1, -1]", "max": "[2, 1]"}}));
+    attrs["opo::host"]["slab_opening"] = json!({"upper": "open_upper"});
+    let dir = root.join("library/objects/test-door");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("object.ifcx"), serde_json::to_vec(&doc).unwrap()).unwrap();
+    root
+}
+
+/// The scene: a 6 x 4 m slab opened by the door-shaped object placed at (4, 4).
+fn scene(root: &Path, slab_cut: Option<Value>) -> Value {
+    let mut object = json!({"folder": "library/objects/test-door", "at": [4.0, 4.0], "angle": 0.0});
+    if let Some(c) = slab_cut {
+        object["slab_cut"] = json!({ "upper": c });
+    }
+    json!({
+        "root": root,
+        "walls": [],
+        "elements": [{"folder": "library/templates/IfcSlab",
+            "inputs": {"boundary": [[0, 0], [12, 0], [12, 9], [0, 9]]},
+            "opened_by": [{"object": 0, "level": "upper"}]}],
+        "objects": [object],
+        "context": {"level_elevation": 0.0, "level_height": 3.0}
+    })
+}
+
+/// Draw the scene; the drawing and what was said on stderr.
+fn run(root: &Path, spec: &Value, name: &str) -> (String, String) {
+    let file = root.join(format!("{name}.json"));
+    let out = root.join(format!("{name}.svg"));
+    std::fs::write(&file, spec.to_string()).unwrap();
+    let r = Command::new(env!("CARGO_BIN_EXE_opo"))
+        .args(["scene", file.to_str().unwrap(), "-o", out.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    (
+        std::fs::read_to_string(out).unwrap(),
+        String::from_utf8_lossy(&r.stderr).into_owned(),
+    )
+}
+
+const AUTO: [[f64; 2]; 4] = [[-1.0, -1.0], [2.0, -1.0], [2.0, 1.0], [-1.0, 1.0]];
+
+#[test]
+fn no_setting_and_none_leave_the_slab_whole_and_auto_and_edited_cut_it() {
+    let root = root("modes");
+    let (none, w) = run(&root, &scene(&root, None), "none");
+    assert!(w.is_empty(), "{w}");
+    let (off, _) = run(
+        &root,
+        &scene(
+            &root,
+            Some(json!({"mode": "none", "outline": [AUTO], "auto_outline": [AUTO]})),
+        ),
+        "off",
+    );
+    assert_eq!(none, off, "none cuts nothing, a stored outline or not");
+    let (auto, w) = run(&root, &scene(&root, Some(json!({"mode": "auto"}))), "auto");
+    assert!(w.is_empty(), "{w}");
+    assert_ne!(auto, none, "the automatic cut changes the drawing");
+    let bigger = json!([[-1.0, -1.0], [3.0, -1.0], [3.0, 1.0], [-1.0, 1.0]]);
+    let (edited, w) = run(
+        &root,
+        &scene(
+            &root,
+            Some(json!({"mode": "edited", "outline": [bigger], "auto_outline": [AUTO]})),
+        ),
+        "edited",
+    );
+    assert!(w.is_empty(), "same object, outline covers it: {w}");
+    assert_ne!(edited, auto, "the edited cut is the one drawn");
+}
+
+#[test]
+fn moving_and_turning_the_object_takes_the_edited_cut_with_it_without_a_warning() {
+    let root = root("move");
+    let bigger = json!([[-1.0, -1.0], [3.0, -1.0], [3.0, 1.0], [-1.0, 1.0]]);
+    let mut s = scene(
+        &root,
+        Some(json!({"mode": "edited", "outline": [bigger], "auto_outline": [AUTO]})),
+    );
+    s["objects"][0]["at"] = json!([7.0, 5.0]);
+    s["objects"][0]["angle"] = json!(90.0);
+    let (_, w) = run(&root, &s, "moved");
+    assert!(
+        w.is_empty(),
+        "no \"changed\" warning after a move and a turn: {w}"
+    );
+}
+
+#[test]
+fn an_edited_cut_warns_about_a_changed_object_and_an_uncovered_opening() {
+    let root = root("warn");
+    let small = json!([[-1.0, -1.0], [0.0, -1.0], [0.0, 1.0], [-1.0, 1.0]]);
+    let longer = json!([[-1.0, -1.0], [3.0, -1.0], [3.0, 1.0], [-1.0, 1.0]]);
+    let (_, w) = run(
+        &root,
+        &scene(
+            &root,
+            Some(json!({"mode": "edited", "outline": [small], "auto_outline": [longer]})),
+        ),
+        "warn",
+    );
+    assert!(w.contains("changed since"), "{w}");
+    assert!(w.contains("uncovered"), "{w}");
+}
+
+#[test]
+fn an_edited_cut_too_small_for_the_object_says_the_slab_shares_space_with_it() {
+    let root = root("shares");
+    let small = json!([[0.0, 0.0], [2.0, 0.0], [2.0, 1.0], [0.0, 1.0]]);
+    let (_, w) = run(
+        &root,
+        &scene(
+            &root,
+            Some(json!({"mode": "edited", "outline": [small], "auto_outline": [AUTO]})),
+        ),
+        "shares",
+    );
+    assert!(w.contains("shares") && w.contains("too small"), "{w}");
+}
