@@ -283,7 +283,11 @@ fn framed_footprint(
         .map_err(err)?
     };
     let world = |p: [f64; 2], z: f64| -> [f64; 2] {
-        let q = if wall { [p[0], z, p[1]] } else { [p[0], p[1], z] };
+        let q = if wall {
+            [p[0], z, p[1]]
+        } else {
+            [p[0], p[1], z]
+        };
         [
             m[0][0] * q[0] + m[0][1] * q[1] + m[0][2] * q[2] + m[0][3],
             m[1][0] * q[0] + m[1][1] * q[1] + m[1][2] * q[2] + m[1][3],

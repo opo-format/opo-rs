@@ -1120,7 +1120,14 @@ pub(crate) fn area_frame(
         .and_then(|h| h.extra.get("direction"))
         .and_then(|d| d.as_str())
         == Some("vertical");
+    let wall = object
+        .definition()
+        .host
+        .as_ref()
+        .and_then(|h| h.extra.get("frame"))
+        .and_then(|d| d.as_str())
+        == Some("wall");
     opo_engine::roof_frame(roof, face, num("up"), num("along"), vertical)
-        .map(Some)
+        .map(|f| Some(if wall { f.with_wall_axes() } else { f }))
         .map_err(|e| e.to_string())
 }

@@ -213,3 +213,36 @@ fn a_window_across_the_ridge_is_refused_with_its_name_and_the_edge() {
     // The roof is not cut.
     near(s.elements[0].body.volume(), gross, 1e-9);
 }
+
+#[test]
+fn an_object_drawn_for_a_wall_is_turned_into_the_face_not_mirrored() {
+    let Some(build) = build() else { return };
+    let lib = Library::new(&build);
+    let roof = lib
+        .load(&build.join("library/objects/roof-pitched"))
+        .unwrap();
+    let r = roof
+        .evaluate(&lib, &gable(30.0), &boundary(), None)
+        .unwrap();
+    for e in [1, 3] {
+        let f = roof_frame(&r, RoofFace::Edge(e), 1.0, 2.0, false)
+            .unwrap()
+            .with_wall_axes();
+        let m = f.matrix(0.0);
+        // The columns are the object's x, y, z in the world: a rotation (determinant +1),
+        // y out of the face, z up the slope.
+        let col = |j: usize| [m[0][j], m[1][j], m[2][j]];
+        let (x, y, z) = (col(0), col(1), col(2));
+        let cross = [
+            x[1] * y[2] - x[2] * y[1],
+            x[2] * y[0] - x[0] * y[2],
+            x[0] * y[1] - x[1] * y[0],
+        ];
+        for k in 0..3 {
+            near(cross[k], z[k], 1e-9);
+            near(y[k], f.z[k], 1e-9);
+            near(z[k], f.y[k], 1e-9);
+        }
+        assert!(z[2] > 0.0 && y[2] > 0.0);
+    }
+}

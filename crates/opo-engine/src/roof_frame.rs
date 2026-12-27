@@ -125,11 +125,7 @@ impl RoofFrame {
             ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0])
         } else if self.wall_axes {
             // x against the eaves direction, y out of the face, z up the slope: a turn.
-            (
-                [-self.x[0], -self.x[1], -self.x[2]],
-                self.z,
-                self.y,
-            )
+            ([-self.x[0], -self.x[1], -self.x[2]], self.z, self.y)
         } else {
             (self.x, self.y, self.z)
         };
