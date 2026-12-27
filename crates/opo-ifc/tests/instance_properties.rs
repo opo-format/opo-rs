@@ -142,6 +142,10 @@ fn instance_properties_follow_the_conformance_cases() {
         if let Some(dir) = std::env::var_os("OPO_DUMP_DIR") {
             std::fs::write(PathBuf::from(dir).join(format!("{id}.ifc")), &f).unwrap();
         }
+        if id == "the-instance-wins" {
+            // The file says that the instance replaced the object's own value.
+            assert!(f.contains("IsExternal is IFCBOOLEAN(.T.), the object's own value"));
+        }
         let props = properties(&f);
         for (name, v) in want["properties"].as_object().into_iter().flatten() {
             let (ty, got, _) = props

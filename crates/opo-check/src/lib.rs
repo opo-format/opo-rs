@@ -205,6 +205,7 @@ pub fn check_dir(dir: &Path, opts: &Options) -> Report {
     r.to_verify = to_verify(&docs);
     names(&def, &mut r.errors);
     property_sources(&def, &mut r.warnings);
+    never_filled_in(&def, &mut r.errors);
     components(&def, opts, &mut r.errors);
     if let Some(t) = opts.ifc {
         ifc_names(&def, t, &mut r.errors);
@@ -234,6 +235,84 @@ fn property_sources(def: &TypeDefinition, warnings: &mut Vec<String>) {
             if !in_keys && !in_params {
                 warnings.push(format!(
                     "opo::ifc.property_sets: {set}.{name} has no source (no {key} in opo::ifc.properties and no parameter {name})"
+                ));
+            }
+        }
+    }
+}
+
+/// The IFC properties OPO never fills in by itself (proposal 0070): a rating, a status or a
+/// reference is written only from what a person typed, in the project or in a text parameter
+/// that is empty by default.
+pub const NEVER_FILLED_IN: &[&str] = &[
+    "FireRating",
+    "AcousticRating",
+    "ThermalTransmittance",
+    "SecurityRating",
+    "Status",
+    "Reference",
+    "SmokeStop",
+    "FireExit",
+    "CombustionBehaviour",
+    "SurfaceSpreadOfFlame",
+    "Compartmentation",
+    "HandicapAccessible",
+    "WaterproofingRating",
+    "ThermalResistance",
+];
+
+/// Whether a JSON value, or a FEEL literal, says something (empty text and `null` do not).
+fn says_something(v: &Json) -> bool {
+    match v {
+        Json::Null => false,
+        Json::String(s) => {
+            let t = s.trim();
+            !(t.is_empty() || t == "null" || t == "\"\"")
+        }
+        _ => true,
+    }
+}
+
+/// Errors for an object that gives one of [`NEVER_FILLED_IN`] a default value: in
+/// `opo::ifc.properties` (`bsi::ifc::prop::<name>` or `<Set>.<name>`), or in a parameter of that
+/// name that feeds a listed property (proposal 0070).
+fn never_filled_in(def: &TypeDefinition, errs: &mut Vec<String>) {
+    for (key, expr) in def.ifc.properties.iter().flatten() {
+        let name = key.rsplit([':', '.']).next().unwrap_or(key);
+        if !NEVER_FILLED_IN.contains(&name) {
+            continue;
+        }
+        // A formula that is a parameter name takes that parameter's default.
+        let value = match expr {
+            Json::String(s) => def
+                .parameters
+                .iter()
+                .find(|p| p.name == s.trim())
+                .map_or(expr.clone(), |p| p.default.clone()),
+            lit => lit.clone(),
+        };
+        if says_something(&value) {
+            errs.push(format!(
+                "opo::ifc.properties: {key} gives {name} a value; OPO never fills it in (proposal 0070). Leave it out, or take it from a text parameter that is empty by default"
+            ));
+        }
+    }
+    let Some(Json::Object(sets)) = &def.ifc.property_sets else {
+        return;
+    };
+    for (set, names) in sets {
+        for name in names
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Json::as_str)
+            .filter(|n| NEVER_FILLED_IN.contains(n))
+        {
+            if let Some(p) = def.parameters.iter().find(|p| p.name == name)
+                && says_something(&p.default)
+            {
+                errs.push(format!(
+                    "opo::ifc.property_sets: {set}.{name} takes its value from parameter {name}, whose default is not empty; OPO never fills it in (proposal 0070)"
                 ));
             }
         }

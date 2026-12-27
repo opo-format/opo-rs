@@ -3204,8 +3204,18 @@ impl Writer {
         }
         let mut own: BTreeMap<String, Vec<(String, instance::Written)>> = BTreeMap::new();
         for (set, name, written) in resolved.set {
-            if let Some(props) = sets.get_mut(&set) {
-                props.remove(&name);
+            if let Some(props) = sets.get_mut(&set)
+                && let Some(typed_in) = props.remove(&name)
+                && let instance::Value::Single(v) = &written.value
+                && *v != typed_in
+            {
+                // The instance wins; say so, naming both (proposal 0070).
+                let note = format!(
+                    "{path}: ifc_properties {set}.{name} is {v}, the object's own value {typed_in} is not written"
+                );
+                if !self.notes.contains(&note) {
+                    self.notes.push(note);
+                }
             }
             self.thermal |= written.thermal;
             own.entry(set).or_default().push((name, written));
