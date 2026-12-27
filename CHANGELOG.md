@@ -14,6 +14,7 @@ No change to the Rust API that breaks a build: everything below is added, and wh
 
 **Deprecated: the recipe step `polyhedron(faces)`** (added in 0.6.0 by mistake; it is not in the standard, and an author cannot type faces into an object). It still evaluates exactly as in 0.6.0, with `Body::Polyhedron { faces: Vec<Vec<[f64; 3]>> }`, `opo_recipe::exact::polyhedron_check` and `polyhedron_volume`, but each evaluation that runs it now adds an `Evaluation.warnings` entry: "use evaluation option flat_solids: closed; the step polyhedron(faces) is deprecated and may be removed in a later release". It may be removed in a later release that is listed as breaking. **Do:** if an object uses the step, build the solid from a difference or union and ask for `flat_solids: closed`.
 
+- `opo section`: a free object takes `elevation` (metres above the level), as an object in an element does, so a bed on the first floor is drawn there.
 - Curtain walls drawn on a face (a gable or a sloping top): where a sloping head meets a jamb of another width, the joint is now a true mitre through the outer corner. Before, the cut was the bisector of the centre lines and left a step of a few millimetres when the widths differ (the library default: 50 mm head, 30 mm jamb). Equal widths and the apex of a gable are unchanged. No API change.
 - `Body::SpiralStep` and the recipe step `spiral_step` (proposal 0063): a ring sector with a flat top and a helical underside, exact volume, IFC as the screw solid less a half-space. `Body` is open-ended, so applications that match it need a wildcard arm and should name a part they cannot build. Sections and plans of a scene draw the steps behind the cut too, with the underside as one smooth surface.
 
@@ -23,12 +24,16 @@ A patch for 0.6.0: no change to the Rust API that breaks a build. Go from 0.6.0 
 
 ### Fixed
 
+- `opo scene --view roof` draws the roofs and what stands in them seen from above (eaves, ridges, hips, valleys, roof windows, chimneys). Sections and plans no longer draw a line where two bodies of one smooth surface meet (the joints between steps of a smooth stair underside).
 - Casings of arched and round heads on a curved wall are fitted to the wall again (#432). In 0.6.0 an early return added for speed (#402) stopped them being fitted: the arched double door shared about 2,700 cm³ with its wall. If you use arched or round doors and windows in curved walls, take this version.
 
 ### Visible changes since 0.6.0 (results, not the API)
 
 - Sections: `opo scene` sections show what lies beyond the cut and the objects in walls (#406); a section across a wall cuts the wall above and under an opening (#422); parts of one object in one material are one area (#424); a sheet keeps round walls and solids cut by solids, and names what it leaves out (#419).
 - IFC: parts of a decomposed object (a stair, for example) carry their own materials and named solids (#426); IFC 4 files use the nearest IFC 4 form of classes IFC 4 lacks (#421); the pavilion's walls follow the cone under the rounded roof corners (#415).
+- Sections and cut layers: an opening that does not reach the plan's cut height (a niche or a duct hole high in a wall) now takes its place out of `SceneWall::cut` (the layer solids the cut and the sections use). Before, those solids still filled the opening, so a section hatched inside the hole and `CutPart::volume` was too large by the opening. The layer volumes (`SceneWall::layer_volumes`), the wall's `body` and the IFC export were already right and do not change.
+- Plans: `Evaluated::plan_projects` and `Evaluated::plan_above_projects` say whether a plan also shows the edges below the cut seen from above. The `opo scene` command draws them for free objects (the steps below a stair's break line), and a free object entry with `"plan": "above"` is drawn as seen from the floor it arrives at (proposal 0057). That key is an instruction of the `opo` command's scene file, not of the standard.
+- Plans (`opo scene`): the reflected ceiling plan no longer draws the sides of door and window openings (the wall above them is whole at its cut); an object wholly above the plan's cut (an exit sign over a door) is drawn dashed; the texts of an object's plan (step numbers, `UP`, `DN`) are drawn.
 - Doors and windows hosted in a curtain wall, first slice of proposal 0059 (still a draft; #407). A door or window close to a corner post gives a warning (#420).
 
 ### Added
@@ -44,6 +49,9 @@ A patch for 0.6.0: no change to the Rust API that breaks a build. Go from 0.6.0 
 
 Upgrade from 0.5.0 straight to this version: the move is described, with before and after lines, in [upgrading-the-engine.md](https://github.com/opo-format/opo/blob/main/docs/applications/upgrading-the-engine.md). Some results and drawings do change, because this release also holds the fixes made since 0.5.0; they are listed below under "Visible changes since 0.5.0".
 
+- An object placed in a roof face now answers for the checks of its own rules: every check that does not hold at its place is a warning on the object, and one of error severity leaves the object out and the roof uncut. Before, a check was only reported for objects in walls. The warning for a vertical opening that stops below the top of the roof now also covers an object placed by face and distances, not only one standing where it is.
+- An object in a roof face reads two more values from it: `run_up` and `run_down`, the distances along the slope from its place to the upper edge (ridge, hip or valley) and to the lower edge (eaves) of the face (proposal 0061 §3). Nothing else changes.
+- A vertical object (`host.direction: vertical`) in a roof whose opening stops below the top of the roof over its place now gives a warning that names the object (`SceneObject::warnings`).
 - `opo section` of a scene cuts the host of objects placed in a roof, slab or covering (`element` objects, `face`/`face_at`), as `opo exact` does.
 - Objects in a face of a pitched roof (proposal 0061): `roof_frame` gives the frame of a face by edge number or plan point, `up` and `along`; `AreaPlacement::in_roof` places a roof window (square to the slope) or a vertical object on the roof; the roof is cut by the object's void, oblique or upright, with a warning that names the object and the edge when the opening crosses an edge (`SceneObject::warnings`). An object standing where it is cuts the roof as any other object does. In IFC a roof window fills its opening, a chimney or pipe that passes through only gets it (`host.direction: vertical`). `opo exact` reads `face`, `face_at`, `up`, `along`.
 - `opo ifc-objects BUILT_ROOT -o OUT_DIR [--schema ifc4x3|ifc4] [--variants] [--free] [ID...]` (CLI only, no API change) writes every built library object as IFC with the engine's volume beside it, so a library can test its objects against the IFC writer with the `opo` it pins. It replaces the `library_ifc` example, which is removed.

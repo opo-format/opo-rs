@@ -7,6 +7,7 @@
 //! void that passes through it a hole. A void outside a layer takes nothing from it.
 
 use opo_recipe::exact::{Body, Profile};
+use serde_json::Value as Json;
 
 use crate::{AreaPlacement, Error, Lod, SceneElement, SceneObject, cut_from, err};
 
@@ -22,6 +23,27 @@ pub(crate) fn place(
     host: &mut SceneElement,
     lod: Lod,
 ) -> Result<SceneObject, Error> {
+    // The checks of the object's rules that do not hold at its place in the roof. One of
+    // error severity leaves the object out and the roof uncut: its solids would be nonsense.
+    let mut failed = Vec::new();
+    let mut refused = false;
+    if a.frame.is_some() {
+        for c in a.object.object().definition().checks() {
+            if matches!(a.object.value(&c.expr), Ok(Json::Bool(false))) {
+                refused |= matches!(c.severity, opo_model::Severity::Error);
+                failed.push(c.message.clone());
+            }
+        }
+    }
+    if refused {
+        return Ok(SceneObject {
+            parts: Vec::new(),
+            symbols: Vec::new(),
+            plan_cut: Vec::new(),
+            void: None,
+            warnings: failed,
+        });
+    }
     let (sin, cos) = a.angle.to_radians().sin_cos();
     let (at, lift) = (a.at, a.elevation);
     let m = a.frame.as_ref().map(|f| f.matrix(a.angle));
@@ -71,16 +93,23 @@ pub(crate) fn place(
         .collect();
     // A curtain wall (proposal 0059) is not cut by the object's void: its hole is in its
     // grid, from the object's main opening.
-    let mut warnings = Vec::new();
+    let mut warnings = failed;
     if let Some(void) = void.as_ref().filter(|_| host.class != "IfcCurtainWall") {
         if a.frame.is_some() {
             if let Some(why) = roof_refusal(a, void) {
                 warnings.push(why);
             } else {
                 cut_host(a, host, void)?;
+                if let Some(why) = short_void(a, host, void) {
+                    warnings.push(why);
+                }
             }
         } else {
             cut_host(a, host, void)?;
+            // A chimney or pipe that stands where it is must reach the top of the roof.
+            if let Some(why) = short_void(a, host, void) {
+                warnings.push(why);
+            }
         }
     }
     Ok(SceneObject {
@@ -328,4 +357,47 @@ fn framed_footprint(
         }
     }
     Ok(out)
+}
+
+/// A void of a vertical object (`host.direction: vertical`) in a roof that stops below the
+/// roof over its own plan: the hole is then not through, which is almost never meant
+/// (proposal 0061). The warning names the object.
+fn short_void(a: &AreaPlacement<'_, '_>, host: &SceneElement, void: &Body) -> Option<String> {
+    if host.class != "IfcRoof" {
+        return None;
+    }
+    let vertical = a
+        .object
+        .object
+        .def
+        .host
+        .as_ref()
+        .and_then(|h| h.extra.get("direction"))
+        .and_then(|d| d.as_str())
+        == Some("vertical");
+    if !vertical {
+        return None;
+    }
+    let (lo, hi) = opo_recipe::chord::bounds(void)?;
+    // Everything over the void's plan, above where it stops.
+    let probe = Body::cuboid([lo[0], lo[1], hi[2]], [hi[0], hi[1], hi[2] + 100.0]);
+    let above: f64 = host
+        .layers
+        .iter()
+        .filter(|l| l.volume > 0.0)
+        .map(|l| {
+            let kept = cut_from(l.body.clone(), probe.clone());
+            (l.body.volume() - kept.volume()).max(0.0)
+        })
+        .sum();
+    if above <= 1e-6 {
+        return None;
+    }
+    let who = a
+        .label
+        .clone()
+        .unwrap_or_else(|| a.object.object.def.object.name.clone());
+    Some(format!(
+        "{who}: its opening stops below the top of the roof over its place, so the roof is not cut through; it must reach the highest point of the roof there"
+    ))
 }

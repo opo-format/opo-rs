@@ -616,3 +616,290 @@ fn the_steps_below_the_cut_of_a_stair_are_drawn_solid_in_plan() {
         "only {solid} solid lines across the steps below the cut"
     );
 }
+
+/// The floor the plan stands on shows the edge of its openings (a stair opening), seen from
+/// above, though the slab lies below the cut.
+#[test]
+fn the_opening_in_the_floor_is_drawn_in_plan() {
+    let Some(build) = library_build() else {
+        return;
+    };
+    let spec = json!({
+        "root": build,
+        "elements": [{"folder": "library/templates/IfcSlab",
+                      "values": {"elevation_offset": 0.0},
+                      "inputs": {"boundary": [[0, 0], [6, 0], [6, 4], [0, 4]],
+                                 "holes": [[[1, 1], [2, 1], [2, 3], [1, 3]]]}}],
+        "context": {"level_elevation": 3.0, "level_height": 3.0, "cut_height": 1.2},
+    });
+    let svg = plan("floor-opening", &spec);
+    assert!(
+        svg.contains("class=\"floor-opening-0\""),
+        "the slab's opening is not drawn"
+    );
+}
+
+/// An object in a face of a pitched roof (`face`, `face_at`, `up`, `along`) is in a section of
+/// the scene, as the chimney placed by `at` is.
+#[test]
+fn an_object_in_a_roof_face_is_in_the_section() {
+    let Some(build) = library_build() else {
+        return;
+    };
+    let section = |with_window: bool| {
+        let mut objects = Vec::new();
+        if with_window {
+            objects.push(
+                json!({"folder": "library/objects/window-roof", "element": 0,
+                                "face": 1, "face_at": [3, 1], "up": 1.4, "along": 2.5}),
+            );
+        }
+        let spec = json!({
+            "root": build,
+            "elements": [{"folder": "library/objects/roof-pitched",
+                          "values": {"form": "gable", "slope_mode": "angle", "slope": 30},
+                          "inputs": {"boundary": [[0, 0], [10, 0], [10, 6], [0, 6]]}}],
+            "objects": objects,
+        });
+        let file = std::env::temp_dir().join(format!(
+            "opo-roof-window-{}-{with_window}.json",
+            std::process::id()
+        ));
+        std::fs::write(&file, spec.to_string()).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_opo"))
+            .arg("section")
+            .arg(&file)
+            .args(["--axis", "y", "--at", "2.0"])
+            .output()
+            .unwrap();
+        std::fs::remove_file(&file).ok();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out.stdout.len()
+    };
+    assert!(
+        section(true) > section(false) + 1000,
+        "the roof window is not in the section"
+    );
+}
+
+/// An opening high in a wall (a niche for a duct) that does not reach the plan's cut height
+/// still stops the hatch of the wall in a section along the wall.
+#[test]
+fn an_opening_above_the_cut_height_is_cut_from_the_wall_in_section() {
+    let Some(build) = library_build() else {
+        return;
+    };
+    let section = |with_niche: bool| {
+        let mut objects = Vec::new();
+        if with_niche {
+            objects.push(
+                json!({"folder": "library/objects/opening-niche", "at": 0.45, "wall": 0,
+                                "values": {"width": 0.4, "height": 0.4, "sill_height": 3.17,
+                                           "depth": 0.216}}),
+            );
+        }
+        let b = json!([[-0.1, -0.1], [8.1, -0.1], [8.1, 2.1], [-0.1, 2.1]]);
+        let spec = json!({
+            "root": build,
+            "walls": [{"folder": "library/objects/wall-block",
+                       "inputs": {"path": [[4.0, 0.0], [4.0, 2.0]]},
+                       "values": {"top_mode": "unconnected", "unconnected_height": 3.6}}],
+            "objects": objects,
+            "elements": [{"folder": "library/objects/slab-concrete", "inputs": {"boundary": b},
+                          "values": {"elevation_offset": 0.0}}],
+        });
+        let file = std::env::temp_dir().join(format!(
+            "opo-niche-{}-{with_niche}.json",
+            std::process::id()
+        ));
+        std::fs::write(&file, spec.to_string()).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_opo"))
+            .arg("section")
+            .arg(&file)
+            .args(["--axis", "x", "--at", "4"])
+            .output()
+            .unwrap();
+        std::fs::remove_file(&file).ok();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out.stdout.len()
+    };
+    let (with, without) = (section(true), section(false));
+    assert!(
+        with.abs_diff(without) > 200,
+        "the niche changes nothing in the section ({with} against {without} bytes)"
+    );
+}
+
+/// A stair that arrives at this floor (`"plan": "above"`) is seen down the opening: every step
+/// solid, nothing dashed (proposal 0057). Its own floor's plan has the dashed steps above the cut.
+#[test]
+fn a_stair_arriving_at_the_floor_has_no_dashed_steps() {
+    let Some(build) = library_build() else {
+        return;
+    };
+    let dashed = |plan_key: Option<&str>| {
+        let mut stair = json!({"folder": "library/objects/stair-straight",
+                               "values": {"going_mode": "fixed", "going": 0.22},
+                               "at": [1.0, 6.0], "angle": 0.0});
+        if let Some(k) = plan_key {
+            stair["plan"] = json!(k);
+        }
+        let spec = json!({
+            "root": build,
+            "objects": [stair],
+            "context": {"level_elevation": 3.0, "level_height": 3.0, "cut_height": 1.2},
+        });
+        plan("stair-above", &spec)
+            .matches("stroke-dasharray")
+            .count()
+    };
+    assert!(
+        dashed(None) > 0,
+        "the plan of its own floor has dashed steps"
+    );
+    assert_eq!(
+        dashed(Some("above")),
+        0,
+        "the plan from above has dashed lines"
+    );
+}
+
+/// The texts of an object's plan (the numbers of the steps, `UP`) are on the scene plan.
+#[test]
+fn the_step_numbers_of_a_stair_are_on_the_scene_plan() {
+    let Some(build) = library_build() else {
+        return;
+    };
+    let spec = json!({
+        "root": build,
+        "objects": [{"folder": "library/objects/stair-straight",
+                     "values": {"going_mode": "fixed", "going": 0.22},
+                     "at": [1.0, 6.0], "angle": 0.0}],
+        "context": {"level_elevation": 0.0, "level_height": 3.0, "cut_height": 1.2},
+    });
+    let svg = plan("stair-numbers", &spec);
+    assert!(svg.contains(">1</text>") && svg.contains(">16</text>"));
+    assert!(svg.contains(">UP</text>"));
+}
+
+/// An object wholly above the plan's cut (an exit sign over a door) is drawn dashed.
+#[test]
+fn an_object_above_the_cut_is_dashed_in_plan() {
+    let Some(build) = library_build() else {
+        return;
+    };
+    let spec = json!({
+        "root": build,
+        "walls": [{"folder": "library/objects/wall-block",
+                   "inputs": {"path": [[0.0, 0.0], [5.0, 0.0]]},
+                   "values": {"top_mode": "unconnected", "unconnected_height": 3.0}}],
+        "objects": [{"folder": "library/objects/exit-sign", "wall": 0, "at": 2.0},
+                    {"folder": "library/objects/furniture-table", "at": [2.5, 2.0], "angle": 0.0}],
+        "context": {"level_elevation": 0.0, "level_height": 3.0, "cut_height": 1.2},
+    });
+    let svg = plan("exit-sign", &spec);
+    let start = svg
+        .find("<g class=\"wall-object-0\">")
+        .expect("the sign has plan lines");
+    let group = &svg[start..start + svg[start..].find("</g>").unwrap()];
+    assert!(group.contains("stroke-dasharray"), "{group}");
+}
+
+/// `--view roof` draws the roof seen from above: its edges and ridge, and what stands in it.
+#[test]
+fn the_roof_plan_has_the_roof_and_the_chimney() {
+    let Some(build) = library_build() else {
+        return;
+    };
+    let spec = json!({
+        "root": build,
+        "elements": [{"folder": "library/objects/roof-pitched",
+                      "values": {"form": "gable", "slope_mode": "angle", "slope": 30},
+                      "inputs": {"boundary": [[0, 0], [10, 0], [10, 6], [0, 6]]}}],
+        "objects": [{"folder": "library/objects/chimney-fireplace", "element": 0,
+                     "at": [7.5, 2.7],
+                     "values": {"rise": 2.1, "height_above_roof": 0.9, "fireplace": "none"}}],
+    });
+    let file = std::env::temp_dir().join(format!("opo-roof-plan-{}.json", std::process::id()));
+    std::fs::write(&file, spec.to_string()).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_opo"))
+        .arg("scene")
+        .arg(&file)
+        .args(["--view", "roof"])
+        .output()
+        .unwrap();
+    std::fs::remove_file(&file).ok();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let svg = String::from_utf8(out.stdout).unwrap();
+    let points = group_points(&svg, "roof");
+    // The eaves (10 by 6 m, and a little more for the overhang) and the chimney's stack.
+    let (min_x, max_x) = points
+        .iter()
+        .fold((f64::MAX, f64::MIN), |(a, b), p| (a.min(p[0]), b.max(p[0])));
+    assert!(max_x - min_x > 9.9, "the eaves are not drawn: {points:?}");
+    assert!(points.len() > 12, "the ridge and the chimney are not drawn");
+}
+
+/// A free object with `elevation` stands that many metres above the level in a section, as it
+/// does in 3D: a bed on the first floor is not drawn on the ground floor.
+#[test]
+fn a_free_object_with_an_elevation_is_drawn_higher_in_the_section() {
+    let Some(build) = library_build() else {
+        return;
+    };
+    let height = |elevation: f64| {
+        let spec = json!({
+            "root": build,
+            "walls": [{"folder": "library/objects/wall-block", "start": [0, 0], "end": [4, 0],
+                       "values": {}}],
+            "objects": [{"folder": "library/objects/furniture-table", "at": [2.0, 1.0],
+                         "elevation": elevation}],
+        });
+        let file = std::env::temp_dir().join(format!(
+            "opo-free-elevation-{}-{elevation}.json",
+            std::process::id()
+        ));
+        std::fs::write(&file, spec.to_string()).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_opo"))
+            .arg("section")
+            .arg(&file)
+            .args(["--axis", "x", "--at", "2.0"])
+            .output()
+            .unwrap();
+        std::fs::remove_file(&file).ok();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let svg = String::from_utf8(out.stdout).unwrap();
+        let vb = svg
+            .split("viewBox=\"")
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap();
+        vb.split_whitespace()
+            .nth(3)
+            .unwrap()
+            .parse::<f64>()
+            .unwrap()
+    };
+    assert!(
+        height(6.0) > height(0.0) + 2.0,
+        "the table stays on the ground floor"
+    );
+}
