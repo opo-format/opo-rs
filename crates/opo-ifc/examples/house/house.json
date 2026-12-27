@@ -566,10 +566,10 @@
     "run_length": 3.6
    },
    "at": [
-    6.05,
-    3.34
+    9.65,
+    3.89
    ],
-   "rotation": 0.0,
+   "rotation": 180.0,
    "storey": 0,
    "name": "Kitchen"
   },
