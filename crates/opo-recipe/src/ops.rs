@@ -1077,7 +1077,10 @@ fn difference_solids(a: &Value, b: &Value) -> Result<Value, Error> {
 /// Whether a body is, or contains, a loft body.
 fn has_loft_body(b: &Body) -> bool {
     match b {
-        Body::Loft { .. } | Body::Polyhedron { .. } | Body::SpiralStep { .. } => true,
+        Body::Loft { .. }
+        | Body::Polyhedron { .. }
+        | Body::FlatSolid { .. }
+        | Body::SpiralStep { .. } => true,
         Body::Union { of } => of.iter().any(has_loft_body),
         Body::Difference { from, minus } => has_loft_body(from) || minus.iter().any(has_loft_body),
         _ => false,

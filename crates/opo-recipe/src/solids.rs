@@ -287,7 +287,7 @@ fn validate(body: &Body) -> Result<(), String> {
              unions of them, are)"
                 .into(),
         ),
-        Body::Polyhedron { .. } => Err(
+        Body::FlatSolid { .. } | Body::Polyhedron { .. } => Err(
             "a polyhedron is not supported in a list yet (extrusions with straight edges, and \
              unions of them, are)"
                 .into(),
@@ -459,7 +459,7 @@ pub fn pieces(body: &Body) -> Result<Vec<Convex>, String> {
         }
         Body::Revolution { .. } => revolution_pieces(body),
         Body::Loft { .. } => Err("it contains a loft body".into()),
-        Body::Polyhedron { .. } => Err("it contains a polyhedron".into()),
+        Body::FlatSolid { .. } | Body::Polyhedron { .. } => Err("it contains a polyhedron".into()),
         Body::SpiralStep { .. } => Err("it contains a spiral step".into()),
         Body::Face { .. } => Err("it contains a face".into()),
     }

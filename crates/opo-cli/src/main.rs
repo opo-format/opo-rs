@@ -679,7 +679,7 @@ fn walls(args: &[String]) -> Result<bool, String> {
 /// face gives a segment where it meets the plane; the segments are chained into rings, and a
 /// ring inside an odd number of others is a hole.
 fn polyhedron_section(
-    faces: &[Vec<[f64; 3]>],
+    faces: &[opo_recipe::exact::PolyFace],
     n: [f64; 3],
     c: f64,
     looking_x: bool,
@@ -693,7 +693,11 @@ fn polyhedron_section(
     };
     let key = |q: [f64; 2]| ((q[0] * 1e6).round() as i64, (q[1] * 1e6).round() as i64);
     let mut segs: Vec<([f64; 2], [f64; 2])> = Vec::new();
-    for f in faces {
+    // Each loop of a face, the outer one and the holes, meets the plane in its own segments.
+    for f in faces
+        .iter()
+        .flat_map(|face| std::iter::once(&face.outer).chain(face.inner.iter()))
+    {
         let d: Vec<f64> = f
             .iter()
             .map(|p| n[0] * p[0] + n[1] * p[1] + n[2] * p[2] - c)
@@ -943,7 +947,10 @@ fn body_section(
         }
         // A hollow profile turned about an axis (a bend of a pipe), as small flat faces.
         Body::Revolution { holes, .. } if !holes.is_empty() => Some(polyhedron_section(
-            &revolution_faces(body)?,
+            &revolution_faces(body)?
+                .into_iter()
+                .map(opo_recipe::exact::PolyFace::new)
+                .collect::<Vec<_>>(),
             n,
             c,
             looking_x,
@@ -951,6 +958,14 @@ fn body_section(
         // A closed solid of flat faces (a swept hollow pipe): the plane's cut through every face,
         // joined into rings.
         Body::Polyhedron { faces } if opo_recipe::convex::from_body(body).is_none() => {
+            let faces: Vec<_> = faces
+                .iter()
+                .cloned()
+                .map(opo_recipe::exact::PolyFace::new)
+                .collect();
+            Some(polyhedron_section(&faces, n, c, looking_x))
+        }
+        Body::FlatSolid { faces } if opo_recipe::convex::from_body(body).is_none() => {
             Some(polyhedron_section(faces, n, c, looking_x))
         }
         _ => {

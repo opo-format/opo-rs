@@ -47,6 +47,12 @@ fn points(b: &Body, out: &mut Vec<[f64; 3]>) -> bool {
             faces.iter().for_each(|f| out.extend(f.iter().copied()));
             true
         }
+        Body::FlatSolid { faces } => {
+            faces
+                .iter()
+                .for_each(|f| out.extend(f.outer.iter().copied()));
+            true
+        }
         Body::SpiralStep { .. } => match spiral_step_pieces(b, 5.0, 0.0) {
             Some(p) => {
                 for c in &p {
