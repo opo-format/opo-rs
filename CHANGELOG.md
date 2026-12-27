@@ -8,6 +8,7 @@ For a longer walk through a move, see [upgrading-the-engine.md](https://github.c
 
 ## Unreleased
 
+- `opo scene` (sheet) and `opo section` print a warning when an opening does not fit in its straight wall: above the top, below the bottom or past an end. The opening is still cut as given. (`SceneWall::notes`)
 - `opo scene`: a stair going up from a floor and the same stair arriving from below (`"plan": "above"`, same place and turn) are drawn as one plan: the flight up to the break line with UP, then the stair from below with DN. Nothing is drawn or numbered twice.
 - `opo section`: a free object takes `elevation` (metres above the level), as an object in an element does, so a bed on the first floor is drawn there.
 - Curtain walls drawn on a face (a gable or a sloping top): where a sloping head meets a jamb of another width, the joint is now a true mitre through the outer corner. Before, the cut was the bisector of the centre lines and left a step of a few millimetres when the widths differ (the library default: 50 mm head, 30 mm jamb). Equal widths and the apex of a gable are unchanged. No API change.

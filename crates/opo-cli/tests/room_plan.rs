@@ -948,3 +948,34 @@ fn a_stair_up_and_the_same_stair_arriving_are_one_plan() {
         assert_eq!(count(t), 1, "{t} is drawn {} times", count(t));
     }
 }
+
+/// An opening that goes past the end of its wall, or above its top, is cut as given and the
+/// scene says it does not fit.
+#[test]
+fn an_opening_that_does_not_fit_in_its_wall_is_reported() {
+    let Some(build) = library_build() else {
+        return;
+    };
+    let run = |at: f64| {
+        let spec = json!({
+            "root": build,
+            "walls": [{"folder": "library/objects/wall-block", "values": {},
+                       "inputs": {"path": [[0, 0], [4, 0]]}}],
+            "objects": [{"folder": "library/objects/window-casement", "values": {},
+                         "wall": 0, "at": at}],
+            "elements": [{"folder": "library/templates/IfcSlab", "values": {},
+                          "inputs": {"boundary": [[0, -1], [4, -1], [4, 3], [0, 3]]}}],
+        });
+        let file = std::env::temp_dir().join(format!("opo-nofit-{}-{at}.json", std::process::id()));
+        std::fs::write(&file, spec.to_string()).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_opo"))
+            .arg("scene")
+            .arg(&file)
+            .output()
+            .unwrap();
+        std::fs::remove_file(&file).ok();
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    assert!(run(3.9).contains("does not fit"), "{}", run(3.9));
+    assert!(!run(2.0).contains("does not fit"), "{}", run(2.0));
+}

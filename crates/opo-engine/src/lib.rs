@@ -2510,6 +2510,42 @@ pub fn build_scene_with(input: &SceneInput<'_>) -> Result<Scene, Error> {
                 }
             }
         }
+        // An opening that does not fit in its wall: above the top of a flat wall, below its
+        // bottom, or past an end of its path. It is cut as given; the note says so.
+        if let (Some(void), None) = (&placed_void, &chord)
+            && let Some((lo, hi)) = opo_recipe::chord::bounds(void)
+        {
+            let plan = &plans[p.wall];
+            let name = p.object.object.def.object.name.clone();
+            if top_lines[p.wall].is_none() && plan.top.is_finite() && hi[2] > plan.top + 1e-9 {
+                scene_walls[p.wall].notes.push(format!(
+                    "{name} at {at:.3} m along the wall reaches {:.3} m, above the top of the wall ({:.3} m): it does not fit",
+                    hi[2], plan.top
+                ));
+            }
+            if bottom_lines[p.wall].is_none()
+                && plan.bottom.is_finite()
+                && lo[2] < plan.bottom - 1e-9
+            {
+                scene_walls[p.wall].notes.push(format!(
+                    "{name} at {at:.3} m along the wall starts at {:.3} m, below the bottom of the wall ({:.3} m): it does not fit",
+                    lo[2], plan.bottom
+                ));
+            }
+            if let Some((rlo, rhi)) = raw_void.as_ref().and_then(opo_recipe::chord::bounds) {
+                let length: f64 = plan
+                    .path
+                    .windows(2)
+                    .map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]))
+                    .sum();
+                let (from, to) = (at + rlo[0], at + rhi[0]);
+                if from < -1e-9 || to > length + 1e-9 {
+                    scene_walls[p.wall].notes.push(format!(
+                        "{name} between {from:.3} m and {to:.3} m along the wall goes past an end of the wall (0 to {length:.3} m): it does not fit"
+                    ));
+                }
+            }
+        }
         if let Some(void) = placed_void.clone() {
             let w = &mut scene_walls[p.wall];
             w.body = cut_from(
