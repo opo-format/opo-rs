@@ -1115,6 +1115,7 @@ pub fn write_scene_with_areas(
             }
         }
         w.psets(&path, f.object, &f.info, &id, &measured)?;
+        w.ports(&path, f.object, &id, &pl, &place);
         w.material(&path, f.object, &id, &parts)?;
         let mut below = Vec::new();
         for (g, group) in groups.iter().enumerate() {
@@ -3154,6 +3155,100 @@ impl Writer {
             ));
         }
         self.quantities(path, ev, element, measured)
+    }
+
+    /// The connection points of a distribution element (`opo::ports`, spec §4.9a), each as an
+    /// `IfcDistributionPort` nested in the element (`IfcRelNests`): its name, flow direction,
+    /// port type and system type, placed at the port's position with its local z axis along
+    /// the port's direction (pointing out of the element). `place` maps a point of the
+    /// object's own coordinates to the element placement's coordinates; a direction is mapped
+    /// as the difference of two points. A port whose `when` is not true, or whose position or
+    /// direction is not three numbers, is left out. Sizes are not written yet (proposal 0066).
+    fn ports(
+        &mut self,
+        path: &str,
+        ev: &Evaluated<'_>,
+        element: &str,
+        element_placement: &str,
+        place: &dyn Fn([f64; 3]) -> [f64; 3],
+    ) {
+        let Some(ports) = ev.object().definition().ports.as_ref() else {
+            return;
+        };
+        let vector = |expr: &str| -> Option<[f64; 3]> {
+            let Json::Array(a) = ev.value(expr).ok()? else {
+                return None;
+            };
+            let n: Vec<f64> = a.iter().filter_map(Json::as_f64).collect();
+            (n.len() == 3).then(|| [n[0], n[1], n[2]])
+        };
+        let mut made = Vec::new();
+        for port in ports {
+            if let Some(w) = &port.when
+                && ev.value(w).ok() != Some(Json::Bool(true))
+            {
+                continue;
+            }
+            let (Some(at), Some(dir)) = (vector(&port.position), vector(&port.direction)) else {
+                continue;
+            };
+            let from = place(at);
+            let tip = place([at[0] + dir[0], at[1] + dir[1], at[2] + dir[2]]);
+            let mut axis = [tip[0] - from[0], tip[1] - from[1], tip[2] - from[2]];
+            let length = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
+            if length < 1e-9 {
+                continue;
+            }
+            axis = axis.map(|c| c / length);
+            // A reference direction across the axis: up crossed with the axis, or x when the
+            // axis is vertical.
+            let across = if axis[2].abs() > 0.99 {
+                [1.0, 0.0, 0.0]
+            } else {
+                let c = [-axis[1], axis[0], 0.0];
+                let l = (c[0] * c[0] + c[1] * c[1]).sqrt();
+                [c[0] / l, c[1] / l, 0.0]
+            };
+            let point = self.add(format!(
+                "IFCCARTESIANPOINT(({},{},{}))",
+                real(from[0]),
+                real(from[1]),
+                real(from[2])
+            ));
+            let z = self.add(format!(
+                "IFCDIRECTION(({},{},{}))",
+                real(axis[0]),
+                real(axis[1]),
+                real(axis[2])
+            ));
+            let x = self.add(format!(
+                "IFCDIRECTION(({},{},{}))",
+                real(across[0]),
+                real(across[1]),
+                real(across[2])
+            ));
+            let frame = self.add(format!("IFCAXIS2PLACEMENT3D({point},{z},{x})"));
+            let pl = self.add(format!("IFCLOCALPLACEMENT({element_placement},{frame})"));
+            let upper = |v: &str| {
+                enum_value(ev, &Json::String(v.to_string()))
+                    .unwrap_or_else(|| ".NOTDEFINED.".into())
+            };
+            let gid = self.gid(&format!("{path}/port/{}", port.name));
+            made.push(self.add(format!(
+                "IFCDISTRIBUTIONPORT({gid},$,{},$,$,{pl},$,{},{},{})",
+                text(&port.name),
+                upper(&port.flow_direction),
+                upper(&port.port_type),
+                upper(&port.system_type)
+            )));
+        }
+        if !made.is_empty() {
+            let gid = self.gid(&format!("{path}/ports"));
+            self.add(format!(
+                "IFCRELNESTS({gid},$,$,$,{element},({}))",
+                made.join(",")
+            ));
+        }
     }
 
     /// The lining and panel properties of a door or window (`bsi::ifc::prop::Lining…`,
