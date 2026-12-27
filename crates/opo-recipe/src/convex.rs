@@ -6,7 +6,7 @@
 
 use geo::{Coord, LineString, Polygon};
 
-use crate::exact::{Body, Loop};
+use crate::exact::{Body, Loop, PolyFace};
 
 const EPS: f64 = 1e-9;
 
@@ -427,6 +427,120 @@ pub fn flat_triangles(pts: &[V]) -> Option<Vec<[V; 3]>> {
     )
 }
 
+/// A triangle of a roof-like face in plan, with the plane it lies in: `z = a x + b y + c`.
+struct Sloped {
+    xy: [[f64; 2]; 3],
+    plane: [f64; 3],
+}
+
+impl Sloped {
+    fn z(&self, p: [f64; 2]) -> f64 {
+        self.plane[0] * p[0] + self.plane[1] * p[1] + self.plane[2]
+    }
+}
+
+/// The triangles, in plan, of the faces of a flat solid that look up (`up`) or down, each with
+/// its plane. `None` if a face cannot be triangulated.
+fn sloped_triangles(faces: &[PolyFace], up: bool) -> Option<Vec<Sloped>> {
+    let mut out = Vec::new();
+    for f in faces {
+        let n = f.area_vector();
+        let len = norm(n);
+        if len < EPS * EPS || (if up { n[2] } else { -n[2] }) <= 1e-9 * len {
+            continue;
+        }
+        let plane = [-n[0] / n[2], -n[1] / n[2], 0.0];
+        let c = f.outer[0][2] - plane[0] * f.outer[0][0] - plane[1] * f.outer[0][1];
+        let plane = [plane[0], plane[1], c];
+        let ring =
+            |r: &Vec<V>| LineString::new(r.iter().map(|p| Coord { x: p[0], y: p[1] }).collect());
+        let poly = Polygon::new(ring(&f.outer), f.inner.iter().map(ring).collect());
+        let t = crate::mesh::triangulate(&poly).ok()?;
+        for &[a, b, c3] in &t.tris {
+            out.push(Sloped {
+                xy: [t.verts[a], t.verts[b], t.verts[c3]],
+                plane,
+            });
+        }
+    }
+    Some(out)
+}
+
+/// A convex polygon (counter-clockwise) cut by the half-plane left of the edge `a`-`b`.
+fn clip_left(poly: &[[f64; 2]], a: [f64; 2], b: [f64; 2]) -> Vec<[f64; 2]> {
+    let side = |p: [f64; 2]| (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]);
+    let mut out = Vec::new();
+    for i in 0..poly.len() {
+        let (p, q) = (poly[i], poly[(i + 1) % poly.len()]);
+        let (sp, sq) = (side(p), side(q));
+        if sp >= 0.0 {
+            out.push(p);
+        }
+        if (sp > 0.0 && sq < 0.0) || (sp < 0.0 && sq > 0.0) {
+            let k = sp / (sp - sq);
+            out.push([p[0] + (q[0] - p[0]) * k, p[1] + (q[1] - p[1]) * k]);
+        }
+    }
+    out
+}
+
+/// The convex pieces of a closed solid of flat faces (proposal 0060) in which every vertical
+/// line meets the solid in one stretch (a roof or slab: a top of sloped faces over a bottom of
+/// sloped or level faces, vertical edges and vertical holes): over each region where one top
+/// triangle lies above one bottom triangle, the solid between the two planes is one convex
+/// piece. The pieces add up to the solid exactly. `None` for a solid that is not of this kind
+/// (an overhang, a hollow), found by the volume of the pieces not matching the solid's. For
+/// measuring what two solids share, never for a result.
+pub fn from_flat_solid(faces: &[PolyFace]) -> Option<Vec<Convex>> {
+    let tops = sloped_triangles(faces, true)?;
+    let bottoms = sloped_triangles(faces, false)?;
+    let bbox = |t: &Sloped| {
+        let xs = t.xy.map(|p| p[0]);
+        let ys = t.xy.map(|p| p[1]);
+        [
+            xs.iter().cloned().fold(f64::MAX, f64::min),
+            ys.iter().cloned().fold(f64::MAX, f64::min),
+            xs.iter().cloned().fold(f64::MIN, f64::max),
+            ys.iter().cloned().fold(f64::MIN, f64::max),
+        ]
+    };
+    let bb: Vec<[f64; 4]> = bottoms.iter().map(bbox).collect();
+    let mut out = Vec::new();
+    for t in &tops {
+        let tb = bbox(t);
+        for (b, bbx) in bottoms.iter().zip(&bb) {
+            if tb[0] >= bbx[2] || bbx[0] >= tb[2] || tb[1] >= bbx[3] || bbx[1] >= tb[3] {
+                continue;
+            }
+            // Both triangles counter-clockwise: the common region by clipping one with the
+            // three edges of the other.
+            let mut poly: Vec<[f64; 2]> = t.xy.to_vec();
+            for i in 0..3 {
+                poly = clip_left(&poly, b.xy[i], b.xy[(i + 1) % 3]);
+                if poly.len() < 3 {
+                    break;
+                }
+            }
+            if poly.len() < 3 {
+                continue;
+            }
+            let pts: Vec<V> = poly
+                .iter()
+                .flat_map(|&p| [[p[0], p[1], t.z(p)], [p[0], p[1], b.z(p)]])
+                .collect();
+            if pts.chunks(2).any(|c| c[0][2] < c[1][2] - 1e-9) {
+                continue;
+            }
+            if let Some(h) = Convex::hull(&pts) {
+                out.push(h);
+            }
+        }
+    }
+    let want = crate::exact::flat_solid_volume(faces);
+    let got: f64 = out.iter().map(Convex::volume).sum();
+    ((got - want).abs() <= 1e-6 * want.abs().max(1e-3)).then_some(out)
+}
+
 /// A flat straight-edged loop as 3D points, or `None` if a curve is not a line.
 fn loop_points(l: &Loop) -> Option<Vec<V>> {
     let mut pts = Vec::new();
@@ -618,6 +732,117 @@ mod tests {
             holes: vec![],
             direction: [0.0, 0.0, s],
         }
+    }
+
+    /// A slab over `[0, 2]²` with a level underside and a top `z = 1 + x / 2`, and (if `hole`)
+    /// a square hole `[0.5, 1]²` straight through.
+    fn sloped_slab(hole: bool) -> Vec<PolyFace> {
+        let top = |x: f64, y: f64| [x, y, 1.0 + x / 2.0];
+        let mut faces = vec![
+            PolyFace::new(vec![
+                top(0.0, 0.0),
+                top(2.0, 0.0),
+                top(2.0, 2.0),
+                top(0.0, 2.0),
+            ]),
+            PolyFace::new(vec![
+                [0.0, 0.0, 0.0],
+                [0.0, 2.0, 0.0],
+                [2.0, 2.0, 0.0],
+                [2.0, 0.0, 0.0],
+            ]),
+            PolyFace::new(vec![
+                [0.0, 0.0, 0.0],
+                [2.0, 0.0, 0.0],
+                top(2.0, 0.0),
+                top(0.0, 0.0),
+            ]),
+            PolyFace::new(vec![
+                [2.0, 0.0, 0.0],
+                [2.0, 2.0, 0.0],
+                top(2.0, 2.0),
+                top(2.0, 0.0),
+            ]),
+            PolyFace::new(vec![
+                [2.0, 2.0, 0.0],
+                [0.0, 2.0, 0.0],
+                top(0.0, 2.0),
+                top(2.0, 2.0),
+            ]),
+            PolyFace::new(vec![
+                [0.0, 2.0, 0.0],
+                [0.0, 0.0, 0.0],
+                top(0.0, 0.0),
+                top(0.0, 2.0),
+            ]),
+        ];
+        if hole {
+            let (a, b) = (0.5, 1.0);
+            // The top and the underside get the hole as an inner loop (clockwise seen from
+            // outside), and four walls look into the hole.
+            faces[0]
+                .inner
+                .push(vec![top(a, a), top(a, b), top(b, b), top(b, a)]);
+            faces[1]
+                .inner
+                .push(vec![[a, a, 0.0], [b, a, 0.0], [b, b, 0.0], [a, b, 0.0]]);
+            faces.push(PolyFace::new(vec![
+                [a, a, 0.0],
+                [a, b, 0.0],
+                top(a, b),
+                top(a, a),
+            ]));
+            faces.push(PolyFace::new(vec![
+                [a, b, 0.0],
+                [b, b, 0.0],
+                top(b, b),
+                top(a, b),
+            ]));
+            faces.push(PolyFace::new(vec![
+                [b, b, 0.0],
+                [b, a, 0.0],
+                top(b, a),
+                top(b, b),
+            ]));
+            faces.push(PolyFace::new(vec![
+                [b, a, 0.0],
+                [a, a, 0.0],
+                top(a, a),
+                top(b, a),
+            ]));
+        }
+        faces
+    }
+
+    #[test]
+    fn a_flat_solid_roof_is_cut_into_pieces_that_add_up() {
+        // 2 × 2 × (1 + 0.5) on average = 6; the hole takes 0.25 × (1 + 0.5 × 0.75) = 0.34375.
+        let whole = from_flat_solid(&sloped_slab(false)).unwrap();
+        assert!((vol(&whole) - 6.0).abs() < 1e-9);
+        let holed = from_flat_solid(&sloped_slab(true)).unwrap();
+        assert!((vol(&holed) - (6.0 - 0.34375)).abs() < 1e-9);
+        // A post over [1, 2] × [0, 1] from z = 1.5: the roof top there is 1 + x / 2, so they
+        // share the stretch (x - 1) / 2, which is 0.25 in all.
+        let post = from_body(&cube_body(1.0, 0.0, 1.5, 1.0)).unwrap();
+        let share = |post: &[Convex]| -> f64 {
+            whole
+                .iter()
+                .flat_map(|r| post.iter().filter_map(|p| r.meet(p)))
+                .map(|m| m.volume())
+                .sum()
+        };
+        assert!((share(&post) - 0.25).abs() < 1e-9);
+        // From z = 1.0 they share x / 2 over [1, 2], which is 0.75.
+        let sunk = from_body(&cube_body(1.0, 0.0, 1.0, 1.0)).unwrap();
+        assert!((share(&sunk) - 0.75).abs() < 1e-9);
+    }
+
+    #[test]
+    fn an_open_flat_solid_is_not_cut() {
+        // The underside missing: the pieces do not add up to the solid.
+        let mut faces = sloped_slab(false);
+        faces.remove(1);
+        assert!(from_flat_solid(&faces).is_none());
     }
 
     #[test]

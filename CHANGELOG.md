@@ -8,7 +8,7 @@ For a longer walk through a move, see [upgrading-the-engine.md](https://github.c
 
 ## Unreleased
 
-Fixed only; nothing breaks a build.
+**Elevations of a whole scene (drawing tool only).** `opo section SPEC.json --side north|south|east|west|DEGREES [-o FILE.svg]` draws the outside of the scene seen from that side, with hidden lines removed: walls, openings with their doors and windows, slabs, roofs and what stands free, at any angle (the angle is the way the face looks, counter-clockwise from east). It is the section pipeline with the plane outside the building. Nothing changes in the engine API or the standard.
 
 - A surround on a window in a wall along an arc is scribed to the wall's face like a casing. Before, its back stood in the wall where the face curves towards the board and left a gap where it curves away: 2,000 to 5,700 cm3 shared with the wall for a flat or stepped surround. Straight walls and every object without a surround are unchanged.
 
@@ -20,6 +20,7 @@ Added and fixed only; nothing breaks a build. Go from any 0.6.x to this version 
 
 **What an application will notice since 0.6.3:**
 
+- Plans: an opening in a wall along an arc whose lowest or highest point only touches the plan's cut height no longer breaks the wall layers there (the cut is not through it). Drawing only.
 - One round tube can be cut from another at right angles, exactly (#491): the branch of a round tee now comes out as one closed solid instead of two tubes that overlap.
 - `opo audit` names and counts the sizes it skipped because the object refuses them (#492), and finds an open slit under a window, a notch wider than its sill board (#485).
 

@@ -31,7 +31,7 @@ Usage:
              [--side front|back] [--scale N] [--values JSON] [--inputs JSON] [-o FILE.svg]
              [--in HOST_FOLDER [--at X] [--host-values JSON] [--host-inputs JSON]]
   opo scene SPEC.json [--view plan|ceiling|above|roof] [--cut-height M] [--beams] [-o FILE.svg]
-  opo section SPEC.json [--axis x|y] [--at N] [-o FILE.svg]
+  opo section SPEC.json [--axis x|y] [--at N | --side north|south|east|west|DEGREES] [-o FILE.svg]
   opo exact SPEC.json [-o FILE.json|FILE.ifc] [--schema ifc4x3|ifc4]
   opo ifc-objects BUILT_ROOT -o OUT_DIR [--schema ifc4x3|ifc4] [--lod low|medium|high] [--variants] [--free] [ID...]
   opo fingerprint BUILT_ROOT [-o FILE.json] [OBJECT...]
@@ -1007,7 +1007,7 @@ fn body_section(
     }
 }
 
-/// `opo section SPEC.json [--axis x|y] [--at N] [-o FILE.svg]`: a vertical section through a
+/// `opo section SPEC.json [--axis x|y] [--at N | --side SIDE] [-o FILE.svg]`: a vertical section through a
 /// scene of walls and other layered elements (slabs, roofs…), at the plane x = N (seen looking
 /// towards +x) or y = N (seen looking towards +y). The spec is that of `opo exact`, with an
 /// optional `elements` list (`folder`, `values`, `inputs`). Every layer is cut by the rules
@@ -1016,6 +1016,7 @@ fn body_section(
 fn scene_section(args: &[String]) -> Result<bool, String> {
     let (mut spec, mut out) = (None::<PathBuf>, None::<PathBuf>);
     let (mut axis, mut at, mut scale) = ('x', 0.0f64, 50.0f64);
+    let mut side: Option<[f64; 2]> = None;
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         let mut next = |what: &str| it.next().cloned().ok_or(format!("{arg} needs {what}"));
@@ -1038,10 +1039,30 @@ fn scene_section(args: &[String]) -> Result<bool, String> {
                     .parse()
                     .map_err(|_| "--scale needs a number".to_owned())?
             }
+            "--side" => {
+                let v = next("north, south, east, west or an angle in degrees")?;
+                // The way the face looks, counter-clockwise from +x: east 0, north 90.
+                let degrees: f64 = match v.as_str() {
+                    "east" => 0.0,
+                    "north" => 90.0,
+                    "west" => 180.0,
+                    "south" => 270.0,
+                    n => n.parse().map_err(|_| {
+                        "--side is north, south, east, west or an angle in degrees".to_owned()
+                    })?,
+                };
+                side = Some([degrees.to_radians().cos(), degrees.to_radians().sin()]);
+            }
             s if s.starts_with('-') => return Err(format!("unknown option {s}")),
             s if spec.is_none() => spec = Some(s.into()),
             s => return Err(format!("unexpected argument {s}")),
         }
+    }
+    // An elevation is a section whose plane is far outside the scene: nothing is cut, and the
+    // view is of the outside from the side asked for.
+    if side.is_some() {
+        axis = 'x';
+        at = 1.0e7;
     }
     let spec = spec.ok_or("section needs a SPEC.json")?;
     let text = std::fs::read_to_string(&spec).map_err(|e| format!("{}: {e}", spec.display()))?;
@@ -1664,7 +1685,17 @@ fn scene_section(args: &[String]) -> Result<bool, String> {
     let turned: Vec<opo_recipe::Solid> = meshes
         .iter()
         .map(|s| {
-            if axis == 'x' {
+            if let Some([nx, ny]) = side {
+                // The face seen from outside: right is (-ny, nx), up is z, towards the viewer is
+                // the way the face looks.
+                opo_recipe::Solid::new(
+                    s.points
+                        .iter()
+                        .map(|p| [-ny * p[0] + nx * p[1], p[2], nx * p[0] + ny * p[1]])
+                        .collect(),
+                    s.faces.clone(),
+                )
+            } else if axis == 'x' {
                 opo_recipe::host::for_x_section(s)
             } else {
                 opo_recipe::Solid::new(
@@ -1675,7 +1706,16 @@ fn scene_section(args: &[String]) -> Result<bool, String> {
         })
         .collect();
     let refs: Vec<&opo_recipe::Solid> = turned.iter().collect();
-    let beyond = opo_recipe::derive::visible_edges_below(&refs, if axis == 'x' { -at } else { at });
+    let beyond = opo_recipe::derive::visible_edges_below(
+        &refs,
+        if side.is_some() {
+            1.0e9
+        } else if axis == 'x' {
+            -at
+        } else {
+            at
+        },
+    );
     let svg = opo_render::regions_section_svg_beyond(
         &regions,
         &beyond,
@@ -2400,10 +2440,11 @@ fn changes(args: &[String]) -> Result<bool, String> {
 fn audit(args: &[String]) -> Result<bool, String> {
     let plans = args.iter().any(|a| a == "--plans");
     let sizes = args.iter().any(|a| a == "--sizes");
+    let ports = args.iter().any(|a| a == "--ports");
     let scenes = args.iter().any(|a| a == "--scenes");
     let args: Vec<String> = args
         .iter()
-        .filter(|a| *a != "--plans" && *a != "--sizes" && *a != "--scenes")
+        .filter(|a| *a != "--plans" && *a != "--sizes" && *a != "--ports" && *a != "--scenes")
         .cloned()
         .collect();
     let known = args.iter().position(|a| a == "--known");
@@ -2430,6 +2471,7 @@ fn audit(args: &[String]) -> Result<bool, String> {
         &args[1..],
         plans,
         sizes,
+        ports,
         scenes,
         known_path.as_deref().map(Path::new),
     )

@@ -137,6 +137,9 @@ pub(crate) fn pieces(b: &Body) -> Option<Vec<Convex>> {
         Body::SpiralStep { .. } => [1.0, 2.0, 5.0]
             .iter()
             .find_map(|d| spiral_step_pieces(b, *d, 0.0).and_then(|p| checked(b, p))),
+        // A roof or slab of flat faces (proposal 0064's falls_solid) is exact: a convex piece
+        // between each top triangle and each bottom triangle above it.
+        Body::FlatSolid { faces } => convex::from_flat_solid(faces),
         _ => convex::from_body(b).or_else(|| convex::from_body(&b.faceted(32))),
     }
 }
@@ -1763,6 +1766,71 @@ pub(crate) fn plan_box(ev: &opo_engine::Evaluated, lod: Lod) -> Option<[f64; 4]>
     xy_box(pts.into_iter())
 }
 
+/// Whether a port at `at` lies on or within 1 mm of the box round all the solid `boxes` together.
+/// A pipe or duct opening is the empty middle of a hollow part, so the test is on the whole
+/// box, not on each part.
+fn port_reached(at: [f64; 3], boxes: &[Bounds]) -> bool {
+    let whole = boxes.iter().copied().reduce(|(l1, h1), (l2, h2)| {
+        (
+            [l1[0].min(l2[0]), l1[1].min(l2[1]), l1[2].min(l2[2])],
+            [h1[0].max(h2[0]), h1[1].max(h2[1]), h1[2].max(h2[2])],
+        )
+    });
+    whole.is_some_and(|(lo, hi)| {
+        (0..3).all(|k| at[k] >= lo[k] - PORT_REACH && at[k] <= hi[k] + PORT_REACH)
+    })
+}
+
+/// How far a connection point may lie from the geometry that should reach it (1 mm).
+const PORT_REACH: f64 = 1e-3;
+
+/// Every connection point of the object that exists must lie on or within 1 mm of the box round
+/// the solid parts at this detail level: a port in the air (a duct ending above an air terminal
+/// whose plenum is drawn at high detail only) is an error naming the object, the port and the
+/// level; at low detail it is only a warning. The test is on the whole box, so a port at the opening of a hollow fitting is reached.
+fn check_ports(
+    ev: &opo_engine::Evaluated,
+    parts: &[Part],
+    lod: Lod,
+    base: &Value,
+) -> Vec<(bool, Value)> {
+    let Some(ports) = ev.object().definition().ports.as_ref() else {
+        return Vec::new();
+    };
+    let boxes: Vec<Bounds> = parts
+        .iter()
+        .filter(|p| p.kind() == "solid")
+        .filter_map(|p| bounds(&p.body))
+        .collect();
+    let mut out = Vec::new();
+    for port in ports {
+        if let Some(w) = &port.when
+            && !matches!(ev.value(w), Ok(Value::Bool(true)))
+        {
+            continue;
+        }
+        let at = match ev.value(&port.position) {
+            Ok(Value::Array(a)) if a.len() == 3 => {
+                let n: Vec<f64> = a.iter().filter_map(Value::as_f64).collect();
+                if n.len() != 3 {
+                    continue;
+                }
+                [n[0], n[1], n[2]]
+            }
+            _ => continue,
+        };
+        if !port_reached(at, &boxes) {
+            let mut f = base.clone();
+            f["kind"] = json!("port-in-the-air");
+            f["port"] = json!(port.name);
+            f["position"] = json!(at);
+            // Low detail is a simplified shape and need not reach its ports: only listed.
+            out.push((lod != Lod::Low, f));
+        }
+    }
+    out
+}
+
 /// The plan must reach as far as the 3D model does in x and y, and no further (1 cm).
 fn check_plan(
     ev: &opo_engine::Evaluated,
@@ -1935,6 +2003,7 @@ pub fn run(
     only: &[String],
     plans: bool,
     sizes: bool,
+    ports: bool,
     in_scenes: bool,
     known: Option<&Path>,
 ) -> Result<bool, String> {
@@ -2019,6 +2088,11 @@ pub fn run(
                     Ok(parts) => {
                         if plans {
                             check_plan(&ev, &parts, lod, &b)
+                                .into_iter()
+                                .for_each(&mut report);
+                        }
+                        if ports {
+                            check_ports(&ev, &parts, lod, &b)
                                 .into_iter()
                                 .for_each(&mut report);
                         }
@@ -2153,6 +2227,20 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_port_in_the_air_is_found_and_one_at_a_hollow_opening_is_not() {
+        // A plenum box drawn at 0..0.3 and a short duct stub above it: the port at the stub's
+        // end is reached, one 5 cm above the stub is in the air, and the 1 mm margin holds.
+        let boxes: Vec<Bounds> = vec![
+            ([0.0, 0.0, 0.0], [0.3, 0.3, 0.2]),
+            ([0.1, 0.1, 0.2], [0.2, 0.2, 0.35]),
+        ];
+        assert!(port_reached([0.15, 0.15, 0.35], &boxes));
+        assert!(port_reached([0.15, 0.15, 0.3509], &boxes));
+        assert!(!port_reached([0.15, 0.15, 0.4], &boxes));
+        assert!(!port_reached([0.15, 0.15, 0.4], &[]));
+    }
 
     #[test]
     fn a_bend_with_a_hollow_section_is_cut_into_pieces_of_its_own_volume() {

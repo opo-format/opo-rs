@@ -64,7 +64,7 @@ lift_hole=[[3.55,7.55],[5.65,7.55],[5.65,9.937],[3.55,9.937]]
 hall_out=Polygon(V).buffer(0.187,join_style=2)
 free.append({"folder":SLAB,"inputs":{"boundary":pts(hall_out),"holes":[lift_hole]},"storey":0,"name":"Hall ground slab"})
 free.append({"folder":SLAB,"inputs":{"boundary":circle(RF+0.187)},"storey":0,"name":"Rotunda ground slab"})
-free.append({"folder":SLAB,"inputs":{"boundary":circle(RF+0.25)},"storey":0,"level":LOW_TOP,"height":LOW_TOP,"name":"Rotunda roof slab"})
+free.append({"folder":SLAB,"inputs":{"boundary":circle(RF+0.25)},"storey":0,"level":LOW_TOP,"height":LOW_TOP,"values":{"predefined_type":"ROOF"},"name":"Rotunda roof slab"})
 # the covered link between the hall's east wall and the rotunda, cut to the round slabs
 from shapely.geometry import Point
 def disc(r_): return Point(CX,CY).buffer(r_,quad_segs=256)
@@ -72,7 +72,7 @@ def link(r_):
     poly=box(15.25,3.4,17.6,6.6).difference(disc(r_))
     return pts(poly)
 free.append({"folder":SLAB,"inputs":{"boundary":link(RF+0.187)},"storey":0,"name":"Link floor"})
-free.append({"folder":SLAB,"inputs":{"boundary":link(RF+0.25)},"storey":0,"level":LOW_TOP,"height":LOW_TOP,"name":"Link roof"})
+free.append({"folder":SLAB,"inputs":{"boundary":link(RF+0.25)},"storey":0,"level":LOW_TOP,"height":LOW_TOP,"values":{"predefined_type":"ROOF"},"name":"Link roof"})
 inner=Polygon(V).buffer(-0.063,join_style=2)
 gal=inner.intersection(box(-1,-1,7.5,11))
 SX,SY,SR=2.6,3.0,0.93
@@ -83,7 +83,7 @@ free.append({"folder":"library/objects/roof-pitched","inputs":{"boundary":pts(rb
 free.append({"folder":"library/objects/transport-lift","storey":0,"at":list(LIFT),"rotation":0,"name":"Lift",
   "values":{"stops":2,"level_height":G,"shaft_walls":True}})
 free.append({"folder":"library/objects/stair-spiral","storey":0,"at":[SX,SY],"name":"Spiral stair",
-  "values":{"rise_mode":"value","rise_value":G,"outer_diameter":1.8}})
+  "values":{"rise_mode":"value","rise_value":G,"outer_diameter":1.8,"balusters":True}})
 gp=[[round(SX+(SR+0.04)*math.cos(math.radians(a)),4),round(SY+(SR+0.04)*math.sin(math.radians(a)),4),0.0] for a in range(135,135+270+1,15)]
 free.append({"folder":"library/objects/railing-guard","storey":1,"name":"Guard, stair hole","inputs":{"path":gp}})
 free.append({"folder":"library/objects/railing-guard","storey":1,"name":"Guard, gallery edge","inputs":{"path":[[7.4,0.2,0.0],[7.4,9.8,0.0]]}})
