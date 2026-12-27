@@ -12,6 +12,7 @@
 //! be curve values of lines, arcs and splines (`region`, `polyline`, `sweep`; proposal 0012).
 
 mod arc_cut;
+mod board_ring;
 pub mod chord;
 mod clip;
 pub mod convex;

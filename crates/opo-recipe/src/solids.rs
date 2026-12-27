@@ -759,6 +759,29 @@ fn without_internal_faces(s: Solid) -> Solid {
     }
 }
 
+/// The union of faces that lie in one plane, given by their corners in the plane's (u, v)
+/// coordinates; `reverse` turns faces that run clockwise there round first.
+///
+/// All the faces are joined in one operation. Joining them one after the other fed the result
+/// of each step, whose corners the overlay library had rounded to its own grid, into the next,
+/// and for the faces of a thin round part (a pipe 21 mm across) it failed on corners 1e-10 m
+/// apart (opo-rs#460).
+pub(crate) fn union_of_faces(faces: &[Vec<[f64; 2]>], reverse: bool) -> MultiPolygon<f64> {
+    let mut polys = Vec::with_capacity(faces.len());
+    for f in faces {
+        let mut pts: Vec<Coord<f64>> = f.iter().map(|c| Coord { x: c[0], y: c[1] }).collect();
+        if reverse {
+            pts.reverse();
+        }
+        let poly = Polygon::new(LineString::new(pts), vec![]).orient(Direction::Default);
+        if poly.unsigned_area() < 1e-14 {
+            continue;
+        }
+        polys.push(poly);
+    }
+    geo::unary_union(&polys)
+}
+
 fn mesh_of(pieces: &[Convex]) -> Option<Solid> {
     struct Cluster {
         n: V,
@@ -838,19 +861,18 @@ fn mesh_of(pieces: &[Convex]) -> Option<Solid> {
         // The union of the faces of one side, in this plane's (u, v) coordinates; the faces of
         // the other side turn clockwise there, so they are turned round first.
         let region = |faces: &[Vec<V>], reverse: bool| -> MultiPolygon<f64> {
-            let mut acc = MultiPolygon::<f64>(vec![]);
-            for f in faces {
-                let mut pts: Vec<Coord<f64>> = f.iter().map(|p| to2(*p)).collect();
-                if reverse {
-                    pts.reverse();
-                }
-                let poly = Polygon::new(LineString::new(pts), vec![]).orient(Direction::Default);
-                if poly.unsigned_area() < 1e-14 {
-                    continue;
-                }
-                acc = acc.union(&MultiPolygon(vec![poly]));
-            }
-            acc
+            let flat: Vec<Vec<[f64; 2]>> = faces
+                .iter()
+                .map(|f| {
+                    f.iter()
+                        .map(|p| {
+                            let c = to2(*p);
+                            [c.x, c.y]
+                        })
+                        .collect()
+                })
+                .collect();
+            union_of_faces(&flat, reverse)
         };
         let plus = region(&clusters[i].faces, false);
         let minus = match opposite {
@@ -1896,6 +1918,20 @@ pub(crate) fn apply(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_faces_of_a_thin_pipe_in_one_plane_join_without_the_overlay_library_failing() {
+        // The faces of a pipe of 21 mm across, cut by a plane, as `opo section` meets them
+        // (opo-rs#460): the overlay library panics on them unless the corners are snapped.
+        let (reverse, faces): (bool, Vec<Vec<[f64; 2]>>) = serde_json::from_str(include_str!(
+            "../tests/fixtures/pipe-faces-in-one-plane.json"
+        ))
+        .unwrap();
+        let joined = union_of_faces(&faces, reverse);
+        let area: f64 = joined.0.iter().map(|p| p.unsigned_area()).sum();
+        // About 76 mm² of faces: the exact figure is not the point, a result is.
+        assert!(area > 5e-5 && area < 1e-3, "{area}");
+    }
     use crate::exact::Loop;
     use serde_json::json;
 

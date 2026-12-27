@@ -938,6 +938,11 @@ impl Body {
             }
             Err(why) => why,
         };
+        // A board of curved outline cut by an upright ring (a casing scribed to a curved wall):
+        // measured by slices, in milliseconds.
+        if let Some(m) = crate::board_ring::board_in_ring_volume(self) {
+            return Ok(m);
+        }
         // Relative errors of straight chords for a curve (about (pi / n)^2 / 6 of a circle's
         // area, rounded up).
         for (chords, tolerance) in [(512, 1e-5), (128, 2e-4), (48, 2e-3)] {
@@ -1071,6 +1076,26 @@ impl Body {
     /// when the rectangle touches the axis), as the round extrusion or the difference of two it
     /// is. `None` for any other revolution.
     fn upright_ring(&self) -> Option<Body> {
+        let (c, r0, r1, z0, z1) = self.upright_ring_dims()?;
+        let tiny = 1e-9;
+        let post = |r: f64| Body::Extrusion {
+            outer: Loop::circle(c, r, z0),
+            holes: Vec::new(),
+            direction: [0.0, 0.0, z1 - z0],
+        };
+        Some(if r0 < tiny {
+            post(r1)
+        } else {
+            Body::Difference {
+                from: Box::new(post(r1)),
+                minus: vec![post(r0)],
+            }
+        })
+    }
+
+    /// The centre, inner and outer radius and the bottom and top of an upright ring (see
+    /// [`Body::upright_ring`]); `None` for any other body.
+    pub(crate) fn upright_ring_dims(&self) -> Option<([f64; 2], f64, f64, f64, f64)> {
         let Body::Revolution {
             outer,
             holes,
@@ -1136,20 +1161,7 @@ impl Body {
         {
             return None;
         }
-        let c = [center[0], center[1]];
-        let post = |r: f64| Body::Extrusion {
-            outer: Loop::circle(c, r, z0),
-            holes: Vec::new(),
-            direction: [0.0, 0.0, z1 - z0],
-        };
-        Some(if r0 < tiny {
-            post(r1)
-        } else {
-            Body::Difference {
-                from: Box::new(post(r1)),
-                minus: vec![post(r0)],
-            }
-        })
+        Some(([center[0], center[1]], r0, r1, z0, z1))
     }
 
     /// The volume of the solid, exactly, or why the engine cannot give it (proposal 0017).
