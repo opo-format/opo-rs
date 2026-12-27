@@ -1223,7 +1223,12 @@ fn scene_section(args: &[String]) -> Result<bool, String> {
     .map_err(|e| e.to_string())?;
     for (i, w) in scene.walls.iter().enumerate() {
         for n in &w.notes {
-            eprintln!("warning: wall {}: {n}", i + 1);
+            let kind = if n.ends_with("does not fit") {
+                "warning"
+            } else {
+                "note"
+            };
+            eprintln!("{kind}: wall {}: {n}", i + 1);
         }
     }
     // The view: for x, (u, v) = (-y, z) looking towards +x; for y, (x, z).
@@ -1932,7 +1937,12 @@ fn exact(args: &[String]) -> Result<bool, String> {
         }
         for (i, w) in scene.walls.iter().enumerate() {
             for n in &w.notes {
-                eprintln!("warning: wall {}: {n}", i + 1);
+                let kind = if n.ends_with("does not fit") {
+                    "warning"
+                } else {
+                    "note"
+                };
+                eprintln!("{kind}: wall {}: {n}", i + 1);
             }
         }
 

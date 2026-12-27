@@ -683,7 +683,12 @@ pub(crate) fn scene_sheet(spec: &Value, o: &Options) -> Result<String, String> {
     .map_err(|e| e.to_string())?;
     for (i, w) in scene.walls.iter().enumerate() {
         for n in &w.notes {
-            eprintln!("warning: wall {}: {n}", i + 1);
+            let kind = if n.ends_with("does not fit") {
+                "warning"
+            } else {
+                "note"
+            };
+            eprintln!("{kind}: wall {}: {n}", i + 1);
         }
     }
     let hosts: Vec<usize> = area_at.iter().map(|(e, _, _, _)| *e).collect();
