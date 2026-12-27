@@ -1934,6 +1934,9 @@ pub struct SceneObject {
     pub plan_cut: Vec<Part>,
     /// The opening it cuts in its wall, placed (already cut from the wall's body).
     pub void: Option<Body>,
+    /// The opening it cuts in its second wall, placed (already cut from that wall's body), for
+    /// an object hosted in two walls (proposal 0072).
+    pub void2: Option<Body>,
     /// What could not be done for it (a window across the ridge, for example).
     pub warnings: Vec<String>,
 }
@@ -3251,6 +3254,7 @@ pub fn build_scene_with(input: &SceneInput<'_>) -> Result<Scene, Error> {
                 }
             }
         }
+        let mut placed_void2: Option<Body> = None;
         // The second wall of a corner object is cut by `void2`, written in the object's own
         // frame and placed like the first void (proposal 0072).
         if let Some(w2) = p.wall2
@@ -3259,6 +3263,7 @@ pub fn build_scene_with(input: &SceneInput<'_>) -> Result<Scene, Error> {
         {
             let placed2 = v2.mapped(&place);
             let placed2_world = placed2.clone();
+            placed_void2 = Some(placed2.clone());
             let wall2_cut = &mut scene_walls[w2];
             wall2_cut.body = cut_from(
                 std::mem::replace(&mut wall2_cut.body, Body::Union { of: Vec::new() }),
@@ -3484,6 +3489,7 @@ pub fn build_scene_with(input: &SceneInput<'_>) -> Result<Scene, Error> {
             symbols,
             plan_cut,
             void: placed_void,
+            void2: placed_void2,
             warnings: Vec::new(),
         });
     }
