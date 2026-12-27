@@ -797,6 +797,64 @@ impl<'a> Drawn<'a> {
         let mut layers = Vec::new();
         let mut texts: Vec<opo_render::SheetText> = Vec::new();
         let mut ceiling = Vec::new();
+        // Slabs that make one floor have the same top, the same layers in the same order and
+        // thicknesses, and an edge in common: the line along that joint is not drawn
+        // (library#1011). For each slab: the outlines of the slabs it joins.
+        let joined_with: Vec<Vec<MultiPolygon<f64>>> = {
+            let zs_of = |body: &opo_recipe::exact::Body| -> Vec<f64> {
+                pieces(body)
+                    .iter()
+                    .flat_map(|p| p.points().collect::<Vec<_>>())
+                    .map(|p| p[2])
+                    .collect()
+            };
+            let slabs: Vec<Option<(String, MultiPolygon<f64>)>> = scene
+                .elements
+                .iter()
+                .map(|e| {
+                    if e.class != "IfcSlab" || e.layers.is_empty() {
+                        return None;
+                    }
+                    let mut all = MultiPolygon(Vec::new());
+                    for l in &e.layers {
+                        all = union_exact(&all, &l.footprint.to_polygons()?);
+                    }
+                    let top = e
+                        .layers
+                        .iter()
+                        .flat_map(|l| zs_of(&l.body))
+                        .fold(f64::NEG_INFINITY, f64::max);
+                    let layers: Vec<String> = e
+                        .layers
+                        .iter()
+                        .map(|l| {
+                            let zs = zs_of(&l.body);
+                            let lo = zs.iter().copied().fold(f64::INFINITY, f64::min);
+                            let hi = zs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                            format!(
+                                "{}:{:.4}:{:.4}",
+                                l.material.as_deref().unwrap_or(""),
+                                hi - lo,
+                                lo
+                            )
+                        })
+                        .collect();
+                    Some((format!("{top:.4}|{}", layers.join(",")), all))
+                })
+                .collect();
+            (0..slabs.len())
+                .map(|i| {
+                    let Some((k, _)) = &slabs[i] else {
+                        return Vec::new();
+                    };
+                    (0..slabs.len())
+                        .filter(|j| *j != i)
+                        .filter_map(|j| slabs[j].as_ref().filter(|(kj, _)| kj == k))
+                        .map(|(_, shape)| shape.clone())
+                        .collect()
+                })
+                .collect()
+        };
         let mut objects = Vec::new();
         let mut extent = None;
         // Walls, cut at the height of the sheet with their layer hatches.
@@ -953,6 +1011,46 @@ impl<'a> Drawn<'a> {
                             }
                         }
                         drawn.push((LineClass::Projected, rings(&all)));
+                    }
+                    if let Some(others) = joined_with.get(ei).filter(|o| !o.is_empty()) {
+                        // Drop the pieces of line that lie along an edge of a slab that makes
+                        // one floor with this one.
+                        let on_edge = |p: [f64; 2]| {
+                            others.iter().any(|o| {
+                                o.iter().any(|poly| {
+                                    std::iter::once(poly.exterior())
+                                        .chain(poly.interiors())
+                                        .any(|r| {
+                                            r.lines().any(|l| {
+                                                let (ax, ay) = (l.start.x, l.start.y);
+                                                let (dx, dy) = (l.end.x - ax, l.end.y - ay);
+                                                let len2 = dx * dx + dy * dy;
+                                                if len2 == 0.0 {
+                                                    return false;
+                                                }
+                                                let t = (((p[0] - ax) * dx + (p[1] - ay) * dy)
+                                                    / len2)
+                                                    .clamp(0.0, 1.0);
+                                                (p[0] - ax - t * dx).hypot(p[1] - ay - t * dy)
+                                                    < 1e-6
+                                            })
+                                        })
+                                })
+                            })
+                        };
+                        for (_, lines) in drawn.iter_mut() {
+                            let mut kept: Vec<Vec<[f64; 2]>> = Vec::new();
+                            for l in lines.iter() {
+                                for w in l.windows(2) {
+                                    let mid =
+                                        [(w[0][0] + w[1][0]) / 2.0, (w[0][1] + w[1][1]) / 2.0];
+                                    if !(on_edge(w[0]) && on_edge(w[1]) && on_edge(mid)) {
+                                        kept.push(vec![w[0], w[1]]);
+                                    }
+                                }
+                            }
+                            *lines = kept;
+                        }
                     }
                     for (class, polylines) in drawn {
                         for l in &polylines {
