@@ -1532,6 +1532,11 @@ fn scene_section(args: &[String]) -> Result<bool, String> {
         }
         let angle = spec.get("angle").and_then(|v| v.as_f64()).unwrap_or(0.0);
         let (sin, cos) = angle.to_radians().sin_cos();
+        // `elevation`: metres above the level, for an object that stands on a floor above.
+        let lift = spec
+            .get("elevation")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
         let flat = |q: [f64; 3]| match frame {
             Some(f) => {
                 let m = f.matrix(angle);
@@ -1540,7 +1545,7 @@ fn scene_section(args: &[String]) -> Result<bool, String> {
             None => [
                 at[0] + q[0] * cos - q[1] * sin,
                 at[1] + q[0] * sin + q[1] * cos,
-                q[2],
+                q[2] + lift,
             ],
         };
         // Parts of one object in the same material are one area, as in a wall: no line between
@@ -1607,6 +1612,11 @@ fn scene_section(args: &[String]) -> Result<bool, String> {
             .unwrap_or_default();
         let angle = spec.get("angle").and_then(|v| v.as_f64()).unwrap_or(0.0);
         let (sin, cos) = angle.to_radians().sin_cos();
+        // `elevation`: metres above the level, for an object that stands on a floor above.
+        let lift = spec
+            .get("elevation")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
         let flat = |q: [f64; 3]| match frame {
             Some(f) => {
                 let m = f.matrix(angle);
@@ -1615,7 +1625,7 @@ fn scene_section(args: &[String]) -> Result<bool, String> {
             None => [
                 at[0] + q[0] * cos - q[1] * sin,
                 at[1] + q[0] * sin + q[1] * cos,
-                q[2],
+                q[2] + lift,
             ],
         };
         for part in ev.model(lod).map_err(|e| e.to_string())? {
