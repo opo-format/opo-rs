@@ -123,6 +123,8 @@ def main(path):
             for piece in mesh.split(only_watertight=False):
                 if piece.is_volume:
                     items.append((e, top(e), piece, name))
+                elif piece.is_watertight and piece.volume < 0:
+                    continue  # a closed void inside a hollow solid (a cistern's cavity), not a solid
                 else:
                     skipped.append(f"{e.is_a()} {e.Name}")
     problems = []

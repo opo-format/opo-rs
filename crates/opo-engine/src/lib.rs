@@ -16,6 +16,8 @@ use std::path::Path;
 use opo_model::{Lod, PartCategory, TypeDefinition};
 pub use opo_recipe::cuts;
 mod areas;
+mod roof_frame;
+pub use roof_frame::{RoofFace, RoofFrame, roof_frame};
 mod elements;
 mod shaped;
 pub use elements::{CutPart, SceneElement, merge_by_layer, merge_by_material};
@@ -274,6 +276,200 @@ impl Object {
         let ev = opo_recipe::run(&self.def, &input, &library.resolver).map_err(err)?;
         Ok(Evaluated { object: self, ev })
     }
+}
+
+/// A roof that cuts another, named for [`Object::evaluate_cut_by`] (proposal 0062).
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub struct Cutter<'a, 'b> {
+    /// The evaluated cutting roof, or `None` when the name led to no element.
+    pub roof: Option<&'b Evaluated<'a>>,
+    /// How far this roof's own z is above the z of the roof it cuts, in metres (the storeys
+    /// differ): 0 when both are on the same storey.
+    pub dz: f64,
+}
+
+impl<'a, 'b> Cutter<'a, 'b> {
+    /// A cutting roof on the same storey.
+    pub fn new(roof: &'b Evaluated<'a>) -> Cutter<'a, 'b> {
+        Cutter {
+            roof: Some(roof),
+            dz: 0.0,
+        }
+    }
+}
+
+/// The slopes of `top` (a list of flat lists x1, y1, z1, x2, …) raised by `dz`, or why it is
+/// not a top surface.
+fn shifted_top_surface(top: &Json, dz: f64) -> Result<Vec<Json>, String> {
+    let slopes = top
+        .as_array()
+        .filter(|a| !a.is_empty())
+        .ok_or("it has no top surface (its value `top_surface` is empty or missing)")?;
+    slopes
+        .iter()
+        .map(|slope| {
+            let flat = slope
+                .as_array()
+                .filter(|f| !f.is_empty() && f.len() % 3 == 0)
+                .ok_or("its top surface is not a list of x, y, z numbers")?;
+            flat.iter()
+                .enumerate()
+                .map(|(i, n)| {
+                    n.as_f64()
+                        .map(|x| Json::from(if i % 3 == 2 { x + dz } else { x }))
+                        .ok_or("its top surface has a value that is not a number")
+                })
+                .collect::<Result<Vec<_>, _>>()
+                .map(Json::Array)
+                .map_err(str::to_owned)
+        })
+        .collect()
+}
+
+impl Object {
+    /// [`Object::evaluate_in`] for a roof that other roofs cut (proposal 0062). Each cutter's
+    /// derived value `top_surface` is given to this object's input `cut_by`, so the roof ends
+    /// under them. A cutter that is missing or has no top surface (a wall, a roof the engine
+    /// cannot use) is **left out with a warning** that names its place, and the roof is
+    /// evaluated without it (all of them left out: uncut). A `cut_by` given in `inputs` is
+    /// ignored, with a warning, when at least one cutter is used: the names win.
+    pub fn evaluate_cut_by(
+        &self,
+        library: &Library,
+        values: &Map<String, Json>,
+        inputs: &Map<String, Json>,
+        host: Option<&Map<String, Json>>,
+        context: &Context,
+        cutters: &[Cutter<'_, '_>],
+    ) -> Result<Evaluated<'_>, Error> {
+        let mut warnings = Vec::new();
+        let mut surfaces: Vec<Json> = Vec::new();
+        for (k, c) in cutters.iter().enumerate() {
+            let place = k + 1;
+            let Some(roof) = c.roof else {
+                warnings.push(format!(
+                    "cut_by: the element {place} of the list does not exist; this roof is not cut by it"
+                ));
+                continue;
+            };
+            let top = roof.value("top_surface").map_err(|e| e.to_string());
+            match top.and_then(|t| shifted_top_surface(&t, c.dz)) {
+                Ok(s) => surfaces.extend(s),
+                Err(why) => warnings.push(format!(
+                    "cut_by: element {place} of the list cannot cut this roof: {why}; this roof is not cut by it"
+                )),
+            }
+        }
+        let mut inputs = inputs.clone();
+        if !surfaces.is_empty() {
+            if inputs
+                .get("cut_by")
+                .and_then(Json::as_array)
+                .is_some_and(|a| !a.is_empty())
+            {
+                warnings.push(
+                    "cut_by: the numbers given in `cut_by` are ignored, because roofs are named as cutters; the names win"
+                        .to_owned(),
+                );
+            }
+            inputs.insert("cut_by".into(), Json::Array(surfaces));
+        }
+        let mut ev = self.evaluate_in(library, values, &inputs, host, context)?;
+        ev.ev.warnings.extend(warnings);
+        Ok(ev)
+    }
+}
+
+/// One element of a list some of whose elements cut others, for [`evaluate_cut_items`]
+/// (proposal 0062).
+pub struct CutItem<'o> {
+    /// The object of the element.
+    pub object: &'o Object,
+    /// Its values.
+    pub values: Map<String, Json>,
+    /// Its inputs.
+    pub inputs: Map<String, Json>,
+    /// The places (from 0, in the list) of the elements that cut it.
+    pub cut_by: Vec<usize>,
+    /// Its storey and plan cut.
+    pub context: Context,
+    /// Its z above the base of the first storey, to bring cutters on other storeys to its own z.
+    pub z: f64,
+}
+
+/// Evaluate a list of elements some of which cut others: the cutters are evaluated first,
+/// whatever the order of the list; the result is in the order of the list. Elements that cut
+/// each other, directly or through others, are an error that names them; a place outside the
+/// list is a warning on the element.
+pub fn evaluate_cut_items<'o>(
+    library: &Library,
+    items: &[CutItem<'o>],
+) -> Result<Vec<Evaluated<'o>>, Error> {
+    let n = items.len();
+    let mut state = vec![0u8; n]; // 0 new, 1 in progress, 2 done
+    let mut order = Vec::with_capacity(n);
+    fn visit(
+        i: usize,
+        items: &[CutItem<'_>],
+        state: &mut [u8],
+        order: &mut Vec<usize>,
+        path: &mut Vec<usize>,
+    ) -> Result<(), String> {
+        match state[i] {
+            2 => return Ok(()),
+            1 => {
+                let at = path.iter().position(|p| *p == i).unwrap_or(0);
+                let names: Vec<String> = path[at..].iter().map(|p| (p + 1).to_string()).collect();
+                return Err(format!(
+                    "cut_by: the elements {} cut each other (a roof cannot be cut by a roof that it cuts)",
+                    names.join(", ")
+                ));
+            }
+            _ => {}
+        }
+        state[i] = 1;
+        path.push(i);
+        for &c in &items[i].cut_by {
+            if c < items.len() {
+                visit(c, items, state, order, path)?;
+            }
+        }
+        path.pop();
+        state[i] = 2;
+        order.push(i);
+        Ok(())
+    }
+    for i in 0..n {
+        visit(i, items, &mut state, &mut order, &mut Vec::new()).map_err(Error)?;
+    }
+    let mut done: Vec<Option<Evaluated<'o>>> = (0..n).map(|_| None).collect();
+    for i in order {
+        let it = &items[i];
+        let cutters: Vec<Cutter<'_, '_>> = it
+            .cut_by
+            .iter()
+            .map(|&c| Cutter {
+                roof: done.get(c).and_then(Option::as_ref),
+                dz: items.get(c).map_or(0.0, |o| o.z - it.z),
+            })
+            .collect();
+        let ev = if cutters.is_empty() {
+            it.object
+                .evaluate_in(library, &it.values, &it.inputs, None, &it.context)?
+        } else {
+            it.object.evaluate_cut_by(
+                library,
+                &it.values,
+                &it.inputs,
+                None,
+                &it.context,
+                &cutters,
+            )?
+        };
+        done[i] = Some(ev);
+    }
+    Ok(done.into_iter().map(|e| e.expect("evaluated")).collect())
 }
 
 /// One solid of an object's model, or one face (proposal 0033).
@@ -724,6 +920,23 @@ impl Evaluated<'_> {
         self.parts(&d.from, items, true)
     }
 
+    /// Whether the plan at a level of detail also shows the edges below the cut, seen from above
+    /// (`derive.method` is `project` or `cut_or_project`). An application draws them as thin
+    /// lines from the parts of [`Evaluated::plan_cut`], as the plan of one object does.
+    pub fn plan_projects(&self, lod: Lod) -> bool {
+        let id = format!("plan.{}", lod_suffix(lod));
+        self.object
+            .def
+            .representation(&id)
+            .and_then(|r| r.derive.as_ref())
+            .is_some_and(|d| {
+                matches!(
+                    d.method,
+                    opo_model::DeriveMethod::Project | opo_model::DeriveMethod::CutOrProject
+                )
+            })
+    }
+
     /// The height a plan at a level of detail is cut at: its own `derive.cut_height` where it
     /// has one (proposal 0056), else the view's, which is `None` here so that the application
     /// uses its own `Context::cut_height`. Cut [`Evaluated::plan_cut`] at this height.
@@ -1171,6 +1384,8 @@ pub struct SceneObject {
     pub plan_cut: Vec<Part>,
     /// The opening it cuts in its wall, placed (already cut from the wall's body).
     pub void: Option<Body>,
+    /// What could not be done for it (a window across the ridge, for example).
+    pub warnings: Vec<String>,
 }
 
 /// A scene built: walls and the objects in them, in world coordinates.
@@ -1191,7 +1406,7 @@ pub struct Scene {
 /// `host.bottom` and `host.thickness`; it names the host by its place in the `others` of the
 /// scene, so a ceiling is a host only when the object says so. Nothing is moved: the object's
 /// z is its own, read from the host's `bottom` by an input with `from: "bottom"`.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct AreaPlacement<'a, 'b> {
     /// The evaluated object.
@@ -1202,6 +1417,11 @@ pub struct AreaPlacement<'a, 'b> {
     pub at: [f64; 2],
     /// The turn of the object about the vertical axis, in degrees, counter-clockwise.
     pub angle: f64,
+    /// For an object in a face of a pitched roof (proposal 0061): the frame of the face at
+    /// its place. Then `at` is not used and `angle` turns the object in the face.
+    pub frame: Option<RoofFrame>,
+    /// How warnings call the object (default: its type).
+    pub label: Option<String>,
 }
 
 impl<'a, 'b> AreaPlacement<'a, 'b> {
@@ -1212,7 +1432,32 @@ impl<'a, 'b> AreaPlacement<'a, 'b> {
             host,
             at,
             angle: 0.0,
+            frame: None,
+            label: None,
         }
+    }
+
+    /// An object in a face of a pitched roof (proposal 0061), where [`roof_frame`] says.
+    pub fn in_roof(
+        object: &'b Evaluated<'a>,
+        host: usize,
+        frame: RoofFrame,
+    ) -> AreaPlacement<'a, 'b> {
+        AreaPlacement {
+            object,
+            host,
+            at: [frame.origin[0], frame.origin[1]],
+            angle: 0.0,
+            frame: Some(frame),
+            label: None,
+        }
+    }
+
+    /// The name warnings call the object by.
+    #[must_use]
+    pub fn with_label(mut self, label: &str) -> Self {
+        self.label = Some(label.to_owned());
+        self
     }
 
     /// The turn of the object about the vertical axis, in degrees.
@@ -2499,6 +2744,7 @@ pub fn build_scene_with(input: &SceneInput<'_>) -> Result<Scene, Error> {
             symbols,
             plan_cut,
             void: placed_void,
+            warnings: Vec::new(),
         });
     }
     // Layers that wrap (proposal 0010): the returns, once every opening is cut.
@@ -3493,5 +3739,34 @@ mod nothing_tests {
             direction: [0.0, 0.0, 1.0],
         };
         assert!(!is_nothing(&solid));
+    }
+}
+
+#[cfg(test)]
+mod cut_by_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_top_surface_is_raised_by_the_difference_of_the_storeys() {
+        let top = json!([[0.0, 0.0, 3.0, 4.0, 0.0, 3.0, 4.0, 2.0, 4.0]]);
+        let got = shifted_top_surface(&top, 2.5).unwrap();
+        assert_eq!(
+            got,
+            vec![json!([0.0, 0.0, 5.5, 4.0, 0.0, 5.5, 4.0, 2.0, 6.5])]
+        );
+    }
+
+    #[test]
+    fn what_is_not_a_top_surface_says_so() {
+        for bad in [
+            json!(null),
+            json!([]),
+            json!([[1.0, 2.0]]),
+            json!([["a", 1, 2]]),
+        ] {
+            let why = shifted_top_surface(&bad, 0.0).unwrap_err();
+            assert!(why.contains("top surface"), "{why}");
+        }
     }
 }
