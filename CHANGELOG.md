@@ -8,6 +8,8 @@ For a longer walk through a move, see [upgrading-the-engine.md](https://github.c
 
 ## Unreleased
 
+**Sections: heavy line only where it fits.** A cut part, or the gap between two, thinner than two heavy lines on paper is drawn with the thin line, and no line is wider than a fifth of its part: a sliding window at 1:100 or a thin board no longer fills solid. Walls and slabs keep the heavy cut line. Drawing only.
+
 **Dashed outlines fit each ring (#512).** A dashed closed outline (a small circle or box above the plan's cut) is a whole number of dash periods, so it reads as an evenly dashed shape. Drawing only.
 
 **Sections: lines on thin parts (#511).** The outline of a section is never wider than a fifth of the thinnest cut part, so a thin board is not a black bar at a large scale. Drawing only.
