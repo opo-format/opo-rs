@@ -1627,8 +1627,10 @@ fn scene_section(args: &[String]) -> Result<bool, String> {
     for ev in &elements {
         let mut cut_parts: Vec<(Option<String>, opo_recipe::MultiPolygon<f64>)> = Vec::new();
         for part in ev.model(lod).map_err(|e| e.to_string())? {
-            if part.part.is_none() {
-                continue; // the body of the element: its layers are cut above
+            // The body of the element, and the layers a generic template lists as parts, are cut
+            // above as the element's layers.
+            if part.part.as_deref().is_none_or(|p| p == "Layer") {
+                continue;
             }
             element_bodies.push(part.body.clone());
             let Some(shape) = body_section(&part.body, n, c, axis == 'x') else {
