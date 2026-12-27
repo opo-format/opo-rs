@@ -634,6 +634,11 @@ fn boundary(pieces: &[Convex]) -> Option<Solid> {
 /// faces that pieces share left out and faces in one plane joined where it can be made closed,
 /// else the faces of every piece.
 pub fn drawing_mesh(pieces: &[Convex]) -> Option<Solid> {
+    drawing_mesh_with_seams(pieces).map(without_internal_faces)
+}
+
+/// The mesh of the pieces, as [`drawing_mesh`] says, before the faces inside it are taken out.
+fn drawing_mesh_with_seams(pieces: &[Convex]) -> Option<Solid> {
     // Joining the faces of many pieces (a spiral stair) is slow, can fail and can hang inside the
     // geometry library; the faces of every piece draw the same edges where it matters.
     if pieces.len() <= 40 {
@@ -641,6 +646,27 @@ pub fn drawing_mesh(pieces: &[Convex]) -> Option<Solid> {
             boundary(pieces).or_else(|| mesh_of(pieces))
         }));
         if let Ok(Some(solid)) = joined {
+            return Some(solid);
+        }
+    } else if pieces.len() <= 400 {
+        // More pieces (a wall with many openings) are joined too, on a thread that is given two
+        // seconds: if the geometry library hangs on them (a spiral stair) they are drawn as
+        // separate faces, as before (a build without optimisation is given longer).
+        let own = pieces.to_vec();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                boundary(&own).or_else(|| mesh_of(&own))
+            }));
+            let _ = tx.send(r.ok().flatten());
+        });
+        if let Ok(Some(solid)) =
+            rx.recv_timeout(std::time::Duration::from_secs(if cfg!(debug_assertions) {
+                30
+            } else {
+                2
+            }))
+        {
             return Some(solid);
         }
     }
@@ -654,6 +680,83 @@ pub fn drawing_mesh(pieces: &[Convex]) -> Option<Solid> {
         }
     }
     (!faces.is_empty()).then(|| Solid::new(points, faces))
+}
+
+/// The mesh without the triangles that lie against a triangle of the opposite facing in the same
+/// plane: where two pieces of a wall meet (a cut across a wall, a mitre) each has a face there,
+/// and the two together are a wall inside the solid, which a drawing must not show.
+fn without_internal_faces(s: Solid) -> Solid {
+    type V = [f64; 3];
+    let key = |t: [V; 3]| -> Option<([i64; 4], V)> {
+        let u = [t[1][0] - t[0][0], t[1][1] - t[0][1], t[1][2] - t[0][2]];
+        let v = [t[2][0] - t[0][0], t[2][1] - t[0][1], t[2][2] - t[0][2]];
+        let n = [
+            u[1] * v[2] - u[2] * v[1],
+            u[2] * v[0] - u[0] * v[2],
+            u[0] * v[1] - u[1] * v[0],
+        ];
+        let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+        if l < 1e-12 {
+            return None;
+        }
+        let n = [n[0] / l, n[1] / l, n[2] / l];
+        let d = n[0] * t[0][0] + n[1] * t[0][1] + n[2] * t[0][2];
+        let q = |x: f64| (x * 1e4).round() as i64;
+        Some(([q(n[0]), q(n[1]), q(n[2]), q(d)], n))
+    };
+    let tris: Vec<[V; 3]> = s
+        .faces
+        .iter()
+        .map(|f| [s.points[f[0]], s.points[f[1]], s.points[f[2]]])
+        .collect();
+    let keys: Vec<Option<[i64; 4]>> = tris.iter().map(|t| key(*t).map(|k| k.0)).collect();
+    let mut planes: HashMap<[i64; 4], Vec<usize>> = HashMap::new();
+    for (i, k) in keys.iter().enumerate() {
+        if let Some(k) = k {
+            planes.entry(*k).or_default().push(i);
+        }
+    }
+    let inside = |p: V, t: &[V; 3]| {
+        let sub = |a: V, b: V| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+        let dot = |a: V, b: V| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let (u, v, w) = (sub(t[1], t[0]), sub(t[2], t[0]), sub(p, t[0]));
+        let (uu, uv, vv, wu, wv) = (dot(u, u), dot(u, v), dot(v, v), dot(w, u), dot(w, v));
+        let den = uu * vv - uv * uv;
+        if den.abs() < 1e-18 {
+            return false;
+        }
+        let (a, b) = ((vv * wu - uv * wv) / den, (uu * wv - uv * wu) / den);
+        a > 1e-9 && b > 1e-9 && a + b < 1.0 - 1e-9
+    };
+    let keep: Vec<bool> = (0..tris.len())
+        .map(|i| {
+            let Some(k) = keys[i] else { return true };
+            let Some(others) = planes.get(&[-k[0], -k[1], -k[2], -k[3]]) else {
+                return true;
+            };
+            let t = tris[i];
+            let c = [
+                (t[0][0] + t[1][0] + t[2][0]) / 3.0,
+                (t[0][1] + t[1][1] + t[2][1]) / 3.0,
+                (t[0][2] + t[1][2] + t[2][2]) / 3.0,
+            ];
+            !others.iter().any(|&j| inside(c, &tris[j]))
+        })
+        .collect();
+    if keep.iter().all(|k| *k) {
+        return s;
+    }
+    let faces = s
+        .faces
+        .iter()
+        .zip(&keep)
+        .filter(|(_, k)| **k)
+        .map(|(f, _)| *f)
+        .collect();
+    Solid {
+        points: s.points,
+        faces,
+    }
 }
 
 fn mesh_of(pieces: &[Convex]) -> Option<Solid> {
