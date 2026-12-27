@@ -185,8 +185,11 @@ pub fn resolve(j: &mut Value) -> Result<(), String> {
         };
         if let Some(poly) = &face_poly {
             // The head must clear a sloping edge by the width of the wall's own member there.
+            // A frame moved inside the outline (proposal 0065) takes the width of the frame, not
+            // its half: the clear distance counts it from where the frame really is.
             let margin = host_ev
-                .value("max(mw, tw)")
+                .value("max(mw, tw) + inset_top")
+                .or_else(|_| host_ev.value("max(mw, tw)"))
                 .ok()
                 .and_then(|v| v.as_f64())
                 .unwrap_or(0.05);
