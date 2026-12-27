@@ -2521,6 +2521,20 @@ fn main() -> ExitCode {
 /// the lines beyond a cut are a background; the cut itself is exact as far as it is drawn.
 fn beyond_pieces(body: &opo_recipe::exact::Body) -> Option<Vec<opo_recipe::convex::Convex>> {
     use opo_recipe::exact::Body;
+    // A difference of a difference is one difference: the cutters of both come off the base.
+    if let Body::Difference { from, minus } = body
+        && let Body::Difference {
+            from: inner,
+            minus: inner_minus,
+        } = &**from
+    {
+        let mut all = inner_minus.clone();
+        all.extend(minus.iter().cloned());
+        return beyond_pieces(&Body::Difference {
+            from: inner.clone(),
+            minus: all,
+        });
+    }
     // Straight-edged solids, and walls and slabs with straight openings, are exact.
     let straight = |b: &Body| opo_recipe::convex::from_body(b).is_some();
     let exact = match body {

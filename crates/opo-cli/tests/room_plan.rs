@@ -1263,3 +1263,48 @@ fn a_sliding_window_in_a_section_at_1_to_100_keeps_its_gaps() {
     }
     std::fs::remove_file(&file).ok();
 }
+
+/// A wall whose body is a difference of a difference (a wall cut by a top face, with its
+/// openings) shows its windows in an elevation: the frame is seen through the hole.
+#[test]
+fn an_elevation_of_a_cavity_wall_shows_its_window() {
+    let Some(build) = library_build() else {
+        return;
+    };
+    let size = |with_window: bool| {
+        let mut objects = Vec::new();
+        if with_window {
+            objects.push(
+                json!({"folder": "library/objects/window-casement", "wall": 0,
+                                "at": 2.0, "height": 0.9, "values": {}}),
+            );
+        }
+        let spec = json!({"root": build,
+            "walls": [{"folder": "library/objects/wall-brick-cavity",
+                       "values": {"top_mode": "unconnected", "unconnected_height": 6.0,
+                                  "top_face_on": true, "top_face_height": 5.8596,
+                                  "top_face_slope_along": 0.0, "top_face_slope_across": -30.0},
+                       "inputs": {"path": [[4, 0], [0, 0]]}}],
+            "objects": objects});
+        let file = std::env::temp_dir().join(format!(
+            "opo-cavity-elev-{}-{with_window}.json",
+            std::process::id()
+        ));
+        std::fs::write(&file, spec.to_string()).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_opo"))
+            .arg("section")
+            .arg(&file)
+            .args(["--side", "south"])
+            .output()
+            .unwrap();
+        std::fs::remove_file(&file).ok();
+        assert!(out.status.success());
+        out.stdout.len()
+    };
+    assert!(
+        size(true) > size(false) + 1500,
+        "{} {}",
+        size(true),
+        size(false)
+    );
+}

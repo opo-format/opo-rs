@@ -8,6 +8,8 @@ For a longer walk through a move, see [upgrading-the-engine.md](https://github.c
 
 ## Unreleased
 
+**Elevations and sections: windows in walls cut by a top face.** A wall cut by a top face is a difference of a difference; its openings were left out of the lines beyond a cut, so only the sills showed. They are taken together now. Faces that lie against another piece are left out more readily, which removes a slanted line across curved walls. Drawing only.
+
 **Sections: heavy line only where it fits.** A cut part, or the gap between two, thinner than two heavy lines on paper is drawn with the thin line, and no line is wider than a fifth of its part: a sliding window at 1:100 or a thin board no longer fills solid. Walls and slabs keep the heavy cut line. Drawing only.
 
 **Dashed outlines fit each ring (#512).** A dashed closed outline (a small circle or box above the plan's cut) is a whole number of dash periods, so it reads as an evenly dashed shape. Drawing only.
