@@ -6,7 +6,18 @@ The rules for what is listed and when it may break are in [BREAKING-CHANGES.md](
 
 For a longer walk through a move, see [upgrading-the-engine.md](https://github.com/opo-format/opo/blob/main/docs/applications/upgrading-the-engine.md) in the standard.
 
-## Unreleased
+## 0.6.5
+
+Added and fixed only; nothing breaks a build. Go from any 0.6.x to this version by changing the version number.
+
+**What an application will notice since 0.6.4:**
+
+- **Drawings change.** Sections: no stray lines across curved walls with many pieces (#509); round openings are closed rings and arcs in plans are SVG arcs (#480); an opening that only touches the cut does not cut a curved wall (#500); section outlines are never wider than a fifth of the thinnest cut part, and dashed rings fit whole periods (#514). Elevations of a whole scene from any side (`opo section SPEC.json --side ...`, #503). Plans and sections of the pavilion are drawn by `opo scene` and `opo section` (#493). Re-draw your sheets after upgrading.
+- **IFC.** An outline joined by a zero-width bridge is split, so a pavilion wall that OpenCascade read as empty reads whole (#496); every material carries a colour and the mass unit is written (#507); roof decks are `IfcSlab` ROOF, not FLOOR (#499).
+- **Windows on curved walls.** A window surround is scribed to the face of a wall along an arc, like a casing (#506): before, it shared 2,000 to 5,700 cm3 with the wall.
+- **Roofs.** Concave arcs in `roof_planes` (proposal 0041, #478); the solid of a roof slope over arcs, exact (#497); holes on curved roofs (#508).
+- **Audit.** `opo audit --ports` finds connection points no geometry reaches (#505); the audit measures a `falls_solid` roof against other bodies exactly (#504); an object with no size variants is not "all refused" (#495); it lists union members that share space (#513).
+
 
 **Dashed outlines fit each ring (#512).** A dashed closed outline (a small circle or box above the plan's cut) is a whole number of dash periods, so it reads as an evenly dashed shape. Drawing only.
 
