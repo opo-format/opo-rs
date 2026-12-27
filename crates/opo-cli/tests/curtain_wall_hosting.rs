@@ -158,3 +158,13 @@ fn a_door_close_to_a_corner_post_gives_a_warning() {
         "warning far from the corner"
     );
 }
+
+#[test]
+fn a_curtain_wall_drawn_as_a_face_refuses_a_hosted_object_with_a_message() {
+    let Some(root) = library_build() else { return };
+    let mut spec = scene(&root, json!([[0, 0], [4.8, 0]]), json!([door(2.4)]));
+    spec["elements"][0]["inputs"]["surface"] =
+        json!({"face": [[0, 0, 0], [4.8, 0, 0], [4.8, 0, 3.3], [0, 0, 2.4]]});
+    let e = run(&["scene", "--view", "plan"], &spec, "face").unwrap_err();
+    assert!(e.contains("drawn as a face"), "{e}");
+}

@@ -621,8 +621,12 @@ impl HoleLines {
     fn v_lines(&self, height: f64) -> Vec<f64> {
         let mut out = Vec::new();
         for &(_, _, _, t0, t1) in &self.holes {
+            // Without a head rail (nothing carries mullions over the hole), a hole that stands
+            // on the floor needs no line over its head: the column's pane is cut by the hole and
+            // only the pane over the door ends there, the others run on.
+            let head = self.keep_inside || t0 > self.snap;
             for (x, on) in [
-                (t1 + self.offset_v, true),
+                (t1 + self.offset_v, head),
                 (t0 - self.offset_v, t0 > self.snap),
             ] {
                 if on && x > 0.0 && x < height {
