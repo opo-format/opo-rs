@@ -638,3 +638,50 @@ fn the_opening_in_the_floor_is_drawn_in_plan() {
         "the slab's opening is not drawn"
     );
 }
+
+/// An object in a face of a pitched roof (`face`, `face_at`, `up`, `along`) is in a section of
+/// the scene, as the chimney placed by `at` is.
+#[test]
+fn an_object_in_a_roof_face_is_in_the_section() {
+    let Some(build) = library_build() else {
+        return;
+    };
+    let section = |with_window: bool| {
+        let mut objects = Vec::new();
+        if with_window {
+            objects.push(
+                json!({"folder": "library/objects/window-roof", "element": 0,
+                                "face": 1, "face_at": [3, 1], "up": 1.4, "along": 2.5}),
+            );
+        }
+        let spec = json!({
+            "root": build,
+            "elements": [{"folder": "library/objects/roof-pitched",
+                          "values": {"form": "gable", "slope_mode": "angle", "slope": 30},
+                          "inputs": {"boundary": [[0, 0], [10, 0], [10, 6], [0, 6]]}}],
+            "objects": objects,
+        });
+        let file = std::env::temp_dir().join(format!(
+            "opo-roof-window-{}-{with_window}.json",
+            std::process::id()
+        ));
+        std::fs::write(&file, spec.to_string()).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_opo"))
+            .arg("section")
+            .arg(&file)
+            .args(["--axis", "y", "--at", "2.0"])
+            .output()
+            .unwrap();
+        std::fs::remove_file(&file).ok();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out.stdout.len()
+    };
+    assert!(
+        section(true) > section(false) + 1000,
+        "the roof window is not in the section"
+    );
+}

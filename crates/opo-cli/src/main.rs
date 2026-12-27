@@ -1400,7 +1400,12 @@ fn scene_section(args: &[String]) -> Result<bool, String> {
     // does not reach is not drawn, as for every other element.
     let free_specs: Vec<&serde_json::Value> = objects
         .iter()
-        .filter(|o| o.get("wall").is_none() && o.get("at").is_some_and(|a| a.is_array()))
+        .filter(|o| {
+            o.get("wall").is_none()
+                && (o.get("at").is_some_and(|a| a.is_array())
+                    || o.get("face").is_some()
+                    || o.get("face_at").is_some())
+        })
         .collect();
     let free_types = free_specs
         .iter()
@@ -1416,50 +1421,65 @@ fn scene_section(args: &[String]) -> Result<bool, String> {
     // An object that names its host (`element`, the position of a ceiling or slab in `elements`)
     // runs with that element's values as its host, so a light or a diffuser sits in the underside
     // of the ceiling it is placed in (proposal 0048), as in the ceiling plan.
-    let free_evals = free_types
-        .iter()
-        .map(|t| match t.1.get("element").and_then(|v| v.as_u64()) {
-            None => eval(&lib, &context, t),
-            Some(i) => {
-                let host = elements
-                    .get(i as usize)
-                    .ok_or_else(|| {
-                        format!("an object names element {i}, which is not in the scene")
-                    })?
-                    .provides()
-                    .map_err(|e| e.to_string())?;
-                let obj = |v: Option<&serde_json::Value>| match v {
-                    Some(serde_json::Value::Object(m)) => m.clone(),
-                    _ => Default::default(),
-                };
-                t.0.evaluate_in(
-                    &lib,
-                    &obj(t.1.get("values")),
-                    &obj(t.1.get("inputs")),
-                    Some(&host),
-                    &context,
-                )
-                .map_err(|e| e.to_string())
+    // An object in a face of a pitched roof (`face`, `face_at`, `up`, `along`) stands in that
+    // face's frame (proposal 0061).
+    let mut free_frames: Vec<Option<opo_engine::RoofFrame>> = Vec::new();
+    let mut free_evals = Vec::new();
+    for t in &free_types {
+        let obj = |v: Option<&serde_json::Value>| match v {
+            Some(serde_json::Value::Object(m)) => m.clone(),
+            _ => Default::default(),
+        };
+        match t.1.get("element").and_then(|v| v.as_u64()) {
+            None => {
+                free_frames.push(None);
+                free_evals.push(eval(&lib, &context, t)?);
             }
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+            Some(i) => {
+                let roof = elements.get(i as usize).ok_or_else(|| {
+                    format!("an object names element {i}, which is not in the scene")
+                })?;
+                let mut host = roof.provides().map_err(|e| e.to_string())?;
+                let frame = sheet::area_frame(&t.1, roof, &t.0)?;
+                if let Some(f) = &frame {
+                    host.extend(f.provides());
+                }
+                free_frames.push(frame);
+                free_evals.push(
+                    t.0.evaluate_in(
+                        &lib,
+                        &obj(t.1.get("values")),
+                        &obj(t.1.get("inputs")),
+                        Some(&host),
+                        &context,
+                    )
+                    .map_err(|e| e.to_string())?,
+                );
+            }
+        }
+    }
     let mut free_regions = Vec::new();
-    for (spec, ev) in free_types.iter().map(|t| &t.1).zip(&free_evals) {
+    for (fi, (spec, ev)) in free_types.iter().map(|t| &t.1).zip(&free_evals).enumerate() {
+        let frame = free_frames[fi].as_ref();
         let at: Vec<f64> = spec["at"]
             .as_array()
             .map(|a| a.iter().filter_map(|v| v.as_f64()).collect())
             .unwrap_or_default();
-        if at.len() < 2 {
+        if at.len() < 2 && frame.is_none() {
             return Err("an object's `at` needs [x, y]".to_owned());
         }
         let angle = spec.get("angle").and_then(|v| v.as_f64()).unwrap_or(0.0);
         let (sin, cos) = angle.to_radians().sin_cos();
-        let flat = |q: [f64; 3]| {
-            [
+        let flat = |q: [f64; 3]| match frame {
+            Some(f) => {
+                let m = f.matrix(angle);
+                std::array::from_fn(|i| m[i][0] * q[0] + m[i][1] * q[1] + m[i][2] * q[2] + m[i][3])
+            }
+            None => [
                 at[0] + q[0] * cos - q[1] * sin,
                 at[1] + q[0] * sin + q[1] * cos,
                 q[2],
-            ]
+            ],
         };
         // Parts of one object in the same material are one area, as in a wall: no line between
         // the waist and the steps of a stair (proposal 0011).
@@ -1517,19 +1537,24 @@ fn scene_section(args: &[String]) -> Result<bool, String> {
     // object, seen from the plane (the same lines as the section of one object).
     every_body.extend(scene.walls.iter().map(|w| w.body.clone()));
     every_body.extend(scene.elements.iter().map(|e| e.body.clone()));
-    for (spec, ev) in free_types.iter().map(|t| &t.1).zip(&free_evals) {
+    for (fi, (spec, ev)) in free_types.iter().map(|t| &t.1).zip(&free_evals).enumerate() {
+        let frame = free_frames[fi].as_ref();
         let at: Vec<f64> = spec["at"]
             .as_array()
             .map(|a| a.iter().filter_map(|v| v.as_f64()).collect())
             .unwrap_or_default();
         let angle = spec.get("angle").and_then(|v| v.as_f64()).unwrap_or(0.0);
         let (sin, cos) = angle.to_radians().sin_cos();
-        let flat = |q: [f64; 3]| {
-            [
+        let flat = |q: [f64; 3]| match frame {
+            Some(f) => {
+                let m = f.matrix(angle);
+                std::array::from_fn(|i| m[i][0] * q[0] + m[i][1] * q[1] + m[i][2] * q[2] + m[i][3])
+            }
+            None => [
                 at[0] + q[0] * cos - q[1] * sin,
                 at[1] + q[0] * sin + q[1] * cos,
                 q[2],
-            ]
+            ],
         };
         for part in ev.model(lod).map_err(|e| e.to_string())? {
             every_body.push(part.body.mapped(&flat));
