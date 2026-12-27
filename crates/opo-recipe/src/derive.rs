@@ -421,6 +421,31 @@ impl DepthMap {
         }
     }
 
+    /// How steeply the surface at a point slopes (height change per metre), from the cells beside
+    /// the point; steps larger than a steep slope (edges of other solids) are not counted.
+    fn slope(&self, x: f64, y: f64) -> f64 {
+        let (ci, cj) = self.cell(x, y);
+        let at = |i: isize, j: isize| {
+            if i < 0 || j < 0 || i >= self.w as isize || j >= self.h as isize {
+                f64::NEG_INFINITY
+            } else {
+                self.z[j as usize * self.w + i as usize]
+            }
+        };
+        let c = at(ci, cj);
+        let mut g = 0.0f64;
+        for (di, dj) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let n = at(ci + di, cj + dj);
+            if c.is_finite() && n.is_finite() {
+                let d = (n - c).abs() / self.px;
+                if d < 6.0 {
+                    g = g.max(d);
+                }
+            }
+        }
+        g
+    }
+
     /// The lowest height in the 3×3 cells round a point (so an edge on the rim of a face counts
     /// as seen).
     fn low(&self, x: f64, y: f64) -> f64 {
@@ -556,7 +581,9 @@ pub fn visible_edges_below(solids: &[&Solid], h: f64) -> Vec<[[f64; 2]; 2]> {
             let mut last = [a[0], a[1]];
             for k in 0..=n {
                 let p = at(k);
-                let seen = p[2] + tol >= depth.low(p[0], p[1]) && !covered(p[0], p[1]);
+                let seen = p[2] + tol + 1.5 * depth.px * depth.slope(p[0], p[1])
+                    >= depth.low(p[0], p[1])
+                    && !covered(p[0], p[1]);
                 match (seen, run) {
                     (true, None) => run = Some([p[0], p[1]]),
                     (false, Some(r)) => {
