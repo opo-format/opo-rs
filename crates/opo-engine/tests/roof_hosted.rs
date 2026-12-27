@@ -55,6 +55,10 @@ fn the_frame_of_a_face_follows_the_slope() {
         near(f.origin[1], 1.8 * c, 1e-9);
         near(f.x[0], 1.0, 1e-9);
         near(f.z[2], c, 1e-9);
+        // How far the face goes from there: down to the eaves, up to the ridge (3 m of plan).
+        let pv = f.provides();
+        near(pv["run_down"].as_f64().unwrap(), 1.8, 1e-9);
+        near(pv["run_up"].as_f64().unwrap(), 3.0 / c - 1.8, 1e-9);
         // The same face by a point over it.
         let g = roof_frame(&r, RoofFace::At([5.0, 1.0]), 1.8, 2.4, false).unwrap();
         near(g.origin[2], f.origin[2], 1e-9);
