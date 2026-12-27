@@ -549,11 +549,7 @@ pub(crate) fn scene_sheet(spec: &Value, o: &Options) -> Result<String, String> {
             .get("wall")
             .and_then(Value::as_u64)
             .ok_or("each object needs a wall")? as usize;
-        let host = walls
-            .get(wall)
-            .ok_or_else(|| format!("an object names wall {wall}, which is not in the scene"))?
-            .provides()
-            .map_err(|e| e.to_string())?;
+        let (host, wall2) = crate::hosting::wall_host(&walls, s, wall)?;
         wall_objects.push(
             t.evaluate_in(
                 &lib,
@@ -576,16 +572,20 @@ pub(crate) fn scene_sheet(spec: &Value, o: &Options) -> Result<String, String> {
             ),
             Some(other) => return Err(format!("`from` is start, end or vertex, not `{other}`")),
         };
-        wall_at.push((wall, f("at"), f("height"), f("offset"), from));
+        wall_at.push((wall, f("at"), f("height"), f("offset"), from, wall2));
     }
     let placements: Vec<_> = wall_objects
         .iter()
         .zip(&wall_at)
-        .map(|(e, (wall, at, height, offset, from))| {
-            Placement::new(e, *wall, *at)
+        .map(|(e, (wall, at, height, offset, from, wall2))| {
+            let p = Placement::new(e, *wall, *at)
                 .with_from(*from)
                 .with_height(*height)
-                .with_offset(*offset)
+                .with_offset(*offset);
+            match wall2 {
+                Some(w2) => p.with_second_wall(*w2),
+                None => p,
+            }
         })
         .collect();
     // Objects placed in slabs and coverings (proposal 0048).

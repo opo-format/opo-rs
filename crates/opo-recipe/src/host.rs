@@ -70,7 +70,15 @@ pub fn seat_y(def: &TypeDefinition, ev: &Evaluation, host: &Map<String, Json>) -
 /// The context to run a hosted object with: the host's values under `host`.
 pub fn hosted_context(host: &Map<String, Json>) -> Map<String, Json> {
     let mut c = Map::new();
-    c.insert("host".into(), Json::Object(host.clone()));
+    // An object in two walls (proposal 0072) is given `host2` and `corner` inside the host
+    // map ([`crate::corner::hosts`]); they are context values of their own.
+    let mut inner = host.clone();
+    for k in ["host2", "corner"] {
+        if let Some(v) = inner.remove(k) {
+            c.insert(k.into(), v);
+        }
+    }
+    c.insert("host".into(), Json::Object(inner));
     c
 }
 
@@ -274,6 +282,34 @@ pub fn void_footprint(
         .unwrap_or("void");
     let m = flips(hosted_def, hosted_ev);
     let mut out = MultiPolygon::<f64>(Vec::new());
+    for g in hosted_ev.items(step)? {
+        if let Some(s) = g.solid() {
+            out = out.union(&section(&placed(&mirrored(s, m), origin, dir, seat), h));
+        }
+    }
+    Ok(out)
+}
+
+/// The plan footprint at height `h` of a hosted object's second void (proposal 0072: the
+/// geometry named by `host.void2`, in the object's own frame), placed in the world as
+/// [`void_footprint`] places the first. Empty for an object without one.
+pub fn void2_footprint(
+    hosted_def: &TypeDefinition,
+    hosted_ev: &Evaluation,
+    origin: [f64; 2],
+    dir: [f64; 2],
+    seat: f64,
+    h: f64,
+) -> Result<MultiPolygon<f64>, Error> {
+    let step = hosted_def
+        .host
+        .as_ref()
+        .and_then(|hh| hh.extra.get("void2"))
+        .and_then(|v| v.get("geometry"))
+        .and_then(Json::as_str);
+    let mut out = MultiPolygon::<f64>(Vec::new());
+    let Some(step) = step else { return Ok(out) };
+    let m = flips(hosted_def, hosted_ev);
     for g in hosted_ev.items(step)? {
         if let Some(s) = g.solid() {
             out = out.union(&section(&placed(&mirrored(s, m), origin, dir, seat), h));

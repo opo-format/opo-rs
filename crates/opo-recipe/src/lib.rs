@@ -17,6 +17,7 @@ mod board_ring;
 pub mod chord;
 mod clip;
 pub mod convex;
+pub mod corner;
 pub mod curve_join;
 mod curve_ops;
 pub use curve_ops::offset_regions;

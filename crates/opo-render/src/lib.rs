@@ -716,6 +716,9 @@ pub struct PlacedObject<'a> {
     pub wall: usize,
     /// Distance of its insertion point along the wall's path.
     pub at: f64,
+    /// A second wall that meets the first at a corner (proposal 0072): the object stands at
+    /// the corner and cuts that wall with its `void2`.
+    pub wall2: Option<usize>,
 }
 
 /// A stair (or any object with a `plan_above`) placed on a floor for [`floor_plan_above_svg`].
@@ -885,7 +888,21 @@ impl<'a> PlacedObject<'a> {
         wall: usize,
         at: f64,
     ) -> PlacedObject<'a> {
-        PlacedObject { def, ev, wall, at }
+        PlacedObject {
+            def,
+            ev,
+            wall,
+            at,
+            wall2: None,
+        }
+    }
+
+    /// The same object hosted in a second wall that meets the first at a corner (proposal
+    /// 0072).
+    #[must_use]
+    pub fn with_second_wall(mut self, wall2: usize) -> PlacedObject<'a> {
+        self.wall2 = Some(wall2);
+        self
     }
 }
 
@@ -934,9 +951,40 @@ pub fn scene_plan_svg(
         let host = opo_recipe::host::provides(wdef, wev).map_err(rec)?;
         let mut seat = opo_recipe::host::flipped_seat_y(o.def, o.ev, &host);
         let (mut origin, mut dir) = opo_recipe::joins::point_at(&plans[o.wall].path, o.at);
+        // An object in two walls stands at their corner (proposal 0072).
+        let corner = match o.wall2 {
+            Some(w2) => {
+                let (_, wev2) = walls.get(w2).ok_or_else(|| {
+                    Error::Recipe(format!(
+                        "an object names wall {w2}, which is not in the scene"
+                    ))
+                })?;
+                let _ = wev2;
+                let others: Vec<&opo_recipe::joins::WallPlan> = plans
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| *i != o.wall && *i != w2)
+                    .map(|(_, p)| p)
+                    .collect();
+                let facing_back = host.get("exterior").and_then(|v| v.as_str()) == Some("back");
+                Some(
+                    opo_recipe::corner::find(&plans[o.wall], &plans[w2], facing_back, &others)
+                        .map_err(rec)?,
+                )
+            }
+            None => None,
+        };
+        if let Some(c) = &corner {
+            (origin, dir, seat) = (c.origin, c.x, 0.0);
+        }
         let h = opo_recipe::derive::cut_height(wev);
         let mut void =
             opo_recipe::host::void_footprint(o.def, o.ev, origin, dir, seat, h).map_err(rec)?;
+        if corner.is_some() {
+            let foot2 = opo_recipe::host::void2_footprint(o.def, o.ev, origin, dir, seat, h)
+                .map_err(rec)?;
+            void = opo_recipe::joins::union_exact(&void, &foot2);
+        }
         // In a wall along an arc the opening is a chord with parallel sides, run on across the
         // wall until it passes right through (proposal 0013 §4), as the engine builds it: cut
         // along the tangent it would leave slivers of the wall's faces beside the jambs.

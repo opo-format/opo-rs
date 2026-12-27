@@ -641,8 +641,33 @@ fn walls(args: &[String]) -> Result<bool, String> {
             .get(wall)
             .ok_or_else(|| format!("an object names wall {wall}, which is not in the scene"))?;
         let provided = opo_recipe::host::provides(wdef, wev).map_err(|e| e.to_string())?;
-        // The wall's curvature where the object stands (proposal 0073).
-        let provided = {
+        // An object in two walls (proposal 0072) gets the values of the corner.
+        let wall2 = o.get("wall2").and_then(|v| v.as_u64()).map(|w| w as usize);
+        let provided = if let Some(w2) = wall2 {
+            let (wdef2, wev2) = loaded
+                .get(w2)
+                .ok_or_else(|| format!("an object names wall {w2}, which is not in the scene"))?;
+            if w2 == wall {
+                return Err("a corner object needs two different walls".into());
+            }
+            let plan = |e: &opo_recipe::Evaluation| {
+                opo_recipe::joins::WallPlan::from_evaluation(e).map_err(|e| e.to_string())
+            };
+            let (p1, p2) = (plan(wev)?, plan(wev2)?);
+            let others: Vec<opo_recipe::joins::WallPlan> = loaded
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| *i != wall && *i != w2)
+                .map(|(_, (_, e))| plan(e))
+                .collect::<Result<_, _>>()?;
+            let refs: Vec<&opo_recipe::joins::WallPlan> = others.iter().collect();
+            let facing_back = provided.get("exterior").and_then(|v| v.as_str()) == Some("back");
+            let c = opo_recipe::corner::find(&p1, &p2, facing_back, &refs)
+                .map_err(|e| e.to_string())?;
+            let h2 = opo_recipe::host::provides(wdef2, wev2).map_err(|e| e.to_string())?;
+            opo_recipe::corner::hosts(&provided, &h2, &c, facing_back)
+        } else {
+            // The wall's curvature where the object stands (proposal 0073).
             let plan =
                 opo_recipe::joins::WallPlan::from_evaluation(wev).map_err(|e| e.to_string())?;
             let at = o.get("at").and_then(|v| v.as_f64()).unwrap_or(0.0);
@@ -668,13 +693,18 @@ fn walls(args: &[String]) -> Result<bool, String> {
             }
         };
         let at = o.get("at").and_then(|v| v.as_f64()).unwrap_or(0.0);
-        hosted.push((slot, wall, at));
+        hosted.push((slot, wall, at, wall2));
     }
     let refs: Vec<_> = loaded.iter().map(|(d, e)| (d, e)).collect();
     let placed: Vec<_> = hosted
         .iter()
-        .map(|(slot, wall, at)| {
-            opo_render::PlacedObject::new(&distinct[*slot].0, &distinct[*slot].1, *wall, *at)
+        .map(|(slot, wall, at, wall2)| {
+            let p =
+                opo_render::PlacedObject::new(&distinct[*slot].0, &distinct[*slot].1, *wall, *at);
+            match wall2 {
+                Some(w2) => p.with_second_wall(*w2),
+                None => p,
+            }
         })
         .collect();
     let svg = opo_render::scene_plan_svg(&refs, &placed, lod, scale).map_err(|e| e.to_string())?;
@@ -1163,11 +1193,7 @@ fn scene_section(args: &[String]) -> Result<bool, String> {
     let mut hosted_at = Vec::new();
     for (o, t) in hosted_specs.iter().zip(&hosted_types) {
         let wall = o["wall"].as_u64().unwrap_or(0) as usize;
-        let host = walls
-            .get(wall)
-            .ok_or_else(|| format!("an object names wall {wall}, which is not in the scene"))?
-            .provides()
-            .map_err(|e| e.to_string())?;
+        let (host, wall2) = hosting::wall_host(&walls, o, wall)?;
         hosted_evaluated.push(
             t.evaluate_in(
                 &lib,
@@ -1186,16 +1212,20 @@ fn scene_section(args: &[String]) -> Result<bool, String> {
             ),
             _ => opo_engine::Anchor::Start,
         };
-        hosted_at.push((wall, f("at"), f("height"), f("offset"), from));
+        hosted_at.push((wall, f("at"), f("height"), f("offset"), from, wall2));
     }
     let placements: Vec<_> = hosted_evaluated
         .iter()
         .zip(&hosted_at)
-        .map(|(e, (wall, at, height, offset, from))| {
-            opo_engine::Placement::new(e, *wall, *at)
+        .map(|(e, (wall, at, height, offset, from, wall2))| {
+            let p = opo_engine::Placement::new(e, *wall, *at)
                 .with_from(*from)
                 .with_height(*height)
-                .with_offset(*offset)
+                .with_offset(*offset);
+            match wall2 {
+                Some(w2) => p.with_second_wall(*w2),
+                None => p,
+            }
         })
         .collect();
     // Objects in a roof, slab or covering (proposals 0048 and 0061): they cut their host.
@@ -1854,11 +1884,7 @@ fn exact(args: &[String]) -> Result<bool, String> {
             .get("wall")
             .and_then(|v| v.as_u64())
             .ok_or("each object needs a wall")? as usize;
-        let host = walls
-            .get(wall)
-            .ok_or_else(|| format!("an object names wall {wall}, which is not in the scene"))?
-            .provides()
-            .map_err(|e| e.to_string())?;
+        let (host, wall2) = hosting::wall_host(&walls, o, wall)?;
         evaluated.push(
             t.evaluate_in(
                 &lib,
@@ -1883,16 +1909,20 @@ fn exact(args: &[String]) -> Result<bool, String> {
                 return Err(format!("`from` is start, end or vertex, not `{other}`"));
             }
         };
-        at.push((wall, f("at"), f("height"), f("offset"), from));
+        at.push((wall, f("at"), f("height"), f("offset"), from, wall2));
     }
     let placements: Vec<_> = evaluated
         .iter()
         .zip(&at)
-        .map(|(e, (wall, at, height, offset, from))| {
-            opo_engine::Placement::new(e, *wall, *at)
+        .map(|(e, (wall, at, height, offset, from, wall2))| {
+            let p = opo_engine::Placement::new(e, *wall, *at)
                 .with_from(*from)
                 .with_height(*height)
-                .with_offset(*offset)
+                .with_offset(*offset);
+            match wall2 {
+                Some(w2) => p.with_second_wall(*w2),
+                None => p,
+            }
         })
         .collect();
     let wall_refs: Vec<_> = walls.iter().collect();
