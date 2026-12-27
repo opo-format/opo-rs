@@ -1060,3 +1060,72 @@ fn the_plan_of_an_arc_wall_has_arcs() {
         "the arcs are still polylines"
     );
 }
+
+/// Windows in a wall seen at an angle (20 degrees to the cut) and in a wall along an arc are in
+/// a section: their frames and openings are not lost behind the wall.
+#[test]
+fn windows_in_oblique_and_curved_walls_are_in_the_section() {
+    let Some(build) = library_build() else {
+        return;
+    };
+    let size = |path: serde_json::Value, shape: &str, with_window: bool, at: f64| {
+        let mut objects = Vec::new();
+        if with_window {
+            let values = if shape == "round" {
+                json!({"outline_mode": "round", "width": 1.2, "height": 1.2,
+                       "sill_height": 0.0, "interior_sill": false, "exterior_sill": false})
+            } else {
+                json!({})
+            };
+            objects.push(
+                json!({"folder": "library/objects/window-casement", "wall": 0,
+                                "at": at, "height": 1.2, "values": values}),
+            );
+        }
+        let spec = json!({
+            "root": build,
+            "walls": [{"folder": "library/objects/wall-block", "values": {}, "inputs": {"path": path}}],
+            "objects": objects,
+        });
+        let file = std::env::temp_dir().join(format!(
+            "opo-oblique-{}-{shape}-{with_window}.json",
+            std::process::id()
+        ));
+        std::fs::write(&file, spec.to_string()).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_opo"))
+            .arg("section")
+            .arg(&file)
+            .args(["--axis", "x", "--at", "-0.5"])
+            .output()
+            .unwrap();
+        std::fs::remove_file(&file).ok();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out.stdout.len()
+    };
+    // A wall 20 degrees off the plane's direction (it runs mostly along y), x from 0 to 1.4.
+    let oblique = json!([[0.0, 0.0], [1.4, 4.0]]);
+    for shape in ["rect", "round"] {
+        let (a, b) = (
+            size(oblique.clone(), shape, true, 2.1),
+            size(oblique.clone(), shape, false, 2.1),
+        );
+        assert!(
+            a > b + 400,
+            "{shape} window in a wall at 20 degrees: {a} {b}"
+        );
+    }
+    // A wall along an arc, seen along x through its middle.
+    let arc = json!({"start": [0, 0], "segments": [{"arc": {"through": [2, 1], "to": [4, 0]}}],
+                     "closed": false});
+    for shape in ["rect", "round"] {
+        let (a, b) = (
+            size(arc.clone(), shape, true, 2.0),
+            size(arc.clone(), shape, false, 2.0),
+        );
+        assert!(a > b + 400, "{shape} window in an arc wall: {a} {b}");
+    }
+}
