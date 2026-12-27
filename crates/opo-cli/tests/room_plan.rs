@@ -979,3 +979,52 @@ fn an_opening_that_does_not_fit_in_its_wall_is_reported() {
     assert!(run(3.9).contains("does not fit"), "{}", run(3.9));
     assert!(!run(2.0).contains("does not fit"), "{}", run(2.0));
 }
+
+/// A round window in a wall, seen in a section, is a closed ring, as a window with straight edges
+/// is: its curved opening is taken off the wall and its frame is drawn.
+#[test]
+fn a_round_window_is_drawn_in_a_section() {
+    let Some(build) = library_build() else {
+        return;
+    };
+    let size = |with_window: bool| {
+        let mut objects = Vec::new();
+        if with_window {
+            objects.push(
+                json!({"folder": "library/objects/window-casement", "wall": 0,
+                "at": 2.0, "height": 1.2,
+                "values": {"outline_mode": "round", "width": 1.2, "height": 1.2,
+                           "sill_height": 0.0, "interior_sill": false,
+                           "exterior_sill": false}}),
+            );
+        }
+        let spec = json!({
+            "root": build,
+            "walls": [{"folder": "library/objects/wall-block", "values": {},
+                       "inputs": {"path": [[0, 0], [4, 0]]}}],
+            "objects": objects,
+        });
+        let file = std::env::temp_dir().join(format!(
+            "opo-round-window-{}-{with_window}.json",
+            std::process::id()
+        ));
+        std::fs::write(&file, spec.to_string()).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_opo"))
+            .arg("section")
+            .arg(&file)
+            .args(["--axis", "y", "--at", "0.6"])
+            .output()
+            .unwrap();
+        std::fs::remove_file(&file).ok();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out.stdout.len()
+    };
+    assert!(
+        size(true) > size(false) + 600,
+        "the round window is not in the section"
+    );
+}
