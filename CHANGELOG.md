@@ -12,6 +12,7 @@ No change to the Rust API that breaks a build: everything below is added, and wh
 
 **What an application will notice since 0.6.1** (results, not the API):
 
+- Plans (`opo render --view plan`, `opo scene`): an arc wall's layer edges and every other outline made of points on a circle are written as SVG arcs (`A`) about the same centre with the same start and end, in arcs of under 170 degrees, not as thousands of short lines (opo-rs#466). The beyond-the-cut lines of a section are still lines.
 - Sections of a scene: a round window (or any curved opening) is cut from the wall and drawn as a closed ring, also in a wall along an arc; edges inside a flat patch of faces that meet in unmatched corners are no longer drawn (the fan of lines round an opening). Drawing only: volumes, IFC and the cut are unchanged.
 - Scene plans and sections draw more: a floor opening and the stair from above in plans, roof-face objects and high openings in sections (#459); steps below the cut of a free object drawn from above in scene plans (#451); the elevation of a free object in a scene section (#471); holes of objects placed in a roof or slab in a scene section (#454); doors and windows in gables and sloping-top curtain walls (#448).
 - Joints: the mitre of unequal boundary members in a curtain wall runs through their outer corner (#468); walls butted at one point leave no missing piece, in any order of the list (#458); faces of one plane are joined in one operation, so a pipe no longer panics the overlay (#467).

@@ -337,20 +337,106 @@ fn dash_array(dashes: &[f64]) -> Vec<f64> {
     out
 }
 
+/// The outline of a closed ring as an SVG path. Runs of points on one circle, as the edges of an
+/// arc wall are written by the engine, are written as arcs (`A`) about the same centre with the
+/// same start and end, not as thousands of short lines.
 fn ring_path(points: impl Iterator<Item = [f64; 2]>, flip: f64) -> String {
+    let mut pts: Vec<[f64; 2]> = points.map(|p| [p[0], p[1] * flip]).collect();
+    // The ring's closing point repeats its first.
+    if pts.len() > 1 && pts[0] == pts[pts.len() - 1] {
+        pts.pop();
+    }
     let mut d = String::new();
-    for (i, p) in points.enumerate() {
-        write!(
-            d,
-            "{}{} {} ",
-            if i == 0 { "M" } else { "L" },
-            n(p[0]),
-            n(p[1] * flip)
-        )
-        .unwrap();
+    let Some(first) = pts.first() else {
+        return "Z".into();
+    };
+    write!(d, "M{} {} ", n(first[0]), n(first[1])).unwrap();
+    let (mut i, m) = (0, pts.len());
+    while i + 1 < m {
+        match arc_run(&pts, i) {
+            Some((end, r, sweep)) => {
+                let q = pts[end];
+                write!(
+                    d,
+                    "A{} {} 0 0 {} {} {} ",
+                    n(r),
+                    n(r),
+                    sweep,
+                    n(q[0]),
+                    n(q[1])
+                )
+                .unwrap();
+                i = end;
+            }
+            None => {
+                i += 1;
+                write!(d, "L{} {} ", n(pts[i][0]), n(pts[i][1])).unwrap();
+            }
+        }
     }
     d.push('Z');
     d
+}
+
+/// The longest run of points from `from` that lie on one circle, finely enough to be an arc drawn
+/// as a polyline (a step of a few degrees at most), as far as one SVG arc of under 170 degrees
+/// goes: the index of its last point, the radius and the sweep flag (as the points turn on the
+/// page, y down). `None` where there are fewer than five points on it.
+fn arc_run(pts: &[[f64; 2]], from: usize) -> Option<(usize, f64, u8)> {
+    const MIN_POINTS: usize = 5;
+    const TOLERANCE: f64 = 2e-5;
+    let at = |k: usize| pts[k];
+    if from + MIN_POINTS > pts.len() {
+        return None;
+    }
+    // The circle through the first, a middle and the fifth point.
+    let (a, b, c) = (
+        at(from),
+        at(from + MIN_POINTS / 2),
+        at(from + MIN_POINTS - 1),
+    );
+    let d = 2.0 * (a[0] * (b[1] - c[1]) + b[0] * (c[1] - a[1]) + c[0] * (a[1] - b[1]));
+    if d.abs() < 1e-12 {
+        return None;
+    }
+    let sq = |p: [f64; 2]| p[0] * p[0] + p[1] * p[1];
+    let cx = (sq(a) * (b[1] - c[1]) + sq(b) * (c[1] - a[1]) + sq(c) * (a[1] - b[1])) / d;
+    let cy = (sq(a) * (c[0] - b[0]) + sq(b) * (a[0] - c[0]) + sq(c) * (b[0] - a[0])) / d;
+    let r = (a[0] - cx).hypot(a[1] - cy);
+    if !r.is_finite() || r < 1e-6 {
+        return None;
+    }
+    let angle = |p: [f64; 2]| (p[1] - cy).atan2(p[0] - cx);
+    let turn = |from_p: [f64; 2], to_p: [f64; 2]| {
+        let mut t = angle(to_p) - angle(from_p);
+        while t > std::f64::consts::PI {
+            t -= 2.0 * std::f64::consts::PI;
+        }
+        while t < -std::f64::consts::PI {
+            t += 2.0 * std::f64::consts::PI;
+        }
+        t
+    };
+    let sign = turn(a, at(from + 1)).signum();
+    let mut total = 0.0;
+    let mut end = from;
+    for k in from..pts.len() - 1 {
+        let (p, q) = (at(k), at(k + 1));
+        let step = turn(p, q);
+        let on = ((q[0] - cx).hypot(q[1] - cy) - r).abs() < TOLERANCE
+            && (p[0] - cx).hypot(p[1] - cy) > 0.0;
+        // The same way round, in steps of a few degrees, and not past 170 degrees in all.
+        if !on
+            || step.signum() != sign
+            || step.abs() > 0.2
+            || (total + step).abs() > 170f64.to_radians()
+        {
+            break;
+        }
+        total += step;
+        end = k + 1;
+    }
+    (end >= from + MIN_POINTS - 1).then_some((end, r, u8::from(sign > 0.0)))
 }
 
 /// Draw a 2D representation as an SVG plan at a scale (e.g. 50 for 1:50).
@@ -2468,5 +2554,58 @@ mod tests {
     fn colours_parse() {
         assert_eq!(hex("#ff0080"), [255.0, 0.0, 128.0]);
         assert_eq!(hex("red"), [187.0; 3]);
+    }
+}
+
+#[cfg(test)]
+mod arc_path_tests {
+    use super::ring_path;
+
+    /// A ring made of a quarter circle of radius 2.5 about (1, 1), sampled finely, and a chord
+    /// back, is written as one arc and one line: same radius, same start and end.
+    #[test]
+    fn a_polyline_on_a_circle_is_written_as_an_arc() {
+        let r = 2.5;
+        let pts: Vec<[f64; 2]> = (0..=90)
+            .map(|k| {
+                let a = (k as f64).to_radians();
+                [1.0 + r * a.cos(), 1.0 + r * a.sin()]
+            })
+            .collect();
+        let d = ring_path(pts.iter().copied(), 1.0);
+        assert!(d.contains("A2.5 2.5 0 0 1 1 3.5"), "{d}");
+        assert!(!d.contains("L3.2"), "{d}");
+        assert!(d.starts_with("M3.5 1 "), "{d}");
+        assert_eq!(d.matches('L').count(), 0, "{d}");
+    }
+
+    /// A coarse polygon whose corners happen to lie on a circle (a hexagon) stays lines.
+    #[test]
+    fn a_hexagon_stays_lines() {
+        let pts: Vec<[f64; 2]> = (0..6)
+            .map(|k| {
+                let a = (k as f64 * 60.0).to_radians();
+                [a.cos(), a.sin()]
+            })
+            .collect();
+        let d = ring_path(pts.into_iter(), 1.0);
+        assert!(!d.contains('A'), "{d}");
+    }
+
+    /// A full circle is several arcs, none of them over 170 degrees.
+    #[test]
+    fn a_full_circle_is_several_arcs() {
+        let pts: Vec<[f64; 2]> = (0..360)
+            .map(|k| {
+                let a = (k as f64).to_radians();
+                [3.0 * a.cos(), 3.0 * a.sin()]
+            })
+            .collect();
+        let d = ring_path(pts.into_iter(), 1.0);
+        assert!(d.matches('A').count() >= 3, "{d}");
+        assert!(
+            !d.contains(" 0 1 0 ") && !d.contains(" 0 1 1 "),
+            "no large arc: {d}"
+        );
     }
 }

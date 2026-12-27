@@ -1028,3 +1028,35 @@ fn a_round_window_is_drawn_in_a_section() {
         "the round window is not in the section"
     );
 }
+
+/// The plan of an arc wall keeps the arcs: its layer edges are `A` commands about one centre,
+/// not thousands of short lines.
+#[test]
+fn the_plan_of_an_arc_wall_has_arcs() {
+    let Some(build) = library_build() else {
+        return;
+    };
+    let out = Command::new(env!("CARGO_BIN_EXE_opo"))
+        .arg("render")
+        .arg(build.join("library/objects/wall-block"))
+        .arg("--root")
+        .arg(&build)
+        .args(["--view", "plan", "--values"])
+        .arg(
+            r#"{"path": {"start": [0,0], "segments": [{"arc": {"through": [2,1], "to": [4,0]}}], "closed": false}, "height": 2.7}"#,
+        )
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let svg = String::from_utf8(out.stdout).unwrap();
+    let arcs = svg.matches(" A").count() + svg.matches("\"A").count();
+    assert!(arcs >= 4, "no arcs in the plan: {arcs}");
+    assert!(
+        svg.matches('L').count() < 100,
+        "the arcs are still polylines"
+    );
+}
