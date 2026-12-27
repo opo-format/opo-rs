@@ -1129,3 +1129,79 @@ fn windows_in_oblique_and_curved_walls_are_in_the_section() {
         assert!(a > b + 400, "{shape} window in an arc wall: {a} {b}");
     }
 }
+
+/// An elevation of a scene (`opo section --side`) is the outside of the building seen from one
+/// side: a window in the wall is in it, and a window in the far wall is not.
+#[test]
+fn an_elevation_shows_the_windows_of_the_wall_that_faces_the_viewer() {
+    let Some(build) = library_build() else {
+        return;
+    };
+    let size = |side: &str, with_window: bool| {
+        let mut objects = Vec::new();
+        if with_window {
+            objects.push(
+                json!({"folder": "library/objects/window-casement", "wall": 0,
+                "at": 2.0, "height": 0.9,
+                "values": {"width": 1.2, "height": 1.2, "sill_height": 0.0}}),
+            );
+        }
+        let spec = json!({
+            "root": build,
+            "walls": [{"folder": "library/objects/wall-block", "values": {},
+                       "inputs": {"path": [[0, 0], [4, 0]]}}],
+            "objects": objects,
+        });
+        let file = std::env::temp_dir().join(format!(
+            "opo-elevation-{}-{side}-{with_window}.json",
+            std::process::id()
+        ));
+        std::fs::write(&file, spec.to_string()).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_opo"))
+            .arg("section")
+            .arg(&file)
+            .args(["--side", side])
+            .output()
+            .unwrap();
+        std::fs::remove_file(&file).ok();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out.stdout.len()
+    };
+    // The wall runs along x at y = 0: the south side looks at its outside, the north side at
+    // its inside; both see the same wall edges, but only a window that is seen adds lines.
+    assert!(size("south", true) > size("south", false) + 300);
+    assert!(size("south", false) > 250, "the wall is drawn");
+}
+
+/// The lines of a section are never wider than a fifth of the thinnest cut part: a thin board is
+/// not drawn as a black bar at a large scale (opo-rs#511).
+#[test]
+fn the_lines_of_a_section_are_thinner_than_a_thin_part() {
+    let Some(build) = library_build() else {
+        return;
+    };
+    if !build.join("library/objects/classroom-whiteboard").exists() {
+        return;
+    }
+    let spec = json!({"root": build, "lod": "medium", "scale": 20, "walls": [],
+        "objects": [{"folder": "library/objects/classroom-whiteboard", "at": [0, 0], "angle": 0}]});
+    let file = std::env::temp_dir().join(format!("opo-thin-{}.json", std::process::id()));
+    std::fs::write(&file, spec.to_string()).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_opo"))
+        .arg("section")
+        .arg(&file)
+        .args(["--axis", "x", "--at", "0"])
+        .output()
+        .unwrap();
+    std::fs::remove_file(&file).ok();
+    assert!(out.status.success());
+    let svg = String::from_utf8(out.stdout).unwrap();
+    for w in svg.split("stroke-width=\"").skip(1) {
+        let w: f64 = w.split('"').next().unwrap().parse().unwrap();
+        assert!(w <= 0.003, "a line {w} m wide on a board 0.012 m thick");
+    }
+}

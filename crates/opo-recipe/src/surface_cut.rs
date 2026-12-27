@@ -12,7 +12,8 @@
 
 use std::collections::HashMap;
 
-use geo::{Contains, Point};
+use geo::orient::{Direction, Orient};
+use geo::{BooleanOps, Contains, Coord, LineString, MultiPolygon, Point, Polygon};
 
 use crate::exact::Body;
 use crate::geometry::Solid;
@@ -45,7 +46,10 @@ impl Surface {
 /// What is left of the prism: its plan outline (counter-clockwise), its heights, and the
 /// surfaces that cut it from above and from below.
 struct Cell {
-    plan: Vec<[f64; 2]>,
+    /// The plan: its polygons (outer ring counter-clockwise, holes clockwise).
+    region: MultiPolygon<f64>,
+    /// Every ring of the region, without the closing point.
+    plan: Vec<Vec<[f64; 2]>>,
     z0: f64,
     z1: f64,
     top: Option<Surface>,
@@ -162,6 +166,33 @@ fn surface_of(cutter: &Body) -> Option<(Surface, bool)> {
     }
 }
 
+/// The plan outline of a cutter that is an upright prism through the whole height of the body
+/// (a hole), or `None`.
+fn hole_of(cutter: &Body, z0: f64, z1: f64) -> Option<Vec<[f64; 2]>> {
+    let Body::Extrusion {
+        outer,
+        holes,
+        direction,
+    } = cutter
+    else {
+        return None;
+    };
+    if !holes.is_empty() || direction[0].abs() > 1e-9 || direction[1].abs() > 1e-9 {
+        return None;
+    }
+    let p = corners(outer)?;
+    let zb = p.first()?[2];
+    if p.len() < 3 || p.iter().any(|q| (q[2] - zb).abs() > 1e-9) {
+        return None;
+    }
+    let (lo, hi) = (zb.min(zb + direction[2]), zb.max(zb + direction[2]));
+    (lo <= z0 + 1e-9 && hi >= z1 - 1e-9).then(|| p.iter().map(|q| [q[0], q[1]]).collect())
+}
+
+fn ring_of(pts: &[[f64; 2]]) -> LineString<f64> {
+    LineString::new(pts.iter().map(|p| Coord { x: p[0], y: p[1] }).collect())
+}
+
 /// The cell a difference makes, or `None` where it is not one (the body cut from is not an
 /// upright prism, a cutter is not a plane or a cone, there are several cutters on one side, or a
 /// surface leaves the prism over part of the plan).
@@ -187,28 +218,50 @@ fn analyse(from: &Body, minus: &[Body], chords: usize) -> Option<Cell> {
         return None;
     }
     let (z0, z1) = (base.min(base + direction[2]), base.max(base + direction[2]));
-    let mut plan: Vec<[f64; 2]> = outer
+    let outline: Vec<[f64; 2]> = outer
         .faceted(chords)
         .0
         .iter()
         .map(|c| [c.points[0][0], c.points[0][1]])
         .collect();
-    let signed = signed_area(&plan);
-    if signed.abs() < 1e-12 {
+    if signed_area(&outline).abs() < 1e-12 {
         return None;
     }
-    if signed < 0.0 {
-        plan.reverse();
-    }
+    let mut region = MultiPolygon::new(vec![Polygon::new(ring_of(&outline), Vec::new())]);
     let (mut top, mut bottom) = (None, None);
     for m in minus {
-        let (s, above) = surface_of(m)?;
-        let slot = if above { &mut top } else { &mut bottom };
-        if slot.replace(s).is_some() {
-            return None;
+        // A prism through the whole height is a hole (checked first: a flat surface at or
+        // below the bottom would take everything).
+        if let Some(h) = hole_of(m, z0, z1) {
+            region = region.difference(&Polygon::new(ring_of(&h), Vec::new()));
+        } else {
+            let (s, above) = surface_of(m)?;
+            let slot = if above { &mut top } else { &mut bottom };
+            if slot.replace(s).is_some() {
+                return None;
+            }
         }
     }
+    let region = region.orient(Direction::Default);
+    if region.0.is_empty() {
+        return None;
+    }
+    let ring_pts = |l: &LineString<f64>| -> Vec<[f64; 2]> {
+        let mut v: Vec<[f64; 2]> = l.coords().map(|c| [c.x, c.y]).collect();
+        if v.len() > 1 && v.first() == v.last() {
+            v.pop();
+        }
+        v
+    };
+    let plan: Vec<Vec<[f64; 2]>> = region
+        .0
+        .iter()
+        .flat_map(|p| {
+            std::iter::once(ring_pts(p.exterior())).chain(p.interiors().iter().map(ring_pts))
+        })
+        .collect();
     let cell = Cell {
+        region,
         plan,
         z0,
         z1,
@@ -224,24 +277,17 @@ impl Cell {
     /// the outline or at the apex.
     fn inside(&self) -> bool {
         let eps = 1e-9;
-        let mut probes = self.plan.clone();
+        let mut probes: Vec<[f64; 2]> = self.plan.iter().flatten().copied().collect();
         for s in [self.top, self.bottom].into_iter().flatten() {
             if let Surface::Cone { c, rmax, .. } = s {
-                let far = self
-                    .plan
+                let far = probes
                     .iter()
                     .map(|p| (p[0] - c[0]).hypot(p[1] - c[1]))
                     .fold(0.0, f64::max);
                 if far > rmax + eps {
                     return false;
                 }
-                let ring: Vec<geo::Coord<f64>> = self
-                    .plan
-                    .iter()
-                    .map(|p| geo::Coord { x: p[0], y: p[1] })
-                    .collect();
-                let poly = geo::Polygon::new(geo::LineString::new(ring), Vec::new());
-                if poly.contains(&Point::new(c[0], c[1])) {
+                if self.region.contains(&Point::new(c[0], c[1])) {
                     probes.push(c);
                 }
             }
@@ -269,15 +315,17 @@ struct Moments {
     my: f64,
 }
 
-fn moments(p: &[[f64; 2]]) -> Moments {
-    let n = p.len();
+fn moments(rings: &[Vec<[f64; 2]>]) -> Moments {
     let (mut a, mut mx, mut my) = (0.0, 0.0, 0.0);
-    for i in 0..n {
-        let (q, r) = (p[i], p[(i + 1) % n]);
-        let w = q[0] * r[1] - r[0] * q[1];
-        a += w;
-        mx += (q[0] + r[0]) * w;
-        my += (q[1] + r[1]) * w;
+    for p in rings {
+        let n = p.len();
+        for i in 0..n {
+            let (q, r) = (p[i], p[(i + 1) % n]);
+            let w = q[0] * r[1] - r[0] * q[1];
+            a += w;
+            mx += (q[0] + r[0]) * w;
+            my += (q[1] + r[1]) * w;
+        }
     }
     Moments {
         area: a / 2.0,
@@ -286,19 +334,22 @@ fn moments(p: &[[f64; 2]]) -> Moments {
     }
 }
 
-/// `∫ r dA` about `c`, by the divergence theorem: the flux of `(r/3)(p − c)` out of the plan.
-fn radial_moment(p: &[[f64; 2]], c: [f64; 2]) -> f64 {
-    let n = p.len();
+/// `∫ r dA` about `c`, by the divergence theorem: the flux of `(r/3)(p − c)` out of the plan
+/// (outer rings counter-clockwise, holes clockwise, so holes take theirs away).
+fn radial_moment(rings: &[Vec<[f64; 2]>], c: [f64; 2]) -> f64 {
     let mut s = 0.0;
-    for i in 0..n {
-        let (q, r) = (p[i], p[(i + 1) % n]);
-        let m = [(q[0] + r[0]) / 2.0 - c[0], (q[1] + r[1]) / 2.0 - c[1]];
-        s += m[0].hypot(m[1]) / 3.0 * (m[0] * (r[1] - q[1]) - m[1] * (r[0] - q[0]));
+    for p in rings {
+        let n = p.len();
+        for i in 0..n {
+            let (q, r) = (p[i], p[(i + 1) % n]);
+            let m = [(q[0] + r[0]) / 2.0 - c[0], (q[1] + r[1]) / 2.0 - c[1]];
+            s += m[0].hypot(m[1]) / 3.0 * (m[0] * (r[1] - q[1]) - m[1] * (r[0] - q[0]));
+        }
     }
     s
 }
 
-fn integral(s: Surface, plan: &[[f64; 2]], m: &Moments) -> f64 {
+fn integral(s: Surface, plan: &[Vec<[f64; 2]>], m: &Moments) -> f64 {
     match s {
         Surface::Plane { h0, gx, gy } => h0 * m.area + gx * m.mx + gy * m.my,
         Surface::Cone { c, za, slope, .. } => za * m.area + slope * radial_moment(plan, c),
@@ -328,7 +379,6 @@ pub(crate) fn volume(from: &Body, minus: &[Body]) -> Option<f64> {
 /// `n × n` (cones are curved), lifted to the surfaces; the sides follow the outline.
 pub(crate) fn mesh(from: &Body, minus: &[Body]) -> Option<Solid> {
     let cell = analyse(from, minus, 256)?;
-    let t = crate::mesh::triangulate(&crate::mesh::polygon(&cell.plan)).ok()?;
     let curved = [cell.top, cell.bottom]
         .into_iter()
         .flatten()
@@ -349,7 +399,13 @@ pub(crate) fn mesh(from: &Body, minus: &[Body]) -> Option<Solid> {
         (i, i + 1)
     };
     let mut faces: Vec<[usize; 3]> = Vec::new();
-    for &[a, b, c] in &t.tris {
+    let tris: Vec<crate::mesh::Triangulated> = cell
+        .region
+        .0
+        .iter()
+        .map(|p| crate::mesh::triangulate(p).ok())
+        .collect::<Option<_>>()?;
+    for (t, &[a, b, c]) in tris.iter().flat_map(|t| t.tris.iter().map(move |x| (t, x))) {
         let (a, b, c) = (t.verts[a], t.verts[b], t.verts[c]);
         let lerp = |i: usize, j: usize| -> [f64; 2] {
             // The point `i` steps along `a → b` and `j` along `a → c`, in a grid of n.
@@ -376,15 +432,21 @@ pub(crate) fn mesh(from: &Body, minus: &[Body]) -> Option<Solid> {
         }
     }
     // The sides along the outline, each edge in `n` steps, as the triangles above split it.
-    let ring = &t.verts[..t.rings[0]];
-    for i in 0..ring.len() {
-        let (a, b) = (ring[i], ring[(i + 1) % ring.len()]);
-        for k in 0..n {
-            let f = |s: f64| [a[0] + (b[0] - a[0]) * s, a[1] + (b[1] - a[1]) * s];
-            let (p, q) = (f(k as f64 / n as f64), f((k + 1) as f64 / n as f64));
-            let (p, q) = (at(p[0], p[1]), at(q[0], q[1]));
-            faces.push([p.0, q.0, q.1]);
-            faces.push([p.0, q.1, p.1]);
+    for t in &tris {
+        let mut start = 0;
+        for &m in &t.rings {
+            let ring = &t.verts[start..start + m];
+            for i in 0..ring.len() {
+                let (a, b) = (ring[i], ring[(i + 1) % ring.len()]);
+                for k in 0..n {
+                    let f = |s: f64| [a[0] + (b[0] - a[0]) * s, a[1] + (b[1] - a[1]) * s];
+                    let (p, q) = (f(k as f64 / n as f64), f((k + 1) as f64 / n as f64));
+                    let (p, q) = (at(p[0], p[1]), at(q[0], q[1]));
+                    faces.push([p.0, q.0, q.1]);
+                    faces.push([p.0, q.1, p.1]);
+                }
+            }
+            start += m;
         }
     }
     Some(Solid::new(points, faces))
@@ -402,6 +464,53 @@ mod tests {
             [side, side, 0.0],
             [0.0, side, 0.0],
         ])
+    }
+
+    /// A hole through the cell takes its plan area times the height there.
+    #[test]
+    fn a_hole_through_the_cell_takes_the_height_under_it() {
+        let from = Body::Extrusion {
+            outer: square(2.0),
+            holes: Vec::new(),
+            direction: [0.0, 0.0, 4.0],
+        };
+        let z = |x: f64| 1.0 + 0.5 * x;
+        let plane = Body::Extrusion {
+            outer: Loop::polygon(&[
+                [-9.0, -9.0, z(-9.0)],
+                [9.0, -9.0, z(9.0)],
+                [9.0, 9.0, z(9.0)],
+                [-9.0, 9.0, z(-9.0)],
+            ]),
+            holes: Vec::new(),
+            direction: [0.0, 0.0, 5.0],
+        };
+        let hole = Body::Extrusion {
+            outer: Loop::polygon(&[
+                [0.5, 0.5, -1.0],
+                [1.5, 0.5, -1.0],
+                [1.5, 1.5, -1.0],
+                [0.5, 1.5, -1.0],
+            ]),
+            holes: Vec::new(),
+            direction: [0.0, 0.0, 9.0],
+        };
+        let minus = [plane, hole];
+        let v = volume(&from, &minus).unwrap();
+        // 4 m2 at the centroid height 1.5, less 1 m2 at the height 1.5 over the hole.
+        assert!((v - 4.5).abs() < 1e-9, "{v}");
+        let m = mesh(&from, &minus).unwrap();
+        let mv: f64 = m
+            .faces
+            .iter()
+            .map(|f| {
+                let (a, b, c) = (m.points[f[0]], m.points[f[1]], m.points[f[2]]);
+                (a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0])
+                    + a[2] * (b[0] * c[1] - b[1] * c[0]))
+                    / 6.0
+            })
+            .sum();
+        assert!((mv - 4.5).abs() < 1e-9, "mesh {mv}");
     }
 
     /// A cone cutter above a round prism: the volume equals the exact one, and the mesh

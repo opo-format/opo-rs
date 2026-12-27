@@ -17,7 +17,7 @@ import numpy as np
 import trimesh
 
 LIMIT = 1e-4  # m3 (100 cm3: tessellation noise stays below it)
-# No allowance: the casings and sill boards in a wall along an arc are scribed to the wall by the
+# No allowance: the casings, surrounds and sill boards in a wall along an arc are scribed to the wall by the
 # engine (opo-rs#385, #410), and no piece of one shares more than LIMIT with it.
 
 
@@ -94,12 +94,18 @@ def with_openings(e, plain, settings):
         return None
 
 
-def main(path):
+def main(path, fine=False):
     f = ifcopenshell.open(path)
     settings = ifcopenshell.geom.settings()
     settings.set("use-world-coords", True)
     plain = ifcopenshell.geom.settings()
     plain.set("use-world-coords", True)
+    if fine:
+        # A curved face meshed twice (the wall's, the board scribed to it) differs by the
+        # meshing tolerance over the whole face: a large board on a curved wall needs a finer one.
+        for st in (settings, plain):
+            st.set("mesher-linear-deflection", 1e-4)
+            st.set("mesher-angular-deflection", 0.01)
     plain.set("disable-opening-subtractions", True)
     items = []
     skipped = []
@@ -153,4 +159,4 @@ def main(path):
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1]))
+    sys.exit(main(sys.argv[1], "--fine" in sys.argv[2:]))

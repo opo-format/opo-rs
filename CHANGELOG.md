@@ -6,6 +6,20 @@ The rules for what is listed and when it may break are in [BREAKING-CHANGES.md](
 
 For a longer walk through a move, see [upgrading-the-engine.md](https://github.com/opo-format/opo/blob/main/docs/applications/upgrading-the-engine.md) in the standard.
 
+## Unreleased
+
+**Dashed outlines fit each ring (#512).** A dashed closed outline (a small circle or box above the plan's cut) is a whole number of dash periods, so it reads as an evenly dashed shape. Drawing only.
+
+**Sections: lines on thin parts (#511).** The outline of a section is never wider than a fifth of the thinnest cut part, so a thin board is not a black bar at a large scale. Drawing only.
+
+**Holes on curved roofs (engine only).** `overlap_area` accepts a closed curve (lines and arcs) as an argument, taken as its polygon of chords; a curved upright prism less a plane or cone cutter and any number of upright hole prisms has an exact volume and a display mesh. Nothing changes in the API.
+
+**Sections: no stray lines across curved walls with round windows.** A wall made of many convex pieces (over 40) was drawn with the faces that the pieces share, so the seams between pieces showed as slanted and upright lines across a smooth curved wall. Faces that lie against another piece are now left out. Drawing only.
+
+**Elevations of a whole scene (drawing tool only).** `opo section SPEC.json --side north|south|east|west|DEGREES [-o FILE.svg]` draws the outside of the scene seen from that side, with hidden lines removed: walls, openings with their doors and windows, slabs, roofs and what stands free, at any angle (the angle is the way the face looks, counter-clockwise from east). It is the section pipeline with the plane outside the building. Nothing changes in the engine API or the standard.
+
+- A surround on a window in a wall along an arc is scribed to the wall's face like a casing. Before, its back stood in the wall where the face curves towards the board and left a gap where it curves away: 2,000 to 5,700 cm3 shared with the wall for a flat or stepped surround. Straight walls and every object without a surround are unchanged.
+
 ## 0.6.4
 
 Added and fixed only; nothing breaks a build. Go from any 0.6.x to this version by changing the version number.
@@ -92,6 +106,7 @@ A patch for 0.6.0: no change to the Rust API that breaks a build. Go from 0.6.0 
 
 Upgrade from 0.5.0 straight to this version: the move is described, with before and after lines, in [upgrading-the-engine.md](https://github.com/opo-format/opo/blob/main/docs/applications/upgrading-the-engine.md). Some results and drawings do change, because this release also holds the fixes made since 0.5.0; they are listed below under "Visible changes since 0.5.0".
 
+- Sizes and turn of a connection point (proposal 0066, waiting for the maintainer): a port may give `shape` (`"round"`, `"rectangular"`, `"tray"`), `diameter`, `width`, `height` and `up` beside `nominal_size`, which is unchanged. New `Evaluated::ports()` returns each active port evaluated (`EvaluatedPort`, `#[non_exhaustive]`: position, unit direction, `nominal_size`, shape, sizes, unit `up` square to the direction; default `up` is +z made square to the direction, +x where the port points straight up or down) and the problems found in words. Files without the new fields read as before.
 - An object placed in a roof face now answers for the checks of its own rules: every check that does not hold at its place is a warning on the object, and one of error severity leaves the object out and the roof uncut. Before, a check was only reported for objects in walls. The warning for a vertical opening that stops below the top of the roof now also covers an object placed by face and distances, not only one standing where it is.
 - An object in a roof face reads two more values from it: `run_up` and `run_down`, the distances along the slope from its place to the upper edge (ridge, hip or valley) and to the lower edge (eaves) of the face (proposal 0061 §3). Nothing else changes.
 - A vertical object (`host.direction: vertical`) in a roof whose opening stops below the top of the roof over its place now gives a warning that names the object (`SceneObject::warnings`).

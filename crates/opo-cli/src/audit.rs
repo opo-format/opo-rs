@@ -137,6 +137,9 @@ pub(crate) fn pieces(b: &Body) -> Option<Vec<Convex>> {
         Body::SpiralStep { .. } => [1.0, 2.0, 5.0]
             .iter()
             .find_map(|d| spiral_step_pieces(b, *d, 0.0).and_then(|p| checked(b, p))),
+        // A roof or slab of flat faces (proposal 0064's falls_solid) is exact: a convex piece
+        // between each top triangle and each bottom triangle above it.
+        Body::FlatSolid { faces } => convex::from_flat_solid(faces),
         _ => convex::from_body(b).or_else(|| convex::from_body(&b.faceted(32))),
     }
 }
@@ -447,6 +450,49 @@ fn size_variants(obj: &opo_engine::Object) -> Vec<(String, Map<String, Value>)> 
 }
 
 /// Findings for the parts of one model: `(is_error, finding)`.
+/// A `union` body whose members share space (more than 0.1 cm³): the audit lists each such pair
+/// as a warning, because a union with curved members that share space reports the plain sum of
+/// its members' volumes (opo-rs#441), so the volume and the IFC quantity are too large by what
+/// they share. Straight-edged unions are measured exactly and are listed too, so the pair can be
+/// fixed in the object.
+fn check_unions(parts: &[Part], base: &Value) -> Vec<(bool, Value)> {
+    fn walk(b: &Body, out: &mut Vec<(Body, Body)>) {
+        match b {
+            Body::Union { of } => {
+                for (i, x) in of.iter().enumerate() {
+                    walk(x, out);
+                    for y in &of[i + 1..] {
+                        if let (Some(bx), Some(by)) = (bounds(x), bounds(y))
+                            && (0..3).all(|k| bx.0[k] < by.1[k] && by.0[k] < bx.1[k])
+                        {
+                            out.push((x.clone(), y.clone()));
+                        }
+                    }
+                }
+            }
+            Body::Difference { from, .. } => walk(from, out),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for p in parts.iter().filter(|p| p.kind() == "solid") {
+        let mut pairs = Vec::new();
+        walk(&p.body, &mut pairs);
+        for (x, y) in pairs {
+            if let Some(v) = shared(&x, &y)
+                && v > 1e-7
+            {
+                let mut f = base.clone();
+                f["kind"] = json!("union-members-overlap");
+                f["part"] = json!(name(p));
+                f["m3"] = json!(v);
+                out.push((false, f));
+            }
+        }
+    }
+    out
+}
+
 fn check_parts(parts: &[Part], base: &Value) -> Vec<(bool, Value)> {
     let mut out = Vec::new();
     let add = |kind: &str, extra: Value| {
@@ -1763,6 +1809,147 @@ pub(crate) fn plan_box(ev: &opo_engine::Evaluated, lod: Lod) -> Option<[f64; 4]>
     xy_box(pts.into_iter())
 }
 
+/// Whether a port at `at` lies on or within 1 mm of the box round all the solid `boxes` together.
+/// A pipe or duct opening is the empty middle of a hollow part, so the test is on the whole
+/// box, not on each part.
+fn port_reached(at: [f64; 3], boxes: &[Bounds]) -> bool {
+    let whole = boxes.iter().copied().reduce(|(l1, h1), (l2, h2)| {
+        (
+            [l1[0].min(l2[0]), l1[1].min(l2[1]), l1[2].min(l2[2])],
+            [h1[0].max(h2[0]), h1[1].max(h2[1]), h1[2].max(h2[2])],
+        )
+    });
+    whole.is_some_and(|(lo, hi)| {
+        (0..3).all(|k| at[k] >= lo[k] - PORT_REACH && at[k] <= hi[k] + PORT_REACH)
+    })
+}
+
+/// How far the box round the solids may differ between two levels of detail (5 mm).
+const LOD_BOX: f64 = 5e-3;
+
+/// The box round all solid parts, or none when there is no solid or one has no known extent.
+fn solid_box(parts: &[Part]) -> Option<Bounds> {
+    parts
+        .iter()
+        .filter(|p| p.kind() == "solid")
+        .map(|p| bounds(&p.body))
+        .collect::<Option<Vec<_>>>()?
+        .into_iter()
+        .reduce(|(l1, h1), (l2, h2)| {
+            (
+                [l1[0].min(l2[0]), l1[1].min(l2[1]), l1[2].min(l2[2])],
+                [h1[0].max(h2[0]), h1[1].max(h2[1]), h1[2].max(h2[2])],
+            )
+        })
+}
+
+/// One level of detail: its label, the box round its solids, and each solid with its box.
+type LodBoxes<'a> = (&'a str, Option<Bounds>, Vec<(String, Bounds)>);
+
+/// Each solid part with its name and its box.
+fn solid_boxes(parts: &[Part]) -> Vec<(String, Bounds)> {
+    parts
+        .iter()
+        .filter(|p| p.kind() == "solid")
+        .filter_map(|p| Some((name(p).to_string(), bounds(&p.body)?)))
+        .collect()
+}
+
+/// The levels of detail of one object must stand in the same place and have the same outer
+/// size: each side of the box round the solids may differ by 5 mm between two levels. A level
+/// that differs is a warning naming the two levels, the side and the difference.
+fn check_lod_boxes(boxes: &[LodBoxes<'_>], base: &Value) -> Vec<(bool, Value)> {
+    let mut out = Vec::new();
+    for (i, (la, a, pa)) in boxes.iter().enumerate() {
+        for (lb, b, pb) in &boxes[i + 1..] {
+            let (Some(a), Some(b)) = (a, b) else { continue };
+            let mut worst = (0.0_f64, "");
+            for k in 0..3 {
+                for (x, y) in [(a.0[k], b.0[k]), (a.1[k], b.1[k])] {
+                    let d = (x - y).abs();
+                    if d > worst.0 {
+                        worst = (d, ["x", "y", "z"][k]);
+                    }
+                }
+            }
+            if worst.0 > LOD_BOX {
+                let mut f = base.clone();
+                f["kind"] = json!("lod-box-differs");
+                f["levels"] = json!([la, lb]);
+                f["axis"] = json!(worst.1);
+                f["difference_m"] = json!(worst.0);
+                f["boxes"] = json!([a, b]);
+                // The parts of either level that stand outside the other level's box.
+                let outside = |parts: &[(String, Bounds)], other: &Bounds| -> Vec<String> {
+                    parts
+                        .iter()
+                        .filter(|(_, (lo, hi))| {
+                            (0..3).any(|k| {
+                                lo[k] < other.0[k] - LOD_BOX || hi[k] > other.1[k] + LOD_BOX
+                            })
+                        })
+                        .map(|(n, _)| n.clone())
+                        .collect()
+                };
+                f["second_parts_outside_first"] = json!(outside(pb, a));
+                f["first_parts_outside_second"] = json!(outside(pa, b));
+                out.push((false, f));
+            }
+        }
+    }
+    out
+}
+
+/// How far a connection point may lie from the geometry that should reach it (1 mm).
+const PORT_REACH: f64 = 1e-3;
+
+/// Every connection point of the object that exists must lie on or within 1 mm of the box round
+/// the solid parts at this detail level: a port in the air (a duct ending above an air terminal
+/// whose plenum is drawn at high detail only) is an error naming the object, the port and the
+/// level; at low detail it is only a warning. The test is on the whole box, so a port at the opening of a hollow fitting is reached.
+fn check_ports(
+    ev: &opo_engine::Evaluated,
+    parts: &[Part],
+    lod: Lod,
+    base: &Value,
+) -> Vec<(bool, Value)> {
+    let Some(ports) = ev.object().definition().ports.as_ref() else {
+        return Vec::new();
+    };
+    let boxes: Vec<Bounds> = parts
+        .iter()
+        .filter(|p| p.kind() == "solid")
+        .filter_map(|p| bounds(&p.body))
+        .collect();
+    let mut out = Vec::new();
+    for port in ports {
+        if let Some(w) = &port.when
+            && !matches!(ev.value(w), Ok(Value::Bool(true)))
+        {
+            continue;
+        }
+        let at = match ev.value(&port.position) {
+            Ok(Value::Array(a)) if a.len() == 3 => {
+                let n: Vec<f64> = a.iter().filter_map(Value::as_f64).collect();
+                if n.len() != 3 {
+                    continue;
+                }
+                [n[0], n[1], n[2]]
+            }
+            _ => continue,
+        };
+        if !port_reached(at, &boxes) {
+            let mut f = base.clone();
+            f["kind"] = json!("port-in-the-air");
+            f["port"] = json!(port.name);
+            f["position"] = json!(at);
+            // Low detail is a simplified shape and need not reach its ports: only listed.
+            out.push((lod != Lod::Low, f));
+        }
+    }
+    out
+}
+
 /// The plan must reach as far as the 3D model does in x and y, and no further (1 cm).
 fn check_plan(
     ev: &opo_engine::Evaluated,
@@ -1925,6 +2112,19 @@ pub fn floor(spec: &Path) -> Result<bool, String> {
     Ok(clean)
 }
 
+/// What `opo audit` checks besides the overlaps of the parts.
+#[derive(Clone, Copy, Default)]
+pub struct Checks {
+    /// Compare each plan with the 3D model.
+    pub plans: bool,
+    /// Also audit each length at half and twice its value.
+    pub sizes: bool,
+    /// Check that every connection point lies on drawn geometry.
+    pub ports: bool,
+    /// Compare the levels of detail with each other.
+    pub lods: bool,
+}
+
 /// Audit the built objects under `root/library/objects` (all, or those named).
 /// With `in_scenes`, instead try the hosted objects in walls of several kinds ([`scenes`]).
 /// With `sizes`, build only each length at half and twice its default instead.
@@ -1933,11 +2133,16 @@ pub fn floor(spec: &Path) -> Result<bool, String> {
 pub fn run(
     root: &Path,
     only: &[String],
-    plans: bool,
-    sizes: bool,
+    checks: Checks,
     in_scenes: bool,
     known: Option<&Path>,
 ) -> Result<bool, String> {
+    let Checks {
+        plans,
+        sizes,
+        ports,
+        lods,
+    } = checks;
     let use_known = known.is_some();
     let known = match known {
         Some(p) => {
@@ -2008,6 +2213,7 @@ pub fn run(
                 continue;
             }
             audited_variants += 1;
+            let mut lod_boxes: Vec<LodBoxes<'static>> = Vec::new();
             for (lod, label) in [
                 (Lod::Low, "low"),
                 (Lod::Medium, "medium"),
@@ -2017,11 +2223,18 @@ pub fn run(
                 b["lod"] = json!(label);
                 match ev.model(lod) {
                     Ok(parts) => {
+                        lod_boxes.push((label, solid_box(&parts), solid_boxes(&parts)));
                         if plans {
                             check_plan(&ev, &parts, lod, &b)
                                 .into_iter()
                                 .for_each(&mut report);
                         }
+                        if ports {
+                            check_ports(&ev, &parts, lod, &b)
+                                .into_iter()
+                                .for_each(&mut report);
+                        }
+                        check_unions(&parts, &b).into_iter().for_each(&mut report);
                         check_parts(&parts, &b).into_iter().for_each(&mut report)
                     }
                     Err(e) => {
@@ -2030,6 +2243,11 @@ pub fn run(
                         report((true, b));
                     }
                 }
+            }
+            if lods {
+                check_lod_boxes(&lod_boxes, &base)
+                    .into_iter()
+                    .for_each(&mut report);
             }
         }
         // An object whose rules refuse every variant would look clean: say so.
@@ -2153,6 +2371,71 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn union_members_that_share_space_are_found() {
+        // Two boxes sharing 0.5 x 1 x 1 = 0.5 m3, and two crossing round bars sharing space.
+        let boxes = Body::Union {
+            of: vec![
+                Body::cuboid([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]),
+                Body::cuboid([0.5, 0.0, 0.0], [1.5, 1.0, 1.0]),
+            ],
+        };
+        let apart = Body::Union {
+            of: vec![
+                Body::cuboid([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]),
+                Body::cuboid([2.0, 0.0, 0.0], [3.0, 1.0, 1.0]),
+            ],
+        };
+        let found = |b: Body| -> Vec<(bool, Value)> {
+            let part = Part::new(b).with_part("P");
+            check_unions(&[part], &json!({}))
+        };
+        let hit = found(boxes);
+        assert_eq!(hit.len(), 1);
+        assert!((hit[0].1["m3"].as_f64().unwrap() - 0.5).abs() < 1e-9);
+        assert!(found(apart).is_empty());
+    }
+
+    #[test]
+    fn levels_of_detail_that_differ_in_size_or_place_are_found() {
+        let b = |lo: [f64; 3], hi: [f64; 3]| -> Option<Bounds> { Some((lo, hi)) };
+        let same = [
+            ("low", b([0.0; 3], [1.0, 1.0, 2.0]), vec![]),
+            ("medium", b([0.002; 3], [1.0, 1.0, 2.004]), vec![]),
+            ("high", b([0.0; 3], [1.0, 1.0, 2.0]), vec![]),
+        ];
+        assert!(check_lod_boxes(&same, &json!({})).is_empty());
+        let taller = [
+            ("low", b([0.0; 3], [1.0, 1.0, 2.0]), vec![]),
+            (
+                "medium",
+                b([0.0; 3], [1.0, 1.0, 2.9]),
+                vec![("Mast".to_string(), ([0.0; 3], [1.0, 1.0, 2.9]))],
+            ),
+            ("high", None, vec![]),
+        ];
+        let hit = check_lod_boxes(&taller, &json!({}));
+        assert_eq!(hit.len(), 1);
+        assert_eq!(hit[0].1["axis"], "z");
+        assert!((hit[0].1["difference_m"].as_f64().unwrap() - 0.9).abs() < 1e-9);
+        assert!(!hit[0].0, "only a warning");
+        assert_eq!(hit[0].1["second_parts_outside_first"], json!(["Mast"]));
+    }
+
+    #[test]
+    fn a_port_in_the_air_is_found_and_one_at_a_hollow_opening_is_not() {
+        // A plenum box drawn at 0..0.3 and a short duct stub above it: the port at the stub's
+        // end is reached, one 5 cm above the stub is in the air, and the 1 mm margin holds.
+        let boxes: Vec<Bounds> = vec![
+            ([0.0, 0.0, 0.0], [0.3, 0.3, 0.2]),
+            ([0.1, 0.1, 0.2], [0.2, 0.2, 0.35]),
+        ];
+        assert!(port_reached([0.15, 0.15, 0.35], &boxes));
+        assert!(port_reached([0.15, 0.15, 0.3509], &boxes));
+        assert!(!port_reached([0.15, 0.15, 0.4], &boxes));
+        assert!(!port_reached([0.15, 0.15, 0.4], &[]));
+    }
 
     #[test]
     fn a_bend_with_a_hollow_section_is_cut_into_pieces_of_its_own_volume() {

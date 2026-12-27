@@ -8,7 +8,7 @@ into the scene as it does for the example house, so the engine draws their layer
 stair steps, numbers and arrows. Nothing is added from the IFC file. The SVG is turned into
 PNG by Chromium (Playwright), an outside tool only.
 
-Sections: through the hall's west end (x = 3.8), the rotunda (x = 22.5), and two long ones
+Sections: through the hall's west end through the stair's centre and the lift (x = 3.61), the rotunda (x = 22.5), and two long ones
 across the hall and the covered link, at y = 7.5 and through the rotunda's centre at y = 9.96.
 """
 import json
@@ -50,7 +50,7 @@ def spec_plan(S):
         return 1 if o.get("height", 0.0) >= E[1] - 1e-6 else d["walls"][o["wall"]]["storey"]
 
     hosted = [{"folder": o["folder"], "values": o.get("values", {}), "wall": idx[o["wall"]], "at": o["at"],
-               **({"height": o["height"]} if d["walls"][o["wall"]]["storey"] != S and "height" in o else {})}
+               **({"height": o["height"]} if "height" in o else {})}
               for o in d["hosted"] if o["wall"] in idx and storey_of(o) == S]
     els, objs = [], []
     for f in d["free"]:
@@ -156,7 +156,7 @@ def draw(name, spec, *command, storey=None):
 draw("plan-ground", spec_plan(0), "scene", storey=0)
 draw("plan-gallery", spec_plan(1), "scene", storey=1)
 sec = spec_section()
-draw("section-hall-west", sec, "section", "--axis", "x", "--at", "3.8")
+draw("section-hall-west", sec, "section", "--axis", "x", "--at", "3.61")
 draw("section-rotunda", sec, "section", "--axis", "x", "--at", "22.5")
 draw("section-long", sec, "section", "--axis", "y", "--at", "7.5")
 draw("section-link-rotunda", sec, "section", "--axis", "y", "--at", "9.96")
