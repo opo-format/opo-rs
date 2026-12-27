@@ -29,6 +29,34 @@ pub use opo_recipe::exact::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as Json};
 
+/// A connection point of an object, evaluated for its values (spec §4.9a, proposal 0066).
+/// `shape`, `diameter`, `width`, `height` and `up` are `None` where the port does not give them
+/// (`up` is a unit vector at a right angle to `direction`).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct EvaluatedPort {
+    /// The port's name.
+    pub name: String,
+    /// CABLE, CABLECARRIER, DUCT, PIPE, WIRELESS, USERDEFINED or NOTDEFINED.
+    pub port_type: String,
+    /// The trade size, as the object states it.
+    pub nominal_size: Option<f64>,
+    /// Where the port is, in the object's frame.
+    pub position: [f64; 3],
+    /// Which way the port faces (unit vector), out of the object.
+    pub direction: [f64; 3],
+    /// `"round"`, `"rectangular"` or `"tray"`.
+    pub shape: Option<String>,
+    /// Outside diameter of a round end.
+    pub diameter: Option<f64>,
+    /// Outside width of a rectangular end or a tray.
+    pub width: Option<f64>,
+    /// Outside height of a rectangular end or a tray, along `up`.
+    pub height: Option<f64>,
+    /// The direction the height is measured along.
+    pub up: Option<[f64; 3]>,
+}
+
 /// An engine error, in words for the user.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Error(pub String);
@@ -813,6 +841,126 @@ impl Evaluated<'_> {
     /// the result of a recipe step by its id, such as `g.cells` for a `grid` step `g`).
     pub fn value(&self, expr: &str) -> Result<Json, Error> {
         Ok(self.ev.eval(expr).map_err(err)?.to_json())
+    }
+
+    /// The connection points of the object that exist for these values (spec §4.9a, proposal
+    /// 0066), evaluated, with the problems found in them in words for the user. A port that
+    /// gives a size with a mistake (a `width` without a `height`, a `diameter` beside a `width`,
+    /// a shape that does not fit the sizes, an `up` along the direction) is still returned,
+    /// with the fields it could use, and the problem is reported.
+    pub fn ports(&self) -> (Vec<EvaluatedPort>, Vec<String>) {
+        let (mut out, mut problems) = (Vec::new(), Vec::new());
+        let num = |e: &Option<String>| -> Option<f64> {
+            let v = self.ev.eval(e.as_ref()?).ok()?.to_json();
+            v.as_f64()
+        };
+        let vec3 = |e: &str| -> Option<[f64; 3]> {
+            let v = self.ev.eval(e).ok()?.to_json();
+            let a = v.as_array()?;
+            Some([
+                a.first()?.as_f64()?,
+                a.get(1)?.as_f64()?,
+                a.get(2)?.as_f64()?,
+            ])
+        };
+        for p in self.object.def.ports.iter().flatten() {
+            if let Some(w) = &p.when {
+                if !matches!(self.ev.eval(w), Ok(opo_feel::Value::Bool(true))) {
+                    continue;
+                }
+            }
+            let name = p.name.clone();
+            let mut bad = |m: String| problems.push(format!("port {name}: {m}"));
+            let (Some(position), Some(direction)) = (vec3(&p.position), vec3(&p.direction)) else {
+                bad("its position or direction cannot be evaluated".into());
+                continue;
+            };
+            let norm = |v: [f64; 3]| {
+                let n = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+                [v[0] / n, v[1] / n, v[2] / n]
+            };
+            let dir = norm(direction);
+            let nominal_size = self
+                .ev
+                .eval(&p.nominal_size)
+                .ok()
+                .and_then(|v| v.to_json().as_f64());
+            let (diameter, width, height) = (num(&p.diameter), num(&p.width), num(&p.height));
+            let mut shape = match &p.shape {
+                Some(e) => match self.ev.eval(e).ok().map(|v| v.to_json()) {
+                    Some(Json::String(s))
+                        if ["round", "rectangular", "tray"].contains(&s.as_str()) =>
+                    {
+                        Some(s)
+                    }
+                    _ => {
+                        bad("shape must be \"round\", \"rectangular\" or \"tray\"".into());
+                        None
+                    }
+                },
+                None => None,
+            };
+            if width.is_some() != height.is_some() {
+                bad("give both width and height, or neither".into());
+            }
+            if diameter.is_some() && (width.is_some() || height.is_some()) {
+                bad("a round end has a diameter, not a width and a height".into());
+            }
+            for (k, v) in [("diameter", diameter), ("width", width), ("height", height)] {
+                if v.is_some_and(|v| v.is_nan() || v <= 0.0) {
+                    bad(format!("{k} must be above 0"));
+                }
+            }
+            if shape.is_none() {
+                shape = if diameter.is_some() {
+                    Some("round".into())
+                } else if width.is_some() && height.is_some() {
+                    Some("rectangular".into())
+                } else {
+                    None
+                };
+            }
+            match shape.as_deref() {
+                Some("round") if diameter.is_none() => bad("a round end needs a diameter".into()),
+                Some("rectangular" | "tray") if width.is_none() || height.is_none() => {
+                    bad("a rectangular end or a tray needs a width and a height".into())
+                }
+                _ => {}
+            }
+            // `up`: given (made square to the direction) or the default of proposal 0066.
+            let square = |u: [f64; 3]| {
+                let d = u[0] * dir[0] + u[1] * dir[1] + u[2] * dir[2];
+                let r = [u[0] - d * dir[0], u[1] - d * dir[1], u[2] - d * dir[2]];
+                let n = (r[0] * r[0] + r[1] * r[1] + r[2] * r[2]).sqrt();
+                (n > 1e-9).then(|| [r[0] / n, r[1] / n, r[2] / n])
+            };
+            let mut up = None;
+            if shape.as_deref().is_some_and(|s| s != "round") || p.up.is_some() {
+                up = match &p.up {
+                    Some(e) => match vec3(e).and_then(square) {
+                        Some(u) => Some(u),
+                        None => {
+                            bad("up cannot be evaluated or lies along the direction".into());
+                            None
+                        }
+                    },
+                    None => square([0.0, 0.0, 1.0]).or_else(|| square([1.0, 0.0, 0.0])),
+                };
+            }
+            out.push(EvaluatedPort {
+                name: p.name.clone(),
+                port_type: p.port_type.clone(),
+                nominal_size,
+                position,
+                direction: dir,
+                shape,
+                diameter,
+                width,
+                height,
+                up,
+            });
+        }
+        (out, problems)
     }
 
     /// The 3D model at a level of detail (`model.low`, `model.medium` or `model.high`), as

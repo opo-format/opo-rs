@@ -1554,6 +1554,23 @@ pub struct Port {
     /// Condition (FEEL): the port exists only when true.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub when: Option<Expr>,
+    /// Shape of the end (proposal 0066): `"round"`, `"rectangular"` or `"tray"` (FEEL).
+    /// Without it the shape follows the fields given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shape: Option<Expr>,
+    /// Outside diameter of a round end, in metres (FEEL, proposal 0066).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diameter: Option<Expr>,
+    /// Outside width of a rectangular end or a tray, in metres (FEEL, proposal 0066).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<Expr>,
+    /// Outside height of a rectangular end or a tray, along `up`, in metres (FEEL, proposal 0066).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<Expr>,
+    /// The direction the height is measured along (FEEL, proposal 0066); for a tray, from the
+    /// floor of the channel to its open side.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub up: Option<Expr>,
 }
 
 // ---------------------------------------------------------------- opo::ifc

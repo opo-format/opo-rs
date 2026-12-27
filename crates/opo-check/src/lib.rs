@@ -594,6 +594,11 @@ fn names(def: &TypeDefinition, errs: &mut Vec<String>) {
             ("position", Some(&p.position)),
             ("direction", Some(&p.direction)),
             ("when", p.when.as_ref()),
+            ("shape", p.shape.as_ref()),
+            ("diameter", p.diameter.as_ref()),
+            ("width", p.width.as_ref()),
+            ("height", p.height.as_ref()),
+            ("up", p.up.as_ref()),
         ] {
             n.need_str(
                 v.map(String::as_str),
