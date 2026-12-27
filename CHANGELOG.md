@@ -18,6 +18,8 @@ A patch for 0.6.0: no change to the Rust API that breaks a build. Go from 0.6.0 
 
 - Sections: `opo scene` sections show what lies beyond the cut and the objects in walls (#406); a section across a wall cuts the wall above and under an opening (#422); parts of one object in one material are one area (#424); a sheet keeps round walls and solids cut by solids, and names what it leaves out (#419).
 - IFC: parts of a decomposed object (a stair, for example) carry their own materials and named solids (#426); IFC 4 files use the nearest IFC 4 form of classes IFC 4 lacks (#421); the pavilion's walls follow the cone under the rounded roof corners (#415).
+- Sections and cut layers: an opening that does not reach the plan's cut height (a niche or a duct hole high in a wall) now takes its place out of `SceneWall::cut` (the layer solids the cut and the sections use). Before, those solids still filled the opening, so a section hatched inside the hole and `CutPart::volume` was too large by the opening. The layer volumes (`SceneWall::layer_volumes`), the wall's `body` and the IFC export were already right and do not change.
+- Plans: `Evaluated::plan_projects` and `Evaluated::plan_above_projects` say whether a plan also shows the edges below the cut seen from above. The `opo scene` command draws them for free objects (the steps below a stair's break line), and a free object entry with `"plan": "above"` is drawn as seen from the floor it arrives at (proposal 0057). That key is an instruction of the `opo` command's scene file, not of the standard.
 - Doors and windows hosted in a curtain wall, first slice of proposal 0059 (still a draft; #407). A door or window close to a corner post gives a warning (#420).
 
 ### Added
