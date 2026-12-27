@@ -95,10 +95,10 @@
   {
    "folder": "library/objects/kitchen-run",
    "at": [
-    3.8,
-    3.05
+    0.2,
+    2.57
    ],
-   "rotation": 180,
+   "rotation": 0,
    "values": {},
    "storey": 0,
    "name": "kitchen-run"
@@ -213,7 +213,7 @@
    "folder": "library/objects/light-fixture",
    "at": [
     1.5,
-    1.7
+    1.6
    ],
    "values": {
     "kind": "downlight"
@@ -224,8 +224,8 @@
   {
    "folder": "library/objects/light-fixture",
    "at": [
-    3.0,
-    1.5
+    2.7,
+    1.6
    ],
    "values": {
     "kind": "downlight"
@@ -236,8 +236,8 @@
   {
    "folder": "library/objects/fire-sprinkler-head",
    "at": [
-    2.1,
-    1.9
+    3.3,
+    2.2
    ],
    "host": 7,
    "name": "fire-sprinkler-head"
