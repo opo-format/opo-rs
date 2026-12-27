@@ -576,3 +576,43 @@ fn a_wall_beyond_the_cut_ends_at_its_top_face_with_a_corner_cut() {
         "the wall is drawn {height} m high, not to its top face (7.4 m)"
     );
 }
+
+/// The steps of a straight stair below the plan's cut are drawn in plain lines across the
+/// flight; the steps above it are dashed.
+#[test]
+fn the_steps_below_the_cut_of_a_stair_are_drawn_solid_in_plan() {
+    let Some(build) = library_build() else {
+        return;
+    };
+    let spec = json!({
+        "root": build,
+        "objects": [{"folder": "library/objects/stair-straight",
+                     "values": {"going_mode": "fixed", "going": 0.22},
+                     "at": [1.0, 6.0], "angle": 0.0}],
+        "context": {"level_elevation": 0.0, "level_height": 3.0, "cut_height": 1.2},
+    });
+    let svg = plan("stair-steps", &spec);
+    let mut solid = 0;
+    for chunk in svg.split("<polyline points=\"").skip(1) {
+        let (points, rest) = chunk.split_once('"').unwrap_or(("", ""));
+        let tag = rest.split("/>").next().unwrap_or("");
+        if tag.contains("dasharray") {
+            continue;
+        }
+        let p: Vec<(f64, f64)> = points
+            .split_whitespace()
+            .filter_map(|q| {
+                let (x, y) = q.split_once(',')?;
+                Some((x.parse().ok()?, y.parse().ok()?))
+            })
+            .collect();
+        solid += p
+            .windows(2)
+            .filter(|w| (w[0].0 - w[1].0).abs() < 1e-6 && (w[0].1 - w[1].1).abs() > 0.9)
+            .count();
+    }
+    assert!(
+        solid >= 5,
+        "only {solid} solid lines across the steps below the cut"
+    );
+}

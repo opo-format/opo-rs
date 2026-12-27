@@ -1039,6 +1039,32 @@ impl<'a> Drawn<'a> {
                         });
                     }
                 }
+                // What lies below the cut, seen from above (the steps under the break line of a
+                // stair), as thin lines: the same edges the plan of the object itself draws.
+                if ev.plan_projects(lod) {
+                    let parts = ev.plan_cut(lod).map_err(|e| e.to_string())?;
+                    let meshes: Vec<opo_recipe::Solid> = parts
+                        .iter()
+                        .filter_map(|part| {
+                            opo_recipe::solids::drawing_mesh(&pieces(&part.body.mapped(&flat)))
+                        })
+                        .collect();
+                    let refs: Vec<&opo_recipe::Solid> = meshes.iter().collect();
+                    let lines: Vec<Vec<[f64; 2]>> =
+                        opo_recipe::derive::visible_edges_below(&refs, h)
+                            .into_iter()
+                            .map(|[a, b]| vec![a, b])
+                            .collect();
+                    lines.iter().flatten().for_each(|p| extend(&mut extent, *p));
+                    if !lines.is_empty() {
+                        wall_lines.push(SheetLines {
+                            group: Some(format!("free-object-{j}")),
+                            class: LineClass::Projected,
+                            role: None,
+                            polylines: lines,
+                        });
+                    }
+                }
                 for (k, s) in ev
                     .plan_symbols(lod)
                     .map_err(|e| e.to_string())?
