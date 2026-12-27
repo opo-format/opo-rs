@@ -1083,7 +1083,12 @@ fn difference_solids(a: &Value, b: &Value) -> Result<Value, Error> {
         }
         // The mesh is for display: the pieces of the solid that are left, with chords for
         // curved cutters.
-        let mesh = faceted_difference(&body).unwrap_or_else(|| sa.clone());
+        let mesh = faceted_difference(&body)
+            .or_else(|| match &body {
+                Body::Difference { from, minus } => crate::surface_cut::mesh(from, minus),
+                _ => None,
+            })
+            .unwrap_or_else(|| sa.clone());
         out.push(Geometry {
             shape: Shape::Solid(mesh),
             exact: Some(Exact::Body { body }),

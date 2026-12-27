@@ -64,3 +64,25 @@ fn the_cone_over_a_concave_arc_is_below_the_eaves_and_flagged() {
         Value::Null
     );
 }
+
+const FILLET: &str = "{start: [0, 0], closed: true, segments: [{line: {to: [8, 0]}}, {line: {to: [8, 4]}}, {line: {to: [5, 4]}}, {arc: {through: [4.292893218813452, 4.292893218813452], to: [4, 5]}}, {line: {to: [4, 8]}}, {line: {to: [0, 8]}}]}";
+const END: &str = "{start: [0, 0], closed: true, segments: [{line: {to: [10, 0]}}, {arc: {through: [9, 3], to: [10, 6]}}, {line: {to: [0, 6]}}]}";
+// A round end beside a steeper straight end: the cone meets planes in curves (convex arcs).
+const ROUND: &str = "{start: [-3, 0], closed: true, segments: [{line: {to: [3, 0]}}, {arc: {through: [0, 3], to: [-3, 0]}}]}";
+const HALF_ROUND: &str = "{start: [0, 0], closed: true, segments: [{line: {to: [8, 0]}}, {arc: {through: [10, 2], to: [8, 4]}}, {line: {to: [0, 4]}}]}";
+
+#[test]
+fn the_outline_of_every_cell_has_the_area_of_the_cell() {
+    for b in [BITE, END, FILLET, ROUND, HALF_ROUND] {
+        let Value::List(diffs) = eval(&format!(
+            "for s in roof_planes({b}, 30).slopes return if s.outline = null then 1000 else area(s.outline) - s.plan_area"
+        )) else {
+            panic!("no roof for {b}")
+        };
+        assert!(!diffs.is_empty());
+        for d in diffs {
+            let Value::Number(d) = d else { panic!() };
+            assert!(d.abs() < 1e-6, "{d} in {b}");
+        }
+    }
+}

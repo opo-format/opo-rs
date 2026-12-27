@@ -1220,9 +1220,11 @@ impl Body {
             return crate::arc_cut::revolution_minus_volume(from, minus);
         }
         let Some(pieces) = crate::convex::from_body(from) else {
-            return curved_prism_minus_boxes(from, minus).ok_or_else(|| {
-                "the body cut from has curved edges or is itself a difference".to_string()
-            });
+            return curved_prism_minus_boxes(from, minus)
+                .or_else(|| crate::surface_cut::volume(from, minus))
+                .ok_or_else(|| {
+                    "the body cut from has curved edges or is itself a difference".to_string()
+                });
         };
         let mut left = pieces.clone();
         let mut curved = Vec::new();

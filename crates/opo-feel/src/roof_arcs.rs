@@ -977,6 +977,179 @@ fn outline_area(edges: &[Edge]) -> f64 {
         .sum()
 }
 
+/// The conic arc between the points `a` and `b` of `conic`, as a rational quadratic Bézier: the
+/// control point (where the tangents at the ends meet) and its weight.
+fn conic_arc(conic: &Conic, a: P, b: P) -> Result<(P, f64), String> {
+    let [ka, kb, kc, kd, ke, _] = conic.k;
+    let grad = |p: P| {
+        [
+            2.0 * ka * p[0] + kb * p[1] + kd,
+            kb * p[0] + 2.0 * kc * p[1] + ke,
+        ]
+    };
+    let (ga, gb) = (grad(a), grad(b));
+    let (ta, tb) = ([-ga[1], ga[0]], [-gb[1], gb[0]]);
+    let den = ta[0] * tb[1] - ta[1] * tb[0];
+    let scale = (ta[0].hypot(ta[1]) * tb[0].hypot(tb[1])).max(1e-300);
+    if den.abs() < 1e-9 * scale {
+        return Err("a ridge could not be written as an exact curve (parallel tangents)".into());
+    }
+    // a + s ta = b + u tb
+    let s = ((b[0] - a[0]) * tb[1] - (b[1] - a[1]) * tb[0]) / den;
+    let p1 = [a[0] + s * ta[0], a[1] + s * ta[1]];
+    // The point of the arc on the line from the middle of the chord to the control point.
+    let m0 = [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0];
+    let d = [p1[0] - m0[0], p1[1] - m0[1]];
+    let [k0, k1, k2, k3, k4, k5] = conic.k;
+    // f(m0 + u d) = alpha u^2 + beta u + gamma
+    let alpha = k0 * d[0] * d[0] + k1 * d[0] * d[1] + k2 * d[1] * d[1];
+    let beta = 2.0 * k0 * m0[0] * d[0]
+        + k1 * (m0[0] * d[1] + m0[1] * d[0])
+        + 2.0 * k2 * m0[1] * d[1]
+        + k3 * d[0]
+        + k4 * d[1];
+    let gamma = conic.eval(m0);
+    let _ = k5;
+    let mut roots = Vec::new();
+    if alpha.abs() < 1e-14 {
+        if beta.abs() > 1e-14 {
+            roots.push(-gamma / beta);
+        }
+    } else {
+        let disc = beta * beta - 4.0 * alpha * gamma;
+        if disc >= 0.0 {
+            let sq = disc.sqrt();
+            roots.push((-beta + sq) / (2.0 * alpha));
+            roots.push((-beta - sq) / (2.0 * alpha));
+        }
+    }
+    let u = roots
+        .into_iter()
+        .filter(|u| *u > 1e-9 && *u < 1.0 - 1e-9)
+        .fold(None::<f64>, |best, u| match best {
+            Some(b) if b <= u => Some(b),
+            _ => Some(u),
+        })
+        .ok_or("a ridge could not be written as an exact curve (no point between its ends)")?;
+    let w = u / (1.0 - u);
+    // Check a second point of the curve.
+    let at = |t: f64| -> P {
+        let (b0, b1, b2) = ((1.0 - t) * (1.0 - t), 2.0 * t * (1.0 - t) * w, t * t);
+        let den = b0 + b1 + b2;
+        [
+            (b0 * a[0] + b1 * p1[0] + b2 * b[0]) / den,
+            (b0 * a[1] + b1 * p1[1] + b2 * b[1]) / den,
+        ]
+    };
+    let size = (a[0] - b[0]).hypot(a[1] - b[1]).max(1e-9);
+    let norm = (ga[0].hypot(ga[1]) + gb[0].hypot(gb[1])) / 2.0;
+    for t in [0.25, 0.75] {
+        if conic.eval(at(t)).abs() > 1e-6 * norm * size.max(1.0) {
+            return Err("a ridge could not be written as an exact curve (it is not a conic arc between its ends)".into());
+        }
+    }
+    Ok((p1, w))
+}
+
+/// The plan outline of the cell of edge `i` as a closed curve value of lines, arcs and rational
+/// quadratic splines (the conic ridges), counter-clockwise: the eaves edge, then the ridges and
+/// hips back to its start.
+fn cell_outline(edges: &[Edge], medial: &Medial, i: usize) -> Result<crate::value::Value, String> {
+    use crate::value::Value;
+    use std::collections::BTreeMap;
+    let pt = |p: P| Value::List(vec![num(p[0]), num(p[1])]);
+    let near = |a: P, b: P| (a[0] - b[0]).hypot(a[1] - b[1]) < 1e-6;
+    let e = &edges[i];
+    let (from, to) = (e.from(), e.to());
+    let node_at = |p: P| {
+        medial
+            .nodes
+            .iter()
+            .position(|n| n.t.abs() < 1e-6 && near(n.p, p))
+    };
+    let mut segments: Vec<Value> = Vec::new();
+    let mut one = |k: &str, body: BTreeMap<String, Value>| {
+        let mut m = BTreeMap::new();
+        m.insert(k.to_string(), Value::Context(body));
+        segments.push(Value::Context(m));
+    };
+    // The eaves edge.
+    match *e {
+        Edge::Line { b, .. } => {
+            let mut c = BTreeMap::new();
+            c.insert("to".to_string(), pt(b));
+            one("line", c);
+        }
+        Edge::Arc { sweep, .. } if sweep.abs() > std::f64::consts::PI + 1e-9 => {
+            // More than a half turn: two arcs, so that each has a well-defined middle.
+            let (mid, _) = edge_point(e, 0.5);
+            let (q1, _) = edge_point(e, 0.25);
+            let (q3, _) = edge_point(e, 0.75);
+            for (th, t) in [(q1, mid), (q3, to)] {
+                let mut c = BTreeMap::new();
+                c.insert("through".to_string(), pt(th));
+                c.insert("to".to_string(), pt(t));
+                one("arc", c);
+            }
+        }
+        Edge::Arc { .. } => {
+            let (mid, _) = edge_point(e, 0.5);
+            let mut c = BTreeMap::new();
+            c.insert("through".to_string(), pt(mid));
+            c.insert("to".to_string(), pt(to));
+            one("arc", c);
+        }
+    }
+    let (Some(start), Some(goal)) = (node_at(to), node_at(from)) else {
+        return Err("a cell has no corner on the boundary".into());
+    };
+    let mine: Vec<usize> = (0..medial.segments.len())
+        .filter(|k| medial.segments[*k].edges.contains(&i))
+        .collect();
+    let mut used = vec![false; mine.len()];
+    let mut cur = start;
+    let single = near(from, to);
+    let mut guard = 0;
+    while cur != goal || (single && guard == 0) {
+        guard += 1;
+        if guard > 4 * medial.nodes.len() + 8 {
+            return Err("the outline of a cell does not close".into());
+        }
+        let next = mine.iter().enumerate().find(|(m, k)| {
+            !used[*m] && (medial.segments[**k].a == cur || medial.segments[**k].b == cur)
+        });
+        let Some((m, k)) = next else {
+            if single {
+                break;
+            }
+            return Err("the outline of a cell does not close".into());
+        };
+        used[m] = true;
+        let sg = &medial.segments[*k];
+        let other = if sg.a == cur { sg.b } else { sg.a };
+        let (pa, pb) = (medial.nodes[cur].p, medial.nodes[other].p);
+        if medial.straight(edges, sg) {
+            let mut c = BTreeMap::new();
+            c.insert("to".to_string(), pt(pb));
+            one("line", c);
+        } else {
+            let (p1, w) = conic_arc(&sg.conic, pa, pb)?;
+            let mut c = BTreeMap::new();
+            c.insert("controls".to_string(), Value::List(vec![pt(p1)]));
+            c.insert("weights".to_string(), Value::List(vec![num(w)]));
+            c.insert("degree".to_string(), num(2.0));
+            c.insert("to".to_string(), pt(pb));
+            one("spline", c);
+        }
+        cur = other;
+    }
+    let mut m = BTreeMap::new();
+    m.insert("start".to_string(), pt(from));
+    m.insert("closed".to_string(), Value::Bool(true));
+    m.insert("segments".to_string(), Value::List(segments));
+    Ok(Value::Context(m))
+}
+
 /// `roof_planes` for a boundary that is a curve of lines and arcs.
 pub fn call(args: &[crate::value::Value]) -> Result<crate::value::Value, String> {
     use crate::value::Value;
@@ -1100,6 +1273,12 @@ pub fn call(args: &[crate::value::Value]) -> Result<crate::value::Value, String>
             .filter(|sg| sg.edges.contains(&i))
             .all(|sg| medial.straight(&edges, sg));
         c.insert("straight".to_string(), Value::Bool(straight));
+        // The plan outline as an exact curve, for a recipe that builds the cell. Not worked out
+        // where it cannot be written (then `outline` is null).
+        c.insert(
+            "outline".to_string(),
+            cell_outline(&edges, &medial, i).unwrap_or(Value::Null),
+        );
         c.insert("angle".to_string(), num(angle));
         c.insert("plan_area".to_string(), num(area));
         c.insert("area".to_string(), num(area / cos));
