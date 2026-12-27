@@ -826,12 +826,6 @@ impl Body {
     /// with the tolerance of the chords. `Err` with the reason when none could be measured: the
     /// volume is then *not measured*, and a quantity list must leave it empty (opo-rs#385).
     pub fn try_volume(&self) -> Result<MeasuredVolume, String> {
-<<<<<<< HEAD
-        self.try_volume_inner()
-    }
-
-    fn try_volume_inner(&self) -> Result<MeasuredVolume, String> {
-=======
         if let Body::Union { .. } = self {
             // Straight-edged members that share space are counted once; curved members keep
             // their plain sum, as before (what they share is not measured: opo-rs#441).
@@ -840,7 +834,6 @@ impl Body {
                 tolerance: 0.0,
             });
         }
->>>>>>> origin/main
         let Body::Difference { .. } = self else {
             return Ok(MeasuredVolume {
                 value: self.volume(),
