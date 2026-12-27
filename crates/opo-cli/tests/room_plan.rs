@@ -851,3 +851,55 @@ fn the_roof_plan_has_the_roof_and_the_chimney() {
     assert!(max_x - min_x > 9.9, "the eaves are not drawn: {points:?}");
     assert!(points.len() > 12, "the ridge and the chimney are not drawn");
 }
+
+/// A free object with `elevation` stands that many metres above the level in a section, as it
+/// does in 3D: a bed on the first floor is not drawn on the ground floor.
+#[test]
+fn a_free_object_with_an_elevation_is_drawn_higher_in_the_section() {
+    let Some(build) = library_build() else {
+        return;
+    };
+    let height = |elevation: f64| {
+        let spec = json!({
+            "root": build,
+            "walls": [{"folder": "library/objects/wall-block", "start": [0, 0], "end": [4, 0],
+                       "values": {}}],
+            "objects": [{"folder": "library/objects/furniture-table", "at": [2.0, 1.0],
+                         "elevation": elevation}],
+        });
+        let file = std::env::temp_dir().join(format!(
+            "opo-free-elevation-{}-{elevation}.json",
+            std::process::id()
+        ));
+        std::fs::write(&file, spec.to_string()).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_opo"))
+            .arg("section")
+            .arg(&file)
+            .args(["--axis", "x", "--at", "2.0"])
+            .output()
+            .unwrap();
+        std::fs::remove_file(&file).ok();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let svg = String::from_utf8(out.stdout).unwrap();
+        let vb = svg
+            .split("viewBox=\"")
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap();
+        vb.split_whitespace()
+            .nth(3)
+            .unwrap()
+            .parse::<f64>()
+            .unwrap()
+    };
+    assert!(
+        height(6.0) > height(0.0) + 2.0,
+        "the table stays on the ground floor"
+    );
+}
