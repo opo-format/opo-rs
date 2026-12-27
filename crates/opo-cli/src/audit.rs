@@ -137,6 +137,9 @@ pub(crate) fn pieces(b: &Body) -> Option<Vec<Convex>> {
         Body::SpiralStep { .. } => [1.0, 2.0, 5.0]
             .iter()
             .find_map(|d| spiral_step_pieces(b, *d, 0.0).and_then(|p| checked(b, p))),
+        // A roof or slab of flat faces (proposal 0064's falls_solid) is exact: a convex piece
+        // between each top triangle and each bottom triangle above it.
+        Body::FlatSolid { faces } => convex::from_flat_solid(faces),
         _ => convex::from_body(b).or_else(|| convex::from_body(&b.faceted(32))),
     }
 }
