@@ -525,6 +525,8 @@ pub struct AreaHosted<'a, 'b> {
     pub at: [f64; 2],
     /// Turn about the vertical axis, in degrees, counter-clockwise.
     pub angle: f64,
+    /// How far the object's origin is above the host's own z = 0, in metres.
+    pub elevation: f64,
     /// Its name, description and tag.
     pub info: Info,
     /// For an object in a face of a pitched roof (proposal 0061): where the face puts it.
@@ -540,6 +542,7 @@ impl<'a, 'b> AreaHosted<'a, 'b> {
             host,
             at,
             angle: 0.0,
+            elevation: 0.0,
             info: Info::default(),
             frame: None,
         }
@@ -1003,7 +1006,9 @@ pub fn write_scene_with_areas(
             placements.push(match &a.frame {
                 Some(frame) => opo_engine::AreaPlacement::in_roof(a.object, 0, frame.clone())
                     .with_angle(a.angle),
-                None => opo_engine::AreaPlacement::new(a.object, 0, a.at).with_angle(a.angle),
+                None => opo_engine::AreaPlacement::new(a.object, 0, a.at)
+                    .with_angle(a.angle)
+                    .with_elevation(a.elevation),
             });
         }
         area_scenes.push(if placements.is_empty() {

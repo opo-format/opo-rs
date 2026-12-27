@@ -732,10 +732,7 @@ impl Grid {
         let mut ulines: Vec<ULine> = Vec::new();
         let mut columns = Vec::new();
         let last = runs.len() - 1;
-        let hl = match (hole_lines, &poly) {
-            (Some(h), None) => HoleLines::read(h, &runs, hole_scale),
-            _ => None,
-        };
+        let hl = hole_lines.and_then(|h| HoleLines::read(h, &runs, hole_scale));
         for (r, run) in runs.iter().enumerate() {
             let (mut lines, mut bays) = read_layout(&opo_feel::layout(run.length, u))?;
             if let Some(h) = &hl {
