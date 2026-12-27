@@ -481,3 +481,49 @@ fn aliases_are_checked_and_old_names_work_in_variants() {
         r.errors
     );
 }
+
+/// The suite `conformance/aliases/cases.json` (proposal 0074): what `opo check` says about
+/// aliases, option aliases and retired names. Each valid object has no error; each invalid one
+/// has an error that names every listed name. A spec checkout older than the proposal has no
+/// such suite, and the test says so and passes.
+#[test]
+fn alias_check_suite() {
+    let suite_dir = spec_dir().join("conformance/aliases");
+    let Ok(text) = std::fs::read_to_string(suite_dir.join("cases.json")) else {
+        eprintln!("skipped: no conformance/aliases in {}", suite_dir.display());
+        return;
+    };
+    let suite: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let fixtures = spec_dir().join("conformance/fixtures");
+    let (resolver, ifc) = options(&fixtures);
+    let opts = Options::new(&resolver).with_ifc(&ifc);
+    let mut problems = Vec::new();
+    for v in suite["valid"].as_array().unwrap() {
+        let r = check_dir(&suite_dir.join(v.as_str().unwrap()), &opts);
+        problems.extend(r.errors.iter().map(|e| format!("{v}: {e}")));
+    }
+    let invalid = suite["invalid"].as_array().unwrap();
+    assert!(invalid.len() >= 14, "{} invalid cases", invalid.len());
+    for c in invalid {
+        let r = check_dir(&suite_dir.join(c["object"].as_str().unwrap()), &opts);
+        let names: Vec<&str> = c["names"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n.as_str().unwrap())
+            .collect();
+        // One error that names every listed name.
+        let found = r.errors.iter().any(|e| {
+            names
+                .iter()
+                .all(|n| e.contains(&format!("`{n}`")) || e.contains(&format!("\"{n}\"")))
+        });
+        if !found {
+            problems.push(format!(
+                "{}: no error names {names:?}: {:?}",
+                c["id"], r.errors
+            ));
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
