@@ -1843,6 +1843,9 @@ fn solid_box(parts: &[Part]) -> Option<Bounds> {
         })
 }
 
+/// One level of detail: its label, the box round its solids, and each solid with its box.
+type LodBoxes<'a> = (&'a str, Option<Bounds>, Vec<(String, Bounds)>);
+
 /// Each solid part with its name and its box.
 fn solid_boxes(parts: &[Part]) -> Vec<(String, Bounds)> {
     parts
@@ -1855,10 +1858,7 @@ fn solid_boxes(parts: &[Part]) -> Vec<(String, Bounds)> {
 /// The levels of detail of one object must stand in the same place and have the same outer
 /// size: each side of the box round the solids may differ by 5 mm between two levels. A level
 /// that differs is a warning naming the two levels, the side and the difference.
-fn check_lod_boxes(
-    boxes: &[(&str, Option<Bounds>, Vec<(String, Bounds)>)],
-    base: &Value,
-) -> Vec<(bool, Value)> {
+fn check_lod_boxes(boxes: &[LodBoxes<'_>], base: &Value) -> Vec<(bool, Value)> {
     let mut out = Vec::new();
     for (i, (la, a, pa)) in boxes.iter().enumerate() {
         for (lb, b, pb) in &boxes[i + 1..] {
@@ -2213,7 +2213,7 @@ pub fn run(
                 continue;
             }
             audited_variants += 1;
-            let mut lod_boxes: Vec<(&str, Option<Bounds>, Vec<(String, Bounds)>)> = Vec::new();
+            let mut lod_boxes: Vec<LodBoxes<'static>> = Vec::new();
             for (lod, label) in [
                 (Lod::Low, "low"),
                 (Lod::Medium, "medium"),
