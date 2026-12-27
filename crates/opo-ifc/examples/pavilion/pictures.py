@@ -1,13 +1,10 @@
 #!/usr/bin/env python3
-"""Pictures of the example pavilion: plans, sections and 3D views.
+"""Pictures of the example pavilion: 3D views (plans and sections: drawings.py).
 
     python3 -I pictures.py OPO_BINARY BUILD_DIR PAVILION.json PAVILION.ifc OUT_DIR
 
-Plans and sections come from `opo scene` and `opo section`, so walls, slabs and the roof have
-their layers hatched. Whatever those commands do not draw (stair, furniture, sanitary ware,
-the curtain wall, room names) is added from the IFC file. The 3D views are drawn from the IFC
-file with a depth buffer. IfcOpenShell, shapely, numpy and Pillow are outside tools only; the
-SVG is turned into PNG by Chromium (Playwright).
+The 3D views are drawn from the IFC file with a depth buffer. IfcOpenShell, shapely, numpy and
+Pillow are outside tools only.
 """
 import json
 import math
@@ -103,135 +100,6 @@ def area_of(room):
     return p
 
 
-# ---- plans -------------------------------------------------------------------------------
-def spec_plan(storey):
-    """Walls that stand on the storey or run up through it, and the doors and windows in them
-    that are on this storey (a window above the floor of the second storey has a height of 3 m)."""
-    idx, walls = {}, []
-    z = house["storeys"][storey]["elevation"]
-    for i, w in enumerate(house["walls"]):
-        if w["storey"] == storey or storey in w.get("spans", []):
-            idx[i] = len(walls)
-            v = dict(w.get("values", {}))
-            if w["storey"] == storey:
-                v.pop("base_offset", None)            # evaluated on its own storey here
-            else:
-                v["base_offset"] = house["storeys"][w["storey"]]["elevation"] - z   # runs up from below
-            walls.append({"folder": w["folder"], "values": v, "inputs": w["inputs"]})
-    objs = [{"folder": o["folder"], "values": o.get("values", {}), "wall": idx[o["wall"]], "at": o["at"]}
-            for o in house["hosted"]
-            if o["wall"] in idx and (1 if o.get("height", 0.0) >= 3.6 or house["walls"][o["wall"]]["storey"] == 1 else 0) == storey]
-    return {"root": BUILD, "lod": "medium", "scale": 50, "walls": walls, "objects": objs,
-            "context": {"level_elevation": z, "level_height": 3.6, "cut_height": 1.2 if storey == 0 else 4.8}}
-
-
-def svg_to_png(svg, png, width):
-    js = os.path.join(OUT, "_svg2png.js")
-    open(js, "w").write("""
-const { chromium } = require('playwright'); const fs = require('fs');
-(async () => { const [i, o, w] = process.argv.slice(2);
-  const b = await chromium.launch(); const p = await b.newPage({viewport: {width: +w, height: 1000}});
-  const s = fs.readFileSync(i, 'utf8').replace(/width="[^"]*mm" height="[^"]*mm"/, 'width="100%"');
-  await p.setContent('<body style="margin:0;background:#fff">' + s + '</body>');
-  await (await p.$('svg')).screenshot({path: o, timeout: 120000}); await b.close(); })();
-""")
-    env = dict(os.environ, NODE_PATH=subprocess.check_output(["npm", "root", "-g"]).decode().strip())
-    subprocess.check_call(["node", js, svg, png, str(width)], env=env)
-    os.remove(js)
-
-
-def inject(svg_path, extra):
-    s = open(svg_path).read()
-    i = s.rindex("</svg>")
-    open(svg_path, "w").write(s[:i] + extra + s[i:])
-
-
-def plan(storey, name, title):
-    spec = os.path.join(OUT, f"_{name}.json")
-    json.dump(spec_plan(storey), open(spec, "w"))
-    svg = os.path.join(OUT, f"{name}.svg")
-    subprocess.check_call([OPO, "scene", spec, "-o", svg])
-    os.remove(spec)
-    g = ['<g font-family="Helvetica, Arial, sans-serif">']
-    if storey == 0:
-        wanted = lambda c: c not in SKIP_PLAN
-        for p in below(wanted, 2, 1.2, -1):
-            g.append(f'<path d="{path_of(p)}" fill="#8a8a8a" fill-opacity="0.16" stroke="none"/>')
-        for p in cut(wanted, 2, 1.2):
-            g.append(f'<path d="{path_of(p)}" fill="#fff" stroke="#000" stroke-width="0.02"/>')
-    else:
-        wanted = lambda c: c not in SKIP_PLAN and c not in ("IfcWall", "IfcStair", "IfcStairFlight", "IfcCurtainWall", "IfcMember", "IfcPlate")
-        # Only what stands on the first floor: meshes whose lowest point is above 2.9 m.
-        keep = [(c, n, v, t) for c, n, v, t in meshes if wanted(c) and v[:, 2].min() > 3.5]
-        for c, n, v, t in keep:
-            polys = [Polygon(v[tri][:, :2]) for tri in t if abs(cross2(v[tri][1, :2] - v[tri][0, :2], v[tri][2, :2] - v[tri][0, :2])) > 1e-9]
-            for p in unary_union(polys).geoms if hasattr(unary_union(polys), "geoms") else [unary_union(polys)]:
-                g.append(f'<path d="{path_of(p)}" fill="#8a8a8a" fill-opacity="0.16" stroke="#000" stroke-width="0.015"/>')
-        for r in house["free"]:
-            if r["name"] == "Gallery slab":
-                pts = " L".join(f"{x:.3f} {-y:.3f}" for x, y in r["inputs"]["boundary"])
-                g.append(f'<path d="M{pts} Z" fill="#8a8a8a" fill-opacity="0.10" stroke="#000" stroke-width="0.02"/>')
-                for hole in r["inputs"].get("holes", []):
-                    pts = " L".join(f"{x:.3f} {-y:.3f}" for x, y in hole)
-                    g.append(f'<path d="M{pts} Z" fill="#fff" stroke="#000" stroke-width="0.015" stroke-dasharray="0.08 0.05"/>')
-        # what stands on the gallery or holds it up: lift and guards cut at 4.2 m, columns and beam below it, dashed
-        for p in cut(lambda c: c in ("IfcTransportElement", "IfcRailing"), 2, 4.2):
-            g.append(f'<path d="{path_of(p)}" fill="#fff" stroke="#000" stroke-width="0.02"/>')
-        for c, n, v, t in meshes:
-            if c in ("IfcColumn", "IfcBeam"):
-                polys = [Polygon(v[tri][:, :2]) for tri in t if abs(cross2(v[tri][1, :2] - v[tri][0, :2], v[tri][2, :2] - v[tri][0, :2])) > 1e-9]
-                u = unary_union(polys)
-                for p in u.geoms if hasattr(u, "geoms") else [u]:
-                    g.append(f'<path d="{path_of(p)}" fill="none" stroke="#000" stroke-width="0.015" stroke-dasharray="0.08 0.05"/>')
-    for r in house["rooms"]:
-        if r["storey"] != storey:
-            continue
-        p = area_of(r)
-        c = p.representative_point()
-        g.append(f'<text x="{c.x:.3f}" y="{-c.y:.3f}" font-size="0.24" text-anchor="middle" fill="#a00">{r["name"]} {r["long_name"]}</text>')
-        g.append(f'<text x="{c.x:.3f}" y="{-c.y + 0.28:.3f}" font-size="0.2" text-anchor="middle" fill="#a00">{p.area:.1f} m²</text>')
-    g.append("</g>")
-    inject(svg, "\n".join(g))
-    svg_to_png(svg, os.path.join(OUT, f"{name}.png"), 1500)
-
-
-# ---- sections ----------------------------------------------------------------------------
-def spec_section():
-    walls = []
-    for w in house["walls"]:
-        walls.append({"folder": w["folder"], "values": dict(w.get("values", {})), "inputs": w["inputs"]})
-    els = []
-    for fr in house["free"]:
-        if "Slab" in fr["folder"] or "roof" in fr["folder"]:
-            v = dict(fr.get("values", {}))
-            v["elevation_offset"] = fr.get("level", 0.0) if "roof" in fr["folder"] else (fr.get("level") or 0.0)
-            els.append({"folder": fr["folder"], "values": v, "inputs": fr["inputs"]})
-    return {"root": BUILD, "lod": "medium", "scale": 50, "walls": walls, "elements": els,
-            "context": {"level_elevation": 0.0, "level_height": 3.6}}
-
-
-def section(axis, at, name):
-    spec = os.path.join(OUT, f"_{name}.json")
-    json.dump(spec_section(), open(spec, "w"))
-    svg = os.path.join(OUT, f"{name}.svg")
-    subprocess.check_call([OPO, "section", spec, "--axis", axis, "--at", str(at), "-o", svg],
-                          stderr=subprocess.DEVNULL)
-    os.remove(spec)
-    # The section is seen towards +x (u = -y) or +y (u = x); v = z. SVG: (u, -v).
-    a = 0 if axis == "x" else 1
-    others = lambda c: c in ("IfcStair", "IfcStairFlight", "IfcRailing", "IfcFurniture", "IfcSanitaryTerminal",
-                             "IfcCurtainWall", "IfcMember", "IfcPlate", "IfcColumn", "IfcBeam", "IfcTransportElement")
-    g = ['<g stroke="#000" stroke-width="0.02" fill="#e6e6e6">']
-    for p in cut(others, a, at):
-        pts = []
-        for ring in [p.exterior] + list(p.interiors):
-            pts.append("M" + " L".join(f"{(-x if axis == 'x' else x):.4f} {-z:.4f}" for x, z in ring.coords) + " Z")
-        g.append(f'<path d="{" ".join(pts)}"/>')
-    g.append("</g>")
-    inject(svg, "\n".join(g))
-    svg_to_png(svg, os.path.join(OUT, f"{name}.png"), 1300)
-
-
 # ---- 3D, with a depth buffer ------------------------------------------------------------
 COLOURS = {"IfcWall": (222, 214, 196), "IfcSlab": (170, 170, 170), "IfcRoof": (150, 76, 66),
            "IfcDoor": (120, 80, 45), "IfcWindow": (130, 175, 205), "IfcStair": (200, 160, 100),
@@ -313,12 +181,6 @@ def render(yaw, pitch, name, hide=(), size=(1500, 1100), cutaway=None):
     Image.fromarray(img.clip(0, 255).astype(np.uint8)).save(os.path.join(OUT, f"{name}.png"))
 
 
-plan(0, "plan-ground", "Ground floor")
-plan(1, "plan-gallery", "Gallery")
-section("x", 3.8, "section-hall-west")
-section("x", 22.5, "section-rotunda")
-section("x", 22.5, "section-rotunda")
-section("y", 4.73, "section-long")
 render(-35, 30, "3d-south-east")
 render(145, 30, "3d-north-west")
 render(-35, 60, "3d-no-roof", hide=("IfcRoof",))
