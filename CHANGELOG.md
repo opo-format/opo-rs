@@ -6,6 +6,10 @@ The rules for what is listed and when it may break are in [BREAKING-CHANGES.md](
 
 For a longer walk through a move, see [upgrading-the-engine.md](https://github.com/opo-format/opo/blob/main/docs/applications/upgrading-the-engine.md) in the standard.
 
+## Unreleased
+
+- `Body::SpiralStep` and the recipe step `spiral_step` (proposal 0063): a ring sector with a flat top and a helical underside, exact volume, IFC as the screw solid less a half-space. `Body` is open-ended, so applications that match it need a wildcard arm and should name a part they cannot build.
+
 ## 0.6.0 (breaking)
 
 Upgrade from 0.5.0 straight to this version: the move is described, with before and after lines, in [upgrading-the-engine.md](https://github.com/opo-format/opo/blob/main/docs/applications/upgrading-the-engine.md). Some results and drawings do change, because this release also holds the fixes made since 0.5.0; they are listed below under "Visible changes since 0.5.0".

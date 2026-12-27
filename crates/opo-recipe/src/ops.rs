@@ -565,6 +565,33 @@ pub(crate) fn apply(op: Op, plane: Plane, a: &[Value]) -> Result<Value, Error> {
                 .collect::<Result<Vec<_>, _>>()?;
             polyhedron(&faces)?
         }
+        Op::SpiralStep => {
+            let center = coords(op, "center", arg(0), 2)?;
+            if center.len() != 2 {
+                return Err(Error::Op("spiral_step: 'center' needs [x, y]".into()));
+            }
+            let bottom = coords(op, "bottom", arg(6), 2)?;
+            if bottom.len() != 2 {
+                return Err(Error::Op(
+                    "spiral_step: 'bottom' needs two heights [at the first edge, at the second]"
+                        .into(),
+                ));
+            }
+            let body = crate::exact::spiral_step_check(
+                [center[0], center[1]],
+                num(op, "inner", arg(1))?,
+                num(op, "outer", arg(2))?,
+                num(op, "start", arg(3))?,
+                num(op, "angle", arg(4))?,
+                num(op, "top", arg(5))?,
+                [bottom[0], bottom[1]],
+            )
+            .map_err(|why| Error::Op(format!("spiral_step: {why}")))?;
+            let solid = spiral_step_mesh(&body);
+            list_value(vec![
+                Geometry::new(Shape::Solid(solid)).with_exact(Some(Exact::Body { body })),
+            ])
+        }
         Op::Revolve => {
             let (c, k) = (p3(op, "center", arg(1))?, unit(p3(op, "axis", arg(2))?));
             let angle = num(op, "angle", arg(3))?;
@@ -895,9 +922,16 @@ fn transform_3d(
         .into_iter()
         .map(|mut g| {
             g.exact = match g.exact.take() {
-                Some(Exact::Body { body }) => Some(Exact::Body {
-                    body: body.mapped(&f),
-                }),
+                Some(Exact::Body { body }) => {
+                    if body.has_spiral_step() && !crate::exact::keeps_vertical(&f) {
+                        return Err(Error::Op(
+                            "a spiral step (proposal 0063) can be moved, turned about a vertical axis and mirrored in a vertical plane, not tilted or flipped over".into(),
+                        ));
+                    }
+                    Some(Exact::Body {
+                        body: body.mapped(&f),
+                    })
+                }
                 other => other,
             };
             g.shape = match g.shape {
@@ -1043,7 +1077,7 @@ fn difference_solids(a: &Value, b: &Value) -> Result<Value, Error> {
 /// Whether a body is, or contains, a loft body.
 fn has_loft_body(b: &Body) -> bool {
     match b {
-        Body::Loft { .. } | Body::Polyhedron { .. } => true,
+        Body::Loft { .. } | Body::Polyhedron { .. } | Body::SpiralStep { .. } => true,
         Body::Union { of } => of.iter().any(has_loft_body),
         Body::Difference { from, minus } => has_loft_body(from) || minus.iter().any(has_loft_body),
         _ => false,
@@ -1719,6 +1753,58 @@ fn loft(sections: &[Vec<V3>]) -> Result<Value, Error> {
     Ok(list_value(vec![
         Geometry::new(Shape::Solid(Solid::new(points, faces))).with_exact(exact),
     ]))
+}
+
+/// The display mesh of a spiral step (proposal 0063): a ring sector with a flat top and a
+/// helical underside, in slices of at most 3 degrees. The mesh is for pictures only; the body
+/// is exact.
+fn spiral_step_mesh(body: &Body) -> Solid {
+    let Body::SpiralStep {
+        inner,
+        outer,
+        angle,
+        top,
+        bottom,
+        ..
+    } = body
+    else {
+        return Solid::new(Vec::new(), Vec::new());
+    };
+    let n = ((angle.abs() / 3.0).ceil() as usize).max(4);
+    let mut points: Vec<V3> = Vec::new();
+    for i in 0..=n {
+        let f = i as f64 / n as f64;
+        let zb = bottom[0] + (bottom[1] - bottom[0]) * f;
+        for (r, z) in [(*inner, *top), (*outer, *top), (*inner, zb), (*outer, zb)] {
+            points.push(crate::exact::spiral_step_point(body, r, f, z).expect("a spiral step"));
+        }
+    }
+    // Per slice: 0 inner top, 1 outer top, 2 inner bottom, 3 outer bottom.
+    let v = |i: usize, k: usize| 4 * i + k;
+    let mut tris: Vec<[usize; 3]> = Vec::new();
+    for i in 0..n {
+        let j = i + 1;
+        tris.extend([
+            [v(i, 0), v(i, 1), v(j, 1)],
+            [v(i, 0), v(j, 1), v(j, 0)],
+            [v(i, 2), v(j, 3), v(i, 3)],
+            [v(i, 2), v(j, 2), v(j, 3)],
+            [v(i, 3), v(j, 3), v(j, 1)],
+            [v(i, 3), v(j, 1), v(i, 1)],
+            [v(j, 2), v(i, 2), v(i, 0)],
+            [v(j, 2), v(i, 0), v(j, 0)],
+        ]);
+    }
+    tris.extend([
+        [v(0, 2), v(0, 3), v(0, 1)],
+        [v(0, 2), v(0, 1), v(0, 0)],
+        [v(n, 3), v(n, 2), v(n, 0)],
+        [v(n, 3), v(n, 0), v(n, 1)],
+    ]);
+    if *angle < 0.0 {
+        tris.iter_mut().for_each(|t| t.swap(1, 2));
+    }
+    Solid::new(points, tris)
 }
 
 /// The polyhedron of flat faces (proposal 0060): refused, naming the reason and the face,
@@ -3449,5 +3535,74 @@ mod tests {
         )
         .unwrap();
         assert!((body_of(&turned).volume() - 1.0).abs() < 1e-9);
+    }
+
+    fn step_args(angle: f64, bottom: [f64; 2]) -> Vec<V> {
+        vec![
+            pt(&[0.0, 0.0]),
+            V::Number(0.05),
+            V::Number(0.8),
+            V::Number(0.0),
+            V::Number(angle),
+            V::Number(0.34),
+            pt(&bottom),
+        ]
+    }
+
+    #[test]
+    fn spiral_step_is_an_exact_body_with_a_closed_mesh() {
+        let v = apply(Op::SpiralStep, Plane::Xy, &step_args(24.0, [0.02, 0.19])).unwrap();
+        assert!(matches!(body_of(&v), Body::SpiralStep { .. }));
+        let exact = body_of(&v).volume();
+        assert!((exact - 0.031377).abs() < 1e-6, "{exact}");
+        // The display mesh is in slices of 3 degrees, each underside two flat triangles on a
+        // twisted quad: within 2 % of the exact volume.
+        assert!((volume(&v) - exact).abs() < 0.02 * exact, "{}", volume(&v));
+        let v = apply(Op::SpiralStep, Plane::Xy, &step_args(-24.0, [0.02, 0.19])).unwrap();
+        assert!(volume(&v) > 0.0, "a clockwise step looks outwards too");
+    }
+
+    #[test]
+    fn spiral_step_refusals_name_the_step() {
+        let e = apply(Op::SpiralStep, Plane::Xy, &step_args(0.0, [0.02, 0.19])).unwrap_err();
+        assert!(e.to_string().contains("spiral_step"), "{e}");
+        let e = apply(Op::SpiralStep, Plane::Xy, &step_args(24.0, [0.02, 0.4])).unwrap_err();
+        assert!(e.to_string().contains("spiral_step"), "{e}");
+    }
+
+    #[test]
+    fn a_spiral_step_is_not_cut_by_a_difference_nor_tilted() {
+        let step = apply(Op::SpiralStep, Plane::Xy, &step_args(24.0, [0.02, 0.19])).unwrap();
+        let hole = apply(
+            Op::Box,
+            Plane::Xy,
+            &[pt(&[0.2, 0.2, 0.0]), pt(&[0.4, 0.4, 0.4])],
+        )
+        .unwrap();
+        assert!(apply(Op::Difference, Plane::Xy, &[step.clone(), hole]).is_err());
+        let turned = apply(
+            Op::Rotate,
+            Plane::Xy,
+            &[step.clone(), pt(&[0.0, 0.0]), V::Number(90.0)],
+        )
+        .unwrap();
+        assert!((body_of(&turned).volume() - 0.031377).abs() < 1e-6);
+        let tilt = apply(
+            Op::Rotate,
+            Plane::Xy,
+            &[
+                step.clone(),
+                pt(&[0.0, 0.0, 0.0]),
+                V::Number(90.0),
+                pt(&[1.0, 0.0, 0.0]),
+            ],
+        );
+        assert!(tilt.unwrap_err().to_string().contains("spiral step"));
+        let moved = apply(Op::Move, Plane::Xy, &[step, pt(&[1.0, 2.0, 3.0])]).unwrap();
+        let Body::SpiralStep { center, top, .. } = body_of(&moved) else {
+            panic!()
+        };
+        assert_eq!(center, [1.0, 2.0]);
+        assert!((top - 3.34).abs() < 1e-12);
     }
 }

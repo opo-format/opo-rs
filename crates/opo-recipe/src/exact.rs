@@ -752,6 +752,25 @@ pub enum Body {
         /// The faces: loops of at least three points, in metres.
         faces: Vec<Vec<[f64; 3]>>,
     },
+    /// A spiral step (proposal 0063): the sector of a ring about a vertical axis, with a flat top
+    /// and an underside that rises evenly with the angle (a helicoid). Build it with
+    /// [`spiral_step_check`].
+    SpiralStep {
+        /// The axis of the ring: `[x, y]`.
+        center: [f64; 2],
+        /// The inner radius, in metres.
+        inner: f64,
+        /// The outer radius, in metres.
+        outer: f64,
+        /// The direction of the first radial edge, degrees counter-clockwise from +x.
+        start: f64,
+        /// The sweep from the first radial edge to the second, in degrees (negative: clockwise).
+        angle: f64,
+        /// The height of the flat top.
+        top: f64,
+        /// The height of the underside at the first and at the second radial edge.
+        bottom: [f64; 2],
+    },
     /// The union of bodies.
     Union {
         /// The bodies.
@@ -796,6 +815,18 @@ impl Body {
             }
             Body::Loft { sections } => loft_volume(sections),
             Body::Polyhedron { faces } => polyhedron_volume(faces),
+            Body::SpiralStep {
+                inner,
+                outer,
+                angle,
+                top,
+                bottom,
+                ..
+            } => {
+                (outer * outer - inner * inner) / 2.0
+                    * angle.to_radians().abs()
+                    * (top - (bottom[0] + bottom[1]) / 2.0)
+            }
             // A face has no volume (proposal 0033).
             Body::Face { .. } => 0.0,
             Body::Union { of } => of.iter().map(Body::volume).sum(),
@@ -952,7 +983,7 @@ impl Body {
             Body::Revolution { .. } => self
                 .upright_ring()
                 .map_or_else(|| self.clone(), |b| b.faceted(per_curve)),
-            Body::Loft { .. } | Body::Polyhedron { .. } => self.clone(),
+            Body::Loft { .. } | Body::Polyhedron { .. } | Body::SpiralStep { .. } => self.clone(),
             Body::Union { of } => Body::Union {
                 of: of.iter().map(|b| b.faceted(per_curve)).collect(),
             },
@@ -1340,6 +1371,36 @@ impl Body {
                             m
                         })
                         .collect(),
+                }
+            }
+            Body::SpiralStep {
+                center,
+                inner,
+                outer,
+                start,
+                angle,
+                top,
+                bottom,
+            } => {
+                // The map keeps the vertical (a move, a turn about a vertical axis, a mirror in
+                // a vertical plane); anything else is refused before it gets here.
+                let o = f([center[0], center[1], 0.0]);
+                let (ex, ey) = (v([1.0, 0.0, 0.0]), v([0.0, 1.0, 0.0]));
+                let phi = ex[1].atan2(ex[0]).to_degrees();
+                let det = ex[0] * ey[1] - ex[1] * ey[0];
+                let (start, angle) = if det < 0.0 {
+                    (phi - start, -angle)
+                } else {
+                    (start + phi, *angle)
+                };
+                Body::SpiralStep {
+                    center: [o[0], o[1]],
+                    inner: *inner,
+                    outer: *outer,
+                    start,
+                    angle,
+                    top: top + o[2],
+                    bottom: [bottom[0] + o[2], bottom[1] + o[2]],
                 }
             }
             Body::Union { of } => Body::Union {
@@ -1985,6 +2046,103 @@ pub fn loft_faces(sections: &[Vec<[f64; 3]>]) -> Vec<LoftFace> {
         }
     }
     faces
+}
+
+/// Checks the numbers of a spiral step (proposal 0063) and returns it. Refused, naming the
+/// reason: a number that is not finite; `inner` not above 0 or not below `outer`; an `angle`
+/// of 0 or of more than 360 degrees; a `top` that is not above both heights of the underside
+/// by at least 1e-9 m.
+pub fn spiral_step_check(
+    center: [f64; 2],
+    inner: f64,
+    outer: f64,
+    start: f64,
+    angle: f64,
+    top: f64,
+    bottom: [f64; 2],
+) -> Result<Body, String> {
+    let all = [
+        center[0], center[1], inner, outer, start, angle, top, bottom[0], bottom[1],
+    ];
+    if all.iter().any(|x| !x.is_finite()) {
+        return Err("a number is not finite".into());
+    }
+    if inner <= 0.0 || inner >= outer {
+        return Err(format!(
+            "the radii need 0 < inner < outer, got inner {inner} and outer {outer}"
+        ));
+    }
+    if angle == 0.0 || angle.abs() > 360.0 {
+        return Err(format!(
+            "the angle must be above 0 and at most 360 degrees (either way), got {angle}"
+        ));
+    }
+    if top - bottom[0] < 1e-9 || top - bottom[1] < 1e-9 {
+        return Err(format!(
+            "the top ({top}) must be above both heights of the underside ({} and {})",
+            bottom[0], bottom[1]
+        ));
+    }
+    Ok(Body::SpiralStep {
+        center,
+        inner,
+        outer,
+        start,
+        angle,
+        top,
+        bottom,
+    })
+}
+
+/// A point of a spiral step: at radius `r`, a share `f` (0 to 1) of the way round, and height
+/// `z`.
+pub fn spiral_step_point(b: &Body, r: f64, f: f64, z: f64) -> Option<[f64; 3]> {
+    let Body::SpiralStep {
+        center,
+        start,
+        angle,
+        ..
+    } = b
+    else {
+        return None;
+    };
+    let a = (start + angle * f).to_radians();
+    Some([center[0] + r * a.cos(), center[1] + r * a.sin(), z])
+}
+
+impl Body {
+    /// Whether the body is or holds a spiral step (proposal 0063), which only a move, a turn
+    /// about a vertical axis and a mirror in a vertical plane may carry.
+    pub fn has_spiral_step(&self) -> bool {
+        match self {
+            Body::SpiralStep { .. } => true,
+            Body::Union { of } => of.iter().any(Body::has_spiral_step),
+            Body::Difference { from, minus } => {
+                from.has_spiral_step() || minus.iter().any(Body::has_spiral_step)
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Whether an affine map keeps the vertical: up stays up, and horizontal lengths stay as they
+/// are (a move, a turn about a vertical axis, a mirror in a vertical plane).
+pub fn keeps_vertical(f: &impl Fn([f64; 3]) -> [f64; 3]) -> bool {
+    let o = f([0.0; 3]);
+    let d = |p: [f64; 3]| {
+        let q = f(p);
+        [q[0] - o[0], q[1] - o[1], q[2] - o[2]]
+    };
+    let (ex, ey, ez) = (d([1.0, 0.0, 0.0]), d([0.0, 1.0, 0.0]), d([0.0, 0.0, 1.0]));
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+    near(ez[0], 0.0)
+        && near(ez[1], 0.0)
+        && near(ez[2], 1.0)
+        && near(ex[2], 0.0)
+        && near(ey[2], 0.0)
+        && near(ex[0].hypot(ex[1]), 1.0)
+        && near(ey[0].hypot(ey[1]), 1.0)
+        && near(ex[0] * ey[0] + ex[1] * ey[1], 0.0)
 }
 
 /// The volume of a polyhedron, exactly (proposal 0060): by the divergence theorem, a third of
@@ -2789,5 +2947,95 @@ mod cone_wedge_tests {
         };
         assert!((m.volume() - 6.0).abs() < 1e-12);
         assert!(polyhedron_check(faces).is_ok());
+    }
+
+    fn example_step() -> Body {
+        spiral_step_check([0.0, 0.0], 0.05, 0.8, 0.0, 24.0, 0.34, [0.02, 0.19]).unwrap()
+    }
+
+    #[test]
+    fn a_spiral_step_has_the_volume_of_proposal_0063() {
+        let v = example_step().volume();
+        assert!((v - 0.031377).abs() < 1e-6, "{v}");
+        // A quarter of a thick ring, flat underside: (r2^2 - r1^2) / 2 * pi/2 * thickness.
+        let flat = spiral_step_check([1.0, 2.0], 0.5, 1.5, 10.0, 90.0, 1.0, [0.5, 0.5]).unwrap();
+        let want = (1.5f64 * 1.5 - 0.25) / 2.0 * std::f64::consts::FRAC_PI_2 * 0.5;
+        assert!((flat.volume() - want).abs() < 1e-12);
+    }
+
+    #[test]
+    fn a_spiral_step_is_refused_when_its_numbers_do_not_make_a_solid() {
+        let ok = |inner, outer, angle, top, b: [f64; 2]| {
+            spiral_step_check([0.0, 0.0], inner, outer, 0.0, angle, top, b)
+        };
+        assert!(ok(0.05, 0.8, 24.0, 0.34, [0.02, 0.19]).is_ok());
+        assert!(
+            ok(0.8, 0.8, 24.0, 0.34, [0.02, 0.19])
+                .unwrap_err()
+                .contains("radii")
+        );
+        assert!(ok(0.0, 0.8, 24.0, 0.34, [0.02, 0.19]).is_err());
+        assert!(
+            ok(0.05, 0.8, 0.0, 0.34, [0.02, 0.19])
+                .unwrap_err()
+                .contains("angle")
+        );
+        assert!(ok(0.05, 0.8, 361.0, 0.34, [0.02, 0.19]).is_err());
+        assert!(
+            ok(0.05, 0.8, 24.0, 0.34, [0.02, 0.34])
+                .unwrap_err()
+                .contains("top")
+        );
+        assert!(ok(0.05, 0.8, 24.0, 0.34, [0.5, 0.1]).is_err());
+        assert!(ok(0.05, f64::NAN, 24.0, 0.34, [0.02, 0.19]).is_err());
+    }
+
+    #[test]
+    fn a_spiral_step_moves_turns_and_mirrors_exactly() {
+        let b = example_step();
+        let v = b.volume();
+        let moved = b.mapped(&|p| [p[0] + 1.0, p[1] + 2.0, p[2] + 3.0]);
+        let Body::SpiralStep {
+            center,
+            top,
+            bottom,
+            ..
+        } = &moved
+        else {
+            panic!()
+        };
+        assert_eq!(*center, [1.0, 2.0]);
+        assert!((top - 3.34).abs() < 1e-12 && (bottom[0] - 3.02).abs() < 1e-12);
+        assert!((moved.volume() - v).abs() < 1e-12);
+        // A quarter turn about the origin.
+        let turned = b.mapped(&|p| [-p[1], p[0], p[2]]);
+        let Body::SpiralStep { start, angle, .. } = &turned else {
+            panic!()
+        };
+        assert!((start - 90.0).abs() < 1e-9 && (angle - 24.0).abs() < 1e-12);
+        // A mirror across x = 0: the first edge at 0 degrees goes to 180, the sweep reverses.
+        let mirrored = b.mapped(&|p| [-p[0], p[1], p[2]]);
+        let Body::SpiralStep { start, angle, .. } = &mirrored else {
+            panic!()
+        };
+        assert!((start - 180.0).abs() < 1e-9 && (angle + 24.0).abs() < 1e-12);
+        assert!((mirrored.volume() - v).abs() < 1e-12);
+        // The sweep ends where it should: the second edge at 24 degrees goes to 156.
+        let p = spiral_step_point(&mirrored, 1.0, 1.0, 0.0).unwrap();
+        assert!((p[0] + 24f64.to_radians().cos()).abs() < 1e-12);
+        assert!((p[1] - 24f64.to_radians().sin()).abs() < 1e-12);
+    }
+
+    #[test]
+    fn only_maps_that_keep_the_vertical_may_carry_a_spiral_step() {
+        assert!(keeps_vertical(&|p: [f64; 3]| [
+            p[0] + 1.0,
+            p[1],
+            p[2] + 2.0
+        ]));
+        assert!(keeps_vertical(&|p: [f64; 3]| [-p[1], p[0], p[2]]));
+        assert!(keeps_vertical(&|p: [f64; 3]| [p[0], -p[1], p[2]]));
+        assert!(!keeps_vertical(&|p: [f64; 3]| [p[0], -p[2], p[1]]));
+        assert!(!keeps_vertical(&|p: [f64; 3]| [p[0], p[1], -p[2]]));
     }
 }

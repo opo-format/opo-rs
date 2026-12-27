@@ -47,6 +47,15 @@ fn points(b: &Body, out: &mut Vec<[f64; 3]>) -> bool {
             faces.iter().for_each(|f| out.extend(f.iter().copied()));
             true
         }
+        Body::SpiralStep { .. } => match spiral_step_pieces(b, 5.0) {
+            Some(p) => {
+                for c in &p {
+                    out.extend(c.bounds());
+                }
+                true
+            }
+            None => false,
+        },
         Body::Union { of } => of.iter().all(|x| points(x, out)),
         Body::Difference { from, .. } => points(from, out),
         Body::Revolution { .. } => match revolution_pieces(b) {
@@ -118,6 +127,10 @@ pub(crate) fn pieces(b: &Body) -> Option<Vec<Convex>> {
         Body::Loft { sections } => [1, 4, 16, 64]
             .iter()
             .find_map(|k| loft_pieces(sections, *k).and_then(|p| checked(b, p))),
+        // A spiral step (proposal 0063) as the hulls of its slices of at most 5, 2 or 1 degree.
+        Body::SpiralStep { .. } => [5.0, 2.0, 1.0]
+            .iter()
+            .find_map(|d| spiral_step_pieces(b, *d).and_then(|p| checked(b, p))),
         _ => convex::from_body(b).or_else(|| convex::from_body(&b.faceted(32))),
     }
 }
@@ -194,6 +207,38 @@ fn revolution_pieces_by(b: &Body, step: f64) -> Option<Vec<Convex>> {
                 out.push(h);
             }
         }
+    }
+    Some(out)
+}
+
+/// A spiral step (proposal 0063) as small convex pieces: the hull of the eight corners of each
+/// slice of at most `step` degrees.
+fn spiral_step_pieces(b: &Body, step: f64) -> Option<Vec<Convex>> {
+    let Body::SpiralStep {
+        inner,
+        outer,
+        angle,
+        top,
+        bottom,
+        ..
+    } = b
+    else {
+        return None;
+    };
+    let n = ((angle.abs() / step).ceil() as usize).max(1);
+    let corners = |f: f64| {
+        let zb = bottom[0] + (bottom[1] - bottom[0]) * f;
+        [(*inner, *top), (*outer, *top), (*inner, zb), (*outer, zb)]
+            .map(|(r, z)| opo_recipe::exact::spiral_step_point(b, r, f, z))
+    };
+    let mut out = Vec::new();
+    for i in 0..n {
+        let (a, c) = (
+            corners(i as f64 / n as f64),
+            corners((i + 1) as f64 / n as f64),
+        );
+        let pts: Option<Vec<[f64; 3]>> = a.into_iter().chain(c).collect();
+        out.push(Convex::hull(&pts?)?);
     }
     Some(out)
 }
