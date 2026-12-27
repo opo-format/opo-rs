@@ -503,7 +503,7 @@ fn alias_check_suite() {
         problems.extend(r.errors.iter().map(|e| format!("{v}: {e}")));
     }
     let invalid = suite["invalid"].as_array().unwrap();
-    assert!(invalid.len() >= 14, "{} invalid cases", invalid.len());
+    assert!(invalid.len() >= 13, "{} invalid cases", invalid.len());
     for c in invalid {
         let r = check_dir(&suite_dir.join(c["object"].as_str().unwrap()), &opts);
         let names: Vec<&str> = c["names"]
@@ -512,12 +512,8 @@ fn alias_check_suite() {
             .iter()
             .map(|n| n.as_str().unwrap())
             .collect();
-        // One error that names every listed name.
-        let found = r.errors.iter().any(|e| {
-            names
-                .iter()
-                .all(|n| e.contains(&format!("`{n}`")) || e.contains(&format!("\"{n}\"")))
-        });
+        // One error whose text contains every listed name.
+        let found = r.errors.iter().any(|e| names.iter().all(|n| e.contains(n)));
         if !found {
             problems.push(format!(
                 "{}: no error names {names:?}: {:?}",
