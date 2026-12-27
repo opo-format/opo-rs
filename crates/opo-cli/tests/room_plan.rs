@@ -685,3 +685,55 @@ fn an_object_in_a_roof_face_is_in_the_section() {
         "the roof window is not in the section"
     );
 }
+
+/// An opening high in a wall (a niche for a duct) that does not reach the plan's cut height
+/// still stops the hatch of the wall in a section along the wall.
+#[test]
+fn an_opening_above_the_cut_height_is_cut_from_the_wall_in_section() {
+    let Some(build) = library_build() else {
+        return;
+    };
+    let section = |with_niche: bool| {
+        let mut objects = Vec::new();
+        if with_niche {
+            objects.push(
+                json!({"folder": "library/objects/opening-niche", "at": 0.45, "wall": 0,
+                                "values": {"width": 0.4, "height": 0.4, "sill_height": 3.17,
+                                           "depth": 0.216}}),
+            );
+        }
+        let b = json!([[-0.1, -0.1], [8.1, -0.1], [8.1, 2.1], [-0.1, 2.1]]);
+        let spec = json!({
+            "root": build,
+            "walls": [{"folder": "library/objects/wall-block",
+                       "inputs": {"path": [[4.0, 0.0], [4.0, 2.0]]},
+                       "values": {"top_mode": "unconnected", "unconnected_height": 3.6}}],
+            "objects": objects,
+            "elements": [{"folder": "library/objects/slab-concrete", "inputs": {"boundary": b},
+                          "values": {"elevation_offset": 0.0}}],
+        });
+        let file = std::env::temp_dir().join(format!(
+            "opo-niche-{}-{with_niche}.json",
+            std::process::id()
+        ));
+        std::fs::write(&file, spec.to_string()).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_opo"))
+            .arg("section")
+            .arg(&file)
+            .args(["--axis", "x", "--at", "4"])
+            .output()
+            .unwrap();
+        std::fs::remove_file(&file).ok();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out.stdout.len()
+    };
+    let (with, without) = (section(true), section(false));
+    assert!(
+        with.abs_diff(without) > 200,
+        "the niche changes nothing in the section ({with} against {without} bytes)"
+    );
+}
