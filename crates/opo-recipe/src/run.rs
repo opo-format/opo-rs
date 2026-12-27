@@ -849,7 +849,22 @@ impl Runner<'_> {
             },
             None => None,
         };
-        let mut g = crate::grid::Grid::build_with(&surface, &u, &v, hole_lines.as_ref())
+        // How the panes follow an arc: flat (the default) or curved (proposal 0069).
+        let curved = match arg("arc_panels") {
+            Some(a) => match senv.eval(a, &at("arc_panels"))? {
+                Value::String(m) if m == "curved" => true,
+                Value::String(m) if m == "flat" => false,
+                Value::Null => false,
+                other => {
+                    return Err(Error::Op(format!(
+                        "{}: arc_panels is \"flat\" or \"curved\", not {other:?}",
+                        at("")
+                    )));
+                }
+            },
+            None => false,
+        };
+        let mut g = crate::grid::Grid::build_arcs(&surface, &u, &v, hole_lines.as_ref(), curved)
             .map_err(|e| Error::Op(format!("{}: {e}", at(""))))?;
         // Class rules are FEEL expressions over `segment` and `cell`, evaluated per member.
         if let Some(Json::Object(rules)) = arg("classes") {
