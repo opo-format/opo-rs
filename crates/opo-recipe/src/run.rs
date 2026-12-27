@@ -1105,6 +1105,11 @@ impl Runner<'_> {
         })?;
         let mut parts = Vec::new();
         for item in rep.items.iter().flatten() {
+            // The nested object's void is the cut it would make in a host, not a body of it
+            // (proposal 0067).
+            if item.role.as_deref() == Some("void") {
+                continue;
+            }
             for mut g in sub.items(&item.geometry)? {
                 g.material = resolve_material(item, &sub.env, &g)?;
                 g.nested = Some(id.clone());
@@ -1264,6 +1269,41 @@ mod tests {
         let d = def(json!([{"id": "inner", "op": "instance", "args": {
             "object": "\"opo-format.org/test/box\"", "values": values, "inputs": inputs}}]));
         run(&d, &Input::default(), &BoxOnly).unwrap()
+    }
+
+    /// A hosted test object: a body, and a void item the size of its opening.
+    struct WithVoid;
+    impl Resolver for WithVoid {
+        fn resolve(&self, id: &str) -> Option<TypeDefinition> {
+            match id {
+                "opo-format.org/test/hosted" => {
+                    let mut d = def(json!([body(), {"id": "hole", "op": "box",
+                        "args": {"min": "[-1, -1, -1]", "max": "[2, 2, 2]"}}]));
+                    for rep in d.representations.iter_mut() {
+                        let items = rep.items.get_or_insert_with(Vec::new);
+                        items.push(RepresentationItem::new("hole").with_role("void"));
+                    }
+                    Some(d)
+                }
+                // An object that nests the hosted one: its own item is the nested result.
+                "opo-format.org/test/outer" => Some(def(json!([{"id": "body", "op": "instance",
+                    "args": {"object": "\"opo-format.org/test/hosted\""}}]))),
+                _ => None,
+            }
+        }
+    }
+
+    #[test]
+    fn a_nested_object_is_placed_without_its_void_at_every_depth() {
+        for object in ["opo-format.org/test/hosted", "opo-format.org/test/outer"] {
+            let d = def(json!([{"id": "inner", "op": "instance",
+                "args": {"object": format!("\"{object}\"")}}]));
+            let ev = run(&d, &Input::default(), &WithVoid).unwrap();
+            let parts = ev.items("inner").unwrap();
+            assert_eq!(parts.len(), 1, "{object}: only the body, no void box");
+            let v = parts[0].solid().unwrap().volume();
+            assert!((v - 1.0).abs() < 1e-12, "{object}: volume {v}");
+        }
     }
 
     #[test]
