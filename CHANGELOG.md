@@ -6,6 +6,17 @@ The rules for what is listed and when it may break are in [BREAKING-CHANGES.md](
 
 For a longer walk through a move, see [upgrading-the-engine.md](https://github.com/opo-format/opo/blob/main/docs/applications/upgrading-the-engine.md) in the standard.
 
+## 0.6.4
+
+Added and fixed only; nothing breaks a build. Go from any 0.6.x to this version by changing the version number.
+
+**Also for IFC writers (#487, opo-ifc; the fix is in 0.6.3, listed here because 0.6.3's notes did not name it).** An IFC wall or solid is written with one cut per solid and no zero-width spike in its profile. Before, the round walls of the pavilion were read by IfcOpenShell's OpenCascade kernel as uncut. Like #477 it does not change the engine's geometry or volumes, only what other programs see. If you write IFC for round or arched walls, take 0.6.3 or later and write the files again.
+
+**What an application will notice since 0.6.3:**
+
+- One round tube can be cut from another at right angles, exactly (#491): the branch of a round tee now comes out as one closed solid instead of two tubes that overlap.
+- `opo audit` names and counts the sizes it skipped because the object refuses them (#492), and finds an open slit under a window, a notch wider than its sill board (#485).
+
 ## 0.6.3
 
 Added and fixed only; nothing breaks a build. Go from 0.6.0, 0.6.1 or 0.6.2 to this version by changing the version number.
