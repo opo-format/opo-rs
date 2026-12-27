@@ -789,3 +789,26 @@ fn the_step_numbers_of_a_stair_are_on_the_scene_plan() {
     assert!(svg.contains(">1</text>") && svg.contains(">16</text>"));
     assert!(svg.contains(">UP</text>"));
 }
+
+/// An object wholly above the plan's cut (an exit sign over a door) is drawn dashed.
+#[test]
+fn an_object_above_the_cut_is_dashed_in_plan() {
+    let Some(build) = library_build() else {
+        return;
+    };
+    let spec = json!({
+        "root": build,
+        "walls": [{"folder": "library/objects/wall-block",
+                   "inputs": {"path": [[0.0, 0.0], [5.0, 0.0]]},
+                   "values": {"top_mode": "unconnected", "unconnected_height": 3.0}}],
+        "objects": [{"folder": "library/objects/exit-sign", "wall": 0, "at": 2.0},
+                    {"folder": "library/objects/furniture-table", "at": [2.5, 2.0], "angle": 0.0}],
+        "context": {"level_elevation": 0.0, "level_height": 3.0, "cut_height": 1.2},
+    });
+    let svg = plan("exit-sign", &spec);
+    let start = svg
+        .find("<g class=\"wall-object-0\">")
+        .expect("the sign has plan lines");
+    let group = &svg[start..start + svg[start..].find("</g>").unwrap()];
+    assert!(group.contains("stroke-dasharray"), "{group}");
+}

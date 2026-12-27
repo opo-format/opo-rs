@@ -225,8 +225,8 @@ fn footprint(body: &opo_recipe::exact::Body, from: Option<f64>) -> MultiPolygon<
     out
 }
 
-/// The two sides of an opening: a line across the wall at each end of its width, which the
-/// ceiling sheet draws dashed over the hatch of the wall above the opening.
+/// The two sides of an opening: a line across the wall at each end of its width (no sheet draws
+/// them now: the wall above an opening is whole at the ceiling's cut).
 fn jamb_lines(opening: &MultiPolygon<f64>) -> Vec<Vec<[f64; 2]>> {
     let pts: Vec<[f64; 2]> = opening
         .iter()
@@ -665,8 +665,6 @@ struct Drawn<'a> {
     layers: Vec<SheetLayer<'a>>,
     /// What only the ceiling sheet draws: the ceiling's grid, the holes, the heads, the beams.
     ceiling: Vec<SheetLines>,
-    /// What the ceiling sheet draws over the walls: the sides of the openings.
-    over: Vec<SheetLines>,
     /// What the floor plan draws of the objects in walls: their swings and opening lines.
     wall_lines: Vec<SheetLines>,
     /// The objects placed in ceilings, as lines of their own class.
@@ -1024,7 +1022,6 @@ impl<'a> Drawn<'a> {
         // The sides of the openings of walls, which the ceiling sheet draws (the head of a door
         // or window below the cut), and on the floor plan the objects themselves: the plan
         // of each door or window, its swing, and the parts the plane cuts.
-        let mut over = Vec::new();
         let mut wall_lines = curtain_wall_lines;
         wall_lines.extend(floor_edges);
         for (j, so) in scene.objects[..n_wall_objects].iter().enumerate() {
@@ -1046,6 +1043,12 @@ impl<'a> Drawn<'a> {
                     });
                 }
             }
+            // An object wholly above the cut (an exit sign over a door) is seen above the plane:
+            // its lines are dashed, as for any overhead object.
+            let above_cut = !so.parts.is_empty()
+                && so.parts.iter().all(|p| {
+                    opo_recipe::chord::bounds(&p.body).is_some_and(|(lo, _)| lo[2] >= h + 1e-6)
+                });
             let mut drawn = Vec::new();
             for (k, s) in so.symbols.iter().enumerate() {
                 let area = s.area.as_ref().and_then(|a| a.to_polygons());
@@ -1063,7 +1066,11 @@ impl<'a> Drawn<'a> {
                 }
                 drawn.push(SheetLines {
                     group: Some(format!("wall-object-{j}")),
-                    class: class_of(s.class.as_deref()),
+                    class: if above_cut {
+                        LineClass::Overhead
+                    } else {
+                        class_of(s.class.as_deref())
+                    },
                     role: s.role.clone(),
                     polylines: lines,
                 });
@@ -1086,12 +1093,9 @@ impl<'a> Drawn<'a> {
                 .unwrap_or_default();
             jambs.iter().flatten().for_each(|p| extend(&mut extent, *p));
             if o.ceiling {
-                over.push(SheetLines {
-                    group: Some(format!("head-{j}")),
-                    class: LineClass::Projected,
-                    role: Some("jamb".into()),
-                    polylines: jambs,
-                });
+                // The wall above a door or window is whole at the ceiling's cut: nothing of the
+                // opening shows, so its sides are not drawn.
+                let _ = jambs;
             } else {
                 layers.extend(mine);
                 wall_lines.extend(drawn);
@@ -1212,7 +1216,6 @@ impl<'a> Drawn<'a> {
         Ok(Drawn {
             layers,
             ceiling,
-            over,
             wall_lines,
             objects,
             texts,
@@ -1226,7 +1229,6 @@ impl<'a> Drawn<'a> {
             // The walls hide the grid and the objects behind them, so those are drawn first.
             under.extend(self.ceiling);
             under.extend(self.objects);
-            lines.extend(self.over);
         } else {
             // A plan with nothing cut in it (a roof or a slab on its own) is the thing seen from
             // above, not an empty sheet.
