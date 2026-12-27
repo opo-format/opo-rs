@@ -79,6 +79,7 @@ jobs:
           .venv/bin/python -I ci/validate_house_ifc.py house.ifc
           .venv/bin/python -I ci/overlaps_ifc.py house.ifc
           .venv/bin/python -I ci/check_shape_aspects.py house.ifc
+          .venv/bin/python -I ci/check_material_colours.py house.ifc
           # The file must read right in both of IfcOpenShell's geometry kernels (OpenCascade and
           # CGAL): each element's volume and each wall's height as read against the engine's.
           # Walls with a sloped top under a roof once read uncut (6 m high) in OpenCascade.
@@ -111,6 +112,10 @@ jobs:
           .venv/bin/python -I ci/overlaps_ifc.py pavilion.ifc
           # Both of IfcOpenShell's kernels read the pavilion's walls the way the engine measures them.
           .venv/bin/python -I ci/kernel_volumes.py pavilion.ifc
+          # Window surrounds on walls along arcs, bending either way: scribed to the wall like the
+          # casings (unscribed they shared 2,000 to 5,700 cm3 with it).
+          target/release/opo exact crates/opo-ifc/examples/curved-surrounds/scene.json -o curved-surrounds.ifc
+          .venv/bin/python -I ci/overlaps_ifc.py curved-surrounds.ifc --fine
           # A big generated building must stay within its time budgets (a large slowdown fails).
           python3 -I ci/scale_check.py target/release library/build
           # Every object cut at several places, and every door and window in three wall types.

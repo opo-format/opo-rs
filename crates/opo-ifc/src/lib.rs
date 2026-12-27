@@ -819,6 +819,8 @@ pub fn write_scene_with_areas(
         ".AREAUNIT.,$,.SQUARE_METRE.",
         ".VOLUMEUNIT.,$,.CUBIC_METRE.",
         ".PLANEANGLEUNIT.,$,.RADIAN.",
+        // The mass unit is the gram with a kilo prefix, written out so no reader guesses.
+        ".MASSUNIT.,.KILO.,.GRAM.",
     ]
     .map(|u| w.add(format!("IFCSIUNIT(*,{u})")));
     let units = w.add(format!("IFCUNITASSIGNMENT(({}))", units.join(",")));
@@ -2888,22 +2890,54 @@ impl Writer {
     }
 
     /// The `IfcMaterial` of a material key of the object (its `ifc_name`, else its label,
-    /// else the key), made once per name.
+    /// else the key), made once per name. A material with a render colour also gets it as an
+    /// `IfcSurfaceStyle` (an `IfcSurfaceStyleRendering` of an `IfcColourRgb`) through an
+    /// `IfcMaterialDefinitionRepresentation`, in both IFC versions (spec chapter 4). The
+    /// colour is for display only: no hatch, drawing or quantity reads it.
     fn material_of(&mut self, ev: &Evaluated<'_>, key: &str) -> String {
-        let name = ev
+        let found = ev
             .object()
             .definition()
             .materials
             .iter()
             .flatten()
             .find(|(k, _)| k == key)
-            .map(|(_, m)| m.ifc_name.clone().unwrap_or_else(|| m.label.clone()))
-            .unwrap_or_else(|| key.to_string());
+            .map(|(_, m)| {
+                (
+                    m.ifc_name.clone().unwrap_or_else(|| m.label.clone()),
+                    m.colour.clone(),
+                )
+            });
+        let (name, colour) = found.unwrap_or_else(|| (key.to_string(), None));
         if let Some(id) = self.materials.get(&name) {
             return id.clone();
         }
         let id = self.add(format!("IFCMATERIAL({})", text(&name)));
-        self.materials.insert(name, id.clone());
+        self.materials.insert(name.clone(), id.clone());
+        if let (Some(rgb), Some((_, model))) =
+            (colour.as_deref().and_then(hex_rgb), self.project.clone())
+        {
+            let c = self.add(format!(
+                "IFCCOLOURRGB($,{},{},{})",
+                real(rgb[0]),
+                real(rgb[1]),
+                real(rgb[2])
+            ));
+            let rendering = self.add(format!(
+                "IFCSURFACESTYLERENDERING({c},$,$,$,$,$,$,$,.NOTDEFINED.)"
+            ));
+            let style = self.add(format!(
+                "IFCSURFACESTYLE({},.BOTH.,({rendering}))",
+                text(&name)
+            ));
+            let styled = self.add(format!("IFCSTYLEDITEM($,({style}),$)"));
+            let representation = self.add(format!(
+                "IFCSTYLEDREPRESENTATION({model},'Style','Material',({styled}))"
+            ));
+            self.add(format!(
+                "IFCMATERIALDEFINITIONREPRESENTATION($,$,({representation}),{id})"
+            ));
+        }
         id
     }
 
@@ -4101,6 +4135,20 @@ fn split_bridged(outer: &Loop, holes: &[Loop]) -> Option<Vec<(Loop, Vec<Loop>)>>
     Some(out)
 }
 
+/// A colour `#rrggbb` as red, green and blue between 0 and 1; `None` for any other text.
+fn hex_rgb(c: &str) -> Option<[f64; 3]> {
+    let h = c.strip_prefix('#')?;
+    if h.len() != 6 || !h.is_ascii() {
+        return None;
+    }
+    let v = |i: usize| {
+        u8::from_str_radix(&h[i..i + 2], 16)
+            .ok()
+            .map(|x| f64::from(x) / 255.0)
+    };
+    Some([v(0)?, v(2)?, v(4)?])
+}
+
 /// Joins two straight segments that meet on one line and run the same way into one segment,
 /// so a profile has no needless vertex (within 0.01 mm of the line). A wall outline that goes
 /// on in a straight line past a join has such a vertex; it makes the OpenCascade kernel of
@@ -4608,6 +4656,16 @@ fn unit(a: [f64; 3]) -> Option<[f64; 3]> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_hex_colour_becomes_red_green_blue_between_zero_and_one() {
+        assert_eq!(super::hex_rgb("#ff0000"), Some([1.0, 0.0, 0.0]));
+        let grey = super::hex_rgb("#808080").unwrap();
+        assert!((grey[0] - 128.0 / 255.0).abs() < 1e-12);
+        assert_eq!(super::hex_rgb("red"), None);
+        assert_eq!(super::hex_rgb("#12345"), None);
+        assert_eq!(super::hex_rgb("#12345g"), None);
+    }
+
     #[test]
     fn an_outline_with_a_zero_width_bridge_splits_into_its_pieces() {
         // Two unit squares joined by a bridge along y = 0 that is walked out and back.

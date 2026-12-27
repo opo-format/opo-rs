@@ -80,6 +80,8 @@ fn written() -> String {
 #[test]
 fn walls_and_slabs_have_layer_set_usages_and_other_objects_constituent_sets() {
     let f = written();
+    // Every unit the file uses is written out, the mass unit as a gram with a kilo prefix.
+    assert!(f.contains("IFCSIUNIT(*,.MASSUNIT.,.KILO.,.GRAM.)"), "{f}");
     if let Some(dir) = std::env::var_os("OPO_IFC_OUT") {
         std::fs::write(PathBuf::from(dir).join("materials.ifc"), &f).unwrap();
     }

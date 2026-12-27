@@ -2440,10 +2440,11 @@ fn changes(args: &[String]) -> Result<bool, String> {
 fn audit(args: &[String]) -> Result<bool, String> {
     let plans = args.iter().any(|a| a == "--plans");
     let sizes = args.iter().any(|a| a == "--sizes");
+    let ports = args.iter().any(|a| a == "--ports");
     let scenes = args.iter().any(|a| a == "--scenes");
     let args: Vec<String> = args
         .iter()
-        .filter(|a| *a != "--plans" && *a != "--sizes" && *a != "--scenes")
+        .filter(|a| *a != "--plans" && *a != "--sizes" && *a != "--ports" && *a != "--scenes")
         .cloned()
         .collect();
     let known = args.iter().position(|a| a == "--known");
@@ -2470,6 +2471,7 @@ fn audit(args: &[String]) -> Result<bool, String> {
         &args[1..],
         plans,
         sizes,
+        ports,
         scenes,
         known_path.as_deref().map(Path::new),
     )

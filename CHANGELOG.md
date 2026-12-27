@@ -8,9 +8,13 @@ For a longer walk through a move, see [upgrading-the-engine.md](https://github.c
 
 ## Unreleased
 
+**Holes on curved roofs (engine only).** `overlap_area` accepts a closed curve (lines and arcs) as an argument, taken as its polygon of chords; a curved upright prism less a plane or cone cutter and any number of upright hole prisms has an exact volume and a display mesh. Nothing changes in the API.
+
 **Sections: no stray lines across curved walls with round windows.** A wall made of many convex pieces (over 40) was drawn with the faces that the pieces share, so the seams between pieces showed as slanted and upright lines across a smooth curved wall. Faces that lie against another piece are now left out. Drawing only.
 
 **Elevations of a whole scene (drawing tool only).** `opo section SPEC.json --side north|south|east|west|DEGREES [-o FILE.svg]` draws the outside of the scene seen from that side, with hidden lines removed: walls, openings with their doors and windows, slabs, roofs and what stands free, at any angle (the angle is the way the face looks, counter-clockwise from east). It is the section pipeline with the plane outside the building. Nothing changes in the engine API or the standard.
+
+- A surround on a window in a wall along an arc is scribed to the wall's face like a casing. Before, its back stood in the wall where the face curves towards the board and left a gap where it curves away: 2,000 to 5,700 cm3 shared with the wall for a flat or stepped surround. Straight walls and every object without a surround are unchanged.
 
 ## 0.6.4
 

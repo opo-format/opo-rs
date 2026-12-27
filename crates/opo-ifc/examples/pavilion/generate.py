@@ -83,7 +83,7 @@ free.append({"folder":"library/objects/roof-pitched","inputs":{"boundary":pts(rb
 free.append({"folder":"library/objects/transport-lift","storey":0,"at":list(LIFT),"rotation":0,"name":"Lift",
   "values":{"stops":2,"level_height":G,"shaft_walls":True}})
 free.append({"folder":"library/objects/stair-spiral","storey":0,"at":[SX,SY],"name":"Spiral stair",
-  "values":{"rise_mode":"value","rise_value":G,"outer_diameter":1.8}})
+  "values":{"rise_mode":"value","rise_value":G,"outer_diameter":1.8,"balusters":True}})
 gp=[[round(SX+(SR+0.04)*math.cos(math.radians(a)),4),round(SY+(SR+0.04)*math.sin(math.radians(a)),4),0.0] for a in range(135,135+270+1,15)]
 free.append({"folder":"library/objects/railing-guard","storey":1,"name":"Guard, stair hole","inputs":{"path":gp}})
 free.append({"folder":"library/objects/railing-guard","storey":1,"name":"Guard, gallery edge","inputs":{"path":[[7.4,0.2,0.0],[7.4,9.8,0.0]]}})
