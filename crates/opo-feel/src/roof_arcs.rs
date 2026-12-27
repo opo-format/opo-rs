@@ -18,12 +18,15 @@ pub enum Site {
         /// Offset: `n · p = c` on the edge.
         c: f64,
     },
-    /// A convex arc (centre inside the roof): distance `r − |p − centre|`.
+    /// An arc: distance `r − |p − centre|` when it is convex (centre inside the roof), and
+    /// `|p − centre| − r` when it is concave (centre outside the roof).
     Arc {
         /// Centre.
         centre: P,
         /// Radius at the eaves.
         r: f64,
+        /// The centre is outside the roof: the radius grows as the edge moves in.
+        concave: bool,
     },
 }
 
@@ -32,7 +35,10 @@ impl Site {
     pub fn distance(&self, p: P) -> f64 {
         match *self {
             Site::Line { n, c } => n[0] * p[0] + n[1] * p[1] - c,
-            Site::Arc { centre, r } => r - (p[0] - centre[0]).hypot(p[1] - centre[1]),
+            Site::Arc { centre, r, concave } => {
+                let d = r - (p[0] - centre[0]).hypot(p[1] - centre[1]);
+                if concave { -d } else { d }
+            }
         }
     }
 }
@@ -73,7 +79,11 @@ pub fn bisector_weighted(a: Site, ka: f64, b: Site, kb: f64) -> Conic {
     let lin = |s: Site, k: f64| -> ([f64; 3], Option<(P, f64)>) {
         match s {
             Site::Line { n, c } => ([k * n[0], k * n[1], -k * c], None),
-            Site::Arc { centre, r } => ([0.0, 0.0, k * r], Some((centre, k))),
+            Site::Arc { centre, r, concave } => {
+                // The distance is `σ (r − |p − C|)`, σ = −1 for a concave arc.
+                let sg = if concave { -1.0 } else { 1.0 };
+                ([0.0, 0.0, sg * k * r], Some((centre, sg * k)))
+            }
         }
     };
     let (la, ra) = lin(a, ka);
@@ -166,16 +176,17 @@ pub enum Edge {
         /// End.
         b: P,
     },
-    /// A convex arc, counter-clockwise about `centre` from the angle `start` through `sweep`
-    /// (radians, `0 < sweep ≤ 2π`).
+    /// An arc about `centre` from the angle `start` through `sweep` (radians). Counter-clockwise
+    /// (`0 < sweep ≤ 2π`) it is convex, the centre inside the boundary; clockwise (`sweep < 0`) it
+    /// is concave, the centre outside it.
     Arc {
-        /// Centre (inside the boundary).
+        /// Centre (inside the boundary for a convex arc, outside for a concave one).
         centre: P,
         /// Radius.
         r: f64,
         /// Angle of the start point.
         start: f64,
-        /// Angle turned.
+        /// Angle turned: negative for a concave arc.
         sweep: f64,
     },
 }
@@ -218,7 +229,39 @@ impl Edge {
                     c: n[0] * a[0] + n[1] * a[1],
                 }
             }
-            Edge::Arc { centre, r, .. } => Site::Arc { centre, r },
+            Edge::Arc {
+                centre, r, sweep, ..
+            } => Site::Arc {
+                centre,
+                r,
+                concave: sweep < 0.0,
+            },
+        }
+    }
+
+    /// The distance from `p` to the nearest point of the edge.
+    pub fn distance_to_point(&self, p: P) -> f64 {
+        match *self {
+            Edge::Line { a, b } => {
+                let d = [b[0] - a[0], b[1] - a[1]];
+                let l2 = d[0] * d[0] + d[1] * d[1];
+                let u = (((p[0] - a[0]) * d[0] + (p[1] - a[1]) * d[1]) / l2).clamp(0.0, 1.0);
+                (p[0] - a[0] - u * d[0]).hypot(p[1] - a[1] - u * d[1])
+            }
+            Edge::Arc { centre, r, .. } => {
+                // On the angular range the nearest point is on the ray through `p`; otherwise
+                // it is an end.
+                let m = (p[0] - centre[0]).hypot(p[1] - centre[1]);
+                match self.foot_distance(p) {
+                    Some(_) if m >= EPS => (m - r).abs(),
+                    _ => {
+                        let (f, t) = (self.from(), self.to());
+                        (p[0] - f[0])
+                            .hypot(p[1] - f[1])
+                            .min((p[0] - t[0]).hypot(p[1] - t[1]))
+                    }
+                }
+            }
         }
     }
 
@@ -244,15 +287,17 @@ impl Edge {
             } => {
                 let v = [p[0] - centre[0], p[1] - centre[1]];
                 let m = v[0].hypot(v[1]);
+                let concave = sweep < 0.0;
                 if m < EPS {
-                    // The centre is at the same distance from every point of the arc.
-                    return Some(r);
+                    // The centre is at the same distance from every point of the arc (and is
+                    // never inside the roof of a concave arc).
+                    return if concave { None } else { Some(r) };
                 }
-                let a = (v[1].atan2(v[0]) - start).rem_euclid(TAU);
-                if a > sweep + 1e-9 && (TAU - a) > 1e-9 {
+                let a = (sweep.signum() * (v[1].atan2(v[0]) - start)).rem_euclid(TAU);
+                if a > sweep.abs() + 1e-9 && (TAU - a) > 1e-9 {
                     return None;
                 }
-                Some(r - m)
+                Some(if concave { m - r } else { r - m })
             }
         }
     }
@@ -345,25 +390,25 @@ fn solve3(m: [[f64; 4]; 3]) -> Option<[f64; 3]> {
 /// The points `(x, y, t)` equally far (distance `t`) from three sites.
 fn triple(sites: [Site; 3], ks: [f64; 3]) -> Vec<[f64; 3]> {
     let mut lin: Vec<[f64; 4]> = Vec::new();
-    let mut arcs: Vec<(P, f64)> = Vec::new();
+    let mut arcs: Vec<(P, f64, f64)> = Vec::new();
     // The slope of the arcs (they must all have the same).
     let mut ka = 1.0;
     for (s, k) in sites.into_iter().zip(ks) {
         match s {
             Site::Line { n, c } => lin.push([n[0], n[1], -1.0 / k, c]),
-            Site::Arc { centre, r } => {
-                arcs.push((centre, r));
+            Site::Arc { centre, r, concave } => {
+                arcs.push((centre, r, if concave { -1.0 } else { 1.0 }));
                 ka = k;
             }
         }
     }
     for k in 1..arcs.len() {
-        let ((c1, r1), (c2, r2)) = (arcs[0], arcs[k]);
-        // (|p−c1|² − (r1−t)²) − (|p−c2|² − (r2−t)²) = 0
+        let ((c1, r1, s1), (c2, r2, s2)) = (arcs[0], arcs[k]);
+        // (|p−c1|² − (r1−s1 t)²) − (|p−c2|² − (r2−s2 t)²) = 0, s = −1 for a concave arc
         lin.push([
             -2.0 * (c1[0] - c2[0]),
             -2.0 * (c1[1] - c2[1]),
-            2.0 * (r1 - r2) / ka,
+            2.0 * (s1 * r1 - s2 * r2) / ka,
             -(c1[0] * c1[0] + c1[1] * c1[1] - r1 * r1 - c2[0] * c2[0] - c2[1] * c2[1] + r2 * r2),
         ]);
     }
@@ -404,11 +449,14 @@ fn triple(sites: [Site; 3], ks: [f64; 3]) -> Vec<[f64; 3]> {
         w[0] * r1[1] + w[1] * r2[1],
         w[0] * r1[2] + w[1] * r2[2],
     ];
-    let (c, r) = arcs[0];
-    let q = |u: [f64; 3]| (u[0] - c[0]).powi(2) + (u[1] - c[1]).powi(2) - (r - u[2] / ka).powi(2);
+    let (c, r, sg) = arcs[0];
+    let q =
+        |u: [f64; 3]| (u[0] - c[0]).powi(2) + (u[1] - c[1]).powi(2) - (r - sg * u[2] / ka).powi(2);
     let alpha = d[0] * d[0] + d[1] * d[1] - (d[2] / ka) * (d[2] / ka);
-    let beta =
-        2.0 * ((p0[0] - c[0]) * d[0] + (p0[1] - c[1]) * d[1] + (r - p0[2] / ka) * (d[2] / ka));
+    let beta = 2.0
+        * ((p0[0] - c[0]) * d[0]
+            + (p0[1] - c[1]) * d[1]
+            + (r - sg * p0[2] / ka) * sg * (d[2] / ka));
     let gamma = q(p0);
     let mut roots = Vec::new();
     if alpha.abs() < 1e-12 {
@@ -471,6 +519,9 @@ pub fn medial_axis_weighted(edges: &[Edge], ks: &[f64]) -> Result<Medial, String
         }
     }
     let sites: Vec<Site> = edges.iter().map(Edge::site).collect();
+    let any_concave = edges
+        .iter()
+        .any(|e| matches!(e, Edge::Arc { sweep, .. } if *sweep < 0.0));
     let mut nodes: Vec<Node> = Vec::new();
     let add = |nodes: &mut Vec<Node>, p: P, t: f64| {
         if !nodes
@@ -508,7 +559,14 @@ pub fn medial_axis_weighted(edges: &[Edge], ks: &[f64]) -> Result<Medial, String
                     let nearest = edges.iter().enumerate().all(|(m, e)| match e {
                         // The roof of a straight edge is a plane that reaches over the whole
                         // outline; the cone of an arc only over the sector of the arc.
-                        Edge::Line { .. } => sites[m].distance(p) * ks[m] >= t - 1e-6,
+                        // With a concave arc the outline is not convex and a plane does not
+                        // reach past its own edge: only the edges that have a foot count.
+                        Edge::Line { .. } if !any_concave => {
+                            sites[m].distance(p) * ks[m] >= t - 1e-6
+                        }
+                        Edge::Line { .. } => {
+                            e.foot_distance(p).is_none_or(|d| d * ks[m] >= t - 1e-6)
+                        }
                         Edge::Arc { .. } => {
                             e.foot_distance(p).is_none_or(|d| d * ks[m] >= t - 1e-6)
                         }
@@ -578,9 +636,11 @@ fn edge_point(e: &Edge, u: f64) -> (P, P) {
             sweep,
         } => {
             let phi = start + sweep * u;
+            // Into the roof: towards the centre of a convex arc, away from a concave one.
+            let into = if sweep < 0.0 { 1.0 } else { -1.0 };
             (
                 [centre[0] + r * phi.cos(), centre[1] + r * phi.sin()],
-                [-phi.cos(), -phi.sin()],
+                [into * phi.cos(), into * phi.sin()],
             )
         }
     }
@@ -591,8 +651,11 @@ fn edge_point(e: &Edge, u: f64) -> (P, P) {
 fn depth(edges: &[Edge], ks: &[f64], i: usize, u: f64) -> f64 {
     let (f, n) = edge_point(&edges[i], u);
     let mut best = f64::INFINITY;
-    if let Edge::Arc { r, .. } = edges[i] {
-        best = r;
+    if let Edge::Arc { r, sweep, .. } = edges[i] {
+        // A convex arc ends at its apex; a concave one grows without end.
+        if sweep > 0.0 {
+            best = r;
+        }
     }
     for (j, e) in edges.iter().enumerate() {
         if j == i {
@@ -607,12 +670,13 @@ fn depth(edges: &[Edge], ks: &[f64], i: usize, u: f64) -> f64 {
                 }
                 found.push(ks[j] * (nj[0] * f[0] + nj[1] * f[1] - c) / den);
             }
-            Site::Arc { centre, r } => {
-                // |w + t n| = r − s t with s = k_i / k_j.
+            Site::Arc { centre, r, concave } => {
+                // |w + t n| = r − σ s t with s = k_i / k_j and σ = −1 for a concave arc.
                 let w = [f[0] - centre[0], f[1] - centre[1]];
                 let s = ks[i] / ks[j];
+                let sg = if concave { -1.0 } else { 1.0 };
                 let qa = 1.0 - s * s;
-                let qb = 2.0 * (w[0] * n[0] + w[1] * n[1] + r * s);
+                let qb = 2.0 * (w[0] * n[0] + w[1] * n[1] + sg * r * s);
                 let qc = w[0] * w[0] + w[1] * w[1] - r * r;
                 if qa.abs() < 1e-12 {
                     if qb.abs() >= 1e-12 {
@@ -656,8 +720,13 @@ fn foot_fraction(e: &Edge, p: P) -> f64 {
             sweep,
             ..
         } => {
-            let a = ((p[1] - centre[1]).atan2(p[0] - centre[0]) - start).rem_euclid(TAU);
-            if a > sweep + 1e-9 { 1.0 } else { a / sweep }
+            let a = (sweep.signum() * ((p[1] - centre[1]).atan2(p[0] - centre[0]) - start))
+                .rem_euclid(TAU);
+            if a > sweep.abs() + 1e-9 {
+                1.0
+            } else {
+                a / sweep.abs()
+            }
         }
     }
 }
@@ -737,8 +806,10 @@ pub fn cell_integrals_capped(edges: &[Edge], medial: &Medial, i: usize, cap: f64
                         moment += k * l * t * t / 2.0;
                     }
                     Edge::Arc { r, sweep, .. } => {
-                        area += k * sweep * (r * t - t * t / 2.0);
-                        moment += k * sweep * (r * t * t / 2.0 - t * t * t / 3.0);
+                        // The ring between radius r and r − t (convex) or r + t (concave).
+                        let g = if sweep < 0.0 { 1.0 } else { -1.0 };
+                        area += k * sweep.abs() * (r * t + g * t * t / 2.0);
+                        moment += k * sweep.abs() * (r * t * t / 2.0 + g * t * t * t / 3.0);
                     }
                 }
             }
@@ -800,12 +871,6 @@ fn read_edges(v: &crate::value::Value) -> Result<Vec<Edge>, String> {
                 } else {
                     (ang0, signed)
                 };
-                if signed < 0.0 {
-                    return Err(
-                        "a concave arc is not supported yet (proposal 0041, stage 3c); the boundary must be convex"
-                            .into(),
-                    );
-                }
                 edges.push(Edge::Arc {
                     centre: [arc.c[0], arc.c[1]],
                     r: arc.r,
@@ -828,7 +893,7 @@ fn read_edges(v: &crate::value::Value) -> Result<Vec<Edge>, String> {
             }
             Edge::Arc { start, sweep, .. } => {
                 let phi = if end { start + sweep } else { start };
-                [-phi.sin(), phi.cos()]
+                [-sweep.signum() * phi.sin(), sweep.signum() * phi.cos()]
             }
         }
     };
@@ -843,12 +908,35 @@ fn read_edges(v: &crate::value::Value) -> Result<Vec<Edge>, String> {
         );
         let (c, d) = (t0[0] * t1[1] - t0[1] * t1[0], t0[0] * t1[0] + t0[1] * t1[1]);
         if c < -1e-9 {
-            return Err("the boundary must be convex for now (proposal 0041)".into());
+            return Err("a corner of the boundary turns the wrong way: corners must turn left (only arcs may curve the other way) for now (proposal 0041)".into());
+        }
+        if c.abs() <= 1e-9 && d < 0.0 {
+            return Err("two edges of the boundary double back on each other (a turn of 180 degrees); the roof has no ridge there".into());
         }
         turn += c.atan2(d);
     }
     if (turn - TAU).abs() > 1e-6 {
-        return Err("the boundary must be a simple convex outline".into());
+        return Err("the boundary must be a simple outline that turns once".into());
+    }
+    // The circle of a concave arc must stay clear of the rest of the boundary: the part of the
+    // building the circle cuts off would overlap it.
+    for (i, e) in edges.iter().enumerate() {
+        if let Edge::Arc {
+            centre, r, sweep, ..
+        } = *e
+        {
+            if sweep < 0.0 {
+                for (j, o) in edges.iter().enumerate() {
+                    if j != i && o.distance_to_point(centre) < r - 1e-6 {
+                        return Err(format!(
+                            "the circle of the concave arc (edge {}) reaches edge {}; the arc must stay clear of the rest of the boundary",
+                            i + 1,
+                            j + 1
+                        ));
+                    }
+                }
+            }
+        }
     }
     Ok(edges)
 }
@@ -863,7 +951,7 @@ fn end_tangent(e: &Edge, end: bool) -> P {
         }
         Edge::Arc { start, sweep, .. } => {
             let phi = if end { start + sweep } else { start };
-            [-phi.sin(), phi.cos()]
+            [-sweep.signum() * phi.sin(), sweep.signum() * phi.cos()]
         }
     }
 }
@@ -887,6 +975,179 @@ fn outline_area(edges: &[Edge]) -> f64 {
             }
         })
         .sum()
+}
+
+/// The conic arc between the points `a` and `b` of `conic`, as a rational quadratic Bézier: the
+/// control point (where the tangents at the ends meet) and its weight.
+fn conic_arc(conic: &Conic, a: P, b: P) -> Result<(P, f64), String> {
+    let [ka, kb, kc, kd, ke, _] = conic.k;
+    let grad = |p: P| {
+        [
+            2.0 * ka * p[0] + kb * p[1] + kd,
+            kb * p[0] + 2.0 * kc * p[1] + ke,
+        ]
+    };
+    let (ga, gb) = (grad(a), grad(b));
+    let (ta, tb) = ([-ga[1], ga[0]], [-gb[1], gb[0]]);
+    let den = ta[0] * tb[1] - ta[1] * tb[0];
+    let scale = (ta[0].hypot(ta[1]) * tb[0].hypot(tb[1])).max(1e-300);
+    if den.abs() < 1e-9 * scale {
+        return Err("a ridge could not be written as an exact curve (parallel tangents)".into());
+    }
+    // a + s ta = b + u tb
+    let s = ((b[0] - a[0]) * tb[1] - (b[1] - a[1]) * tb[0]) / den;
+    let p1 = [a[0] + s * ta[0], a[1] + s * ta[1]];
+    // The point of the arc on the line from the middle of the chord to the control point.
+    let m0 = [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0];
+    let d = [p1[0] - m0[0], p1[1] - m0[1]];
+    let [k0, k1, k2, k3, k4, k5] = conic.k;
+    // f(m0 + u d) = alpha u^2 + beta u + gamma
+    let alpha = k0 * d[0] * d[0] + k1 * d[0] * d[1] + k2 * d[1] * d[1];
+    let beta = 2.0 * k0 * m0[0] * d[0]
+        + k1 * (m0[0] * d[1] + m0[1] * d[0])
+        + 2.0 * k2 * m0[1] * d[1]
+        + k3 * d[0]
+        + k4 * d[1];
+    let gamma = conic.eval(m0);
+    let _ = k5;
+    let mut roots = Vec::new();
+    if alpha.abs() < 1e-14 {
+        if beta.abs() > 1e-14 {
+            roots.push(-gamma / beta);
+        }
+    } else {
+        let disc = beta * beta - 4.0 * alpha * gamma;
+        if disc >= 0.0 {
+            let sq = disc.sqrt();
+            roots.push((-beta + sq) / (2.0 * alpha));
+            roots.push((-beta - sq) / (2.0 * alpha));
+        }
+    }
+    let u = roots
+        .into_iter()
+        .filter(|u| *u > 1e-9 && *u < 1.0 - 1e-9)
+        .fold(None::<f64>, |best, u| match best {
+            Some(b) if b <= u => Some(b),
+            _ => Some(u),
+        })
+        .ok_or("a ridge could not be written as an exact curve (no point between its ends)")?;
+    let w = u / (1.0 - u);
+    // Check a second point of the curve.
+    let at = |t: f64| -> P {
+        let (b0, b1, b2) = ((1.0 - t) * (1.0 - t), 2.0 * t * (1.0 - t) * w, t * t);
+        let den = b0 + b1 + b2;
+        [
+            (b0 * a[0] + b1 * p1[0] + b2 * b[0]) / den,
+            (b0 * a[1] + b1 * p1[1] + b2 * b[1]) / den,
+        ]
+    };
+    let size = (a[0] - b[0]).hypot(a[1] - b[1]).max(1e-9);
+    let norm = (ga[0].hypot(ga[1]) + gb[0].hypot(gb[1])) / 2.0;
+    for t in [0.25, 0.75] {
+        if conic.eval(at(t)).abs() > 1e-6 * norm * size.max(1.0) {
+            return Err("a ridge could not be written as an exact curve (it is not a conic arc between its ends)".into());
+        }
+    }
+    Ok((p1, w))
+}
+
+/// The plan outline of the cell of edge `i` as a closed curve value of lines, arcs and rational
+/// quadratic splines (the conic ridges), counter-clockwise: the eaves edge, then the ridges and
+/// hips back to its start.
+fn cell_outline(edges: &[Edge], medial: &Medial, i: usize) -> Result<crate::value::Value, String> {
+    use crate::value::Value;
+    use std::collections::BTreeMap;
+    let pt = |p: P| Value::List(vec![num(p[0]), num(p[1])]);
+    let near = |a: P, b: P| (a[0] - b[0]).hypot(a[1] - b[1]) < 1e-6;
+    let e = &edges[i];
+    let (from, to) = (e.from(), e.to());
+    let node_at = |p: P| {
+        medial
+            .nodes
+            .iter()
+            .position(|n| n.t.abs() < 1e-6 && near(n.p, p))
+    };
+    let mut segments: Vec<Value> = Vec::new();
+    let mut one = |k: &str, body: BTreeMap<String, Value>| {
+        let mut m = BTreeMap::new();
+        m.insert(k.to_string(), Value::Context(body));
+        segments.push(Value::Context(m));
+    };
+    // The eaves edge.
+    match *e {
+        Edge::Line { b, .. } => {
+            let mut c = BTreeMap::new();
+            c.insert("to".to_string(), pt(b));
+            one("line", c);
+        }
+        Edge::Arc { sweep, .. } if sweep.abs() > std::f64::consts::PI + 1e-9 => {
+            // More than a half turn: two arcs, so that each has a well-defined middle.
+            let (mid, _) = edge_point(e, 0.5);
+            let (q1, _) = edge_point(e, 0.25);
+            let (q3, _) = edge_point(e, 0.75);
+            for (th, t) in [(q1, mid), (q3, to)] {
+                let mut c = BTreeMap::new();
+                c.insert("through".to_string(), pt(th));
+                c.insert("to".to_string(), pt(t));
+                one("arc", c);
+            }
+        }
+        Edge::Arc { .. } => {
+            let (mid, _) = edge_point(e, 0.5);
+            let mut c = BTreeMap::new();
+            c.insert("through".to_string(), pt(mid));
+            c.insert("to".to_string(), pt(to));
+            one("arc", c);
+        }
+    }
+    let (Some(start), Some(goal)) = (node_at(to), node_at(from)) else {
+        return Err("a cell has no corner on the boundary".into());
+    };
+    let mine: Vec<usize> = (0..medial.segments.len())
+        .filter(|k| medial.segments[*k].edges.contains(&i))
+        .collect();
+    let mut used = vec![false; mine.len()];
+    let mut cur = start;
+    let single = near(from, to);
+    let mut guard = 0;
+    while cur != goal || (single && guard == 0) {
+        guard += 1;
+        if guard > 4 * medial.nodes.len() + 8 {
+            return Err("the outline of a cell does not close".into());
+        }
+        let next = mine.iter().enumerate().find(|(m, k)| {
+            !used[*m] && (medial.segments[**k].a == cur || medial.segments[**k].b == cur)
+        });
+        let Some((m, k)) = next else {
+            if single {
+                break;
+            }
+            return Err("the outline of a cell does not close".into());
+        };
+        used[m] = true;
+        let sg = &medial.segments[*k];
+        let other = if sg.a == cur { sg.b } else { sg.a };
+        let (pa, pb) = (medial.nodes[cur].p, medial.nodes[other].p);
+        if medial.straight(edges, sg) {
+            let mut c = BTreeMap::new();
+            c.insert("to".to_string(), pt(pb));
+            one("line", c);
+        } else {
+            let (p1, w) = conic_arc(&sg.conic, pa, pb)?;
+            let mut c = BTreeMap::new();
+            c.insert("controls".to_string(), Value::List(vec![pt(p1)]));
+            c.insert("weights".to_string(), Value::List(vec![num(w)]));
+            c.insert("degree".to_string(), num(2.0));
+            c.insert("to".to_string(), pt(pb));
+            one("spline", c);
+        }
+        cur = other;
+    }
+    let mut m = BTreeMap::new();
+    m.insert("start".to_string(), pt(from));
+    m.insert("closed".to_string(), Value::Bool(true));
+    m.insert("segments".to_string(), Value::List(segments));
+    Ok(Value::Context(m))
 }
 
 /// `roof_planes` for a boundary that is a curve of lines and arcs.
@@ -991,7 +1252,13 @@ pub fn call(args: &[crate::value::Value]) -> Result<crate::value::Value, String>
                     Value::List(vec![num(centre[0]), num(centre[1])]),
                 );
                 c.insert("radius".to_string(), num(*r));
-                c.insert("apex_height".to_string(), num(r * tan));
+                let concave = matches!(e, Edge::Arc { sweep, .. } if *sweep < 0.0);
+                // The apex of a concave cone is below the eaves.
+                c.insert(
+                    "apex_height".to_string(),
+                    num(if concave { -r * tan } else { r * tan }),
+                );
+                c.insert("concave".to_string(), Value::Bool(concave));
                 if let Edge::Arc { start, sweep, .. } = e {
                     c.insert("start_angle".to_string(), num(start.to_degrees()));
                     c.insert("sweep".to_string(), num(sweep.to_degrees()));
@@ -1006,6 +1273,12 @@ pub fn call(args: &[crate::value::Value]) -> Result<crate::value::Value, String>
             .filter(|sg| sg.edges.contains(&i))
             .all(|sg| medial.straight(&edges, sg));
         c.insert("straight".to_string(), Value::Bool(straight));
+        // The plan outline as an exact curve, for a recipe that builds the cell. Not worked out
+        // where it cannot be written (then `outline` is null).
+        c.insert(
+            "outline".to_string(),
+            cell_outline(&edges, &medial, i).unwrap_or(Value::Null),
+        );
         c.insert("angle".to_string(), num(angle));
         c.insert("plan_area".to_string(), num(area));
         c.insert("area".to_string(), num(area / cos));
@@ -1163,6 +1436,7 @@ mod tests {
         let b = Site::Arc {
             centre: [0.0, 3.0],
             r: 2.0,
+            concave: false,
         };
         let c = bisector(a, b);
         assert!(c.discriminant().abs() < 1e-12);
@@ -1183,10 +1457,12 @@ mod tests {
         let a = Site::Arc {
             centre: [0.0, 0.0],
             r: 5.0,
+            concave: false,
         };
         let b = Site::Arc {
             centre: [6.0, 0.0],
             r: 4.0,
+            concave: false,
         };
         let c = bisector(a, b);
         // |p − Ca| − |p − Cb| = 1: the point on the x axis with that difference, x = 3.5 − ... solve.
@@ -1381,5 +1657,190 @@ mod tests {
         let ks = [k30, k30, k30, 1.0];
         let (cells, grid) = volumes(&e, &ks, [0.0, 8.0], [0.0, 4.0]);
         assert!((cells - grid).abs() < 3e-3 * grid, "{cells} {grid}");
+    }
+
+    /// A 10 x 6 rectangle whose right end is a concave arc: radius 5 about (14, 3), so the end
+    /// bulges into the building by 1 m.
+    fn concave_end() -> Vec<Edge> {
+        let a = (3.0f64).atan2(-4.0) + TAU; // the start, at (10, 0)
+        let sweep = -2.0 * (3.0f64 / 4.0).atan();
+        vec![
+            line([0.0, 0.0], [10.0, 0.0]),
+            Edge::Arc {
+                centre: [14.0, 3.0],
+                r: 5.0,
+                start: (-3.0f64).atan2(-4.0) + TAU - 0.0 * a,
+                sweep,
+            },
+            line([10.0, 6.0], [0.0, 6.0]),
+            line([0.0, 6.0], [0.0, 0.0]),
+        ]
+    }
+
+    #[test]
+    fn a_concave_arc_gives_a_cone_that_rises_away_from_its_centre() {
+        let e = concave_end();
+        for (i, w) in e.iter().enumerate() {
+            let n = e.len();
+            let (a, b) = (w.to(), e[(i + 1) % n].from());
+            assert!((a[0] - b[0]).hypot(a[1] - b[1]) < 1e-9, "edge {i}");
+        }
+        let m = medial_axis(&e).unwrap();
+        // The cells fill the outline: 60 m² less the segment of the circle cut off at x = 10.
+        let seg = 25.0 * (2.0 * (3.0f64 / 4.0).atan()) / 2.0 - 0.5 * 6.0 * 4.0;
+        let whole = 60.0 + seg - 0.0;
+        let plan: f64 = (0..e.len()).map(|i| cell_integrals(&e, &m, i).0).sum();
+        assert!(
+            (outline_area(&e) - (60.0 - seg)).abs() < 1e-9,
+            "{}",
+            outline_area(&e)
+        );
+        let _ = whole;
+        assert!(
+            (plan - outline_area(&e)).abs() < 1e-6,
+            "{plan} {}",
+            outline_area(&e)
+        );
+        // A point of the cone cell, at (8, 3): 1 m from the arc, so the roof is 1 m high at 45 deg.
+        let d = e[1].foot_distance([8.0, 3.0]).unwrap();
+        assert!((d - 1.0).abs() < 1e-9, "{d}");
+    }
+
+    /// Points along the boundary, about 1 cm apart.
+    fn boundary_points(e: &[Edge]) -> Vec<P> {
+        let mut out = Vec::new();
+        for w in e {
+            let len = match *w {
+                Edge::Line { a, b } => (b[0] - a[0]).hypot(b[1] - a[1]),
+                Edge::Arc { r, sweep, .. } => r * sweep.abs(),
+            };
+            let n = (len / 0.01).ceil().max(2.0) as usize;
+            for k in 0..n {
+                out.push(edge_point(w, k as f64 / n as f64).0);
+            }
+        }
+        out
+    }
+
+    /// The volume under the roof by brute force: the slope times the distance to the nearest
+    /// point of the boundary, summed over a grid. Right where every corner turns left and the
+    /// arcs are smooth (the medial axis is the roof then).
+    fn brute_volume(e: &[Edge], k: f64) -> f64 {
+        let pts = boundary_points(e);
+        let (mut lo, mut hi) = ([f64::MAX; 2], [f64::MIN; 2]);
+        for p in &pts {
+            for i in 0..2 {
+                lo[i] = lo[i].min(p[i]);
+                hi[i] = hi[i].max(p[i]);
+            }
+        }
+        let h = 0.05;
+        let inside = |q: P| {
+            let mut c = false;
+            for i in 0..pts.len() {
+                let (a, b) = (pts[i], pts[(i + 1) % pts.len()]);
+                if (a[1] > q[1]) != (b[1] > q[1])
+                    && q[0] < a[0] + (q[1] - a[1]) / (b[1] - a[1]) * (b[0] - a[0])
+                {
+                    c = !c;
+                }
+            }
+            c
+        };
+        let (mut v, mut y) = (0.0, lo[1] + h / 2.0);
+        while y < hi[1] {
+            let mut x = lo[0] + h / 2.0;
+            while x < hi[0] {
+                let q = [x, y];
+                if inside(q) {
+                    let d = pts
+                        .iter()
+                        .map(|p| (p[0] - x).hypot(p[1] - y))
+                        .fold(f64::MAX, f64::min);
+                    v += d * k * h * h;
+                }
+                x += h;
+            }
+            y += h;
+        }
+        v
+    }
+
+    fn roof_volume(e: &[Edge], k: f64) -> f64 {
+        let m = medial_axis(e).unwrap();
+        (0..e.len()).map(|i| cell_integrals(e, &m, i).1 * k).sum()
+    }
+
+    /// A semicircular bite of radius 1.5 in the bottom of a 12 x 6 rectangle: both corners turn
+    /// left, the arc turns the other way.
+    fn bite() -> Vec<Edge> {
+        vec![
+            line([0.0, 0.0], [4.5, 0.0]),
+            Edge::Arc {
+                centre: [6.0, 0.0],
+                r: 1.5,
+                start: std::f64::consts::PI,
+                sweep: -std::f64::consts::PI,
+            },
+            line([7.5, 0.0], [12.0, 0.0]),
+            line([12.0, 0.0], [12.0, 6.0]),
+            line([12.0, 6.0], [0.0, 6.0]),
+            line([0.0, 6.0], [0.0, 0.0]),
+        ]
+    }
+
+    /// An L shape whose inner corner is rounded by a concave arc of radius 1 that meets both
+    /// sides without a corner.
+    fn rounded_l() -> Vec<Edge> {
+        // Outline: (0,0) (8,0) (8,4) (4,4) [arc] (4,... ) — inner corner at (5,4)/(4,5), centre (5,5).
+        vec![
+            line([0.0, 0.0], [8.0, 0.0]),
+            line([8.0, 0.0], [8.0, 4.0]),
+            line([8.0, 4.0], [5.0, 4.0]),
+            Edge::Arc {
+                centre: [5.0, 5.0],
+                r: 1.0,
+                start: -std::f64::consts::FRAC_PI_2,
+                sweep: -std::f64::consts::FRAC_PI_2,
+            },
+            line([4.0, 5.0], [4.0, 8.0]),
+            line([4.0, 8.0], [0.0, 8.0]),
+            line([0.0, 8.0], [0.0, 0.0]),
+        ]
+    }
+
+    #[test]
+    fn the_roof_over_a_bite_is_the_distance_to_the_boundary() {
+        let e = bite();
+        let m = medial_axis(&e).unwrap();
+        let plan: f64 = (0..e.len()).map(|i| cell_integrals(&e, &m, i).0).sum();
+        assert!(
+            (plan - outline_area(&e)).abs() < 1e-6,
+            "{plan} {}",
+            outline_area(&e)
+        );
+        let (a, b) = (roof_volume(&e, 1.0), brute_volume(&e, 1.0));
+        assert!((a - b).abs() < 0.01 * b, "exact {a}, brute {b}");
+    }
+
+    #[test]
+    fn the_roof_over_a_rounded_inner_corner_is_the_distance_to_the_boundary() {
+        let e = rounded_l();
+        let m = medial_axis(&e).unwrap();
+        let plan: f64 = (0..e.len()).map(|i| cell_integrals(&e, &m, i).0).sum();
+        assert!(
+            (plan - outline_area(&e)).abs() < 1e-6,
+            "{plan} {}",
+            outline_area(&e)
+        );
+        let (a, b) = (roof_volume(&e, 1.0), brute_volume(&e, 1.0));
+        assert!((a - b).abs() < 0.01 * b, "exact {a}, brute {b}");
+    }
+
+    #[test]
+    fn the_roof_over_a_concave_end_is_the_distance_to_the_boundary() {
+        let e = concave_end();
+        let (a, b) = (roof_volume(&e, 1.0), brute_volume(&e, 1.0));
+        assert!((a - b).abs() < 0.01 * b, "exact {a}, brute {b}");
     }
 }

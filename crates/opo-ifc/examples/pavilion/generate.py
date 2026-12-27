@@ -64,7 +64,7 @@ lift_hole=[[3.55,7.55],[5.65,7.55],[5.65,9.937],[3.55,9.937]]
 hall_out=Polygon(V).buffer(0.187,join_style=2)
 free.append({"folder":SLAB,"inputs":{"boundary":pts(hall_out),"holes":[lift_hole]},"storey":0,"name":"Hall ground slab"})
 free.append({"folder":SLAB,"inputs":{"boundary":circle(RF+0.187)},"storey":0,"name":"Rotunda ground slab"})
-free.append({"folder":SLAB,"inputs":{"boundary":circle(RF+0.25)},"storey":0,"level":LOW_TOP,"height":LOW_TOP,"name":"Rotunda roof slab"})
+free.append({"folder":SLAB,"inputs":{"boundary":circle(RF+0.25)},"storey":0,"level":LOW_TOP,"height":LOW_TOP,"values":{"predefined_type":"ROOF"},"name":"Rotunda roof slab"})
 # the covered link between the hall's east wall and the rotunda, cut to the round slabs
 from shapely.geometry import Point
 def disc(r_): return Point(CX,CY).buffer(r_,quad_segs=256)
@@ -72,7 +72,7 @@ def link(r_):
     poly=box(15.25,3.4,17.6,6.6).difference(disc(r_))
     return pts(poly)
 free.append({"folder":SLAB,"inputs":{"boundary":link(RF+0.187)},"storey":0,"name":"Link floor"})
-free.append({"folder":SLAB,"inputs":{"boundary":link(RF+0.25)},"storey":0,"level":LOW_TOP,"height":LOW_TOP,"name":"Link roof"})
+free.append({"folder":SLAB,"inputs":{"boundary":link(RF+0.25)},"storey":0,"level":LOW_TOP,"height":LOW_TOP,"values":{"predefined_type":"ROOF"},"name":"Link roof"})
 inner=Polygon(V).buffer(-0.063,join_style=2)
 gal=inner.intersection(box(-1,-1,7.5,11))
 SX,SY,SR=2.6,3.0,0.93

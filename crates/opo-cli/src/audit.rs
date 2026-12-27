@@ -379,6 +379,15 @@ fn measure(a: &Body, b: &Body) -> Option<f64> {
     Some(total)
 }
 
+/// Whether an evaluated object's own rules refuse it: a check of severity error that does not
+/// hold.
+fn refused_by_rules(ev: &opo_engine::Evaluated<'_>) -> bool {
+    ev.object().definition().checks().iter().any(|c| {
+        matches!(c.severity, opo_model::Severity::Error)
+            && matches!(ev.value(&c.expr), Ok(Value::Bool(false)))
+    })
+}
+
 pub(crate) fn name(p: &Part) -> String {
     format!(
         "{}/{}",
@@ -1490,9 +1499,10 @@ fn scenes(lib: &Library, built: &Path, ids: &[&String], report: &mut impl FnMut(
                         Some(t) => vec![&wev, t],
                         None => vec![&wev],
                     };
-                    let plain_volume = build_scene(&walls, &[], Lod::High)
-                        .map(|s| s.walls[0].body.volume())
-                        .unwrap_or(0.0);
+                    let plain_body = build_scene(&walls, &[], Lod::High)
+                        .map(|s| s.walls[0].body.clone())
+                        .unwrap_or_else(|_| Body::cuboid([0.0; 3], [0.0; 3]));
+                    let plain_volume = plain_body.volume();
                     let scene = match build_scene(&walls, &placements, Lod::High) {
                         Ok(s) => s,
                         Err(e) => {
@@ -1573,6 +1583,19 @@ fn scenes(lib: &Library, built: &Path, ids: &[&String], report: &mut impl FnMut(
                     for obj in &scene.objects {
                         let solids: Vec<&Part> =
                             obj.parts.iter().filter(|p| p.kind() == "solid").collect();
+                        if straight && label == "straight" {
+                            let named: Vec<(String, &Body)> =
+                                solids.iter().map(|p| (name(p), &p.body)).collect();
+                            if let Some(slit) =
+                                slit_under_sill(&plain_body, &scene.walls[0].body, &named)
+                                && slit > 1e-6
+                            {
+                                let mut f = base.clone();
+                                f["kind"] = json!("open-slit-under-sill");
+                                f["m3"] = json!(slit);
+                                report((true, f));
+                            }
+                        }
                         // Trim laid flat on a curved wall face stands in it by the sag of the arc.
                         let trim = |p: &Part| {
                             p.part.as_deref().is_some_and(|n| {
@@ -1644,6 +1667,36 @@ fn scenes(lib: &Library, built: &Path, ids: &[&String], report: &mut impl FnMut(
             }
         }
     }
+}
+
+/// The volume of wall that an opening takes away under the top of its sill boards and that no
+/// sill board fills: an open slit under the window (a notch wider than its board). `plain` is
+/// the wall before the opening, `cut` after it, `parts` every solid of the object by name.
+/// `None` when the object has no sill board (or the wall is not under it) or a volume cannot be
+/// measured.
+fn slit_under_sill(plain: &Body, cut: &Body, parts: &[(String, &Body)]) -> Option<f64> {
+    let boards: Vec<&Body> = parts
+        .iter()
+        .filter(|(n, _)| n.starts_with("Sill"))
+        .map(|(_, b)| *b)
+        .collect();
+    let top = boards
+        .iter()
+        .filter_map(|b| bounds(b))
+        .map(|b| b.1[2])
+        .fold(f64::MIN, f64::max);
+    let floor = bounds(plain)?.0[2];
+    if boards.is_empty() || top - floor < 1e-3 {
+        return None;
+    }
+    let slab = Body::cuboid([-1e4, -1e3, floor - 1.0], [1e4, 1e3, top]);
+    let removed = shared(plain, &slab)? - shared(cut, &slab)?;
+    let mut filled = 0.0;
+    for b in boards {
+        // A board counts by what it shares with the plain wall: the part of the notch it fills.
+        filled += shared(plain, b)?;
+    }
+    Some(removed - filled)
 }
 
 /// The plan-view box (x, y) of points.
@@ -1922,10 +1975,12 @@ pub fn run(
         }
         println!("{} {f}", if is_error { "error" } else { "warning" });
     };
+    let mut refused_total = 0_usize;
     for id in ids.iter().filter(|_| !in_scenes) {
         let obj = lib
             .load(&built.join(id))
             .map_err(|e| format!("{id}: {e}"))?;
+        let (mut refused, mut audited_variants) = (0_usize, 0_usize);
         for (variant, values) in if sizes {
             size_variants(&obj)
         } else {
@@ -1942,6 +1997,17 @@ pub fn run(
                     continue;
                 }
             };
+            // A size or option the object's own rules refuse (an error check that does not
+            // hold: the side lights leave no room for the leaf) is not a geometry defect: the
+            // object says it cannot work there, so it is not audited.
+            if refused_by_rules(&ev) {
+                refused += 1;
+                let mut f = base;
+                f["kind"] = json!("variant-refused");
+                report((false, f));
+                continue;
+            }
+            audited_variants += 1;
             for (lod, label) in [
                 (Lod::Low, "low"),
                 (Lod::Medium, "medium"),
@@ -1966,6 +2032,14 @@ pub fn run(
                 }
             }
         }
+        // An object whose rules refuse every variant would look clean: say so.
+        if audited_variants == 0 && refused > 0 {
+            report((
+                true,
+                json!({ "kind": "all-variants-refused", "id": id, "refused": refused }),
+            ));
+        }
+        refused_total += refused;
     }
     if in_scenes {
         let hosted: Vec<&String> = ids
@@ -2068,7 +2142,7 @@ pub fn run(
         }
     }
     println!(
-        "audited {} objects: {errors} errors, {warnings} warnings; {} pairs measured, {} not measured",
+        "audited {} objects: {errors} errors, {warnings} warnings; {} pairs measured, {} not measured; {refused_total} sizes or options skipped because the object's own rules refuse them (listed as variant-refused)",
         ids.len(),
         MEASURED.load(Ordering::Relaxed),
         UNMEASURED.load(Ordering::Relaxed)
@@ -2138,6 +2212,63 @@ mod tests {
             "pieces {by_pieces} exact {exact}"
         );
         assert!((measure(&a, &b).unwrap() - exact).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_notch_wider_than_its_board_is_an_open_slit() {
+        // A wall 0.2 thick, an opening from z 0.9 with a notch under it for a sill board.
+        let plain = Body::cuboid([0.0, -0.1, 0.0], [4.0, 0.1, 3.0]);
+        let cut = |notch: [f64; 2]| Body::Difference {
+            from: Box::new(plain.clone()),
+            minus: vec![
+                Body::cuboid([1.0, -0.2, 0.9], [2.0, 0.2, 2.0]),
+                Body::cuboid([notch[0], -0.2, 0.87], [notch[1], 0.2, 0.9]),
+            ],
+        };
+        let frame = Body::cuboid([1.0, -0.05, 0.9], [2.0, 0.05, 2.0]);
+        let board = Body::cuboid([0.97, -0.1, 0.87], [2.03, 0.1, 0.9]);
+        let parts = |b: &Body, f: &Body| {
+            vec![
+                ("Frame/x".to_string(), f.clone()),
+                ("Sill/x".to_string(), b.clone()),
+            ]
+        };
+        // The notch is as wide as the board: nothing is open.
+        let ok = parts(&board, &frame);
+        let named: Vec<(String, &Body)> = ok.iter().map(|(n, b)| (n.clone(), b)).collect();
+        let v = slit_under_sill(&plain, &cut([0.97, 2.03]), &named).unwrap();
+        assert!(v.abs() < 1e-9, "{v}");
+        // The notch is 2 cm wider on each side: 2 x 0.02 x 0.2 x 0.03 is open.
+        let v = slit_under_sill(&plain, &cut([0.95, 2.05]), &named).unwrap();
+        assert!((v - 2.0 * 0.02 * 0.2 * 0.03).abs() < 1e-9, "{v}");
+        // An object with no sill board has nothing to measure.
+        let low = Body::cuboid([1.0, -0.05, 0.0], [2.0, 0.05, 2.0]);
+        let floor = vec![("Frame/x".to_string(), &low)];
+        assert!(slit_under_sill(&plain, &cut([0.97, 2.03]), &floor).is_none());
+    }
+
+    #[test]
+    fn a_size_the_objects_own_rules_refuse_is_not_audited() {
+        // The example door refuses a leaf under 400 mm (an error check): a 0.3 m door is not a
+        // geometry defect to report, a 0.9 m one is audited.
+        let spec = std::env::var_os("OPO_SPEC_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../opo-spec"));
+        let folder = spec.join("conformance/fixtures/examples/door/single-swing-door");
+        if !folder.exists() {
+            return;
+        }
+        let lib = Library::new(&spec.join("conformance/fixtures"));
+        let door = lib.load(&folder).unwrap();
+        let values = |w: f64| Map::from_iter([("nominal_width".to_string(), json!(w))]);
+        let narrow = door
+            .evaluate(&lib, &values(0.3), &Map::new(), None)
+            .unwrap();
+        assert!(refused_by_rules(&narrow));
+        let normal = door
+            .evaluate(&lib, &values(0.9), &Map::new(), None)
+            .unwrap();
+        assert!(!refused_by_rules(&normal));
     }
 
     #[test]
