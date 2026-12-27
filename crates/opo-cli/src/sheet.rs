@@ -112,6 +112,36 @@ fn profile_rings(p: &opo_recipe::exact::Profile) -> Vec<Vec<[f64; 2]>> {
     }
 }
 
+/// A profile as polygons, its arcs and circles drawn as small chords (the plan of a round wall).
+fn chord_polygons(p: &opo_recipe::exact::Profile) -> Option<MultiPolygon<f64>> {
+    use opo_recipe::exact::Profile;
+    const CHORDS: usize = 96;
+    if let Some(shape) = p.to_polygons() {
+        return Some(shape);
+    }
+    match p {
+        Profile::Area { outer, holes } => Profile::Area {
+            outer: outer.faceted(CHORDS),
+            holes: holes.iter().map(|h| h.faceted(CHORDS)).collect(),
+        }
+        .to_polygons(),
+        Profile::Union { of } => {
+            let mut all = MultiPolygon(Vec::new());
+            for q in of {
+                all = union_exact(&all, &chord_polygons(q)?);
+            }
+            Some(all)
+        }
+        Profile::Difference { from, minus } => {
+            let mut all = chord_polygons(from)?;
+            for q in minus {
+                all = difference_exact(&all, &chord_polygons(q)?);
+            }
+            Some(all)
+        }
+    }
+}
+
 /// The rings of a shape as closed polylines.
 fn rings(shape: &MultiPolygon<f64>) -> Vec<Vec<[f64; 2]>> {
     shape
@@ -164,7 +194,15 @@ fn hull(mut pts: Vec<[f64; 2]>) -> Vec<[f64; 2]> {
 fn pieces(body: &opo_recipe::exact::Body) -> Vec<opo_recipe::convex::Convex> {
     opo_recipe::convex::from_body(body)
         .or_else(|| opo_recipe::convex::from_body(&body.faceted(SAMPLES)))
-        .unwrap_or_default()
+        // A solid cut by another (a frame with an arched opening), or turned, as the overlap
+        // check cuts it into pieces.
+        .or_else(|| crate::audit::pieces(body))
+        .unwrap_or_else(|| {
+            eprintln!(
+                "a solid is left out of the sheet: it is not made of solids this drawing can cut"
+            );
+            Vec::new()
+        })
 }
 
 /// What a body covers in plan, seen from below: the part of it at or above `from` (all of it
@@ -636,7 +674,11 @@ impl<'a> Drawn<'a> {
         // Walls, cut at the height of the sheet with their layer hatches.
         for (wi, (w, ev)) in scene.walls.iter().zip(walls).enumerate() {
             for (li, (profile, material)) in w.layers.iter().enumerate() {
-                let Some(shape) = profile.to_polygons().filter(|s| !s.0.is_empty()) else {
+                let Some(shape) = chord_polygons(profile).filter(|s| !s.0.is_empty()) else {
+                    eprintln!(
+                        "a layer of wall {wi} ({}) is left out of the plan: its outline cannot be drawn",
+                        material.as_deref().unwrap_or("?")
+                    );
                     continue;
                 };
                 layers.push(SheetLayer {
@@ -689,7 +731,25 @@ impl<'a> Drawn<'a> {
                         }
                         drawn.push((class, lines));
                     }
-                    if drawn.iter().all(|(_, l)| l.is_empty()) {
+                    if drawn.iter().all(|(_, l)| l.is_empty()) && e.layers.is_empty() {
+                        // A roof with no plan of its own: its edges seen from above (eaves,
+                        // ridges, hips, valleys, the lines where the planes meet).
+                        let pcs = pieces(&e.body);
+                        let mesh = opo_recipe::solids::drawing_mesh(&pcs);
+                        let lines: Vec<Vec<[f64; 2]>> = mesh
+                            .map(|m| opo_recipe::derive::visible_edges_below(&[&m], 1e6))
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|[a, b]| vec![a, b])
+                            .collect();
+                        if lines.is_empty() {
+                            eprintln!(
+                                "{}: nothing of it can be drawn in plan: it has no solid made of straight-edged pieces",
+                                e.class
+                            );
+                        }
+                        drawn.push((LineClass::Projected, lines));
+                    } else if drawn.iter().all(|(_, l)| l.is_empty()) {
                         // No plan of its own: the outline of what is left of its layers.
                         let mut all = MultiPolygon(Vec::new());
                         for l in &e.layers {
@@ -751,7 +811,51 @@ impl<'a> Drawn<'a> {
         }
         // The objects placed in ceilings, by their own plan symbols, or where they have none by
         // their outline seen from below.
+        // A door or window in a curtain wall is not a ceiling object: on the floor plan its
+        // plan symbols (the swing, the leaf) are drawn as in a wall, solid.
+        let mut curtain_wall_lines: Vec<SheetLines> = Vec::new();
         for (k, so) in scene.objects[n_wall_objects..].iter().enumerate() {
+            if !o.ceiling
+                && scene
+                    .elements
+                    .get(hosts[k])
+                    .is_some_and(|e| e.class == "IfcCurtainWall")
+            {
+                let (ev, _, _) = area_objects[k];
+                for (n, sym) in so.symbols.iter().enumerate() {
+                    let mut lines: Vec<Vec<[f64; 2]>> = sym.curves.iter().map(polyline).collect();
+                    match (
+                        sym.area.as_ref().and_then(|a| a.to_polygons()),
+                        &sym.material,
+                    ) {
+                        (Some(shape), Some(_)) if !shape.0.is_empty() => {
+                            // Hatched as in a wall (a door leaf).
+                            shape
+                                .0
+                                .iter()
+                                .flat_map(|p| p.exterior().0.iter())
+                                .for_each(|c| extend(&mut extent, [c.x, c.y]));
+                            layers.push(SheetLayer {
+                                shape,
+                                def: ev.object().definition(),
+                                material: sym.material.clone(),
+                                element: walls.len() + elements.len() + wall_objects.len() + k,
+                                layer: 1000 + n,
+                            });
+                        }
+                        (Some(shape), _) => lines.extend(rings(&shape)),
+                        _ => {}
+                    }
+                    lines.iter().flatten().for_each(|p| extend(&mut extent, *p));
+                    curtain_wall_lines.push(SheetLines {
+                        group: Some(format!("curtain-wall-object-{k}")),
+                        class: class_of(sym.class.as_deref()),
+                        role: sym.role.clone(),
+                        polylines: lines,
+                    });
+                }
+                continue;
+            }
             let mut groups: Vec<(LineClass, Vec<Vec<[f64; 2]>>)> = Vec::new();
             // The object's own reflected ceiling symbol (`rcp.<lod>`), turned and moved to
             // where it stands; without one, its plan symbols.
@@ -832,7 +936,7 @@ impl<'a> Drawn<'a> {
         // or window below the cut), and on the floor plan the objects themselves: the plan
         // of each door or window, its swing, and the parts the plane cuts.
         let mut over = Vec::new();
-        let mut wall_lines = Vec::new();
+        let mut wall_lines = curtain_wall_lines;
         for (j, so) in scene.objects[..n_wall_objects].iter().enumerate() {
             // What the floor plan draws of the object: its cut parts, its areas and its
             // curves. Both sheets have one frame, so the ceiling sheet is as wide as these.
@@ -990,6 +1094,11 @@ impl<'a> Drawn<'a> {
             under.extend(self.objects);
             lines.extend(self.over);
         } else {
+            // A plan with nothing cut in it (a roof or a slab on its own) is the thing seen from
+            // above, not an empty sheet.
+            if self.layers.is_empty() && self.wall_lines.is_empty() && self.objects.is_empty() {
+                lines.extend(self.ceiling);
+            }
             // On the floor plan the ceiling is above the cut: what is placed in it shows dashed.
             lines.extend(self.objects.into_iter().map(|mut l| {
                 l.class = LineClass::Overhead;

@@ -115,6 +115,11 @@ pub fn resolve(j: &mut Value) -> Result<(), String> {
             .map_err(|e| format!("{name}: {e}"))?;
         // The run the hole lies in: one straight piece of the baseline.
         let surface = host_spec.get("inputs").and_then(|i| i.get("surface"));
+        if surface.is_some_and(|s| s.get("face").is_some()) {
+            return Err(format!(
+                "{name}: curtain wall {k} is drawn as a face (a gable or a sloping top): doors and windows are not supported in such a wall yet"
+            ));
+        }
         let base = surface
             .and_then(|s| s.get("baseline"))
             .and_then(Value::as_array)
@@ -130,7 +135,8 @@ pub fn resolve(j: &mut Value) -> Result<(), String> {
             });
         const TOL: f64 = 1e-3;
         let (mut start, mut found) = (0.0, None);
-        for w in pts.windows(2) {
+        let runs = pts.len().saturating_sub(1);
+        for (i, w) in pts.windows(2).enumerate() {
             let len = ((w[1][0] - w[0][0]).powi(2) + (w[1][1] - w[0][1]).powi(2)).sqrt();
             if lo >= start - TOL && hi <= start + len + TOL {
                 found = Some((
@@ -138,6 +144,21 @@ pub fn resolve(j: &mut Value) -> Result<(), String> {
                     [(w[1][0] - w[0][0]) / len, (w[1][1] - w[0][1]) / len],
                     start,
                 ));
+                // A corner post stands at each end of the run that is not the wall's own end.
+                // Its size is not known here: the mullion depth stands for it (a corner post
+                // is at least as deep). The hole is not moved; the object is only reported.
+                let post = host_ev
+                    .value("max(md, mw)")
+                    .ok()
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.1);
+                for (gap, interior) in [(lo - start, i > 0), (start + len - hi, i + 1 < runs)] {
+                    if interior && gap < post {
+                        eprintln!(
+                            "warning: {name}: its opening comes within {gap:.3} m of a corner post of curtain wall {k} (the post is about {post:.3} m): the frame may run into the post. Move the object along the wall."
+                        );
+                    }
+                }
                 break;
             }
             start += len;

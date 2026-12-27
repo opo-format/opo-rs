@@ -419,10 +419,18 @@ pub fn pieces(body: &Body) -> Result<Vec<Convex>, String> {
             }
             // A right circular cylinder, as chords: one convex piece.
             if has_round(body) {
-                let (ring, d) = cylinder(outer, holes, direction)?;
-                return crate::convex::Convex::polygon_prism(&ring, d)
-                    .map(|c| vec![c])
-                    .ok_or_else(|| "the round solid has no volume".to_string());
+                if let Ok((ring, d)) = cylinder(outer, holes, direction) {
+                    return crate::convex::Convex::polygon_prism(&ring, d)
+                        .map(|c| vec![c])
+                        .ok_or_else(|| "the round solid has no volume".to_string());
+                }
+            }
+            // Any other outline with curved edges (an arch, say): chords, for its overlap with
+            // the entries and its drawing; its volume stays the exact one.
+            if has_round(body) {
+                if let Some(p) = crate::convex::from_body(&body.faceted(CHORDS)) {
+                    return Ok(p);
+                }
             }
             Err(
                 "it has an outline that is not flat; only extrusions of flat loops of straight \
@@ -620,6 +628,11 @@ fn boundary(pieces: &[Convex]) -> Option<Solid> {
 /// faces that pieces share left out and faces in one plane joined where it can be made closed,
 /// else the faces of every piece.
 pub fn drawing_mesh(pieces: &[Convex]) -> Option<Solid> {
+    drawing_mesh_with_seams(pieces).map(without_internal_faces)
+}
+
+/// The mesh of the pieces, as [`drawing_mesh`] says, before the faces inside it are taken out.
+fn drawing_mesh_with_seams(pieces: &[Convex]) -> Option<Solid> {
     // Joining the faces of many pieces (a spiral stair) is slow, can fail and can hang inside the
     // geometry library; the faces of every piece draw the same edges where it matters.
     if pieces.len() <= 40 {
@@ -627,6 +640,27 @@ pub fn drawing_mesh(pieces: &[Convex]) -> Option<Solid> {
             boundary(pieces).or_else(|| mesh_of(pieces))
         }));
         if let Ok(Some(solid)) = joined {
+            return Some(solid);
+        }
+    } else if pieces.len() <= 400 {
+        // More pieces (a wall with many openings) are joined too, on a thread that is given two
+        // seconds: if the geometry library hangs on them (a spiral stair) they are drawn as
+        // separate faces, as before (a build without optimisation is given longer).
+        let own = pieces.to_vec();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                boundary(&own).or_else(|| mesh_of(&own))
+            }));
+            let _ = tx.send(r.ok().flatten());
+        });
+        if let Ok(Some(solid)) =
+            rx.recv_timeout(std::time::Duration::from_secs(if cfg!(debug_assertions) {
+                30
+            } else {
+                2
+            }))
+        {
             return Some(solid);
         }
     }
@@ -640,6 +674,83 @@ pub fn drawing_mesh(pieces: &[Convex]) -> Option<Solid> {
         }
     }
     (!faces.is_empty()).then(|| Solid::new(points, faces))
+}
+
+/// The mesh without the triangles that lie against a triangle of the opposite facing in the same
+/// plane: where two pieces of a wall meet (a cut across a wall, a mitre) each has a face there,
+/// and the two together are a wall inside the solid, which a drawing must not show.
+fn without_internal_faces(s: Solid) -> Solid {
+    type V = [f64; 3];
+    let key = |t: [V; 3]| -> Option<([i64; 4], V)> {
+        let u = [t[1][0] - t[0][0], t[1][1] - t[0][1], t[1][2] - t[0][2]];
+        let v = [t[2][0] - t[0][0], t[2][1] - t[0][1], t[2][2] - t[0][2]];
+        let n = [
+            u[1] * v[2] - u[2] * v[1],
+            u[2] * v[0] - u[0] * v[2],
+            u[0] * v[1] - u[1] * v[0],
+        ];
+        let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+        if l < 1e-12 {
+            return None;
+        }
+        let n = [n[0] / l, n[1] / l, n[2] / l];
+        let d = n[0] * t[0][0] + n[1] * t[0][1] + n[2] * t[0][2];
+        let q = |x: f64| (x * 1e4).round() as i64;
+        Some(([q(n[0]), q(n[1]), q(n[2]), q(d)], n))
+    };
+    let tris: Vec<[V; 3]> = s
+        .faces
+        .iter()
+        .map(|f| [s.points[f[0]], s.points[f[1]], s.points[f[2]]])
+        .collect();
+    let keys: Vec<Option<[i64; 4]>> = tris.iter().map(|t| key(*t).map(|k| k.0)).collect();
+    let mut planes: HashMap<[i64; 4], Vec<usize>> = HashMap::new();
+    for (i, k) in keys.iter().enumerate() {
+        if let Some(k) = k {
+            planes.entry(*k).or_default().push(i);
+        }
+    }
+    let inside = |p: V, t: &[V; 3]| {
+        let sub = |a: V, b: V| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+        let dot = |a: V, b: V| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let (u, v, w) = (sub(t[1], t[0]), sub(t[2], t[0]), sub(p, t[0]));
+        let (uu, uv, vv, wu, wv) = (dot(u, u), dot(u, v), dot(v, v), dot(w, u), dot(w, v));
+        let den = uu * vv - uv * uv;
+        if den.abs() < 1e-18 {
+            return false;
+        }
+        let (a, b) = ((vv * wu - uv * wv) / den, (uu * wv - uv * wu) / den);
+        a > 1e-9 && b > 1e-9 && a + b < 1.0 - 1e-9
+    };
+    let keep: Vec<bool> = (0..tris.len())
+        .map(|i| {
+            let Some(k) = keys[i] else { return true };
+            let Some(others) = planes.get(&[-k[0], -k[1], -k[2], -k[3]]) else {
+                return true;
+            };
+            let t = tris[i];
+            let c = [
+                (t[0][0] + t[1][0] + t[2][0]) / 3.0,
+                (t[0][1] + t[1][1] + t[2][1]) / 3.0,
+                (t[0][2] + t[1][2] + t[2][2]) / 3.0,
+            ];
+            !others.iter().any(|&j| inside(c, &tris[j]))
+        })
+        .collect();
+    if keep.iter().all(|k| *k) {
+        return s;
+    }
+    let faces = s
+        .faces
+        .iter()
+        .zip(&keep)
+        .filter(|(_, k)| **k)
+        .map(|(f, _)| *f)
+        .collect();
+    Solid {
+        points: s.points,
+        faces,
+    }
 }
 
 fn mesh_of(pieces: &[Convex]) -> Option<Solid> {
@@ -1151,7 +1262,10 @@ fn select(
                 continue;
             }
         }
-        if next.is_empty() || boundary(&next).is_none() {
+        // A body with an arch (many small pieces) may have faces that cannot be joined into one
+        // closed mesh; its exact solid is what counts, and it is drawn as the faces of its pieces.
+        let drawn_in_pieces = parts.iter().any(|(b, _)| has_round(b));
+        if next.is_empty() || (!drawn_in_pieces && boundary(&next).is_none()) {
             warnings.push(format!(
                 "solids: entry {} ({}): the result would not be one closed solid (nothing would \
                  be left, or the engine cannot close the faces); the entry is left out",
@@ -2068,6 +2182,84 @@ mod tests {
         assert!(v < 1.0 && v > 0.5, "{v}");
         let drawn = volume(&pieces(&cut).unwrap());
         assert!((drawn - v).abs() < 5e-3, "{drawn} vs {v}");
+    }
+
+    /// An arched door cut through a wall (an extrusion of an outline with an arc), from side to
+    /// side: in the xy plane first, then turned so that y is the height and z the depth.
+    fn arched_door(x0: f64, width: f64, height: f64) -> Body {
+        use crate::exact::{Loop, NurbsCurve};
+        let r = width / 2.0;
+        let top = height - r;
+        let loop_ = Loop(vec![
+            NurbsCurve::line([x0, 0.0, -0.5], [x0 + width, 0.0, -0.5]),
+            NurbsCurve::line([x0 + width, 0.0, -0.5], [x0 + width, top, -0.5]),
+            NurbsCurve::arc([x0 + r, top], r, 0.0, std::f64::consts::PI, -0.5),
+            NurbsCurve::line([x0, top, -0.5], [x0, 0.0, -0.5]),
+        ]);
+        Body::Extrusion {
+            outer: loop_,
+            holes: vec![],
+            direction: [0.0, 0.0, 1.0],
+        }
+        .transformed(&[
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+        ])
+    }
+
+    /// The common case outside the pavilion: a wall with an arched door and a niche beside it,
+    /// under a roof corner. The list is applied, the wall is measured exactly, and the door's
+    /// arch is the true arch.
+    #[test]
+    fn a_wall_with_an_arched_door_and_a_niche_takes_a_cone_wedge() {
+        let wall = cuboid([0.0, -0.115, 0.0], [5.0, 0.115, 3.0]);
+        let door = arched_door(2.0, 0.9, 2.2);
+        let niche = cuboid([3.2, -0.115, 0.9], [4.0, 0.0, 1.9]);
+        let body = Body::Difference {
+            from: Box::new(wall.clone()),
+            minus: vec![door, niche],
+        };
+        let wedge = cone_wedge();
+        let list = serde_json::json!([{"op": "subtract", "solid": as_json(&wedge)}]);
+        let (entries, mut problems) = parse(&list);
+        assert!(problems.is_empty(), "{problems:?}");
+        let worked = work_out(entries, &body, &mut problems).expect("the wedge is applied");
+        assert!(problems.is_empty(), "{problems:?}");
+        let mut warnings = Vec::new();
+        let result = worked.apply_to_body(&body, &mut warnings).expect("a body");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        // The wall less the arched door (a rectangle and a half circle), the niche and the wedge.
+        let door_area = 0.9 * (2.2 - 0.45) + std::f64::consts::PI * 0.45 * 0.45 / 2.0;
+        let plain = 5.0 * 0.23 * 3.0 - door_area * 0.23 - 0.8 * 0.115 * 1.0;
+        let wedge_only = strict_volume(&Body::Difference {
+            from: Box::new(wall.clone()),
+            minus: vec![wedge],
+        })
+        .unwrap();
+        let wedge_takes = 5.0 * 0.23 * 3.0 - wedge_only;
+        assert!(wedge_takes > 1e-4);
+        let got = strict_volume(&result).unwrap();
+        assert!(
+            (got - (plain - wedge_takes)).abs() < 1e-9,
+            "{got} vs {}",
+            plain - wedge_takes
+        );
+    }
+
+    /// A wedge over an arched door's wall, in a wall made of two extrusions (the parts of a
+    /// wall at a join): the arch goes through the part it meets.
+    #[test]
+    fn an_arch_through_one_part_of_a_wall_in_parts_is_measured_exactly() {
+        let a = cuboid([0.0, -0.115, 0.0], [3.0, 0.115, 3.0]);
+        let b = cuboid([3.0, -0.115, 0.0], [5.0, 0.115, 3.0]);
+        let body = Body::Difference {
+            from: Box::new(Body::Union { of: vec![a, b] }),
+            minus: vec![arched_door(1.0, 0.9, 2.2)],
+        };
+        let door_area = 0.9 * (2.2 - 0.45) + std::f64::consts::PI * 0.45 * 0.45 / 2.0;
+        let want = 5.0 * 0.23 * 3.0 - door_area * 0.23;
+        assert!((strict_volume(&body).unwrap() - want).abs() < 1e-9);
     }
 
     #[test]

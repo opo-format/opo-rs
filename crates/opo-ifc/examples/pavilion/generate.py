@@ -27,8 +27,8 @@ walls.append({"folder":BRICK,"storey":0,"name":"Rotunda wall",
   "inputs":{"path":{"type":"path","closed":True,"segments":[{"arc":{"start":[CX+RF,CY],"end":[CX+RF,CY],"center":[CX,CY],"ccw":False}}]}},
   "values":{"is_external":True,"top_mode":"unconnected","unconnected_height":round(LOW_TOP-0.29,4)}})
 # the covered link gets side walls, each ending on the core line of the hall's east wall and of the round wall
-_dx=math.sqrt(4.97**2-1.6**2)
-for nm,(a,b) in () if not os.environ.get("SIDEWALLS") else (("Link wall south",((CX-_dx,3.4),(15.0,3.4))),("Link wall north",((15.0,6.6),(CX-_dx,6.6)))):
+_dx=math.sqrt(5.0**2-1.6**2)
+for nm,(a,b) in () if os.environ.get("SIDEWALLS")=="0" else (("Link wall south",((CX-_dx,3.4),(15.0,3.4))),("Link wall north",((15.0,6.6),(CX-_dx,6.6)))):
     walls.append({"folder":BRICK,"storey":0,"name":nm,"inputs":{"path":[list(a),list(b)]},
       "values":{"is_external":True,"top_mode":"unconnected","unconnected_height":round(LOW_TOP-0.29,4)}})
 hosted=[]
@@ -41,7 +41,7 @@ def host(folder,wall,at,name,h=0.0,values=None):
     hosted.append(d)
 CAS="library/objects/window-casement"; DD="library/objects/door-double-swing"; DS="library/objects/door-single-swing"
 arch={"outline_mode":"arch","width":1.0,"height":2.0,"arch_rise":0.5,"sill_height":0.0}
-rnd={"outline_mode":"round","width":1.2,"height":1.2,"sill_height":0.0}
+rnd={"outline_mode":"round","width":1.2,"height":1.2,"sill_height":0.0,"interior_sill":False,"exterior_sill":False}   # a round window has no straight sill board
 host(DD,3,5.0,"Link door",0.0,{"top_shape":"arch","arch_rise":0.4,"flip":{"y":"back"}})
 C=2*math.pi*RF
 host(DD,6,C/2,"Rotunda link door",0.0,{"top_shape":"arch","arch_rise":0.4,"flip":{"y":"back"}})
