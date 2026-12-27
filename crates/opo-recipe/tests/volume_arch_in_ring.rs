@@ -177,3 +177,116 @@ fn a_ring_turned_from_a_rectangle_is_faceted_as_a_round_extrusion() {
     let v = ring.faceted(512).try_volume().unwrap().value;
     assert!((v - hand).abs() < 1e-4 * hand, "{v} against {hand}");
 }
+
+fn vertical_board(points: &[[f64; 3]], direction: [f64; 3]) -> Body {
+    Body::Extrusion {
+        outer: Loop::polygon(points),
+        holes: vec![],
+        direction,
+    }
+}
+
+fn wall_ring() -> Body {
+    Body::Revolution {
+        outer: Loop::polygon(&[
+            [4.95, 0.0, -0.1],
+            [5.1, 0.0, -0.1],
+            [5.1, 0.0, 3.1],
+            [4.95, 0.0, 3.1],
+        ]),
+        holes: vec![],
+        center: [0.0, 0.0, 0.0],
+        axis: [0.0, 0.0, 1.0],
+        angle: 360.0,
+        rise: 0.0,
+    }
+}
+
+#[test]
+fn a_flat_board_in_a_ring_is_measured_by_slices_as_the_hand_integral() {
+    let plank = vertical_board(
+        &[
+            [4.9, 0.0, 0.0],
+            [5.2, 0.0, 0.0],
+            [5.2, 0.0, 2.1],
+            [4.9, 0.0, 2.1],
+        ],
+        [0.0, 0.02, 0.0],
+    );
+    let cut = Body::Difference {
+        from: Box::new(plank),
+        minus: vec![wall_ring()],
+    };
+    let n = 300_000;
+    let mut area = 0.0;
+    for i in 0..n {
+        let x = 4.9 + (i as f64 + 0.5) * 0.3 / n as f64;
+        let inside = |r: f64| (r * r - x * x).max(0.0).sqrt().clamp(0.0, 0.02);
+        let removed = if x > 5.1 {
+            0.0
+        } else {
+            inside(5.1) - inside(4.95)
+        };
+        area += (0.02 - removed) * 0.3 / n as f64;
+    }
+    let m = cut.try_volume().unwrap();
+    assert!(m.tolerance <= 1e-4);
+    assert!(
+        (m.value - area * 2.1).abs() <= (m.tolerance + 1e-6) * area * 2.1,
+        "{m:?} {}",
+        area * 2.1
+    );
+}
+
+#[test]
+fn an_arched_casing_in_a_ring_is_fast_and_agrees_with_the_cut_into_pieces() {
+    // The frame of an arched opening 0.9 wide, 2.1 high: a board 0.12 wide round it, 0.02 thick,
+    // in the plane y = 0 at x = 5 (the wall's face), turned 20 degrees about the vertical.
+    let arch = |half: f64, spring: f64, rise: f64| -> Vec<[f64; 3]> {
+        let mut p = vec![[-half, 0.0, 0.0], [half, 0.0, 0.0], [half, 0.0, spring]];
+        for k in 1..64 {
+            let a = std::f64::consts::PI * k as f64 / 64.0;
+            p.push([half * a.cos(), 0.0, spring + rise * a.sin()]);
+        }
+        p.push([-half, 0.0, spring]);
+        p
+    };
+    let turn = |p: [f64; 3], thickness_at: f64| {
+        let a = 20.0_f64.to_radians();
+        let (x, y) = (p[0], p[1] + thickness_at);
+        [
+            5.0 + x * a.cos() - y * a.sin(),
+            x * a.sin() + y * a.cos(),
+            p[2],
+        ]
+    };
+    let place =
+        |pts: Vec<[f64; 3]>, at: f64| pts.into_iter().map(|p| turn(p, at)).collect::<Vec<_>>();
+    let a = 20.0_f64.to_radians();
+    let dir = |k: f64| [-a.sin() * k, a.cos() * k, 0.0];
+    let board = Body::Difference {
+        from: Box::new(vertical_board(
+            &place(arch(0.51, 1.65, 0.45), 0.0),
+            dir(0.02),
+        )),
+        minus: vec![vertical_board(
+            &place(arch(0.45, 1.65, 0.45), -0.01),
+            dir(0.04),
+        )],
+    };
+    let cut = Body::Difference {
+        from: Box::new(board),
+        minus: vec![wall_ring()],
+    };
+    let start = Instant::now();
+    let fast = cut.try_volume().unwrap();
+    let t_fast = start.elapsed().as_secs_f64();
+    assert!(t_fast < 0.5, "{t_fast} s");
+    let slow = cut.faceted(512).exact_volume().unwrap();
+    assert!(
+        (fast.value - slow).abs() <= 1e-4 * slow,
+        "{} against {slow} (tolerance {})",
+        fast.value,
+        fast.tolerance
+    );
+}
