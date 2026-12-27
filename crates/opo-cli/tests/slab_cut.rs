@@ -214,3 +214,71 @@ fn the_floor_audit_cuts_the_slab_as_the_scene_does_and_checks_the_headroom() {
     let (ok, out) = audit_floor(&root, Some(json!({"mode": "auto"})), 3.2, Some(1.0));
     assert!(ok, "the opening covers the door: {out}");
 }
+
+/// Write the scene as IFC (`opo exact SCENE -o FILE.ifc`): the file's text, or the error.
+fn ifc(root: &Path, spec: &Value, name: &str) -> Result<String, String> {
+    let file = root.join(format!("{name}.json"));
+    let out = root.join(format!("{name}.ifc"));
+    std::fs::write(&file, spec.to_string()).unwrap();
+    let r = Command::new(env!("CARGO_BIN_EXE_opo"))
+        .args(["exact", file.to_str().unwrap(), "-o", out.to_str().unwrap()])
+        .output()
+        .unwrap();
+    if !r.status.success() {
+        return Err(String::from_utf8_lossy(&r.stderr).into_owned());
+    }
+    Ok(std::fs::read_to_string(out).unwrap())
+}
+
+/// The numbers of inner curves of the slab's profiles: one entry per profile with holes.
+fn holes_in(f: &str) -> Vec<usize> {
+    f.lines()
+        .filter_map(|l| l.split_once("IFCARBITRARYPROFILEDEFWITHVOIDS(.AREA.,$,"))
+        .map(|(_, r)| {
+            let inner = r.split_once(",(").unwrap().1;
+            inner.split(')').next().unwrap().split(',').count()
+        })
+        .collect()
+}
+
+#[test]
+fn every_cut_arrives_in_the_ifc_as_a_hole_of_the_slab_and_no_cut_leaves_it_whole() {
+    let root = root("ifc");
+    let bigger = json!([[-1.0, -1.0], [3.0, -1.0], [3.0, 1.0], [-1.0, 1.0]]);
+    let none = ifc(&root, &scene(&root, None), "none").unwrap();
+    let off = ifc(&root, &scene(&root, Some(json!({"mode": "none"}))), "off").unwrap();
+    assert!(holes_in(&none).is_empty(), "no setting: the slab is whole");
+    assert_eq!(none, off, "mode none gives the file of no setting");
+    let auto = ifc(&root, &scene(&root, Some(json!({"mode": "auto"}))), "auto").unwrap();
+    assert!(!holes_in(&auto).is_empty());
+    assert!(holes_in(&auto).iter().all(|&n| n == 1));
+    let edited = ifc(
+        &root,
+        &scene(
+            &root,
+            Some(json!({"mode": "edited", "outline": [bigger], "auto_outline": [AUTO]})),
+        ),
+        "edited",
+    )
+    .unwrap();
+    assert!(holes_in(&edited).iter().all(|&n| n == 1) && !holes_in(&edited).is_empty());
+    assert_ne!(edited, auto, "the edited outline is the one written");
+    // The slab already has a hole of its own: it keeps it and gains the cut.
+    let mut own = scene(&root, Some(json!({"mode": "auto"})));
+    own["elements"][0]["inputs"]["holes"] =
+        json!([[[8.0, 2.0], [9.0, 2.0], [9.0, 3.0], [8.0, 3.0]]]);
+    let own = ifc(&root, &own, "own").unwrap();
+    assert!(!holes_in(&own).is_empty() && holes_in(&own).iter().all(|&n| n == 2));
+    // An edited outline that runs past the slab's edge is refused, saying why.
+    let past = json!([[-5.0, -1.0], [3.0, -1.0], [3.0, 1.0], [-5.0, 1.0]]);
+    let e = ifc(
+        &root,
+        &scene(
+            &root,
+            Some(json!({"mode": "edited", "outline": [past], "auto_outline": [AUTO]})),
+        ),
+        "past",
+    )
+    .unwrap_err();
+    assert!(e.contains("not inside boundary"), "{e}");
+}
