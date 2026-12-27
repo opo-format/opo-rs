@@ -2732,9 +2732,12 @@ pub fn build_scene_with(input: &SceneInput<'_>) -> Result<Scene, Error> {
                     }
                     continue;
                 }
-                // Casings stand against a face. (Sill boards lie partly in the opening, in
+                // Casings and surrounds stand against a face. (Sill boards lie partly in the opening, in
                 // notches of the wall's void: left as they are for now.)
-                let board = part.part.as_deref().is_some_and(|n| n.contains("Casing"));
+                let board = part
+                    .part
+                    .as_deref()
+                    .is_some_and(|n| n.contains("Casing") || n.contains("Surround"));
                 if !board {
                     continue;
                 }

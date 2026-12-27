@@ -12,6 +12,8 @@ For a longer walk through a move, see [upgrading-the-engine.md](https://github.c
 
 **Elevations of a whole scene (drawing tool only).** `opo section SPEC.json --side north|south|east|west|DEGREES [-o FILE.svg]` draws the outside of the scene seen from that side, with hidden lines removed: walls, openings with their doors and windows, slabs, roofs and what stands free, at any angle (the angle is the way the face looks, counter-clockwise from east). It is the section pipeline with the plane outside the building. Nothing changes in the engine API or the standard.
 
+- A surround on a window in a wall along an arc is scribed to the wall's face like a casing. Before, its back stood in the wall where the face curves towards the board and left a gap where it curves away: 2,000 to 5,700 cm3 shared with the wall for a flat or stepped surround. Straight walls and every object without a surround are unchanged.
+
 ## 0.6.4
 
 Added and fixed only; nothing breaks a build. Go from any 0.6.x to this version by changing the version number.
