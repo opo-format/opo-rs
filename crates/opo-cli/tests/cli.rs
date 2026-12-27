@@ -510,6 +510,46 @@ fn exact_scene_with_an_object_in_a_slab() {
 }
 
 #[test]
+fn a_kerb_in_a_roof_stands_on_the_highest_surface_under_it() {
+    // Proposal 0075: the roof falls from a ridge on y = 0 (0.4 m) to its gutters (0.3 m,
+    // `host.top`). A kerb 1.2 x 0.9 m centred at (1, 0.2) is across the ridge: its foot is 0.1 m
+    // below `top_max` = 0.4 and its top 0.15 m above it (0.55 m), not at 0.3 + 0.15 = 0.45 m.
+    let spec = spec_dir().join("conformance/fixtures");
+    let file = std::env::temp_dir().join(format!("opo-exact-kerb-{}.json", std::process::id()));
+    let object = |at: [f64; 2]| serde_json::json!({"folder": "examples/hosted/roof-kerb", "element": 0, "at": at});
+    let scene = serde_json::json!({
+        "root": spec,
+        "elements": [{"folder": "examples/hosted/falls-roof", "values": {"case": "ridge"}}],
+        "objects": [object([1.0, 0.2]), object([1.0, 2.5])]
+    });
+    std::fs::write(&file, scene.to_string()).unwrap();
+    let out = opo().arg("exact").arg(&file).output().unwrap();
+    std::fs::remove_file(&file).ok();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let j: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let void = |k: usize| {
+        let v = &j["objects"][k]["void"];
+        let foot = v["outer"][0]["points"][0][2].as_f64().unwrap();
+        (foot, foot + v["direction"][2].as_f64().unwrap())
+    };
+    // Across the ridge: top_max 0.4. On one face at y from 2.05 to 2.95: 0.4 - 0.02 x 2.05.
+    let (foot, top) = void(0);
+    assert!(
+        (foot - 0.3).abs() < 1e-9 && (top - 0.55).abs() < 1e-9,
+        "{foot} {top}"
+    );
+    let (foot, top) = void(1);
+    assert!(
+        (foot - 0.259).abs() < 1e-9 && (top - 0.509).abs() < 1e-9,
+        "{foot} {top}"
+    );
+}
+
+#[test]
 fn a_section_of_a_slab_hatches_each_layer() {
     let fixtures = spec_dir().join("conformance/fixtures");
     let out = opo()

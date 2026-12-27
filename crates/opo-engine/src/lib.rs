@@ -16,6 +16,7 @@ use std::path::Path;
 use opo_model::{Lod, PartCategory, TypeDefinition};
 pub use opo_recipe::cuts;
 mod areas;
+mod host_top;
 mod roof_frame;
 pub use roof_frame::{RoofFace, RoofFrame, roof_frame};
 mod elements;

@@ -1256,16 +1256,15 @@ fn scene_section(args: &[String]) -> Result<bool, String> {
         if let Some(f) = &frame {
             host.extend(f.provides());
         }
-        area_evaluated.push(
-            t.evaluate_in(
-                &lib,
-                &obj(o.get("values")),
-                &obj(o.get("inputs")),
-                Some(&host),
-                &context,
-            )
-            .map_err(|e| e.to_string())?,
-        );
+        area_evaluated.push(sheet::evaluate_in_element(
+            &lib,
+            t,
+            o,
+            roof,
+            &host,
+            frame.is_some(),
+            &context,
+        )?);
         let at = match o.get("at").and_then(|v| v.as_array()).map(Vec::as_slice) {
             Some([x, y]) => [x.as_f64().unwrap_or(0.0), y.as_f64().unwrap_or(0.0)],
             _ => [0.0, 0.0],
@@ -1575,10 +1574,6 @@ fn scene_section(args: &[String]) -> Result<bool, String> {
     let mut free_frames: Vec<Option<opo_engine::RoofFrame>> = Vec::new();
     let mut free_evals = Vec::new();
     for t in &free_types {
-        let obj = |v: Option<&serde_json::Value>| match v {
-            Some(serde_json::Value::Object(m)) => m.clone(),
-            _ => Default::default(),
-        };
         match t.1.get("element").and_then(|v| v.as_u64()) {
             None => {
                 free_frames.push(None);
@@ -1593,17 +1588,11 @@ fn scene_section(args: &[String]) -> Result<bool, String> {
                 if let Some(f) = &frame {
                     host.extend(f.provides());
                 }
+                let framed = frame.is_some();
                 free_frames.push(frame);
-                free_evals.push(
-                    t.0.evaluate_in(
-                        &lib,
-                        &obj(t.1.get("values")),
-                        &obj(t.1.get("inputs")),
-                        Some(&host),
-                        &context,
-                    )
-                    .map_err(|e| e.to_string())?,
-                );
+                free_evals.push(sheet::evaluate_in_element(
+                    &lib, &t.0, &t.1, roof, &host, framed, &context,
+                )?);
             }
         }
     }
@@ -1979,16 +1968,15 @@ fn exact(args: &[String]) -> Result<bool, String> {
                 host.insert(k, v);
             }
         }
-        area_evaluated.push(
-            t.evaluate_in(
-                &lib,
-                &obj(o.get("values")),
-                &obj(o.get("inputs")),
-                Some(&host),
-                &context,
-            )
-            .map_err(|e| e.to_string())?,
-        );
+        area_evaluated.push(sheet::evaluate_in_element(
+            &lib,
+            t,
+            o,
+            roof,
+            &host,
+            frame.is_some(),
+            &context,
+        )?);
         let at = match o.get("at").and_then(|v| v.as_array()).map(Vec::as_slice) {
             Some([x, y]) => [x.as_f64().unwrap_or(0.0), y.as_f64().unwrap_or(0.0)],
             None => [0.0, 0.0],
