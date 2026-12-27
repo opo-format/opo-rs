@@ -920,9 +920,24 @@ impl Runner<'_> {
             },
             None => None,
         };
-        let mut g =
-            crate::grid::Grid::build_with(&surface, &u, &v, hole_lines.as_ref(), inset.as_ref())
-                .map_err(|e| Error::Op(format!("{}: {e}", at(""))))?;
+        // The largest angle between the two panes that meet at a join with an arc that still takes
+        // an ordinary post instead of a corner post, in degrees (proposal 0069); 0 by default.
+        let smooth_angle = match arg("smooth_angle") {
+            Some(a) => match senv.eval(a, &at("smooth_angle"))? {
+                Value::Number(n) => n,
+                _ => 0.0,
+            },
+            None => 0.0,
+        };
+        let mut g = crate::grid::Grid::build_full(
+            &surface,
+            &u,
+            &v,
+            hole_lines.as_ref(),
+            inset.as_ref(),
+            smooth_angle,
+        )
+        .map_err(|e| Error::Op(format!("{}: {e}", at(""))))?;
         self.warnings.borrow_mut().extend(
             g.inset_warnings()
                 .into_iter()
