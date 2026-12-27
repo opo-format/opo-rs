@@ -1931,10 +1931,12 @@ pub fn run(
         }
         println!("{} {f}", if is_error { "error" } else { "warning" });
     };
+    let mut refused_total = 0_usize;
     for id in ids.iter().filter(|_| !in_scenes) {
         let obj = lib
             .load(&built.join(id))
             .map_err(|e| format!("{id}: {e}"))?;
+        let (mut refused, mut audited_variants) = (0_usize, 0_usize);
         for (variant, values) in if sizes {
             size_variants(&obj)
         } else {
@@ -1955,8 +1957,13 @@ pub fn run(
             // hold: the side lights leave no room for the leaf) is not a geometry defect: the
             // object says it cannot work there, so it is not audited.
             if refused_by_rules(&ev) {
+                refused += 1;
+                let mut f = base;
+                f["kind"] = json!("variant-refused");
+                report((false, f));
                 continue;
             }
+            audited_variants += 1;
             for (lod, label) in [
                 (Lod::Low, "low"),
                 (Lod::Medium, "medium"),
@@ -1981,6 +1988,14 @@ pub fn run(
                 }
             }
         }
+        // An object whose rules refuse every variant would look clean: say so.
+        if audited_variants == 0 {
+            report((
+                true,
+                json!({ "kind": "all-variants-refused", "id": id, "refused": refused }),
+            ));
+        }
+        refused_total += refused;
     }
     if in_scenes {
         let hosted: Vec<&String> = ids
@@ -2083,7 +2098,7 @@ pub fn run(
         }
     }
     println!(
-        "audited {} objects: {errors} errors, {warnings} warnings; {} pairs measured, {} not measured",
+        "audited {} objects: {errors} errors, {warnings} warnings; {} pairs measured, {} not measured; {refused_total} sizes or options skipped because the object's own rules refuse them (listed as variant-refused)",
         ids.len(),
         MEASURED.load(Ordering::Relaxed),
         UNMEASURED.load(Ordering::Relaxed)
