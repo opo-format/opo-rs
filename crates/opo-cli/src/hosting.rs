@@ -115,6 +115,11 @@ pub fn resolve(j: &mut Value) -> Result<(), String> {
             .map_err(|e| format!("{name}: {e}"))?;
         // The run the hole lies in: one straight piece of the baseline.
         let surface = host_spec.get("inputs").and_then(|i| i.get("surface"));
+        if surface.is_some_and(|s| s.get("face").is_some()) {
+            return Err(format!(
+                "{name}: curtain wall {k} is drawn as a face (a gable or a sloping top): doors and windows are not supported in such a wall yet"
+            ));
+        }
         let base = surface
             .and_then(|s| s.get("baseline"))
             .and_then(Value::as_array)
