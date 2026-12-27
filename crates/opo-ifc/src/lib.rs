@@ -1021,6 +1021,22 @@ pub fn write_scene_with_areas(
                 true,
             )?;
         }
+        // An object in two walls is one element: the second wall gets an opening of its own
+        // that nothing fills (proposal 0072).
+        if let (Some(w2), Some(void2)) = (p.wall2, &so.void2) {
+            let (wall2_id, _) = wall_ids[w2].clone();
+            let opening_pl = w.add(format!("IFCLOCALPLACEMENT({storey_pl},{wcs})"));
+            write_openings(
+                &mut w,
+                &body_ctx,
+                &format!("{path}/wall2"),
+                &wall2_id,
+                &id,
+                void2,
+                &opening_pl,
+                false,
+            )?;
+        }
     }
 
     // The hosts that hold objects: each one's scene, in its own coordinates, with the objects
@@ -3188,8 +3204,18 @@ impl Writer {
         }
         let mut own: BTreeMap<String, Vec<(String, instance::Written)>> = BTreeMap::new();
         for (set, name, written) in resolved.set {
-            if let Some(props) = sets.get_mut(&set) {
-                props.remove(&name);
+            if let Some(props) = sets.get_mut(&set)
+                && let Some(typed_in) = props.remove(&name)
+                && let instance::Value::Single(v) = &written.value
+                && *v != typed_in
+            {
+                // The instance wins; say so, naming both (proposal 0070).
+                let note = format!(
+                    "{path}: ifc_properties {set}.{name} is {v}, the object's own value {typed_in} is not written"
+                );
+                if !self.notes.contains(&note) {
+                    self.notes.push(note);
+                }
             }
             self.thermal |= written.thermal;
             own.entry(set).or_default().push((name, written));

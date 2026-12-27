@@ -1343,3 +1343,45 @@ fn the_parapet_of_a_flat_roof_is_in_the_section() {
         size(false)
     );
 }
+
+/// Two slabs of one floor (library#1011): no line along the joint in plan when they have the
+/// same top and layers; a step of 2 cm, a gap, or an opening across the joint keeps it.
+#[test]
+fn slabs_that_make_one_floor_have_no_joint_line_in_plan() {
+    let Some(build) = library_build() else {
+        return;
+    };
+    if !build.join("library/objects/slab-floor-buildup").exists() {
+        return;
+    }
+    let lines = |second: serde_json::Value, offset: f64| {
+        let spec = json!({"root": build, "walls": [], "objects": [],
+            "elements": [
+                {"folder": "library/objects/slab-floor-buildup", "values": {},
+                 "inputs": {"boundary": [[0, 0], [4, 0], [4, 3], [0, 3]]}},
+                {"folder": "library/objects/slab-floor-buildup",
+                 "values": {"elevation_offset": offset}, "inputs": second}]});
+        let file = std::env::temp_dir().join(format!(
+            "opo-slabs-{}-{}.json",
+            std::process::id(),
+            (offset * 1000.0) as i64 + second.to_string().len() as i64
+        ));
+        std::fs::write(&file, spec.to_string()).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_opo"))
+            .arg("scene")
+            .arg(&file)
+            .args(["--view", "ceiling"])
+            .output()
+            .unwrap();
+        std::fs::remove_file(&file).ok();
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stdout)
+            .matches("<polyline")
+            .count()
+    };
+    let touching = json!({"boundary": [[4, 0], [8, 0], [8, 3], [4, 3]]});
+    let apart = json!({"boundary": [[4.5, 0], [8, 0], [8, 3], [4.5, 3]]});
+    assert_eq!(lines(touching.clone(), 0.0), 6, "one floor: no joint line");
+    assert_eq!(lines(touching, 0.02), 8, "a 2 cm step keeps the line");
+    assert_eq!(lines(apart, 0.0), 8, "a gap keeps both edges");
+}

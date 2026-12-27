@@ -571,6 +571,17 @@ fn environment(
     let mut ctx = serde_json::json!({
         "host": host, "level": {"elevation": 0.0, "height": 3.0}, "view": {"cut_height": 1.2}, "rules": {}, "flip": flip
     });
+    // An object that can be hosted in two walls (proposal 0072) sees defaults for the second
+    // wall and the corner when it is evaluated alone: a square outside corner, a second wall
+    // like the first.
+    if def
+        .host
+        .as_ref()
+        .is_some_and(|h| h.extra.contains_key("hosts2"))
+    {
+        ctx["host2"] = ctx["host"].clone();
+        ctx["corner"] = serde_json::json!({"angle": 90.0});
+    }
     for (k, v) in context {
         match (ctx.get_mut(k), v) {
             (Some(Json::Object(base)), Json::Object(add)) => {

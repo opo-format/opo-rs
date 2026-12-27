@@ -21,6 +21,8 @@ Added and fixed only; nothing breaks a build. Go from any 0.6.x to this version 
 
 **Curtain walls on arcs (proposal 0069, first part).** The `baseline` of a `grid` surface may be a curve of lines and arcs (each arc at most 180 degrees). The layout runs along the arc length; every cell on an arc is a flat pane between its two posts and reports `chord`, `sagitta`, `bay_angle` and `arc_length`; posts stand radially (a post at a smooth junction takes the bisector of the line and the first chord, one quarter of a bay turn); a smooth junction gets no corner post; holes and supports are not placed on an arc run. A baseline of points is unchanged.
 
+- `opo scene` plan: slabs that make one floor (same top, same layers in the same order and thickness, an edge in common) have no line along the joint. A step, a gap or different layers keep it (library#1011).
+
 **Sections: the parapet of a flat roof (#521).** The named parts of an element that are not its layers (the parapet and the upstand of a flat roof) are cut in a section and hatched by their own material. Drawing only.
 
 **Elevations and sections: windows in walls cut by a top face.** A wall cut by a top face is a difference of a difference; its openings were left out of the lines beyond a cut, so only the sills showed. They are taken together now. Faces that lie against another piece are left out more readily, which removes a slanted line across curved walls. Drawing only.

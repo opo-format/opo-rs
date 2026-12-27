@@ -41,6 +41,7 @@ pub(crate) fn place(
             symbols: Vec::new(),
             plan_cut: Vec::new(),
             void: None,
+            void2: None,
             warnings: failed,
         });
     }
@@ -117,6 +118,7 @@ pub(crate) fn place(
         symbols,
         plan_cut,
         void: void.clone(),
+        void2: None,
         warnings,
     })
 }

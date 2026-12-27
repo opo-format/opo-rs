@@ -519,3 +519,29 @@ fn alias_check_suite() {
     }
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
+
+#[test]
+fn a_rating_or_status_never_gets_a_default_value() {
+    // Proposal 0070: these properties come from what a person typed, never from the object.
+    let spec = spec_dir().join("conformance/fixtures");
+    let (resolver, ifc) = options(&spec);
+    let opts = Options::new(&resolver).with_ifc(&ifc);
+    let src = spec.join("examples/properties/property-sources");
+    let dir = copy(&src, "never-filled-in");
+    edit(&dir, |attrs| {
+        let ifc = attrs.get_mut("opo::ifc").unwrap();
+        ifc["properties"]["bsi::ifc::prop::FireRating"] = serde_json::json!("\"EI 60\"");
+        ifc["properties"]["Pset_WallCommon.Reference"] = serde_json::json!("\"\"");
+        ifc["property_sets"]["Pset_WallCommon"] =
+            serde_json::json!(["FireRating", "Reference", "Status"]);
+    });
+    let r = check_dir(&dir, &opts);
+    let never: Vec<&String> = r
+        .errors
+        .iter()
+        .filter(|e| e.contains("never fills it in"))
+        .collect();
+    assert_eq!(never.len(), 1, "{:?}", r.errors);
+    assert!(never[0].contains("FireRating"), "{:?}", never);
+    let _ = std::fs::remove_dir_all(&dir);
+}

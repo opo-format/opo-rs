@@ -37,7 +37,7 @@ Usage:
   opo ifc-objects BUILT_ROOT -o OUT_DIR [--schema ifc4x3|ifc4] [--lod low|medium|high] [--variants] [--free] [ID...]
   opo fingerprint BUILT_ROOT [-o FILE.json] [OBJECT...]
   opo changes BEFORE.json AFTER.json [-o FILE.md]
-  opo audit [--plans] [--sizes] [--scenes] [--known FILE] BUILT_ROOT [OBJECT...]
+  opo audit [--plans] [--sizes] [--pairs] [--scenes] [--known FILE] BUILT_ROOT [OBJECT...]
   opo audit --floor SPEC.json
 
 Commands:
@@ -641,8 +641,33 @@ fn walls(args: &[String]) -> Result<bool, String> {
             .get(wall)
             .ok_or_else(|| format!("an object names wall {wall}, which is not in the scene"))?;
         let provided = opo_recipe::host::provides(wdef, wev).map_err(|e| e.to_string())?;
-        // The wall's curvature where the object stands (proposal 0073).
-        let provided = {
+        // An object in two walls (proposal 0072) gets the values of the corner.
+        let wall2 = o.get("wall2").and_then(|v| v.as_u64()).map(|w| w as usize);
+        let provided = if let Some(w2) = wall2 {
+            let (wdef2, wev2) = loaded
+                .get(w2)
+                .ok_or_else(|| format!("an object names wall {w2}, which is not in the scene"))?;
+            if w2 == wall {
+                return Err("a corner object needs two different walls".into());
+            }
+            let plan = |e: &opo_recipe::Evaluation| {
+                opo_recipe::joins::WallPlan::from_evaluation(e).map_err(|e| e.to_string())
+            };
+            let (p1, p2) = (plan(wev)?, plan(wev2)?);
+            let others: Vec<opo_recipe::joins::WallPlan> = loaded
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| *i != wall && *i != w2)
+                .map(|(_, (_, e))| plan(e))
+                .collect::<Result<_, _>>()?;
+            let refs: Vec<&opo_recipe::joins::WallPlan> = others.iter().collect();
+            let facing_back = provided.get("exterior").and_then(|v| v.as_str()) == Some("back");
+            let c = opo_recipe::corner::find(&p1, &p2, facing_back, &refs)
+                .map_err(|e| e.to_string())?;
+            let h2 = opo_recipe::host::provides(wdef2, wev2).map_err(|e| e.to_string())?;
+            opo_recipe::corner::hosts(&provided, &h2, &c, facing_back)
+        } else {
+            // The wall's curvature where the object stands (proposal 0073).
             let plan =
                 opo_recipe::joins::WallPlan::from_evaluation(wev).map_err(|e| e.to_string())?;
             let at = o.get("at").and_then(|v| v.as_f64()).unwrap_or(0.0);
@@ -668,13 +693,18 @@ fn walls(args: &[String]) -> Result<bool, String> {
             }
         };
         let at = o.get("at").and_then(|v| v.as_f64()).unwrap_or(0.0);
-        hosted.push((slot, wall, at));
+        hosted.push((slot, wall, at, wall2));
     }
     let refs: Vec<_> = loaded.iter().map(|(d, e)| (d, e)).collect();
     let placed: Vec<_> = hosted
         .iter()
-        .map(|(slot, wall, at)| {
-            opo_render::PlacedObject::new(&distinct[*slot].0, &distinct[*slot].1, *wall, *at)
+        .map(|(slot, wall, at, wall2)| {
+            let p =
+                opo_render::PlacedObject::new(&distinct[*slot].0, &distinct[*slot].1, *wall, *at);
+            match wall2 {
+                Some(w2) => p.with_second_wall(*w2),
+                None => p,
+            }
         })
         .collect();
     let svg = opo_render::scene_plan_svg(&refs, &placed, lod, scale).map_err(|e| e.to_string())?;
@@ -1163,11 +1193,7 @@ fn scene_section(args: &[String]) -> Result<bool, String> {
     let mut hosted_at = Vec::new();
     for (o, t) in hosted_specs.iter().zip(&hosted_types) {
         let wall = o["wall"].as_u64().unwrap_or(0) as usize;
-        let host = walls
-            .get(wall)
-            .ok_or_else(|| format!("an object names wall {wall}, which is not in the scene"))?
-            .provides()
-            .map_err(|e| e.to_string())?;
+        let (host, wall2) = hosting::wall_host(&walls, o, wall)?;
         hosted_evaluated.push(
             t.evaluate_in(
                 &lib,
@@ -1186,16 +1212,20 @@ fn scene_section(args: &[String]) -> Result<bool, String> {
             ),
             _ => opo_engine::Anchor::Start,
         };
-        hosted_at.push((wall, f("at"), f("height"), f("offset"), from));
+        hosted_at.push((wall, f("at"), f("height"), f("offset"), from, wall2));
     }
     let placements: Vec<_> = hosted_evaluated
         .iter()
         .zip(&hosted_at)
-        .map(|(e, (wall, at, height, offset, from))| {
-            opo_engine::Placement::new(e, *wall, *at)
+        .map(|(e, (wall, at, height, offset, from, wall2))| {
+            let p = opo_engine::Placement::new(e, *wall, *at)
                 .with_from(*from)
                 .with_height(*height)
-                .with_offset(*offset)
+                .with_offset(*offset);
+            match wall2 {
+                Some(w2) => p.with_second_wall(*w2),
+                None => p,
+            }
         })
         .collect();
     // Objects in a roof, slab or covering (proposals 0048 and 0061): they cut their host.
@@ -1832,6 +1862,10 @@ fn exact(args: &[String]) -> Result<bool, String> {
     let (area_objects, objects): (Vec<_>, Vec<_>) = list("objects")
         .into_iter()
         .partition(|o| o.get("element").is_some());
+    // An object with neither `wall` nor `element` stands free, at `at` as [x, y] (an object
+    // that opens a slab: proposal 0068). It is written to IFC where it stands.
+    let (objects, free_objects): (Vec<_>, Vec<_>) =
+        objects.into_iter().partition(|o| o.get("wall").is_some());
     let object_types = objects
         .iter()
         .map(|o| lib.load(&folder(o)?).map_err(|e| e.to_string()))
@@ -1843,11 +1877,7 @@ fn exact(args: &[String]) -> Result<bool, String> {
             .get("wall")
             .and_then(|v| v.as_u64())
             .ok_or("each object needs a wall")? as usize;
-        let host = walls
-            .get(wall)
-            .ok_or_else(|| format!("an object names wall {wall}, which is not in the scene"))?
-            .provides()
-            .map_err(|e| e.to_string())?;
+        let (host, wall2) = hosting::wall_host(&walls, o, wall)?;
         evaluated.push(
             t.evaluate_in(
                 &lib,
@@ -1872,16 +1902,20 @@ fn exact(args: &[String]) -> Result<bool, String> {
                 return Err(format!("`from` is start, end or vertex, not `{other}`"));
             }
         };
-        at.push((wall, f("at"), f("height"), f("offset"), from));
+        at.push((wall, f("at"), f("height"), f("offset"), from, wall2));
     }
     let placements: Vec<_> = evaluated
         .iter()
         .zip(&at)
-        .map(|(e, (wall, at, height, offset, from))| {
-            opo_engine::Placement::new(e, *wall, *at)
+        .map(|(e, (wall, at, height, offset, from, wall2))| {
+            let p = opo_engine::Placement::new(e, *wall, *at)
                 .with_from(*from)
                 .with_height(*height)
-                .with_offset(*offset)
+                .with_offset(*offset);
+            match wall2 {
+                Some(w2) => p.with_second_wall(*w2),
+                None => p,
+            }
         })
         .collect();
     let wall_refs: Vec<_> = walls.iter().collect();
@@ -1975,6 +2009,24 @@ fn exact(args: &[String]) -> Result<bool, String> {
         })
         .collect();
     let element_refs: Vec<_> = elements.iter().collect();
+    let free_types = free_objects
+        .iter()
+        .map(|o| lib.load(&folder(o)?).map_err(|e| e.to_string()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let free_evaluated = free_objects
+        .iter()
+        .zip(&free_types)
+        .map(|(o, t)| {
+            t.evaluate_in(
+                &lib,
+                &obj(o.get("values")),
+                &obj(o.get("inputs")),
+                None,
+                &context,
+            )
+            .map_err(|e| e.to_string())
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     let text = if out
         .as_ref()
         .is_some_and(|f| f.extension().is_some_and(|x| x.eq_ignore_ascii_case("ifc")))
@@ -1990,10 +2042,21 @@ fn exact(args: &[String]) -> Result<bool, String> {
             .iter()
             .map(|p| opo_ifc::Hosted::new(*p))
             .collect();
-        let free: Vec<_> = elements
+        let mut free: Vec<_> = elements
             .iter()
             .map(|e| opo_ifc::Free::new(e, [0.0, 0.0]))
             .collect();
+        // Areas name their host by its place among the elements, so the free objects follow.
+        for (o, e) in free_objects.iter().zip(&free_evaluated) {
+            let at = match o.get("at").and_then(|v| v.as_array()).map(Vec::as_slice) {
+                Some([x, y]) => [x.as_f64().unwrap_or(0.0), y.as_f64().unwrap_or(0.0)],
+                _ => return Err("an object that stands free needs `at` as [x, y]".into()),
+            };
+            let f = |k: &str| o.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let mut free_one = opo_ifc::Free::new(e, at).with_rotation(f("angle"));
+            free_one.height = f("elevation");
+            free.push(free_one);
+        }
         let areas: Vec<_> = area_placements
             .iter()
             .map(|a| {
@@ -2007,6 +2070,12 @@ fn exact(args: &[String]) -> Result<bool, String> {
         opo_ifc::write_scene_with_areas(&walls, &hosted, &free, &[], &areas, &options)
             .map_err(|e| e.to_string())?
     } else {
+        if !free_objects.is_empty() {
+            return Err(
+                "objects that stand free (no `wall`, no `element`) are written to IFC only: use -o FILE.ifc"
+                    .into(),
+            );
+        }
         let scene = opo_engine::build_scene_with(
             &opo_engine::SceneInput::new(lod)
                 .with_walls(&wall_refs)
@@ -2412,7 +2481,7 @@ fn coverage(args: &[String]) -> Result<bool, String> {
     Ok(cov.unknown.is_empty())
 }
 
-/// `opo audit [--plans] [--sizes] [--scenes] [--known FILE] BUILT_ROOT [OBJECT...]`: see [`audit::run`].
+/// `opo audit [--plans] [--sizes] [--pairs] [--scenes] [--known FILE] BUILT_ROOT [OBJECT...]`: see [`audit::run`].
 /// `opo fingerprint BUILT_ROOT [-o FILE.json] [OBJECT...]`.
 fn fingerprint(args: &[String]) -> Result<bool, String> {
     let (mut out, mut rest) = (None::<PathBuf>, Vec::new());
@@ -2470,6 +2539,7 @@ fn audit(args: &[String]) -> Result<bool, String> {
     let sizes = args.iter().any(|a| a == "--sizes");
     let ports = args.iter().any(|a| a == "--ports");
     let lods = args.iter().any(|a| a == "--lods");
+    let pairs = args.iter().any(|a| a == "--pairs");
     let scenes = args.iter().any(|a| a == "--scenes");
     let args: Vec<String> = args
         .iter()
@@ -2478,6 +2548,7 @@ fn audit(args: &[String]) -> Result<bool, String> {
                 && *a != "--sizes"
                 && *a != "--ports"
                 && *a != "--lods"
+                && *a != "--pairs"
                 && *a != "--scenes"
         })
         .cloned()
@@ -2509,6 +2580,7 @@ fn audit(args: &[String]) -> Result<bool, String> {
             sizes,
             ports,
             lods,
+            pairs,
         },
         scenes,
         known_path.as_deref().map(Path::new),
