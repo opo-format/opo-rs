@@ -1021,6 +1021,22 @@ pub fn write_scene_with_areas(
                 true,
             )?;
         }
+        // An object in two walls is one element: the second wall gets an opening of its own
+        // that nothing fills (proposal 0072).
+        if let (Some(w2), Some(void2)) = (p.wall2, &so.void2) {
+            let (wall2_id, _) = wall_ids[w2].clone();
+            let opening_pl = w.add(format!("IFCLOCALPLACEMENT({storey_pl},{wcs})"));
+            write_openings(
+                &mut w,
+                &body_ctx,
+                &format!("{path}/wall2"),
+                &wall2_id,
+                &id,
+                void2,
+                &opening_pl,
+                false,
+            )?;
+        }
     }
 
     // The hosts that hold objects: each one's scene, in its own coordinates, with the objects

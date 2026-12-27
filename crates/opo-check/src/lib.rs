@@ -526,6 +526,15 @@ fn names(def: &TypeDefinition, errs: &mut Vec<String>) {
     // The inputs an object accepts through its interface (they may be null).
     known.extend(def.interface.iter().flat_map(|i| i.inputs.iter().cloned()));
     known.extend(CONTEXT_ROOTS.iter().map(|s| s.to_string()));
+    // An object that can be hosted in two walls also sees the second wall and the corner
+    // (proposal 0072).
+    if def
+        .host
+        .as_ref()
+        .is_some_and(|h| h.extra.contains_key("hosts2"))
+    {
+        known.extend(["host2".to_string(), "corner".to_string()]);
+    }
     known.extend(Op::ALL.iter().map(|o| o.name().to_string()));
     let mut n = Names { known, errs };
     let none = HashSet::new();
