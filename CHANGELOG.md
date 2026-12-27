@@ -8,6 +8,8 @@ For a longer walk through a move, see [upgrading-the-engine.md](https://github.c
 
 ## Unreleased
 
+**Holes on curved roofs (engine only).** `overlap_area` accepts a closed curve (lines and arcs) as an argument, taken as its polygon of chords; a curved upright prism less a plane or cone cutter and any number of upright hole prisms has an exact volume and a display mesh. Nothing changes in the API.
+
 **Elevations of a whole scene (drawing tool only).** `opo section SPEC.json --side north|south|east|west|DEGREES [-o FILE.svg]` draws the outside of the scene seen from that side, with hidden lines removed: walls, openings with their doors and windows, slabs, roofs and what stands free, at any angle (the angle is the way the face looks, counter-clockwise from east). It is the section pipeline with the plane outside the building. Nothing changes in the engine API or the standard.
 
 ## 0.6.4
