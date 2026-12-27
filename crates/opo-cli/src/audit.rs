@@ -420,6 +420,102 @@ pub(crate) fn variants(obj: &opo_engine::Object) -> Vec<(String, Map<String, Val
     out
 }
 
+/// Rows (one value index per parameter) that together contain every pair of values of two
+/// different parameters at least once, given how many values each parameter has. Built greedily
+/// from the first pair still uncovered, in a fixed order.
+fn pairwise_rows(sizes: &[usize]) -> Vec<Vec<usize>> {
+    let n = sizes.len();
+    let mut todo: std::collections::BTreeSet<(usize, usize, usize, usize)> = Default::default();
+    for i in 0..n {
+        for j in i + 1..n {
+            for a in 0..sizes[i] {
+                for b in 0..sizes[j] {
+                    todo.insert((i, a, j, b));
+                }
+            }
+        }
+    }
+    let mut rows = Vec::new();
+    while let Some(&(i0, a0, j0, b0)) = todo.iter().next() {
+        let mut row: Vec<Option<usize>> = vec![None; n];
+        row[i0] = Some(a0);
+        row[j0] = Some(b0);
+        for k in 0..n {
+            if row[k].is_some() {
+                continue;
+            }
+            let mut best = (0_usize, 0_usize);
+            for v in 0..sizes[k] {
+                let gain = (0..n)
+                    .filter_map(|m| row[m].map(|x| (m, x)))
+                    .filter(|(m, x)| {
+                        if *m < k {
+                            todo.contains(&(*m, *x, k, v))
+                        } else {
+                            todo.contains(&(k, v, *m, *x))
+                        }
+                    })
+                    .count();
+                if gain > best.0 {
+                    best = (gain, v);
+                }
+            }
+            row[k] = Some(best.1);
+        }
+        let row: Vec<usize> = row.into_iter().map(|x| x.unwrap_or(0)).collect();
+        for i in 0..n {
+            for j in i + 1..n {
+                todo.remove(&(i, row[i], j, row[j]));
+            }
+        }
+        rows.push(row);
+    }
+    rows
+}
+
+/// A set of option combinations that covers every pair of option values of two different
+/// parameters at least once (a pairwise set): a fault that needs two options at the same time
+/// shows in one of them, without building every combination. Each value of a parameter is its
+/// default (left out of the row), one of its options, or the opposite of a switch. Lengths are
+/// not varied. The rows are built greedily and in a fixed order, so a run can be repeated.
+pub(crate) fn pair_variants(obj: &opo_engine::Object) -> Vec<(String, Map<String, Value>)> {
+    // Per parameter: its name and its values (None is the default).
+    let mut domains: Vec<(String, Vec<Option<Value>>)> = Vec::new();
+    for p in obj.parameters() {
+        let mut vals: Vec<Option<Value>> = vec![None];
+        for o in &p.options {
+            if Some(o) != p.default.as_str().map(|d| d.to_string()).as_ref() {
+                vals.push(Some(json!(o)));
+            }
+        }
+        if p.kind == "boolean" || p.kind == "bool" {
+            vals.push(Some(json!(!p.default.as_bool().unwrap_or(false))));
+        }
+        if vals.len() > 1 {
+            domains.push((p.name.clone(), vals));
+        }
+    }
+    let sizes: Vec<usize> = domains.iter().map(|d| d.1.len()).collect();
+    let mut out = Vec::new();
+    for row in pairwise_rows(&sizes) {
+        let row: Vec<Option<usize>> = row.into_iter().map(Some).collect();
+        let mut label = Vec::new();
+        let mut values = Map::new();
+        for (k, v) in row.iter().enumerate() {
+            if let Some(Some(val)) = v.and_then(|x| domains[k].1.get(x)) {
+                label.push(format!(
+                    "{}={}",
+                    domains[k].0,
+                    val.to_string().trim_matches('"')
+                ));
+                values.insert(domains[k].0.clone(), val.clone());
+            }
+        }
+        out.push((format!("pair[{}]", label.join(",")), values));
+    }
+    out
+}
+
 /// Each length at half and at twice its default (kept within its limits), one at a time: the
 /// extremes of a realistic size.
 fn size_variants(obj: &opo_engine::Object) -> Vec<(String, Map<String, Value>)> {
@@ -2132,6 +2228,8 @@ pub struct Checks {
     pub ports: bool,
     /// Compare the levels of detail with each other.
     pub lods: bool,
+    /// Audit a pairwise set of option combinations instead of each option alone.
+    pub pairs: bool,
 }
 
 /// Audit the built objects under `root/library/objects` (all, or those named).
@@ -2151,6 +2249,7 @@ pub fn run(
         sizes,
         ports,
         lods,
+        pairs,
     } = checks;
     let use_known = known.is_some();
     let known = match known {
@@ -2197,6 +2296,8 @@ pub fn run(
         let (mut refused, mut audited_variants) = (0_usize, 0_usize);
         for (variant, values) in if sizes {
             size_variants(&obj)
+        } else if pairs {
+            pair_variants(&obj)
         } else {
             variants(&obj)
         } {
@@ -2404,6 +2505,23 @@ mod tests {
         assert_eq!(hit.len(), 1);
         assert!((hit[0].1["m3"].as_f64().unwrap() - 0.5).abs() < 1e-9);
         assert!(found(apart).is_empty());
+    }
+
+    #[test]
+    fn a_pairwise_set_covers_every_pair_of_values_and_is_smaller_than_all_combinations() {
+        let sizes = [3, 2, 4, 2, 3];
+        let rows = pairwise_rows(&sizes);
+        for i in 0..sizes.len() {
+            for j in i + 1..sizes.len() {
+                for a in 0..sizes[i] {
+                    for b in 0..sizes[j] {
+                        assert!(rows.iter().any(|r| r[i] == a && r[j] == b), "{i}{a} {j}{b}");
+                    }
+                }
+            }
+        }
+        assert!(rows.len() < 3 * 2 * 4 * 2 * 3 / 2, "{} rows", rows.len());
+        assert_eq!(pairwise_rows(&[]), Vec::<Vec<usize>>::new());
     }
 
     #[test]
