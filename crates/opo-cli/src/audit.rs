@@ -128,7 +128,7 @@ pub(crate) fn pieces(b: &Body) -> Option<Vec<Convex>> {
             .iter()
             .find_map(|k| loft_pieces(sections, *k).and_then(|p| checked(b, p))),
         // A spiral step (proposal 0063) as the hulls of its slices of at most 5, 2 or 1 degree.
-        Body::SpiralStep { .. } => [5.0, 2.0, 1.0]
+        Body::SpiralStep { .. } => [1.0, 2.0, 5.0]
             .iter()
             .find_map(|d| spiral_step_pieces(b, *d).and_then(|p| checked(b, p))),
         _ => convex::from_body(b).or_else(|| convex::from_body(&b.faceted(32))),
