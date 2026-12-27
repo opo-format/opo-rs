@@ -903,7 +903,7 @@ impl Runner<'_> {
         }
         // Holes are read after the edits, against the merged cells (proposal 0029 §3).
         if let Some(h) = arg("holes") {
-            g.apply_holes(&senv.eval(h, &at("holes"))?);
+            g.apply_holes(&senv.eval(h, &at("holes"))?)?;
         }
         let join = match arg("join") {
             Some(j) => match senv.eval(j, &at("join"))? {
