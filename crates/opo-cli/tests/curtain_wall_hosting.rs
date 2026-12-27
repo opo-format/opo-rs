@@ -159,12 +159,46 @@ fn a_door_close_to_a_corner_post_gives_a_warning() {
     );
 }
 
+fn gable(spec: &mut Value) {
+    spec["elements"][0]["values"]["storey_height"] = json!(3.6);
+    spec["elements"][0]["inputs"]["surface"] = json!({"face":
+        [[0, 0, 0], [4.8, 0, 0], [4.8, 0, 2.4], [2.4, 0, 3.6], [0, 0, 2.4]]});
+}
+
 #[test]
-fn a_curtain_wall_drawn_as_a_face_refuses_a_hosted_object_with_a_message() {
+fn a_door_off_the_middle_of_a_gable_has_posts_and_the_panes_follow_the_slope() {
+    let Some(root) = library_build() else { return };
+    let mut spec = scene(&root, json!([[0, 0], [4.8, 0]]), json!([door(1.5)]));
+    gable(&mut spec);
+    // The glass ends at the jambs (1.05 and 1.95): no pane is cut across them.
+    let svg = run(&["scene", "--view", "plan"], &spec, "gable").unwrap();
+    assert!(svg.contains("L1.05 0.006"), "no glass ending at 1.05 m");
+    assert!(svg.contains("M1.95 -0.006"), "no glass starting at 1.95 m");
+    let ifc = run(&["exact"], &spec, "ifc").unwrap();
+    assert!(ifc.contains("IFCDOOR(") && ifc.contains("IFCRELAGGREGATES"));
+}
+
+#[test]
+fn a_door_whose_head_reaches_the_sloping_edge_is_refused() {
+    let Some(root) = library_build() else { return };
+    // 0.9 m wide at 0.5 m: its head corner at 0.05 m is above the eaves line (2.425 m).
+    let mut spec = scene(
+        &root,
+        json!([[0, 0], [4.8, 0]]),
+        json!([{"folder": "library/objects/door-single-swing", "curtain_wall": 0, "at": 0.5,
+            "values": {"nominal_height": 2.45}}]),
+    );
+    gable(&mut spec);
+    let e = run(&["scene", "--view", "plan"], &spec, "high").unwrap_err();
+    assert!(e.contains("sloping edge"), "{e}");
+}
+
+#[test]
+fn a_leaning_face_refuses_a_hosted_object_with_a_message() {
     let Some(root) = library_build() else { return };
     let mut spec = scene(&root, json!([[0, 0], [4.8, 0]]), json!([door(2.4)]));
     spec["elements"][0]["inputs"]["surface"] =
-        json!({"face": [[0, 0, 0], [4.8, 0, 0], [4.8, 0, 3.3], [0, 0, 2.4]]});
-    let e = run(&["scene", "--view", "plan"], &spec, "face").unwrap_err();
-    assert!(e.contains("drawn as a face"), "{e}");
+        json!({"face": [[0, 0, 0], [4.8, 0, 0], [4.8, 1.0, 3.0], [0, 1.0, 3.0]]});
+    let e = run(&["scene", "--view", "plan"], &spec, "lean").unwrap_err();
+    assert!(e.contains("not an upright face"), "{e}");
 }
