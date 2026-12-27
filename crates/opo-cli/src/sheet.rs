@@ -671,6 +671,8 @@ struct Drawn<'a> {
     wall_lines: Vec<SheetLines>,
     /// The objects placed in ceilings, as lines of their own class.
     objects: Vec<SheetLines>,
+    /// The texts of the objects on the floor (the numbers of the steps of a stair).
+    texts: Vec<opo_render::SheetText>,
     extent: Option<[[f64; 2]; 2]>,
 }
 
@@ -687,6 +689,7 @@ impl<'a> Drawn<'a> {
             cut,
         } = *i;
         let mut layers = Vec::new();
+        let mut texts: Vec<opo_render::SheetText> = Vec::new();
         let mut ceiling = Vec::new();
         let mut objects = Vec::new();
         let mut extent = None;
@@ -1110,13 +1113,14 @@ impl<'a> Drawn<'a> {
                 let element = walls.len() + elements.len() + wall_objects.len() + j;
                 // The plan of the floor the object stands on, or, for a stair that arrives at
                 // this floor, what is seen down the opening (proposal 0057).
-                let (cut_parts, h, symbols, projects) = if *above {
+                let (cut_parts, h, symbols, projects, plan_texts) = if *above {
                     let pa = ev.plan_above(lod).map_err(|e| e.to_string())?;
                     (
                         pa.cut,
                         pa.cut_height.unwrap_or(cut),
                         pa.symbols,
                         ev.plan_above_projects(lod),
+                        pa.texts,
                     )
                 } else {
                     (
@@ -1124,8 +1128,18 @@ impl<'a> Drawn<'a> {
                         ev.plan_cut_height(lod).unwrap_or(cut),
                         ev.plan_symbols(lod).map_err(|e| e.to_string())?,
                         ev.plan_projects(lod),
+                        ev.plan_texts(lod).map_err(|e| e.to_string())?,
                     )
                 };
+                for t in &plan_texts {
+                    let q = flat([t.at[0], t.at[1], 0.0]);
+                    extend(&mut extent, [q[0], q[1]]);
+                    texts.push(opo_render::SheetText {
+                        value: t.value.clone(),
+                        at: [q[0], q[1]],
+                        height_mm: t.height_mm,
+                    });
+                }
                 for (k, part) in cut_parts.iter().enumerate() {
                     let shape = cut_shape(pieces(&part.body.mapped(&flat)), h);
                     if !shape.0.is_empty() {
@@ -1201,6 +1215,7 @@ impl<'a> Drawn<'a> {
             over,
             wall_lines,
             objects,
+            texts,
             extent,
         })
     }
@@ -1231,6 +1246,7 @@ impl<'a> Drawn<'a> {
                 layers: self.layers,
                 lines,
                 extent: self.extent,
+                texts: self.texts,
             },
             scale,
         )

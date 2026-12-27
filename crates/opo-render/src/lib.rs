@@ -11,7 +11,7 @@
 //! paper metres) and multiplied by the scale.
 
 mod sheet;
-pub use sheet::{PlanSheet, SheetLayer, SheetLines, plan_sheet_svg};
+pub use sheet::{PlanSheet, SheetLayer, SheetLines, SheetText, plan_sheet_svg};
 
 use std::fmt::Write as _;
 

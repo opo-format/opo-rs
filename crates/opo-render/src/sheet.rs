@@ -45,6 +45,17 @@ pub struct SheetLines {
     pub polylines: Vec<Vec<[f64; 2]>>,
 }
 
+/// A text on a plan sheet, such as the number of a step.
+#[derive(Debug, Clone)]
+pub struct SheetText {
+    /// What is written.
+    pub value: String,
+    /// The centre of the text in world coordinates, in metres.
+    pub at: [f64; 2],
+    /// The height of the letters on paper, in millimetres of the printed sheet.
+    pub height_mm: f64,
+}
+
 /// A plan sheet (see the module).
 #[derive(Debug, Clone, Default)]
 pub struct PlanSheet<'a> {
@@ -59,6 +70,8 @@ pub struct PlanSheet<'a> {
     /// sheets of one scene given the same extent have the same frame, so one lies over the
     /// other.
     pub extent: Option<[[f64; 2]; 2]>,
+    /// The texts, drawn over the lines.
+    pub texts: Vec<SheetText>,
 }
 
 /// Draw a plan sheet at a drawing scale (1:`scale`). Coordinates are the world's: x to the
@@ -113,6 +126,23 @@ pub fn plan_sheet_svg(sheet: &PlanSheet<'_>, scale: f64) -> String {
         );
     }
     draw_lines(&sheet.lines, scale, &mut body, &mut bounds);
+    for t in &sheet.texts {
+        bounds.add(t.at);
+        let size = (t.height_mm / 1000.0 * scale).max(1e-4);
+        let escaped = t
+            .value
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;");
+        writeln!(
+            body,
+            "<text x=\"{}\" y=\"{}\" font-family=\"sans-serif\" font-size=\"{}\" text-anchor=\"middle\" dominant-baseline=\"central\">{escaped}</text>",
+            n(t.at[0]),
+            n(-t.at[1]),
+            n(size)
+        )
+        .unwrap();
+    }
     let mut out = String::new();
     if !defs.is_empty() {
         writeln!(out, "<defs>\n{defs}</defs>").unwrap();

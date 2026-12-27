@@ -771,3 +771,21 @@ fn a_stair_arriving_at_the_floor_has_no_dashed_steps() {
         "the plan from above has dashed lines"
     );
 }
+
+/// The texts of an object's plan (the numbers of the steps, `UP`) are on the scene plan.
+#[test]
+fn the_step_numbers_of_a_stair_are_on_the_scene_plan() {
+    let Some(build) = library_build() else {
+        return;
+    };
+    let spec = json!({
+        "root": build,
+        "objects": [{"folder": "library/objects/stair-straight",
+                     "values": {"going_mode": "fixed", "going": 0.22},
+                     "at": [1.0, 6.0], "angle": 0.0}],
+        "context": {"level_elevation": 0.0, "level_height": 3.0, "cut_height": 1.2},
+    });
+    let svg = plan("stair-numbers", &spec);
+    assert!(svg.contains(">1</text>") && svg.contains(">16</text>"));
+    assert!(svg.contains(">UP</text>"));
+}
