@@ -1236,6 +1236,16 @@ fn scene_section(args: &[String]) -> Result<bool, String> {
             .with_area_objects(&area_placements),
     )
     .map_err(|e| e.to_string())?;
+    for (i, w) in scene.walls.iter().enumerate() {
+        for n in &w.notes {
+            let kind = if n.ends_with("does not fit") {
+                "warning"
+            } else {
+                "note"
+            };
+            eprintln!("{kind}: wall {}: {n}", i + 1);
+        }
+    }
     // The view: for x, (u, v) = (-y, z) looking towards +x; for y, (x, z).
     let (n, c) = if axis == 'x' {
         ([1.0, 0.0, 0.0], at)
@@ -1940,6 +1950,17 @@ fn exact(args: &[String]) -> Result<bool, String> {
         for w in scene.objects.iter().flat_map(|o| &o.warnings) {
             eprintln!("warning: {w}");
         }
+        for (i, w) in scene.walls.iter().enumerate() {
+            for n in &w.notes {
+                let kind = if n.ends_with("does not fit") {
+                    "warning"
+                } else {
+                    "note"
+                };
+                eprintln!("{kind}: wall {}: {n}", i + 1);
+            }
+        }
+
         serde_json::to_string_pretty(&scene).map_err(|e| e.to_string())?
     };
     match out {

@@ -162,6 +162,17 @@ pub fn run(
     }
     .run(def, &input.values, &input.inputs)?;
     let mut found = warnings.into_inner();
+    // What the caller gave this object itself and it does not declare: ignored, but said, so
+    // a misspelt value (`top_shape` for `outline_mode`) does not pass without a word.
+    let id = &def.object.id;
+    found.extend(unknown_arguments(
+        id,
+        "the caller",
+        id,
+        def,
+        &input.values,
+        &input.inputs,
+    ));
     found.dedup();
     ev.warnings = found;
     ev.flat_solids = input.flat_solids;
@@ -236,6 +247,10 @@ fn close_flat_solids(def: &TypeDefinition, ev: &mut Evaluation) -> Result<(), Er
             };
             let kind = match body {
                 Body::Difference { .. } => "difference",
+                // Closed solids already (falls_solid): nothing to work out.
+                Body::Union { of } if of.iter().all(|b| matches!(b, Body::FlatSolid { .. })) => {
+                    continue;
+                }
                 Body::Union { of } if !of.is_empty() => "union",
                 _ => continue,
             };
@@ -291,6 +306,18 @@ fn closest<'a>(name: &str, declared: &[&'a str]) -> Option<&'a str> {
                 || (d.len() >= 3 && name.contains(*d))
         })
         .min_by_key(|d| distance(name, d))
+}
+
+/// The values and inputs an application gives an object that it does not declare, one warning
+/// for each, naming the object, the wrong name and the closest declared one (the same
+/// warnings an evaluation of the object carries).
+pub fn unknown_names(
+    def: &TypeDefinition,
+    values: &Map<String, Json>,
+    inputs: &Map<String, Json>,
+) -> Vec<String> {
+    let id = &def.object.id;
+    unknown_arguments(id, "the caller", id, def, values, inputs)
 }
 
 /// The values and inputs given to a nested object that it does not declare: a value must be
@@ -598,7 +625,9 @@ impl Env for StepEnv<'_> {
             ),
             _ => {
                 self.runner.deprecated(op);
-                ops::apply(op, self.plane, &args)
+                let r = ops::apply(op, self.plane, &args);
+                self.runner.step_warnings();
+                r
             }
         };
         Some(result.map_err(|e| opo_feel::Error::Eval(e.to_string())))
@@ -634,6 +663,17 @@ impl Runner<'_> {
                  deprecated and may be removed in a later release",
                 self.owner
             );
+            let mut all = self.warnings.borrow_mut();
+            if !all.contains(&w) {
+                all.push(w);
+            }
+        }
+    }
+
+    /// Takes the warnings the step just run left (`falls_solid`) into the evaluation's.
+    fn step_warnings(&self) {
+        for w in ops::take_step_warnings() {
+            let w = format!("{}: {w}", self.owner);
             let mut all = self.warnings.borrow_mut();
             if !all.contains(&w) {
                 all.push(w);
@@ -765,8 +805,9 @@ impl Runner<'_> {
                         });
                     }
                     self.deprecated(op);
-                    ops::apply(op, plane, &values)
-                        .map_err(|e| Error::Op(format!("{}: {e}", at(""))))?
+                    let made = ops::apply(op, plane, &values);
+                    self.step_warnings();
+                    made.map_err(|e| Error::Op(format!("{}: {e}", at(""))))?
                 }
             };
             geometry.insert(step.id.clone(), value);

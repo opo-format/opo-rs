@@ -3760,7 +3760,9 @@ type Indexed = (Vec<[f64; 2]>, Vec<Vec<usize>>);
 fn indexed(l: &Loop, local: &impl Fn([f64; 3]) -> [f64; 2]) -> Option<Indexed> {
     let mut points: Vec<[f64; 2]> = Vec::new();
     let mut segments = Vec::new();
-    let close = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]) < 1e-9;
+    // Points within 0.01 mm are one point: the engine's own arithmetic leaves jogs of a few
+    // micrometres in a profile, and a zero-length edge breaks some readers' boolean cuts.
+    let close = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]) < 1e-5;
     let at = |p: [f64; 2], points: &mut Vec<[f64; 2]>| -> usize {
         match points.last() {
             Some(&q) if close(p, q) => points.len() - 1,
@@ -3812,7 +3814,67 @@ fn indexed(l: &Loop, local: &impl Fn([f64; 3]) -> [f64; 2]) -> Option<Indexed> {
             }
         }
     }
+    merge_collinear(&mut points, &mut segments);
     (!segments.is_empty()).then_some((points, segments))
+}
+
+/// Joins two straight segments that meet on one line and run the same way into one segment,
+/// so a profile has no needless vertex (within 0.01 mm of the line). A wall outline that goes
+/// on in a straight line past a join has such a vertex; it makes the OpenCascade kernel of
+/// IfcOpenShell fail a boolean cut (the wall comes back uncut), and it adds nothing to the
+/// shape. The points no segment uses any more are dropped.
+fn merge_collinear(points: &mut Vec<[f64; 2]>, segments: &mut Vec<Vec<usize>>) {
+    // A straight segment from a point to itself (two corners within 0.01 mm) has no length.
+    segments.retain(|s| !(s.len() == 2 && s[0] == s[1]));
+    loop {
+        let n = segments.len();
+        let mut found = None;
+        for i in 0..n {
+            let j = (i + 1) % n;
+            if i == j || segments[i].len() != 2 || segments[j].len() != 2 {
+                continue;
+            }
+            let (a, b, c) = (segments[i][0], segments[i][1], segments[j][1]);
+            if segments[j][0] != b || a == c {
+                continue;
+            }
+            let u = [points[b][0] - points[a][0], points[b][1] - points[a][1]];
+            let v = [points[c][0] - points[b][0], points[c][1] - points[b][1]];
+            let ac = [points[c][0] - points[a][0], points[c][1] - points[a][1]];
+            let len = ac[0].hypot(ac[1]);
+            let off = (ac[0] * u[1] - ac[1] * u[0]).abs();
+            let dot = u[0] * v[0] + u[1] * v[1];
+            // b lies within 0.01 mm of the line from a to c, and between them.
+            if len > 0.0 && off <= 1e-5 * len && dot > 0.0 {
+                found = Some((i, j, c));
+                break;
+            }
+        }
+        let Some((i, j, c)) = found else { break };
+        segments[i][1] = c;
+        segments.remove(j);
+    }
+    // Drop the points that no segment uses, and renumber.
+    let mut used = vec![false; points.len()];
+    for s in segments.iter() {
+        for &k in s {
+            used[k] = true;
+        }
+    }
+    let mut new_index = vec![0usize; points.len()];
+    let mut kept = Vec::new();
+    for (k, p) in points.iter().enumerate() {
+        if used[k] {
+            new_index[k] = kept.len();
+            kept.push(*p);
+        }
+    }
+    for s in segments.iter_mut() {
+        for k in s.iter_mut() {
+            *k = new_index[*k];
+        }
+    }
+    *points = kept;
 }
 
 /// Whether a rational quadratic span is a circular arc: its control triangle is isosceles
@@ -4264,6 +4326,32 @@ fn unit(a: [f64; 3]) -> Option<[f64; 3]> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_needless_vertex_in_a_profile_is_dropped() {
+        // Three points on one line (the middle one 0.8 micrometres off it) are one segment.
+        let mut points = vec![
+            [0.0, 0.0],
+            [0.0276, 0.0],
+            [0.125, 3.5e-6],
+            [0.125, 1.0],
+            [0.0, 1.0],
+        ];
+        let mut segments = vec![vec![0, 1], vec![1, 2], vec![2, 3], vec![3, 4], vec![4, 0]];
+        merge_collinear(&mut points, &mut segments);
+        assert_eq!(points.len(), 4, "{points:?}");
+        assert_eq!(segments.len(), 4, "{segments:?}");
+        // A corner stays a corner.
+        let mut points = vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        let mut segments = vec![vec![0, 1], vec![1, 2], vec![2, 3], vec![3, 0]];
+        merge_collinear(&mut points, &mut segments);
+        assert_eq!((points.len(), segments.len()), (4, 4));
+        // A segment from a point to itself is dropped.
+        let mut points = vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        let mut segments = vec![vec![0, 1], vec![1, 1], vec![1, 2], vec![2, 3], vec![3, 0]];
+        merge_collinear(&mut points, &mut segments);
+        assert_eq!((points.len(), segments.len()), (4, 4));
+    }
+
     use super::*;
 
     /// A file with one proxy element made of the given solids.

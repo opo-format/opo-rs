@@ -6,6 +6,12 @@ The rules for what is listed and when it may break are in [BREAKING-CHANGES.md](
 
 For a longer walk through a move, see [upgrading-the-engine.md](https://github.com/opo-format/opo/blob/main/docs/applications/upgrading-the-engine.md) in the standard.
 
+## Unreleased
+
+Added only; nothing breaks a build.
+
+- `Object::unknown_names(values, inputs)` (and `opo_recipe::unknown_names`): the values and inputs an application gives an object that it does not declare, as warnings that name the object, the wrong name and the closest declared one. An evaluation carries the same warnings in `Evaluated::warnings()`; before, a misspelt value (`top_shape` for `outline_mode`) was ignored without a word at the top level (a nested object already got the warning). `opo scene`, `section`, `render --in` and `exact` print them on standard error.
+
 ## 0.6.2
 
 No change to the Rust API that breaks a build: everything below is added, and what slipped into 0.6.0 stays as released. Go from 0.6.1 (or 0.6.0) to this version by changing the version number.
@@ -22,8 +28,11 @@ No change to the Rust API that breaks a build: everything below is added, and wh
 
 **Deprecated: the recipe step `polyhedron(faces)`** (added in 0.6.0 by mistake; it is not in the standard, and an author cannot type faces into an object). It still evaluates exactly as in 0.6.0, with `Body::Polyhedron { faces: Vec<Vec<[f64; 3]>> }`, `opo_recipe::exact::polyhedron_check` and `polyhedron_volume`, but each evaluation that runs it now adds an `Evaluation.warnings` entry: "use evaluation option flat_solids: closed; the step polyhedron(faces) is deprecated and may be removed in a later release". It may be removed in a later release that is listed as breaking. **Do:** if an object uses the step, build the solid from a difference or union and ask for `flat_solids: closed`.
 
+- `opo scene` (sheet) and `opo section` print a warning when an opening does not fit in its straight wall: above the top, below the bottom or past an end. The opening is still cut as given. (`SceneWall::notes`)
+- `opo scene`: a stair going up from a floor and the same stair arriving from below (`"plan": "above"`, same place and turn) are drawn as one plan: the flight up to the break line with UP, then the stair from below with DN. Nothing is drawn or numbered twice.
 - `opo section`: a free object takes `elevation` (metres above the level), as an object in an element does, so a bed on the first floor is drawn there.
 - Curtain walls drawn on a face (a gable or a sloping top): where a sloping head meets a jamb of another width, the joint is now a true mitre through the outer corner. Before, the cut was the bisector of the centre lines and left a step of a few millimetres when the widths differ (the library default: 50 mm head, 30 mm jamb). Equal widths and the apex of a gable are unchanged. No API change.
+- The recipe step `falls_solid` (proposal 0064): the body of a flat roof, or of one of its layers, whose top falls to drain points and drain lines, as exact flat faces (`fall`: one slope everywhere, or `rise`: level outline edges), with a level underside, holes cut straight down, and `draw: "arrows" | "creases" | "lows"` for the plan marks. The result is one `Body::FlatSolid` (a union of them if holes split the roof), exact, no mesh, so IFC writes one `IfcFacetedBrep` and sections cut the layers exactly. No change to existing results; `Op` gains `FallsSolid` (it is `#[non_exhaustive]`-style open: `Op::ALL` is now 32 long).
 - `Body::SpiralStep` and the recipe step `spiral_step` (proposal 0063): a ring sector with a flat top and a helical underside, exact volume, IFC as the screw solid less a half-space. `Body` is open-ended, so applications that match it need a wildcard arm and should name a part they cannot build. Sections and plans of a scene draw the steps behind the cut too, with the underside as one smooth surface.
 
 ## 0.6.1
