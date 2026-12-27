@@ -1843,13 +1843,25 @@ fn solid_box(parts: &[Part]) -> Option<Bounds> {
         })
 }
 
+/// Each solid part with its name and its box.
+fn solid_boxes(parts: &[Part]) -> Vec<(String, Bounds)> {
+    parts
+        .iter()
+        .filter(|p| p.kind() == "solid")
+        .filter_map(|p| Some((name(p).to_string(), bounds(&p.body)?)))
+        .collect()
+}
+
 /// The levels of detail of one object must stand in the same place and have the same outer
 /// size: each side of the box round the solids may differ by 5 mm between two levels. A level
 /// that differs is a warning naming the two levels, the side and the difference.
-fn check_lod_boxes(boxes: &[(&str, Option<Bounds>)], base: &Value) -> Vec<(bool, Value)> {
+fn check_lod_boxes(
+    boxes: &[(&str, Option<Bounds>, Vec<(String, Bounds)>)],
+    base: &Value,
+) -> Vec<(bool, Value)> {
     let mut out = Vec::new();
-    for (i, (la, a)) in boxes.iter().enumerate() {
-        for (lb, b) in &boxes[i + 1..] {
+    for (i, (la, a, pa)) in boxes.iter().enumerate() {
+        for (lb, b, pb) in &boxes[i + 1..] {
             let (Some(a), Some(b)) = (a, b) else { continue };
             let mut worst = (0.0_f64, "");
             for k in 0..3 {
@@ -1867,6 +1879,20 @@ fn check_lod_boxes(boxes: &[(&str, Option<Bounds>)], base: &Value) -> Vec<(bool,
                 f["axis"] = json!(worst.1);
                 f["difference_m"] = json!(worst.0);
                 f["boxes"] = json!([a, b]);
+                // The parts of either level that stand outside the other level's box.
+                let outside = |parts: &[(String, Bounds)], other: &Bounds| -> Vec<String> {
+                    parts
+                        .iter()
+                        .filter(|(_, (lo, hi))| {
+                            (0..3).any(|k| {
+                                lo[k] < other.0[k] - LOD_BOX || hi[k] > other.1[k] + LOD_BOX
+                            })
+                        })
+                        .map(|(n, _)| n.clone())
+                        .collect()
+                };
+                f["second_parts_outside_first"] = json!(outside(pb, a));
+                f["first_parts_outside_second"] = json!(outside(pa, b));
                 out.push((false, f));
             }
         }
@@ -2187,7 +2213,7 @@ pub fn run(
                 continue;
             }
             audited_variants += 1;
-            let mut lod_boxes: Vec<(&str, Option<Bounds>)> = Vec::new();
+            let mut lod_boxes: Vec<(&str, Option<Bounds>, Vec<(String, Bounds)>)> = Vec::new();
             for (lod, label) in [
                 (Lod::Low, "low"),
                 (Lod::Medium, "medium"),
@@ -2197,7 +2223,7 @@ pub fn run(
                 b["lod"] = json!(label);
                 match ev.model(lod) {
                     Ok(parts) => {
-                        lod_boxes.push((label, solid_box(&parts)));
+                        lod_boxes.push((label, solid_box(&parts), solid_boxes(&parts)));
                         if plans {
                             check_plan(&ev, &parts, lod, &b)
                                 .into_iter()
@@ -2375,21 +2401,26 @@ mod tests {
     fn levels_of_detail_that_differ_in_size_or_place_are_found() {
         let b = |lo: [f64; 3], hi: [f64; 3]| -> Option<Bounds> { Some((lo, hi)) };
         let same = [
-            ("low", b([0.0; 3], [1.0, 1.0, 2.0])),
-            ("medium", b([0.002; 3], [1.0, 1.0, 2.004])),
-            ("high", b([0.0; 3], [1.0, 1.0, 2.0])),
+            ("low", b([0.0; 3], [1.0, 1.0, 2.0]), vec![]),
+            ("medium", b([0.002; 3], [1.0, 1.0, 2.004]), vec![]),
+            ("high", b([0.0; 3], [1.0, 1.0, 2.0]), vec![]),
         ];
         assert!(check_lod_boxes(&same, &json!({})).is_empty());
         let taller = [
-            ("low", b([0.0; 3], [1.0, 1.0, 2.0])),
-            ("medium", b([0.0; 3], [1.0, 1.0, 2.9])),
-            ("high", None),
+            ("low", b([0.0; 3], [1.0, 1.0, 2.0]), vec![]),
+            (
+                "medium",
+                b([0.0; 3], [1.0, 1.0, 2.9]),
+                vec![("Mast".to_string(), ([0.0; 3], [1.0, 1.0, 2.9]))],
+            ),
+            ("high", None, vec![]),
         ];
         let hit = check_lod_boxes(&taller, &json!({}));
         assert_eq!(hit.len(), 1);
         assert_eq!(hit[0].1["axis"], "z");
         assert!((hit[0].1["difference_m"].as_f64().unwrap() - 0.9).abs() < 1e-9);
         assert!(!hit[0].0, "only a warning");
+        assert_eq!(hit[0].1["second_parts_outside_first"], json!(["Mast"]));
     }
 
     #[test]
