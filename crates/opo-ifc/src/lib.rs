@@ -1118,6 +1118,15 @@ pub fn write_scene_with_areas(
                 .collect();
             let shape = w.shape(&body_ctx, &solids)?;
             let part_id = w.part(&format!("{path}/part/{g}"), group, &pl, shape.as_deref());
+            // The part's own materials and named solids, like any element's.
+            let group_parts: Vec<Part> = group.parts.iter().map(|k| parts[*k].clone()).collect();
+            w.aspects(&body_ctx, shape.as_deref(), &group_parts);
+            w.material(
+                &format!("{path}/part/{g}"),
+                f.object,
+                &part_id,
+                &group_parts,
+            )?;
             // A flight's volume: its parts together, where they share space counted once.
             // Only written where that is exact (straight edges only).
             if group.class == "IFCSTAIRFLIGHT" {
@@ -3255,7 +3264,7 @@ impl Measured {
         }
         m.gross_side_area = Some(gross_side);
         // Along the middle surface the length of the wall is the area over the height.
-        let length_along = flat.then(|| gross_side / (top - bottom));
+        let length_along = flat.then_some(gross_side / (top - bottom));
         let voids = &section.voids;
         let niches = voids.iter().any(|(_, v)| v.across.is_some());
         // A void reaches the middle surface when it runs through the wall or passes it.
