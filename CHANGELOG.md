@@ -6,6 +6,10 @@ The rules for what is listed and when it may break are in [BREAKING-CHANGES.md](
 
 For a longer walk through a move, see [upgrading-the-engine.md](https://github.com/opo-format/opo/blob/main/docs/applications/upgrading-the-engine.md) in the standard.
 
+## Unreleased
+
+- `Body::SpiralStep` and the recipe step `spiral_step` (proposal 0063): a ring sector with a flat top and a helical underside, exact volume, IFC as the screw solid less a half-space. `Body` is open-ended, so applications that match it need a wildcard arm and should name a part they cannot build. Sections and plans of a scene draw the steps behind the cut too, with the underside as one smooth surface.
+
 ## 0.6.1
 
 A patch for 0.6.0: no change to the Rust API that breaks a build. Go from 0.6.0 to this version by changing the version number.

@@ -47,6 +47,15 @@ fn points(b: &Body, out: &mut Vec<[f64; 3]>) -> bool {
             faces.iter().for_each(|f| out.extend(f.iter().copied()));
             true
         }
+        Body::SpiralStep { .. } => match spiral_step_pieces(b, 5.0, 0.0) {
+            Some(p) => {
+                for c in &p {
+                    out.extend(c.bounds());
+                }
+                true
+            }
+            None => false,
+        },
         Body::Union { of } => of.iter().all(|x| points(x, out)),
         Body::Difference { from, .. } => points(from, out),
         Body::Revolution { .. } => match revolution_pieces(b) {
@@ -118,6 +127,10 @@ pub(crate) fn pieces(b: &Body) -> Option<Vec<Convex>> {
         Body::Loft { sections } => [1, 4, 16, 64]
             .iter()
             .find_map(|k| loft_pieces(sections, *k).and_then(|p| checked(b, p))),
+        // A spiral step (proposal 0063) as the hulls of its slices of at most 5, 2 or 1 degree.
+        Body::SpiralStep { .. } => [1.0, 2.0, 5.0]
+            .iter()
+            .find_map(|d| spiral_step_pieces(b, *d, 0.0).and_then(|p| checked(b, p))),
         _ => convex::from_body(b).or_else(|| convex::from_body(&b.faceted(32))),
     }
 }
@@ -204,6 +217,49 @@ fn revolution_pieces_by(b: &Body, step: f64) -> Option<Vec<Convex>> {
                 left = left.iter().flat_map(|p| p.minus(c)).collect();
             }
             out.extend(left);
+        }
+    }
+    Some(out)
+}
+
+/// A spiral step (proposal 0063) as small convex pieces: the hull of the eight corners of each
+/// slice of at most `step` degrees.
+///
+/// With `ratio` above 1 each slice is also cut into rings whose outer radius is `ratio` times
+/// the inner one: near the column the underside is steep and its slope changes quickly with
+/// the radius, so a drawing needs small cells there to show it as one smooth surface.
+pub(crate) fn spiral_step_pieces(b: &Body, step: f64, ratio: f64) -> Option<Vec<Convex>> {
+    let Body::SpiralStep {
+        inner,
+        outer,
+        angle,
+        top,
+        bottom,
+        ..
+    } = b
+    else {
+        return None;
+    };
+    let n = ((angle.abs() / step).ceil() as usize).max(1);
+    let mut radii = vec![*inner];
+    while ratio > 1.0 && *radii.last()? * ratio < *outer - 1e-9 {
+        radii.push(*radii.last()? * ratio);
+    }
+    radii.push(*outer);
+    let corners = |f: f64, r0: f64, r1: f64| {
+        let zb = bottom[0] + (bottom[1] - bottom[0]) * f;
+        [(r0, *top), (r1, *top), (r0, zb), (r1, zb)]
+            .map(|(r, z)| opo_recipe::exact::spiral_step_point(b, r, f, z))
+    };
+    let mut out = Vec::new();
+    for i in 0..n {
+        for r in radii.windows(2) {
+            let (a, c) = (
+                corners(i as f64 / n as f64, r[0], r[1]),
+                corners((i + 1) as f64 / n as f64, r[0], r[1]),
+            );
+            let pts: Option<Vec<[f64; 3]>> = a.into_iter().chain(c).collect();
+            out.push(Convex::hull(&pts?)?);
         }
     }
     Some(out)
