@@ -7,6 +7,20 @@ use crate::value::Value;
 /// A polygon from a FEEL list of `[x, y]` points; `None` for anything else or fewer than three
 /// points.
 fn polygon(v: &Value) -> Option<Polygon<f64>> {
+    // A closed curve of lines, arcs and splines (proposal 0012) is cut into chords no further
+    // than 2e-8 m from it, which keeps the area to about 1e-7 m2 for outlines of a few metres.
+    if !matches!(v, Value::List(_)) {
+        let curve = crate::curve::Curve::from_value(v, true).ok()?;
+        let mut pts = curve.polyline(2e-8);
+        if pts.len() > 1 && pts.first() == pts.last() {
+            pts.pop();
+        }
+        if pts.len() < 3 {
+            return None;
+        }
+        let ring: Vec<Coord<f64>> = pts.iter().map(|p| Coord { x: p[0], y: p[1] }).collect();
+        return Some(Polygon::new(LineString::new(ring), vec![]));
+    }
     let pts = v.as_list()?;
     if pts.len() < 3 {
         return None;
@@ -58,6 +72,24 @@ mod tests {
         let n =
             num("overlap_area([[0, 0], [2, 0], [2, 2], [0, 2]], [[1, 1], [3, 1], [3, 3], [1, 3]])");
         assert!((n.unwrap() - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn a_closed_curve_is_a_polygon_of_chords() {
+        let half = "{start: [2, 0], closed: true, segments: [{arc: {through: [0, 2], to: [-2, 0]}}, {line: {to: [2, 0]}}]}";
+        // The half disc (area 2 pi) against the square [0, 1] x [-1, 1]: 1 m x 1 m above the
+        // axis, the part below the axis is outside.
+        let n = num(&format!(
+            "overlap_area({half}, [[0, -1], [1, -1], [1, 1], [0, 1]])"
+        ))
+        .unwrap();
+        assert!((n - 1.0).abs() < 1e-6, "{n}");
+        // The whole half disc inside a big square.
+        let m = num(&format!(
+            "overlap_area({half}, [[-9, -9], [9, -9], [9, 9], [-9, 9]])"
+        ))
+        .unwrap();
+        assert!((m - 2.0 * std::f64::consts::PI).abs() < 1e-5, "{m}");
     }
 
     #[test]

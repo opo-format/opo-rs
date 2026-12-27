@@ -31,7 +31,7 @@ Usage:
              [--side front|back] [--scale N] [--values JSON] [--inputs JSON] [-o FILE.svg]
              [--in HOST_FOLDER [--at X] [--host-values JSON] [--host-inputs JSON]]
   opo scene SPEC.json [--view plan|ceiling|above|roof] [--cut-height M] [--beams] [-o FILE.svg]
-  opo section SPEC.json [--axis x|y] [--at N] [-o FILE.svg]
+  opo section SPEC.json [--axis x|y] [--at N | --side north|south|east|west|DEGREES] [-o FILE.svg]
   opo exact SPEC.json [-o FILE.json|FILE.ifc] [--schema ifc4x3|ifc4]
   opo ifc-objects BUILT_ROOT -o OUT_DIR [--schema ifc4x3|ifc4] [--lod low|medium|high] [--variants] [--free] [ID...]
   opo fingerprint BUILT_ROOT [-o FILE.json] [OBJECT...]
@@ -679,7 +679,7 @@ fn walls(args: &[String]) -> Result<bool, String> {
 /// face gives a segment where it meets the plane; the segments are chained into rings, and a
 /// ring inside an odd number of others is a hole.
 fn polyhedron_section(
-    faces: &[Vec<[f64; 3]>],
+    faces: &[opo_recipe::exact::PolyFace],
     n: [f64; 3],
     c: f64,
     looking_x: bool,
@@ -693,7 +693,11 @@ fn polyhedron_section(
     };
     let key = |q: [f64; 2]| ((q[0] * 1e6).round() as i64, (q[1] * 1e6).round() as i64);
     let mut segs: Vec<([f64; 2], [f64; 2])> = Vec::new();
-    for f in faces {
+    // Each loop of a face, the outer one and the holes, meets the plane in its own segments.
+    for f in faces
+        .iter()
+        .flat_map(|face| std::iter::once(&face.outer).chain(face.inner.iter()))
+    {
         let d: Vec<f64> = f
             .iter()
             .map(|p| n[0] * p[0] + n[1] * p[1] + n[2] * p[2] - c)
@@ -943,7 +947,10 @@ fn body_section(
         }
         // A hollow profile turned about an axis (a bend of a pipe), as small flat faces.
         Body::Revolution { holes, .. } if !holes.is_empty() => Some(polyhedron_section(
-            &revolution_faces(body)?,
+            &revolution_faces(body)?
+                .into_iter()
+                .map(opo_recipe::exact::PolyFace::new)
+                .collect::<Vec<_>>(),
             n,
             c,
             looking_x,
@@ -951,6 +958,14 @@ fn body_section(
         // A closed solid of flat faces (a swept hollow pipe): the plane's cut through every face,
         // joined into rings.
         Body::Polyhedron { faces } if opo_recipe::convex::from_body(body).is_none() => {
+            let faces: Vec<_> = faces
+                .iter()
+                .cloned()
+                .map(opo_recipe::exact::PolyFace::new)
+                .collect();
+            Some(polyhedron_section(&faces, n, c, looking_x))
+        }
+        Body::FlatSolid { faces } if opo_recipe::convex::from_body(body).is_none() => {
             Some(polyhedron_section(faces, n, c, looking_x))
         }
         _ => {
@@ -992,7 +1007,7 @@ fn body_section(
     }
 }
 
-/// `opo section SPEC.json [--axis x|y] [--at N] [-o FILE.svg]`: a vertical section through a
+/// `opo section SPEC.json [--axis x|y] [--at N | --side SIDE] [-o FILE.svg]`: a vertical section through a
 /// scene of walls and other layered elements (slabs, roofs…), at the plane x = N (seen looking
 /// towards +x) or y = N (seen looking towards +y). The spec is that of `opo exact`, with an
 /// optional `elements` list (`folder`, `values`, `inputs`). Every layer is cut by the rules
@@ -1001,6 +1016,7 @@ fn body_section(
 fn scene_section(args: &[String]) -> Result<bool, String> {
     let (mut spec, mut out) = (None::<PathBuf>, None::<PathBuf>);
     let (mut axis, mut at, mut scale) = ('x', 0.0f64, 50.0f64);
+    let mut side: Option<[f64; 2]> = None;
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         let mut next = |what: &str| it.next().cloned().ok_or(format!("{arg} needs {what}"));
@@ -1023,10 +1039,30 @@ fn scene_section(args: &[String]) -> Result<bool, String> {
                     .parse()
                     .map_err(|_| "--scale needs a number".to_owned())?
             }
+            "--side" => {
+                let v = next("north, south, east, west or an angle in degrees")?;
+                // The way the face looks, counter-clockwise from +x: east 0, north 90.
+                let degrees: f64 = match v.as_str() {
+                    "east" => 0.0,
+                    "north" => 90.0,
+                    "west" => 180.0,
+                    "south" => 270.0,
+                    n => n.parse().map_err(|_| {
+                        "--side is north, south, east, west or an angle in degrees".to_owned()
+                    })?,
+                };
+                side = Some([degrees.to_radians().cos(), degrees.to_radians().sin()]);
+            }
             s if s.starts_with('-') => return Err(format!("unknown option {s}")),
             s if spec.is_none() => spec = Some(s.into()),
             s => return Err(format!("unexpected argument {s}")),
         }
+    }
+    // An elevation is a section whose plane is far outside the scene: nothing is cut, and the
+    // view is of the outside from the side asked for.
+    if side.is_some() {
+        axis = 'x';
+        at = 1.0e7;
     }
     let spec = spec.ok_or("section needs a SPEC.json")?;
     let text = std::fs::read_to_string(&spec).map_err(|e| format!("{}: {e}", spec.display()))?;
@@ -1221,6 +1257,16 @@ fn scene_section(args: &[String]) -> Result<bool, String> {
             .with_area_objects(&area_placements),
     )
     .map_err(|e| e.to_string())?;
+    for (i, w) in scene.walls.iter().enumerate() {
+        for n in &w.notes {
+            let kind = if n.ends_with("does not fit") {
+                "warning"
+            } else {
+                "note"
+            };
+            eprintln!("{kind}: wall {}: {n}", i + 1);
+        }
+    }
     // The view: for x, (u, v) = (-y, z) looking towards +x; for y, (x, z).
     let (n, c) = if axis == 'x' {
         ([1.0, 0.0, 0.0], at)
@@ -1532,6 +1578,11 @@ fn scene_section(args: &[String]) -> Result<bool, String> {
         }
         let angle = spec.get("angle").and_then(|v| v.as_f64()).unwrap_or(0.0);
         let (sin, cos) = angle.to_radians().sin_cos();
+        // `elevation`: metres above the level, for an object that stands on a floor above.
+        let lift = spec
+            .get("elevation")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
         let flat = |q: [f64; 3]| match frame {
             Some(f) => {
                 let m = f.matrix(angle);
@@ -1540,7 +1591,7 @@ fn scene_section(args: &[String]) -> Result<bool, String> {
             None => [
                 at[0] + q[0] * cos - q[1] * sin,
                 at[1] + q[0] * sin + q[1] * cos,
-                q[2],
+                q[2] + lift,
             ],
         };
         // Parts of one object in the same material are one area, as in a wall: no line between
@@ -1607,6 +1658,11 @@ fn scene_section(args: &[String]) -> Result<bool, String> {
             .unwrap_or_default();
         let angle = spec.get("angle").and_then(|v| v.as_f64()).unwrap_or(0.0);
         let (sin, cos) = angle.to_radians().sin_cos();
+        // `elevation`: metres above the level, for an object that stands on a floor above.
+        let lift = spec
+            .get("elevation")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
         let flat = |q: [f64; 3]| match frame {
             Some(f) => {
                 let m = f.matrix(angle);
@@ -1615,7 +1671,7 @@ fn scene_section(args: &[String]) -> Result<bool, String> {
             None => [
                 at[0] + q[0] * cos - q[1] * sin,
                 at[1] + q[0] * sin + q[1] * cos,
-                q[2],
+                q[2] + lift,
             ],
         };
         for part in ev.model(lod).map_err(|e| e.to_string())? {
@@ -1629,7 +1685,17 @@ fn scene_section(args: &[String]) -> Result<bool, String> {
     let turned: Vec<opo_recipe::Solid> = meshes
         .iter()
         .map(|s| {
-            if axis == 'x' {
+            if let Some([nx, ny]) = side {
+                // The face seen from outside: right is (-ny, nx), up is z, towards the viewer is
+                // the way the face looks.
+                opo_recipe::Solid::new(
+                    s.points
+                        .iter()
+                        .map(|p| [-ny * p[0] + nx * p[1], p[2], nx * p[0] + ny * p[1]])
+                        .collect(),
+                    s.faces.clone(),
+                )
+            } else if axis == 'x' {
                 opo_recipe::host::for_x_section(s)
             } else {
                 opo_recipe::Solid::new(
@@ -1640,7 +1706,16 @@ fn scene_section(args: &[String]) -> Result<bool, String> {
         })
         .collect();
     let refs: Vec<&opo_recipe::Solid> = turned.iter().collect();
-    let beyond = opo_recipe::derive::visible_edges_below(&refs, if axis == 'x' { -at } else { at });
+    let beyond = opo_recipe::derive::visible_edges_below(
+        &refs,
+        if side.is_some() {
+            1.0e9
+        } else if axis == 'x' {
+            -at
+        } else {
+            at
+        },
+    );
     let svg = opo_render::regions_section_svg_beyond(
         &regions,
         &beyond,
@@ -1915,6 +1990,17 @@ fn exact(args: &[String]) -> Result<bool, String> {
         for w in scene.objects.iter().flat_map(|o| &o.warnings) {
             eprintln!("warning: {w}");
         }
+        for (i, w) in scene.walls.iter().enumerate() {
+            for n in &w.notes {
+                let kind = if n.ends_with("does not fit") {
+                    "warning"
+                } else {
+                    "note"
+                };
+                eprintln!("{kind}: wall {}: {n}", i + 1);
+            }
+        }
+
         serde_json::to_string_pretty(&scene).map_err(|e| e.to_string())?
     };
     match out {
@@ -2354,10 +2440,11 @@ fn changes(args: &[String]) -> Result<bool, String> {
 fn audit(args: &[String]) -> Result<bool, String> {
     let plans = args.iter().any(|a| a == "--plans");
     let sizes = args.iter().any(|a| a == "--sizes");
+    let ports = args.iter().any(|a| a == "--ports");
     let scenes = args.iter().any(|a| a == "--scenes");
     let args: Vec<String> = args
         .iter()
-        .filter(|a| *a != "--plans" && *a != "--sizes" && *a != "--scenes")
+        .filter(|a| *a != "--plans" && *a != "--sizes" && *a != "--ports" && *a != "--scenes")
         .cloned()
         .collect();
     let known = args.iter().position(|a| a == "--known");
@@ -2384,6 +2471,7 @@ fn audit(args: &[String]) -> Result<bool, String> {
         &args[1..],
         plans,
         sizes,
+        ports,
         scenes,
         known_path.as_deref().map(Path::new),
     )
@@ -2449,10 +2537,33 @@ fn beyond_pieces(body: &opo_recipe::exact::Body) -> Option<Vec<opo_recipe::conve
     // A cutter that is curved (a corner cut) is left off, but the straight ones stay: a wall's
     // top face or top line must still end the wall under the roof.
     if let Body::Difference { from, minus } = body {
-        let kept: Vec<Body> = minus.iter().filter(|b| straight(b)).cloned().collect();
-        if straight(from) && kept.len() < minus.len() && !kept.is_empty() && kept.len() <= 60 {
+        // A curved cutter that facets into straight solids (a round window's opening) is taken
+        // off as its facets.
+        let kept: Vec<Body> = minus
+            .iter()
+            .filter_map(|b| {
+                if straight(b) {
+                    Some(b.clone())
+                } else {
+                    let f = b.faceted(24);
+                    straight(&f).then_some(f)
+                }
+            })
+            .collect();
+        // A wall along an arc is faceted too.
+        let base = if straight(from) {
+            Some((**from).clone())
+        } else {
+            let f = from.faceted(48);
+            straight(&f).then_some(f)
+        };
+        if let Some(base) = base
+            && kept.len() <= minus.len()
+            && !kept.is_empty()
+            && kept.len() <= 60
+        {
             let partial = Body::Difference {
-                from: from.clone(),
+                from: Box::new(base),
                 minus: kept,
             };
             if let Ok(p) = opo_recipe::solids::pieces(&partial) {

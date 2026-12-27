@@ -819,6 +819,8 @@ pub fn write_scene_with_areas(
         ".AREAUNIT.,$,.SQUARE_METRE.",
         ".VOLUMEUNIT.,$,.CUBIC_METRE.",
         ".PLANEANGLEUNIT.,$,.RADIAN.",
+        // The mass unit is the gram with a kilo prefix, written out so no reader guesses.
+        ".MASSUNIT.,.KILO.,.GRAM.",
     ]
     .map(|u| w.add(format!("IFCSIUNIT(*,{u})")));
     let units = w.add(format!("IFCUNITASSIGNMENT(({}))", units.join(",")));
@@ -1661,7 +1663,22 @@ impl Writer {
                 outer,
                 holes,
                 direction,
-            } => Some((self.extrusion(outer, holes, *direction)?, SolidKind::Swept)),
+            } => match split_bridged(outer, holes) {
+                None => Some((self.extrusion(outer, holes, *direction)?, SolidKind::Swept)),
+                Some(pieces) => {
+                    // An outline of pieces joined by a zero-width bridge: one extrusion per
+                    // piece, joined by a union (OpenCascade reads the bridged loop as empty).
+                    let mut acc: Option<String> = None;
+                    for (o, h) in &pieces {
+                        let r = self.extrusion(o, h, *direction)?;
+                        acc = Some(match acc {
+                            None => r,
+                            Some(a) => self.add(format!("IFCBOOLEANRESULT(.UNION.,{a},{r})")),
+                        });
+                    }
+                    acc.map(|a| (a, SolidKind::Csg))
+                }
+            },
             Body::Revolution {
                 outer,
                 holes,
@@ -1690,7 +1707,15 @@ impl Writer {
                 ))
             }
             Body::Loft { sections } => Some((self.loft_brep(sections)?, SolidKind::Brep)),
-            Body::Polyhedron { faces } => Some((self.faceted_brep(faces)?, SolidKind::Faceted)),
+            Body::Polyhedron { faces } => {
+                let faces: Vec<_> = faces
+                    .iter()
+                    .cloned()
+                    .map(opo_engine::PolyFace::new)
+                    .collect();
+                Some((self.faceted_brep(&faces)?, SolidKind::Faceted))
+            }
+            Body::FlatSolid { faces } => Some((self.faceted_brep(faces)?, SolidKind::Faceted)),
             Body::SpiralStep { .. } => Some((self.spiral_step(b)?, SolidKind::Csg)),
             // A face is no solid: `shape_and` writes it as a surface model.
             Body::Face { .. } => None,
@@ -1717,11 +1742,21 @@ impl Writer {
                 let Some((mut acc, mut kind)) = self.solid(from)? else {
                     return Ok(None);
                 };
+                // One cut with the union of all cutters, not a chain of cuts: a cutter that
+                // touches the result of an earlier cut makes OpenCascade return the wall
+                // uncut (a round pavilion wall read 9 m high instead of 7.4 m).
+                let mut cutters: Option<String> = None;
                 for x in minus {
                     if let Some((r, _)) = self.solid(x)? {
-                        acc = self.add(format!("IFCBOOLEANRESULT(.DIFFERENCE.,{acc},{r})"));
-                        kind = SolidKind::Csg;
+                        cutters = Some(match cutters {
+                            None => r,
+                            Some(c) => self.add(format!("IFCBOOLEANRESULT(.UNION.,{c},{r})")),
+                        });
                     }
+                }
+                if let Some(c) = cutters {
+                    acc = self.add(format!("IFCBOOLEANRESULT(.DIFFERENCE.,{acc},{c})"));
+                    kind = SolidKind::Csg;
                 }
                 Some((acc, kind))
             }
@@ -1868,27 +1903,37 @@ impl Writer {
 
     /// A polyhedron (proposal 0060) as an `IfcFacetedBrep`: one `IfcFace` of one polyloop for
     /// each face, the points written once each.
-    fn faceted_brep(&mut self, faces: &[Vec<[f64; 3]>]) -> Result<String, Error> {
-        // Each face is one polyloop; the points are written once each and shared.
+    fn faceted_brep(&mut self, faces: &[opo_engine::PolyFace]) -> Result<String, Error> {
+        // Each loop is one polyloop; the points are written once each and shared. A face with
+        // holes is one `IfcFace` with an outer bound and one `IfcFaceBound` for each inner loop
+        // (proposal 0060).
         let mut points: Vec<([f64; 3], String)> = Vec::new();
         let mut shell = Vec::new();
         for f in faces {
-            let mut refs = Vec::new();
-            for &p in f {
-                let known = points.iter().find(|(q, _)| norm(sub(p, *q)) <= 1e-9);
-                let r = match known {
-                    Some((_, r)) => r.clone(),
-                    None => {
-                        let r = self.point3(p);
-                        points.push((p, r.clone()));
-                        r
-                    }
+            let mut bounds = Vec::new();
+            for (k, l) in f.loops().enumerate() {
+                let mut refs = Vec::new();
+                for &p in l {
+                    let known = points.iter().find(|(q, _)| norm(sub(p, *q)) <= 1e-9);
+                    let r = match known {
+                        Some((_, r)) => r.clone(),
+                        None => {
+                            let r = self.point3(p);
+                            points.push((p, r.clone()));
+                            r
+                        }
+                    };
+                    refs.push(r);
+                }
+                let poly = self.add(format!("IFCPOLYLOOP(({}))", refs.join(",")));
+                let kind = if k == 0 {
+                    "IFCFACEOUTERBOUND"
+                } else {
+                    "IFCFACEBOUND"
                 };
-                refs.push(r);
+                bounds.push(self.add(format!("{kind}({poly},.T.)")));
             }
-            let poly = self.add(format!("IFCPOLYLOOP(({}))", refs.join(",")));
-            let bound = self.add(format!("IFCFACEOUTERBOUND({poly},.T.)"));
-            shell.push(self.add(format!("IFCFACE(({bound}))")));
+            shell.push(self.add(format!("IFCFACE(({}))", bounds.join(","))));
         }
         let closed = self.add(format!("IFCCLOSEDSHELL(({}))", shell.join(",")));
         Ok(self.add(format!("IFCFACETEDBREP({closed})")))
@@ -2490,6 +2535,12 @@ impl Writer {
                 segments.join(",")
             ));
         }
+        // Lines and quadratic curves only (a roof cell with conic ridges): one closed rational
+        // B-spline, exact, because IfcOpenShell cannot read a composite curve with a B-spline
+        // segment as a profile.
+        if let Some(one) = self.merged_quadratic(l, local) {
+            return one;
+        }
         // A loop of one curve (an ellipse, a spline) is that curve: a composite of one segment
         // is valid, but some readers (IfcOpenShell) cannot read a profile made that way.
         if let [c] = l.0.as_slice() {
@@ -2505,6 +2556,70 @@ impl Writer {
                 })
                 .collect();
         self.add(format!("IFCCOMPOSITECURVE(({}),.F.)", segments.join(",")))
+    }
+
+    /// A loop of lines and quadratic NURBS curves (two or more) as one closed rational quadratic
+    /// B-spline: every line becomes a quadratic (its middle point in the middle), the pieces
+    /// share a control point at each joint, where the knot repeats twice (a corner is allowed).
+    /// `None` for a loop with any other degree.
+    fn merged_quadratic(
+        &mut self,
+        l: &Loop,
+        local: &impl Fn([f64; 3]) -> [f64; 2],
+    ) -> Option<String> {
+        if l.0.len() < 2 || l.0.iter().any(|c| c.degree == 0 || c.degree > 2) {
+            return None;
+        }
+        let mut pts: Vec<[f64; 2]> = Vec::new();
+        let mut weights: Vec<f64> = Vec::new();
+        let mut knots: Vec<f64> = Vec::new();
+        for c in &l.0 {
+            let (p, w, k): (Vec<[f64; 2]>, Vec<f64>, Vec<f64>) = if c.degree == 1 {
+                if c.points.len() != 2 {
+                    return None;
+                }
+                let (a, b) = (local(c.points[0]), local(c.points[1]));
+                let (t0, t1) = (c.knots[0], c.knots[c.knots.len() - 1]);
+                (
+                    vec![a, [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0], b],
+                    vec![1.0; 3],
+                    vec![t0, t0, t0, t1, t1, t1],
+                )
+            } else {
+                (
+                    c.points.iter().map(|q| local(*q)).collect(),
+                    c.weights.clone(),
+                    c.knots.clone(),
+                )
+            };
+            if pts.is_empty() {
+                pts = p;
+                weights = w;
+                knots = k;
+            } else {
+                // Shift the knots to continue where the last curve ended; the joint keeps two.
+                let shift = knots[knots.len() - 1] - k[0];
+                knots.pop();
+                knots.extend(k[3..].iter().map(|t| t + shift));
+                pts.extend(p.into_iter().skip(1));
+                weights.extend(w.into_iter().skip(1));
+            }
+        }
+        let (mults, values) = knot_runs(&knots);
+        let cp: Vec<String> = pts.iter().map(|q| self.point2(*q)).collect();
+        let mults: Vec<String> = mults.iter().map(|m| m.to_string()).collect();
+        let values: Vec<String> = values.iter().map(|k| real(*k)).collect();
+        let head = format!(
+            "2,({}),.UNSPECIFIED.,.T.,.F.,({}),({}),.UNSPECIFIED.",
+            cp.join(","),
+            mults.join(","),
+            values.join(",")
+        );
+        let weights: Vec<String> = weights.iter().map(|w| real(*w)).collect();
+        Some(self.add(format!(
+            "IFCRATIONALBSPLINECURVEWITHKNOTS({head},({}))",
+            weights.join(",")
+        )))
     }
 
     /// One NURBS curve in profile coordinates.
@@ -2775,22 +2890,54 @@ impl Writer {
     }
 
     /// The `IfcMaterial` of a material key of the object (its `ifc_name`, else its label,
-    /// else the key), made once per name.
+    /// else the key), made once per name. A material with a render colour also gets it as an
+    /// `IfcSurfaceStyle` (an `IfcSurfaceStyleRendering` of an `IfcColourRgb`) through an
+    /// `IfcMaterialDefinitionRepresentation`, in both IFC versions (spec chapter 4). The
+    /// colour is for display only: no hatch, drawing or quantity reads it.
     fn material_of(&mut self, ev: &Evaluated<'_>, key: &str) -> String {
-        let name = ev
+        let found = ev
             .object()
             .definition()
             .materials
             .iter()
             .flatten()
             .find(|(k, _)| k == key)
-            .map(|(_, m)| m.ifc_name.clone().unwrap_or_else(|| m.label.clone()))
-            .unwrap_or_else(|| key.to_string());
+            .map(|(_, m)| {
+                (
+                    m.ifc_name.clone().unwrap_or_else(|| m.label.clone()),
+                    m.colour.clone(),
+                )
+            });
+        let (name, colour) = found.unwrap_or_else(|| (key.to_string(), None));
         if let Some(id) = self.materials.get(&name) {
             return id.clone();
         }
         let id = self.add(format!("IFCMATERIAL({})", text(&name)));
-        self.materials.insert(name, id.clone());
+        self.materials.insert(name.clone(), id.clone());
+        if let (Some(rgb), Some((_, model))) =
+            (colour.as_deref().and_then(hex_rgb), self.project.clone())
+        {
+            let c = self.add(format!(
+                "IFCCOLOURRGB($,{},{},{})",
+                real(rgb[0]),
+                real(rgb[1]),
+                real(rgb[2])
+            ));
+            let rendering = self.add(format!(
+                "IFCSURFACESTYLERENDERING({c},$,$,$,$,$,$,$,.NOTDEFINED.)"
+            ));
+            let style = self.add(format!(
+                "IFCSURFACESTYLE({},.BOTH.,({rendering}))",
+                text(&name)
+            ));
+            let styled = self.add(format!("IFCSTYLEDITEM($,({style}),$)"));
+            let representation = self.add(format!(
+                "IFCSTYLEDREPRESENTATION({model},'Style','Material',({styled}))"
+            ));
+            self.add(format!(
+                "IFCMATERIALDEFINITIONREPRESENTATION($,$,({representation}),{id})"
+            ));
+        }
         id
     }
 
@@ -3742,7 +3889,9 @@ type Indexed = (Vec<[f64; 2]>, Vec<Vec<usize>>);
 fn indexed(l: &Loop, local: &impl Fn([f64; 3]) -> [f64; 2]) -> Option<Indexed> {
     let mut points: Vec<[f64; 2]> = Vec::new();
     let mut segments = Vec::new();
-    let close = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]) < 1e-9;
+    // Points within 0.01 mm are one point: the engine's own arithmetic leaves jogs of a few
+    // micrometres in a profile, and a zero-length edge breaks some readers' boolean cuts.
+    let close = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]) < 1e-5;
     let at = |p: [f64; 2], points: &mut Vec<[f64; 2]>| -> usize {
         match points.last() {
             Some(&q) if close(p, q) => points.len() - 1,
@@ -3794,7 +3943,268 @@ fn indexed(l: &Loop, local: &impl Fn([f64; 3]) -> [f64; 2]) -> Option<Indexed> {
             }
         }
     }
+    merge_collinear(&mut points, &mut segments);
     (!segments.is_empty()).then_some((points, segments))
+}
+
+/// An outline made of straight edges where some edge is walked out and back (a zero-width
+/// bridge joining two pieces, or a spike) split into its simple pieces, each with the holes
+/// that lie in it; `None` when no edge is walked both ways, or the outline has curves.
+///
+/// Edges are first cut at every corner that lies on them, so that partly overlapping edges
+/// cancel too. What is left is chained into loops; loops that turn the way the whole outline
+/// does are pieces, the others are holes.
+fn split_bridged(outer: &Loop, holes: &[Loop]) -> Option<Vec<(Loop, Vec<Loop>)>> {
+    const TOL: f64 = 1e-5;
+    let mut pts: Vec<[f64; 3]> = Vec::new();
+    for c in &outer.0 {
+        if c.degree != 1 || c.points.len() != 2 {
+            return None;
+        }
+        pts.push(c.points[0]);
+    }
+    if pts.len() < 4 {
+        return None;
+    }
+    // The plane's frame, from Newell's normal.
+    let mut n = [0.0; 3];
+    for k in 0..pts.len() {
+        let (a, b) = (pts[k], pts[(k + 1) % pts.len()]);
+        n[0] += (a[1] - b[1]) * (a[2] + b[2]);
+        n[1] += (a[2] - b[2]) * (a[0] + b[0]);
+        n[2] += (a[0] - b[0]) * (a[1] + b[1]);
+    }
+    let z = unit(n)?;
+    let o = pts[0];
+    let x = pts.iter().find_map(|p| {
+        let e = sub(*p, o);
+        unit(sub(e, scale(z, dot(e, z))))
+    })?;
+    let y = cross(z, x);
+    let to2 = |p: [f64; 3]| {
+        let e = sub(p, o);
+        [dot(e, x), dot(e, y)]
+    };
+    let to3 = |q: [f64; 2]| {
+        [
+            o[0] + x[0] * q[0] + y[0] * q[1],
+            o[1] + x[1] * q[0] + y[1] * q[1],
+            o[2] + x[2] * q[0] + y[2] * q[1],
+        ]
+    };
+    // Points, one per corner within TOL.
+    let mut corners: Vec<[f64; 2]> = Vec::new();
+    let id = |q: [f64; 2], corners: &mut Vec<[f64; 2]>| -> usize {
+        if let Some(i) = corners
+            .iter()
+            .position(|c| (c[0] - q[0]).hypot(c[1] - q[1]) < TOL)
+        {
+            return i;
+        }
+        corners.push(q);
+        corners.len() - 1
+    };
+    let ring: Vec<usize> = pts.iter().map(|p| id(to2(*p), &mut corners)).collect();
+    let mut edges: Vec<(usize, usize)> = (0..ring.len())
+        .map(|k| (ring[k], ring[(k + 1) % ring.len()]))
+        .filter(|(a, b)| a != b)
+        .collect();
+    // Cut every edge at the corners that lie on it.
+    let mut k = 0;
+    while k < edges.len() {
+        let (a, b) = edges[k];
+        let (pa, pb) = (corners[a], corners[b]);
+        let d = [pb[0] - pa[0], pb[1] - pa[1]];
+        let len = d[0].hypot(d[1]);
+        let mut cut: Option<(usize, f64)> = None;
+        for (c, q) in corners.iter().enumerate() {
+            if c == a || c == b {
+                continue;
+            }
+            let t = ((q[0] - pa[0]) * d[0] + (q[1] - pa[1]) * d[1]) / (len * len);
+            let off = ((q[0] - pa[0]) * d[1] - (q[1] - pa[1]) * d[0]).abs() / len;
+            if t > 0.0 && t < 1.0 && off < TOL && t * len > TOL && (1.0 - t) * len > TOL {
+                cut = Some((c, t));
+                break;
+            }
+        }
+        if let Some((c, _)) = cut {
+            edges[k] = (a, c);
+            edges.push((c, b));
+        } else {
+            k += 1;
+        }
+    }
+    // Cancel an edge walked both ways.
+    let mut alive = vec![true; edges.len()];
+    let mut cancelled = false;
+    for i in 0..edges.len() {
+        if !alive[i] {
+            continue;
+        }
+        if let Some(j) =
+            (i + 1..edges.len()).find(|&j| alive[j] && edges[j] == (edges[i].1, edges[i].0))
+        {
+            alive[i] = false;
+            alive[j] = false;
+            cancelled = true;
+        }
+    }
+    if !cancelled {
+        return None;
+    }
+    let rest: Vec<(usize, usize)> = edges
+        .iter()
+        .zip(&alive)
+        .filter(|(_, a)| **a)
+        .map(|(e, _)| *e)
+        .collect();
+    // Chain what is left into loops.
+    let mut used = vec![false; rest.len()];
+    let mut loops: Vec<Vec<usize>> = Vec::new();
+    for s in 0..rest.len() {
+        if used[s] {
+            continue;
+        }
+        used[s] = true;
+        let mut l = vec![rest[s].0];
+        let mut at = rest[s].1;
+        while at != l[0] {
+            l.push(at);
+            let next = (0..rest.len()).find(|&e| !used[e] && rest[e].0 == at)?;
+            used[next] = true;
+            at = rest[next].1;
+        }
+        loops.push(l);
+    }
+    let area = |l: &[usize]| -> f64 {
+        (0..l.len())
+            .map(|k| {
+                let (a, b) = (corners[l[k]], corners[l[(k + 1) % l.len()]]);
+                a[0] * b[1] - a[1] * b[0]
+            })
+            .sum::<f64>()
+            / 2.0
+    };
+    let whole: f64 = {
+        let r: Vec<usize> = ring.clone();
+        area(&r)
+    };
+    let inside = |l: &[usize], q: [f64; 2]| -> bool {
+        let mut c = false;
+        for k in 0..l.len() {
+            let (a, b) = (corners[l[k]], corners[l[(k + 1) % l.len()]]);
+            if (a[1] > q[1]) != (b[1] > q[1])
+                && q[0] < (b[0] - a[0]) * (q[1] - a[1]) / (b[1] - a[1]) + a[0]
+            {
+                c = !c;
+            }
+        }
+        c
+    };
+    let (mut pieces, mut inner): (Vec<Vec<usize>>, Vec<Vec<usize>>) = (Vec::new(), Vec::new());
+    for l in loops {
+        if l.len() < 3 || area(&l).abs() < 1e-9 {
+            continue;
+        }
+        if area(&l) * whole >= 0.0 {
+            pieces.push(l);
+        } else {
+            inner.push(l);
+        }
+    }
+    if pieces.is_empty() {
+        return None;
+    }
+    let poly = |l: &[usize]| Loop::polygon(&l.iter().map(|&c| to3(corners[c])).collect::<Vec<_>>());
+    let mut out: Vec<(Loop, Vec<Loop>)> = pieces.iter().map(|l| (poly(l), Vec::new())).collect();
+    for h in inner {
+        let q = corners[h[0]];
+        // A hole the bridge made lies in the piece that holds it.
+        if let Some(i) = pieces.iter().position(|p| inside(p, q)) {
+            out[i].1.push(poly(&h));
+        }
+    }
+    // Holes the outline already had.
+    for h in holes {
+        let q = to2(h.0.first()?.points[0]);
+        if let Some(i) = pieces.iter().position(|p| inside(p, q)) {
+            out[i].1.push(h.clone());
+        }
+    }
+    Some(out)
+}
+
+/// A colour `#rrggbb` as red, green and blue between 0 and 1; `None` for any other text.
+fn hex_rgb(c: &str) -> Option<[f64; 3]> {
+    let h = c.strip_prefix('#')?;
+    if h.len() != 6 || !h.is_ascii() {
+        return None;
+    }
+    let v = |i: usize| {
+        u8::from_str_radix(&h[i..i + 2], 16)
+            .ok()
+            .map(|x| f64::from(x) / 255.0)
+    };
+    Some([v(0)?, v(2)?, v(4)?])
+}
+
+/// Joins two straight segments that meet on one line and run the same way into one segment,
+/// so a profile has no needless vertex (within 0.01 mm of the line). A wall outline that goes
+/// on in a straight line past a join has such a vertex; it makes the OpenCascade kernel of
+/// IfcOpenShell fail a boolean cut (the wall comes back uncut), and it adds nothing to the
+/// shape. The points no segment uses any more are dropped.
+fn merge_collinear(points: &mut Vec<[f64; 2]>, segments: &mut Vec<Vec<usize>>) {
+    // A straight segment from a point to itself (two corners within 0.01 mm) has no length.
+    segments.retain(|s| !(s.len() == 2 && s[0] == s[1]));
+    loop {
+        let n = segments.len();
+        let mut found = None;
+        for i in 0..n {
+            let j = (i + 1) % n;
+            if i == j || segments[i].len() != 2 || segments[j].len() != 2 {
+                continue;
+            }
+            let (a, b, c) = (segments[i][0], segments[i][1], segments[j][1]);
+            if segments[j][0] != b || a == c {
+                continue;
+            }
+            let u = [points[b][0] - points[a][0], points[b][1] - points[a][1]];
+            let ac = [points[c][0] - points[a][0], points[c][1] - points[a][1]];
+            let len = ac[0].hypot(ac[1]);
+            let off = (ac[0] * u[1] - ac[1] * u[0]).abs();
+            // b lies within 0.01 mm of the line from a to c: between them, or past one of
+            // them (a spike of no width, where the outline runs out and back on one line).
+            if len > 0.0 && off <= 1e-5 * len {
+                found = Some((i, j, c));
+                break;
+            }
+        }
+        let Some((i, j, c)) = found else { break };
+        segments[i][1] = c;
+        segments.remove(j);
+    }
+    // Drop the points that no segment uses, and renumber.
+    let mut used = vec![false; points.len()];
+    for s in segments.iter() {
+        for &k in s {
+            used[k] = true;
+        }
+    }
+    let mut new_index = vec![0usize; points.len()];
+    let mut kept = Vec::new();
+    for (k, p) in points.iter().enumerate() {
+        if used[k] {
+            new_index[k] = kept.len();
+            kept.push(*p);
+        }
+    }
+    for s in segments.iter_mut() {
+        for k in s.iter_mut() {
+            *k = new_index[*k];
+        }
+    }
+    *points = kept;
 }
 
 /// Whether a rational quadratic span is a circular arc: its control triangle is isosceles
@@ -4246,6 +4656,74 @@ fn unit(a: [f64; 3]) -> Option<[f64; 3]> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_hex_colour_becomes_red_green_blue_between_zero_and_one() {
+        assert_eq!(super::hex_rgb("#ff0000"), Some([1.0, 0.0, 0.0]));
+        let grey = super::hex_rgb("#808080").unwrap();
+        assert!((grey[0] - 128.0 / 255.0).abs() < 1e-12);
+        assert_eq!(super::hex_rgb("red"), None);
+        assert_eq!(super::hex_rgb("#12345"), None);
+        assert_eq!(super::hex_rgb("#12345g"), None);
+    }
+
+    #[test]
+    fn an_outline_with_a_zero_width_bridge_splits_into_its_pieces() {
+        // Two unit squares joined by a bridge along y = 0 that is walked out and back.
+        let l = Loop::polygon(&[
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [2.0, 0.0, 0.0],
+            [3.0, 0.0, 0.0],
+            [3.0, 1.0, 0.0],
+            [2.0, 1.0, 0.0],
+            [2.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+        ]);
+        let pieces = split_bridged(&l, &[]).expect("split");
+        assert_eq!(pieces.len(), 2);
+        // A plain square is left alone.
+        let sq = Loop::polygon(&[
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+        ]);
+        assert!(split_bridged(&sq, &[]).is_none());
+    }
+
+    #[test]
+    fn a_needless_vertex_in_a_profile_is_dropped() {
+        // Three points on one line (the middle one 0.8 micrometres off it) are one segment.
+        let mut points = vec![
+            [0.0, 0.0],
+            [0.0276, 0.0],
+            [0.125, 3.5e-6],
+            [0.125, 1.0],
+            [0.0, 1.0],
+        ];
+        let mut segments = vec![vec![0, 1], vec![1, 2], vec![2, 3], vec![3, 4], vec![4, 0]];
+        merge_collinear(&mut points, &mut segments);
+        assert_eq!(points.len(), 4, "{points:?}");
+        assert_eq!(segments.len(), 4, "{segments:?}");
+        // A corner stays a corner.
+        let mut points = vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        let mut segments = vec![vec![0, 1], vec![1, 2], vec![2, 3], vec![3, 0]];
+        merge_collinear(&mut points, &mut segments);
+        assert_eq!((points.len(), segments.len()), (4, 4));
+        // A spike (the outline runs out along a line and back) is dropped.
+        let mut points = vec![[0.0, 0.0], [2.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        let mut segments = vec![vec![0, 1], vec![1, 2], vec![2, 3], vec![3, 4], vec![4, 0]];
+        merge_collinear(&mut points, &mut segments);
+        assert_eq!((points.len(), segments.len()), (4, 4));
+        // A segment from a point to itself is dropped.
+        let mut points = vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        let mut segments = vec![vec![0, 1], vec![1, 1], vec![1, 2], vec![2, 3], vec![3, 0]];
+        merge_collinear(&mut points, &mut segments);
+        assert_eq!((points.len(), segments.len()), (4, 4));
+    }
+
     use super::*;
 
     /// A file with one proxy element made of the given solids.
@@ -4460,6 +4938,36 @@ mod tests {
     }
 
     #[test]
+    fn a_profile_of_lines_and_conics_is_one_closed_spline() {
+        // A roof cell: two lines and a parabola between their ends. IfcOpenShell cannot read a
+        // composite curve with a B-spline segment as a profile, so the loop is one curve.
+        let conic = NurbsCurve {
+            degree: 2,
+            knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            points: vec![[4.5, 0.0, 0.0], [3.6, 0.9, 0.0], [2.8, 2.8, 0.0]],
+            weights: vec![1.0, 1.0, 1.0],
+        };
+        let outer = Loop(vec![
+            NurbsCurve::line([0.0, 0.0, 0.0], [4.5, 0.0, 0.0]),
+            conic,
+            NurbsCurve::line([2.8, 2.8, 0.0], [0.0, 0.0, 0.0]),
+        ]);
+        let f = file_of(&[Body::Extrusion {
+            outer,
+            holes: Vec::new(),
+            direction: [0.0, 0.0, 1.0],
+        }]);
+        assert_eq!(
+            f.matches("IFCRATIONALBSPLINECURVEWITHKNOTS(").count(),
+            1,
+            "{f}"
+        );
+        assert!(!f.contains("IFCCOMPOSITECURVE("), "{f}");
+        // Seven control points, the corners with the knot twice: (3,2,2,3).
+        assert!(f.contains(",.T.,.F.,(3,2,2,3),("), "{f}");
+    }
+
+    #[test]
     fn reals_are_step_reals() {
         assert_eq!(real(1.0), "1.0");
         assert_eq!(real(0.5), "0.5");
@@ -4516,13 +5024,139 @@ mod tests {
             vec![p(1., 0., 0.), p(1., 1., 0.), p(1., 1., 1.), p(1., 0., 1.)],
             vec![p(1., 1., 0.), p(0., 1., 0.), p(0., 1., 1.), p(1., 1., 1.)],
             vec![p(0., 1., 0.), p(0., 0., 0.), p(0., 0., 1.), p(0., 1., 1.)],
-        ];
-        let f = file_of(&[Body::Polyhedron { faces }]);
+        ]
+        .into_iter()
+        .map(opo_engine::PolyFace::new)
+        .collect();
+        let f = file_of(&[Body::FlatSolid { faces }]);
         assert_eq!(f.matches("IFCFACETEDBREP(").count(), 1, "{f}");
         assert_eq!(f.matches("IFCFACE((").count(), 6, "{f}");
         assert_eq!(f.matches("IFCPOLYLOOP(").count(), 6, "{f}");
         assert!(f.matches("IFCCARTESIANPOINT(").count() >= 8);
         assert!(f.contains("'Brep'"), "{f}");
+    }
+
+    #[test]
+    fn a_face_with_a_hole_has_an_inner_bound() {
+        use opo_engine::PolyFace;
+        // A slab 4 x 4 x 0.2 with a hole 1 x 1 through it.
+        let r = |x0: f64, y0: f64, x1: f64, y1: f64, z: f64| {
+            vec![[x0, y0, z], [x1, y0, z], [x1, y1, z], [x0, y1, z]]
+        };
+        let rev = |mut v: Vec<[f64; 3]>| {
+            v.reverse();
+            v
+        };
+        let q = |a: [f64; 3], b: [f64; 3], c: [f64; 3], d: [f64; 3]| vec![a, b, c, d];
+        let faces = vec![
+            PolyFace::new(rev(r(0., 0., 4., 4., 0.))).with_inner(r(1.5, 1.5, 2.5, 2.5, 0.)),
+            PolyFace::new(r(0., 0., 4., 4., 0.2)).with_inner(rev(r(1.5, 1.5, 2.5, 2.5, 0.2))),
+            PolyFace::new(q([0., 0., 0.], [4., 0., 0.], [4., 0., 0.2], [0., 0., 0.2])),
+            PolyFace::new(q([4., 0., 0.], [4., 4., 0.], [4., 4., 0.2], [4., 0., 0.2])),
+            PolyFace::new(q([4., 4., 0.], [0., 4., 0.], [0., 4., 0.2], [4., 4., 0.2])),
+            PolyFace::new(q([0., 4., 0.], [0., 0., 0.], [0., 0., 0.2], [0., 4., 0.2])),
+            PolyFace::new(q(
+                [1.5, 1.5, 0.],
+                [1.5, 1.5, 0.2],
+                [2.5, 1.5, 0.2],
+                [2.5, 1.5, 0.],
+            )),
+            PolyFace::new(q(
+                [2.5, 1.5, 0.],
+                [2.5, 1.5, 0.2],
+                [2.5, 2.5, 0.2],
+                [2.5, 2.5, 0.],
+            )),
+            PolyFace::new(q(
+                [2.5, 2.5, 0.],
+                [2.5, 2.5, 0.2],
+                [1.5, 2.5, 0.2],
+                [1.5, 2.5, 0.],
+            )),
+            PolyFace::new(q(
+                [1.5, 2.5, 0.],
+                [1.5, 2.5, 0.2],
+                [1.5, 1.5, 0.2],
+                [1.5, 1.5, 0.],
+            )),
+        ];
+        let f = file_of(&[Body::FlatSolid { faces }]);
+        assert_eq!(f.matches("IFCFACETEDBREP(").count(), 1, "{f}");
+        assert_eq!(f.matches("IFCFACE((").count(), 10, "{f}");
+        assert_eq!(f.matches("IFCFACEOUTERBOUND(").count(), 10, "{f}");
+        assert_eq!(f.matches("IFCFACEBOUND(").count(), 2, "{f}");
+        assert_eq!(f.matches("IFCPOLYLOOP(").count(), 12, "{f}");
+    }
+
+    #[test]
+    fn the_released_polyhedron_is_still_a_faceted_brep() {
+        let p = |x: f64, y: f64, z: f64| [x, y, z];
+        let faces = vec![
+            vec![p(0., 0., 0.), p(0., 1., 0.), p(1., 1., 0.), p(1., 0., 0.)],
+            vec![p(0., 0., 1.), p(1., 0., 1.), p(1., 1., 1.), p(0., 1., 1.)],
+            vec![p(0., 0., 0.), p(1., 0., 0.), p(1., 0., 1.), p(0., 0., 1.)],
+            vec![p(1., 0., 0.), p(1., 1., 0.), p(1., 1., 1.), p(1., 0., 1.)],
+            vec![p(1., 1., 0.), p(0., 1., 0.), p(0., 1., 1.), p(1., 1., 1.)],
+            vec![p(0., 1., 0.), p(0., 0., 0.), p(0., 0., 1.), p(0., 1., 1.)],
+        ];
+        let f = file_of(&[Body::Polyhedron { faces }]);
+        assert_eq!(f.matches("IFCFACETEDBREP(").count(), 1, "{f}");
+        assert_eq!(f.matches("IFCFACE((").count(), 6, "{f}");
+    }
+
+    #[test]
+    fn a_pipe_tee_with_its_bore_is_exact_in_both_schemas() {
+        // A run and a branch of round bars, less the bore of each: the solid is a boolean result
+        // of round extrusions, and its volume is the measured one.
+        let c = |s: [f64; 3], e: [f64; 3], r: f64| Body::cylinder(s, e, r).unwrap();
+        let tee = Body::Difference {
+            from: Box::new(Body::Union {
+                of: vec![
+                    c([0.0, 0.0, 0.0], [0.4, 0.0, 0.0], 0.05),
+                    c([0.2, 0.0, 0.0], [0.2, 0.3, 0.0], 0.03),
+                ],
+            }),
+            minus: vec![Body::Union {
+                of: vec![
+                    c([-0.01, 0.0, 0.0], [0.41, 0.0, 0.0], 0.045),
+                    c([0.2, 0.0, 0.0], [0.2, 0.31, 0.0], 0.025),
+                ],
+            }],
+        };
+        assert!(tee.try_volume().unwrap().tolerance < 1e-9);
+        for schema in [Schema::Ifc4, Schema::Ifc4x3] {
+            let mut w = Writer::new("test");
+            let o = w.point3([0.0; 3]);
+            let wcs = w.add(format!("IFCAXIS2PLACEMENT3D({o},$,$)"));
+            let ctx = w.add(format!(
+                "IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-05,{wcs},$)"
+            ));
+            let shape = w.shape(&ctx, std::slice::from_ref(&tee)).unwrap().unwrap();
+            let pl = w.add(format!("IFCLOCALPLACEMENT($,{wcs})"));
+            let gid = w.gid("tee");
+            w.add(format!(
+                "IFCBUILDINGELEMENTPROXY({gid},$,'Tee',$,$,{pl},{shape},$,$)"
+            ));
+            let f = w.finish(&Options {
+                schema,
+                ..Options::default()
+            });
+            // Four round extrusions, a union in each of the two groups, one difference: nothing
+            // is a mesh.
+            assert_eq!(f.matches("IFCEXTRUDEDAREASOLID(").count(), 4, "{f}");
+            assert_eq!(f.matches("IFCARBITRARYCLOSEDPROFILEDEF(").count(), 4, "{f}");
+            assert!(
+                f.contains("IFCINDEXEDPOLYCURVE(") && f.contains("IFCARCINDEX("),
+                "{f}"
+            );
+            assert_eq!(f.matches("IFCBOOLEANRESULT(.UNION.,").count(), 2, "{f}");
+            assert_eq!(
+                f.matches("IFCBOOLEANRESULT(.DIFFERENCE.,").count(),
+                1,
+                "{f}"
+            );
+            assert!(!f.contains("IFCFACETEDBREP"), "{f}");
+        }
     }
 
     #[test]

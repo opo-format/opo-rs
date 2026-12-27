@@ -696,6 +696,54 @@ impl Profile {
     }
 }
 
+/// A flat face of a polyhedron (proposal 0060): an outer loop, counter-clockwise seen from
+/// outside the solid, and zero or more inner loops (holes), clockwise seen from outside, all in
+/// the plane of the face and inside the outer loop. Loops have no closing point; metres.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct PolyFace {
+    /// The outer loop, at least three points.
+    pub outer: Vec<[f64; 3]>,
+    /// The inner loops (holes), each at least three points. They may touch each other, or the
+    /// outer loop, at a point.
+    pub inner: Vec<Vec<[f64; 3]>>,
+}
+
+impl PolyFace {
+    /// A face with no hole.
+    pub fn new(outer: Vec<[f64; 3]>) -> PolyFace {
+        PolyFace {
+            outer,
+            inner: Vec::new(),
+        }
+    }
+
+    /// The same face with a hole.
+    #[must_use]
+    pub fn with_inner(mut self, inner: Vec<[f64; 3]>) -> PolyFace {
+        self.inner.push(inner);
+        self
+    }
+
+    /// Every loop of the face, the outer one first.
+    pub fn loops(&self) -> impl Iterator<Item = &Vec<[f64; 3]>> {
+        std::iter::once(&self.outer).chain(self.inner.iter())
+    }
+
+    /// The area vector of the face (its outward normal times its area): the outer loop's
+    /// minus the holes' (they run the other way round, so they add negatively).
+    pub fn area_vector(&self) -> [f64; 3] {
+        let mut a = area_vector(&self.outer);
+        for h in &self.inner {
+            let b = area_vector(h);
+            for k in 0..3 {
+                a[k] += b[k];
+            }
+        }
+        a
+    }
+}
+
 /// A solid.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -745,9 +793,18 @@ pub enum Body {
         /// Holes, in the same plane.
         holes: Vec<Loop>,
     },
+    /// A closed solid of flat faces (proposal 0060), as the engine hands it over when the
+    /// evaluation option `flat_solids` is `closed`: only the engine makes one, an author cannot
+    /// type faces. Every face has an outer loop and may have inner loops (holes).
+    FlatSolid {
+        /// The faces, in metres.
+        faces: Vec<PolyFace>,
+    },
     /// A closed solid of flat faces (proposal 0060): each face is a loop of points, counter-clockwise
     /// seen from outside. Build it with [`polyhedron_check`], which refuses what is not closed,
-    /// flat or outward.
+    /// flat or outward. Deprecated: the step `polyhedron(faces)` that makes it is deprecated
+    /// (use the evaluation option `flat_solids: closed`, which gives [`Body::FlatSolid`]); it stays
+    /// as released in 0.6.0 and may be removed in a later release.
     Polyhedron {
         /// The faces: loops of at least three points, in metres.
         faces: Vec<Vec<[f64; 3]>>,
@@ -814,6 +871,7 @@ impl Body {
                 angle.to_radians().abs() * (m(outer) - holes.iter().map(m).sum::<f64>())
             }
             Body::Loft { sections } => loft_volume(sections),
+            Body::FlatSolid { faces } => flat_solid_volume(faces),
             Body::Polyhedron { faces } => polyhedron_volume(faces),
             Body::SpiralStep {
                 inner,
@@ -858,6 +916,11 @@ impl Body {
     /// volume is then *not measured*, and a quantity list must leave it empty (opo-rs#385).
     pub fn try_volume(&self) -> Result<MeasuredVolume, String> {
         if let Body::Union { .. } = self {
+            // Round tubes that cross at right angles: measured, the space they share counted
+            // once (opo-rs#441).
+            if let Some(m) = self.tube_volume() {
+                return Ok(m);
+            }
             // Straight-edged members that share space are counted once; curved members keep
             // their plain sum, as before (what they share is not measured: opo-rs#441).
             return Ok(MeasuredVolume {
@@ -880,6 +943,10 @@ impl Body {
             }
             Err(why) => why,
         };
+        // Round tubes crossing at right angles, one cut from another (a tee and its bore).
+        if let Some(m) = self.tube_volume() {
+            return Ok(m);
+        }
         // A board of curved outline cut by an upright ring (a casing scribed to a curved wall):
         // measured by slices, in milliseconds.
         if let Some(m) = crate::board_ring::board_in_ring_volume(self) {
@@ -895,6 +962,20 @@ impl Body {
             }
         }
         Err(why)
+    }
+
+    /// The volume of round tubes that cross at right angles (a union of cylinders, or one such
+    /// union less others), with the tolerance of the integral that measures it; `None` for any
+    /// other body.
+    pub fn tube_volume(&self) -> Option<MeasuredVolume> {
+        match self {
+            Body::Difference { from, minus } => {
+                let minus: Vec<&Body> = minus.iter().collect();
+                crate::tube_cut::volume(from, &minus)
+            }
+            Body::Union { .. } | Body::Extrusion { .. } => crate::tube_cut::volume(self, &[]),
+            _ => None,
+        }
     }
 
     /// Whether this is a face (a surface with no volume, proposal 0033) or a union of faces
@@ -1000,7 +1081,10 @@ impl Body {
             Body::Revolution { .. } => self
                 .upright_ring()
                 .map_or_else(|| self.clone(), |b| b.faceted(per_curve)),
-            Body::Loft { .. } | Body::Polyhedron { .. } | Body::SpiralStep { .. } => self.clone(),
+            Body::Loft { .. }
+            | Body::FlatSolid { .. }
+            | Body::Polyhedron { .. }
+            | Body::SpiralStep { .. } => self.clone(),
             Body::Union { of } => Body::Union {
                 of: of.iter().map(|b| b.faceted(per_curve)).collect(),
             },
@@ -1136,9 +1220,11 @@ impl Body {
             return crate::arc_cut::revolution_minus_volume(from, minus);
         }
         let Some(pieces) = crate::convex::from_body(from) else {
-            return curved_prism_minus_boxes(from, minus).ok_or_else(|| {
-                "the body cut from has curved edges or is itself a difference".to_string()
-            });
+            return curved_prism_minus_boxes(from, minus)
+                .or_else(|| crate::surface_cut::volume(from, minus))
+                .ok_or_else(|| {
+                    "the body cut from has curved edges or is itself a difference".to_string()
+                });
         };
         let mut left = pieces.clone();
         let mut curved = Vec::new();
@@ -1375,6 +1461,28 @@ impl Body {
                                 m.reverse();
                             }
                             m
+                        })
+                        .collect(),
+                }
+            }
+            Body::FlatSolid { faces } => {
+                let (a, b, c) = (v([1.0, 0.0, 0.0]), v([0.0, 1.0, 0.0]), v([0.0, 0.0, 1.0]));
+                let det = a[0] * (b[1] * c[2] - b[2] * c[1]) - b[0] * (a[1] * c[2] - a[2] * c[1])
+                    + c[0] * (a[1] * b[2] - a[2] * b[1]);
+                // A mirror reverses every loop, so the faces keep looking outwards.
+                let map = |r: &Vec<[f64; 3]>| {
+                    let mut m: Vec<[f64; 3]> = r.iter().map(|p| f(*p)).collect();
+                    if det < 0.0 {
+                        m.reverse();
+                    }
+                    m
+                };
+                Body::FlatSolid {
+                    faces: faces
+                        .iter()
+                        .map(|face| PolyFace {
+                            outer: map(&face.outer),
+                            inner: face.inner.iter().map(&map).collect(),
                         })
                         .collect(),
                 }
@@ -1988,6 +2096,10 @@ fn union_volume(of: &[Body]) -> Option<f64> {
 /// it take. `None` where bodies that may share space cannot be cut into straight-edged pieces,
 /// or the cutting would take more than a fixed number of steps.
 pub fn union_shares(members: &[&Body]) -> Option<Vec<f64>> {
+    // Round tubes crossing at right angles, each cut by the same bore (a tee).
+    if let Some(s) = crate::tube_cut::shares(members) {
+        return Some(s);
+    }
     let boxes: Vec<Option<[[f64; 3]; 2]>> = members
         .iter()
         .map(|m| crate::chord::bounds(m).map(|(lo, hi)| [lo, hi]))
@@ -2246,6 +2358,17 @@ pub fn keeps_vertical(f: &impl Fn([f64; 3]) -> [f64; 3]) -> bool {
         && near(ex[0].hypot(ex[1]), 1.0)
         && near(ey[0].hypot(ey[1]), 1.0)
         && near(ex[0] * ey[0] + ex[1] * ey[1], 0.0)
+}
+
+/// The volume of a polyhedron, exactly (proposal 0060): by the divergence theorem, a third of
+/// the sum over the faces of the area vector of the face (outer loop minus the holes) dotted
+/// with one of its points. Faces that look outwards give a positive volume.
+pub fn flat_solid_volume(faces: &[PolyFace]) -> f64 {
+    faces
+        .iter()
+        .filter_map(|f| f.outer.first().map(|&p| v_dot(p, f.area_vector())))
+        .sum::<f64>()
+        / 3.0
 }
 
 /// The volume of a polyhedron, exactly (proposal 0060): by the divergence theorem, a third of

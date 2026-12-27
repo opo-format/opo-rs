@@ -2127,6 +2127,9 @@
    "storey": 0,
    "level": 3.9,
    "height": 3.9,
+   "values": {
+    "predefined_type": "ROOF"
+   },
    "name": "Rotunda roof slab"
   },
   {
@@ -2995,6 +2998,9 @@
    "storey": 0,
    "level": 3.9,
    "height": 3.9,
+   "values": {
+    "predefined_type": "ROOF"
+   },
    "name": "Link roof"
   },
   {
@@ -3310,7 +3316,8 @@
    "values": {
     "rise_mode": "value",
     "rise_value": 3.6,
-    "outer_diameter": 1.8
+    "outer_diameter": 1.8,
+    "balusters": true
    }
   },
   {

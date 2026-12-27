@@ -12,6 +12,16 @@ use crate::mesh::{polygon, prism_faces, triangulate};
 
 type V3 = [f64; 3];
 
+thread_local! {
+    /// Warnings the step just run wants the evaluation to report (`falls_solid`).
+    static STEP_WARNINGS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The warnings the steps run since the last call left, taken.
+pub(crate) fn take_step_warnings() -> Vec<String> {
+    STEP_WARNINGS.with(|w| std::mem::take(&mut *w.borrow_mut()))
+}
+
 fn sub(a: V3, b: V3) -> V3 {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
@@ -565,6 +575,7 @@ pub(crate) fn apply(op: Op, plane: Plane, a: &[Value]) -> Result<Value, Error> {
                 .collect::<Result<Vec<_>, _>>()?;
             polyhedron(&faces)?
         }
+        Op::FallsSolid => falls_solid_step(a, plane)?,
         Op::SpiralStep => {
             let center = coords(op, "center", arg(0), 2)?;
             if center.len() != 2 {
@@ -1058,13 +1069,26 @@ fn difference_solids(a: &Value, b: &Value) -> Result<Value, Error> {
                 minus: cutters,
             },
         };
-        let volume = body.exact_volume().map_err(|why| refuse(&why))?;
+        let volume = match body.exact_volume() {
+            Ok(v) => v,
+            // Round tubes that cross at right angles are cut exactly too: the volume is an
+            // integral to a stated tolerance.
+            Err(why) => body
+                .tube_volume()
+                .map(|m| m.value)
+                .ok_or_else(|| refuse(&why))?,
+        };
         if volume <= 1e-12 {
             continue;
         }
         // The mesh is for display: the pieces of the solid that are left, with chords for
         // curved cutters.
-        let mesh = faceted_difference(&body).unwrap_or_else(|| sa.clone());
+        let mesh = faceted_difference(&body)
+            .or_else(|| match &body {
+                Body::Difference { from, minus } => crate::surface_cut::mesh(from, minus),
+                _ => None,
+            })
+            .unwrap_or_else(|| sa.clone());
         out.push(Geometry {
             shape: Shape::Solid(mesh),
             exact: Some(Exact::Body { body }),
@@ -1077,7 +1101,10 @@ fn difference_solids(a: &Value, b: &Value) -> Result<Value, Error> {
 /// Whether a body is, or contains, a loft body.
 fn has_loft_body(b: &Body) -> bool {
     match b {
-        Body::Loft { .. } | Body::Polyhedron { .. } | Body::SpiralStep { .. } => true,
+        Body::Loft { .. }
+        | Body::Polyhedron { .. }
+        | Body::FlatSolid { .. }
+        | Body::SpiralStep { .. } => true,
         Body::Union { of } => of.iter().any(has_loft_body),
         Body::Difference { from, minus } => has_loft_body(from) || minus.iter().any(has_loft_body),
         _ => false,
@@ -2049,6 +2076,181 @@ fn ring_ccw(poly: &Polygon<f64>) -> Vec<[f64; 2]> {
     pts
 }
 
+/// `falls_solid` (proposal 0064): the body of a roof that falls to drain points and lines.
+fn falls_solid_step(a: &[Value], plane: Plane) -> Result<Value, Error> {
+    use crate::falls::{Falls, Layer, LayerKind, Low};
+    let op = Op::FallsSolid;
+    let arg = |i: usize| a.get(i).unwrap_or(&Value::Null);
+    let given = |v: &Value| !matches!(v, Value::Null);
+    let outline = points2(op, "outline", arg(0))?;
+    let lows = arg(1)
+        .as_list()
+        .ok_or_else(|| Error::Op("falls_solid: 'lows' must be a list of points and lines".into()))?
+        .iter()
+        .map(|l| {
+            let list = l.as_list().ok_or_else(|| {
+                Error::Op(
+                    "falls_solid: every low place is a point [x, y] or a line [[x, y], [x, y]]"
+                        .into(),
+                )
+            })?;
+            match list.first() {
+                Some(Value::List(_)) if list.len() == 2 => Ok(Low::Segment(
+                    p2(op, "lows", &list[0])?,
+                    p2(op, "lows", &list[1])?,
+                )),
+                _ => Ok(Low::Point(p2(op, "lows", l)?)),
+            }
+        })
+        .collect::<Result<Vec<_>, Error>>()?;
+    let top = num(op, "top", arg(2))?;
+    let bottom = given(arg(3))
+        .then(|| num(op, "bottom", arg(3)))
+        .transpose()?;
+    let fall = given(arg(4)).then(|| num(op, "fall", arg(4))).transpose()?;
+    let rise = given(arg(5)).then(|| num(op, "rise", arg(5))).transpose()?;
+    let holes = if given(arg(6)) {
+        arg(6)
+            .as_list()
+            .ok_or_else(|| Error::Op("falls_solid: 'holes' must be a list of loops".into()))?
+            .iter()
+            .map(|h| points2(op, "holes", h))
+            .collect::<Result<Vec<_>, _>>()?
+    } else {
+        Vec::new()
+    };
+    let layer = if given(arg(7)) {
+        let Value::Context(c) = arg(7) else {
+            return Err(Error::Op(
+                "falls_solid: 'layer' must be {kind, above, thickness}".into(),
+            ));
+        };
+        let get = |k: &str| {
+            c.get(k)
+                .and_then(Value::as_number)
+                .ok_or_else(|| Error::Op(format!("falls_solid: 'layer' needs a number '{k}'")))
+        };
+        let kind = match c.get("kind") {
+            Some(Value::String(s)) if s == "follow" => LayerKind::Follow,
+            Some(Value::String(s)) if s == "taper" => LayerKind::Taper,
+            Some(Value::String(s)) if s == "level" => LayerKind::Level,
+            _ => {
+                return Err(Error::Op(
+                    "falls_solid: 'layer' needs a 'kind': \"follow\", \"taper\" or \"level\""
+                        .into(),
+                ));
+            }
+        };
+        Some(Layer {
+            kind,
+            above: get("above")?,
+            thickness: get("thickness")?,
+        })
+    } else {
+        None
+    };
+    let draw = match arg(8) {
+        Value::Null => None,
+        Value::String(s) => Some(s.clone()),
+        _ => return Err(Error::Op("falls_solid: 'draw' must be text".into())),
+    };
+    // A drawing needs no underside: any level below the top will do.
+    let bottom = bottom.or(draw.as_ref().map(|_| top - 1.0));
+    let lows_given = lows.clone();
+    let made = crate::falls::falls_solid(&Falls {
+        outline,
+        holes,
+        lows,
+        top,
+        bottom,
+        fall,
+        rise,
+        layer,
+    })
+    .map_err(Error::Op)?;
+    if let Some(what) = draw {
+        STEP_WARNINGS.with(|w| w.borrow_mut().extend(made.warnings.iter().cloned()));
+        let lines = crate::falls::marks(&made.body, &lows_given, &what).map_err(Error::Op)?;
+        return Ok(list_value(
+            lines
+                .into_iter()
+                .map(|points| {
+                    let curves = points
+                        .windows(2)
+                        .map(|w| NurbsCurve::line([w[0][0], w[0][1], 0.0], [w[1][0], w[1][1], 0.0]))
+                        .filter(|c| c.knots[3] > 1e-12)
+                        .collect();
+                    Geometry::new(Shape::Curve { plane, points })
+                        .with_exact(exact_curves(plane, curves))
+                })
+                .collect(),
+        ));
+    }
+    STEP_WARNINGS.with(|w| w.borrow_mut().extend(made.warnings.iter().cloned()));
+    let solid = flat_mesh(&made.body)?;
+    Ok(list_value(vec![
+        Geometry::new(Shape::Solid(solid)).with_exact(Some(Exact::Body { body: made.body })),
+    ]))
+}
+
+/// A triangle mesh of the faces of a flat-faced solid (for pictures; the body is the exact one).
+fn flat_mesh(body: &Body) -> Result<Solid, Error> {
+    let bodies: Vec<&Body> = match body {
+        Body::Union { of } => of.iter().collect(),
+        b => vec![b],
+    };
+    let mut points: Vec<V3> = Vec::new();
+    let mut tris: Vec<[usize; 3]> = Vec::new();
+    for b in bodies {
+        let Body::FlatSolid { faces } = b else {
+            continue;
+        };
+        for f in faces {
+            let n = crate::exact::area_vector(&f.outer);
+            let k = (0..3)
+                .max_by(|&i, &j| n[i].abs().total_cmp(&n[j].abs()))
+                .expect("three axes");
+            let sign = if n[k] < 0.0 { -1.0 } else { 1.0 };
+            let flat = |p: &V3| -> [f64; 2] {
+                match k {
+                    0 => [p[1] * sign, p[2]],
+                    1 => [p[2] * sign, p[0]],
+                    _ => [p[0] * sign, p[1]],
+                }
+            };
+            let ring = |l: &Vec<V3>| {
+                LineString::new(
+                    l.iter()
+                        .map(|p| {
+                            let q = flat(p);
+                            Coord { x: q[0], y: q[1] }
+                        })
+                        .collect(),
+                )
+            };
+            let poly = Polygon::new(ring(&f.outer), f.inner.iter().map(ring).collect());
+            let t = triangulate(&poly)?;
+            let at = points.len();
+            // The triangulation's own vertices are in the projected plane: lift them back by
+            // the face's plane (n · p = d).
+            let d = dot(n, f.outer[0]);
+            for v in &t.verts {
+                let (u, w) = (v[0] * sign, v[1]);
+                let p = match k {
+                    0 => [(d - n[1] * u - n[2] * w) / n[0], u, w],
+                    1 => [w, (d - n[2] * u - n[0] * w) / n[1], u],
+                    _ => [u, w, (d - n[0] * u - n[1] * w) / n[2]],
+                };
+                points.push(p);
+            }
+            for tri in t.tris {
+                tris.push([at + tri[0], at + tri[1], at + tri[2]]);
+            }
+        }
+    }
+    Ok(Solid::new(points, tris))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2626,6 +2828,53 @@ mod tests {
     }
     fn cut(a: &V, b: &V) -> Result<V, Error> {
         apply(Op::Difference, Plane::Xy, &[a.clone(), b.clone()])
+    }
+
+    #[test]
+    fn the_bore_of_a_round_tee_is_cut_exactly() {
+        // A run and a branch of round bars, and the bore of each: cut one from the other (opo-rs
+        // round tees). The step is no longer refused, and the volume is the measured one.
+        let bar = |s: [f64; 3], e: [f64; 3], r: f64| {
+            apply(Op::Cylinder, Plane::Xy, &[pt(&s), pt(&e), Value::Number(r)]).unwrap()
+        };
+        let outer = apply(
+            Op::Union,
+            Plane::Xy,
+            &[V::List(vec![
+                bar([0.0, 0.0, 0.0], [0.4, 0.0, 0.0], 0.05),
+                bar([0.2, 0.0, 0.0], [0.2, 0.3, 0.0], 0.03),
+            ])],
+        )
+        .unwrap();
+        let bore = apply(
+            Op::Union,
+            Plane::Xy,
+            &[V::List(vec![
+                bar([-0.01, 0.0, 0.0], [0.41, 0.0, 0.0], 0.045),
+                bar([0.2, 0.0, 0.0], [0.2, 0.31, 0.0], 0.025),
+            ])],
+        )
+        .unwrap();
+        let tee = cut(&outer, &bore).expect("round tubes crossing at right angles are cut");
+        // The list holds each bar cut by the bore; the wall they share is counted once.
+        let g = flatten(&tee).unwrap();
+        let bodies: Vec<&crate::exact::Body> = g
+            .iter()
+            .map(|g| match &g.exact {
+                Some(Exact::Body { body }) => body,
+                _ => panic!("no exact body"),
+            })
+            .collect();
+        let shares = crate::exact::union_shares(&bodies).expect("measured");
+        let whole: f64 = shares.iter().sum();
+        // Worked by hand (the integral of the crossing over the height): 8.0620103e-4 m3.
+        assert!((whole - 8.0620103e-4).abs() < 1e-11, "{whole}");
+        let plain: f64 = bodies.iter().map(|b| b.volume()).sum();
+        assert!(plain > whole, "{plain} {whole}");
+        // A bar that is not square to the others is still refused, with the reason.
+        let slanted = bar([0.1, 0.0, 0.0], [0.3, 0.2, 0.0], 0.01);
+        let e = cut(&outer, &slanted).unwrap_err().to_string();
+        assert!(e.contains("difference"), "{e}");
     }
 
     #[test]

@@ -8,7 +8,68 @@ For a longer walk through a move, see [upgrading-the-engine.md](https://github.c
 
 ## Unreleased
 
+**Dashed outlines fit each ring (#512).** A dashed closed outline (a small circle or box above the plan's cut) is a whole number of dash periods, so it reads as an evenly dashed shape. Drawing only.
+
+**Sections: lines on thin parts (#511).** The outline of a section is never wider than a fifth of the thinnest cut part, so a thin board is not a black bar at a large scale. Drawing only.
+
+**Holes on curved roofs (engine only).** `overlap_area` accepts a closed curve (lines and arcs) as an argument, taken as its polygon of chords; a curved upright prism less a plane or cone cutter and any number of upright hole prisms has an exact volume and a display mesh. Nothing changes in the API.
+
+**Sections: no stray lines across curved walls with round windows.** A wall made of many convex pieces (over 40) was drawn with the faces that the pieces share, so the seams between pieces showed as slanted and upright lines across a smooth curved wall. Faces that lie against another piece are now left out. Drawing only.
+
+**Elevations of a whole scene (drawing tool only).** `opo section SPEC.json --side north|south|east|west|DEGREES [-o FILE.svg]` draws the outside of the scene seen from that side, with hidden lines removed: walls, openings with their doors and windows, slabs, roofs and what stands free, at any angle (the angle is the way the face looks, counter-clockwise from east). It is the section pipeline with the plane outside the building. Nothing changes in the engine API or the standard.
+
+- A surround on a window in a wall along an arc is scribed to the wall's face like a casing. Before, its back stood in the wall where the face curves towards the board and left a gap where it curves away: 2,000 to 5,700 cm3 shared with the wall for a flat or stepped surround. Straight walls and every object without a surround are unchanged.
+
+## 0.6.4
+
+Added and fixed only; nothing breaks a build. Go from any 0.6.x to this version by changing the version number.
+
+**Also for IFC writers (#487, opo-ifc; the fix is in 0.6.3, listed here because 0.6.3's notes did not name it).** An IFC wall or solid is written with one cut per solid and no zero-width spike in its profile. Before, the round walls of the pavilion were read by IfcOpenShell's OpenCascade kernel as uncut. Like #477 it does not change the engine's geometry or volumes, only what other programs see. If you write IFC for round or arched walls, take 0.6.3 or later and write the files again.
+
+**What an application will notice since 0.6.3:**
+
+- Plans: an opening in a wall along an arc whose lowest or highest point only touches the plan's cut height no longer breaks the wall layers there (the cut is not through it). Drawing only.
+- One round tube can be cut from another at right angles, exactly (#491): the branch of a round tee now comes out as one closed solid instead of two tubes that overlap.
+- `opo audit` names and counts the sizes it skipped because the object refuses them (#492), and finds an open slit under a window, a notch wider than its sill board (#485).
+
+## 0.6.3
+
+Added and fixed only; nothing breaks a build. Go from 0.6.0, 0.6.1 or 0.6.2 to this version by changing the version number.
+
+**Upgrade for this one: IFC walls under roofs (#477, opo-ifc).** In 0.6.2 and earlier, a wall whose outline had a needless vertex on a straight line (or two corners 3 micrometres apart) could be read by other programs as a wall 6 m high instead of its true height: IfcOpenShell's OpenCascade kernel failed the cut of the sloped top and returned the wall uncut. The file was valid and the engine's own volumes were right, but Rhino, Revit and other readers may show a taller wall than the one drawn. 0.6.3 writes the profile without those vertices (corners closer than 0.01 mm merge, a vertex within 0.01 mm of the line between its neighbours is dropped); the geometry does not change. If you write IFC for walls under pitched roofs, take this version and write the files again.
+
+**What an application will notice since 0.6.2:**
+
+- `falls_solid` (proposal 0064): a flat roof whose top falls to drain points or lines, as exact flat faces; the library's `roof-flat` 0.3.0 uses it through `fall_mode: drains` (#481).
+- One middle-floor stair plan, and a warning when an opening does not fit its wall (#475). `opo audit` no longer audits a size or option the object's own rules refuse (#483). The roof house is read with both IfcOpenShell kernels in CI (#479).
+
+- `Object::unknown_names(values, inputs)` (and `opo_recipe::unknown_names`): the values and inputs an application gives an object that it does not declare, as warnings that name the object, the wrong name and the closest declared one. An evaluation carries the same warnings in `Evaluated::warnings()`; before, a misspelt value (`top_shape` for `outline_mode`) was ignored without a word at the top level (a nested object already got the warning). `opo scene`, `section`, `render --in` and `exact` print them on standard error.
+- Roofs over arcs, stage 3d (proposal 0041): each slope `roof_planes` returns has an `outline` (a closed curve of lines, arcs and, for curved ridges, rational quadratic splines), and a prism over it can be cut exactly by a plane or a cone: the volume of such a difference is measured exactly and its mesh is built for display (`difference` of a curved upright extrusion with one plane or cone cutter on each side). IFC: a profile of lines and quadratic curves is written as one closed rational B-spline, which IfcOpenShell can read (a composite curve with a B-spline segment it cannot).
+
+## 0.6.2
+
+No change to the Rust API that breaks a build: everything below is added, and what slipped into 0.6.0 stays as released. Go from 0.6.1 (or 0.6.0) to this version by changing the version number.
+
+**What an application will notice since 0.6.1** (results, not the API):
+
+- Plans (`opo render --view plan`, `opo scene`): an arc wall's layer edges and every other outline made of points on a circle are written as SVG arcs (`A`) about the same centre with the same start and end, in arcs of under 170 degrees, not as thousands of short lines (opo-rs#466). The beyond-the-cut lines of a section are still lines.
+- Sections of a scene: a round window (or any curved opening) is cut from the wall and drawn as a closed ring, also in a wall along an arc; edges inside a flat patch of faces that meet in unmatched corners are no longer drawn (the fan of lines round an opening). Drawing only: volumes, IFC and the cut are unchanged.
+- Scene plans and sections draw more: a floor opening and the stair from above in plans, roof-face objects and high openings in sections (#459); steps below the cut of a free object drawn from above in scene plans (#451); the elevation of a free object in a scene section (#471); holes of objects placed in a roof or slab in a scene section (#454); doors and windows in gables and sloping-top curtain walls (#448).
+- Joints: the mitre of unequal boundary members in a curtain wall runs through their outer corner (#468); walls butted at one point leave no missing piece, in any order of the list (#458); faces of one plane are joined in one operation, so a pipe no longer panics the overlay (#467).
+- Speed: the volume of an arched casing cut by a curved wall takes milliseconds (#447).
+- Volumes: a union counts shared space once (#450, in 0.6.1) with tests (#455).
+- Roofs over arcs: `roof_planes` takes concave arcs (a niche, a bite, a concave end, an inner corner rounded by an arc) when every corner turns left or is smooth (proposal 0041, stage 3c). A concave slope is a cone with `concave: true`, a negative `apex_height` and a negative `sweep`; every cone gets the new key `concave` (false for the convex ones). Existing boundaries give the same results.
+- Round tubes that cross at right angles can be cut one from another: a pipe or duct tee with its bore, a cross, an elbow of two runs. The volume is exact to a stated tolerance (1e-12 of the volume, `MeasuredVolume::tolerance`), the union of such tubes counts the shared space once, and the IFC file holds the same solids as a boolean of round extrusions (IFC 4 and 4.3). Before, `difference` refused the pair. Other pairs of curved solids are still refused.
+
+**New: the evaluation option `flat_solids`** (proposal 0060, opo-rs#369). With `Context::new().with_flat_solids(FlatSolids::Closed)` (or `Input::with_flat_solids` in `opo-recipe`, or `"context": {"flat_solids": "closed"}` in the spec of `opo exact`), a `difference`, or the solids of one `union` step, whose faces are all flat comes back from `Evaluated::model` as closed solids in place of the boolean: one new `Body::FlatSolid` for each connected piece (a cut that splits the solid gives several parts, with the material, part and category of the item, ordered by the lowest corner). Its `faces` are `Vec<PolyFace>` (an outer loop and inner loops each); coplanar faces are merged, a face with an opening is one face with inner loops, and only real corners are vertices. The standard calls this a "polyhedron body"; in Rust and in the JSON of `opo exact` its name is `FlatSolid` / `"kind": "flat_solid"`, so the `Body::Polyhedron` of 0.6.0 keeps its name and its shape. A body with a curved face, or that cannot be cut exactly, stays as it is and `Evaluated::warnings` says so, naming the body and the reason. The default, `FlatSolids::AsGiven`, changes no result. Volumes with `closed` equal those as given (a `union` step whose solids overlap counts the shared space once). Flatness and welding are 1e-8 m. **Do:** nothing, unless you want it; if you do, build each `Body::FlatSolid` with your kernel's solid from faces (outer loop counter-clockwise, inner loops clockwise, as seen from outside) and sew the loops as given. `Body`, `Context` and `Input` are `#[non_exhaustive]`, so the new variant and field break no code that has a catch-all arm. IFC writes a `FlatSolid` as an `IfcFacetedBrep` with an `IfcFaceBound` for each inner loop.
+
+**Deprecated: the recipe step `polyhedron(faces)`** (added in 0.6.0 by mistake; it is not in the standard, and an author cannot type faces into an object). It still evaluates exactly as in 0.6.0, with `Body::Polyhedron { faces: Vec<Vec<[f64; 3]>> }`, `opo_recipe::exact::polyhedron_check` and `polyhedron_volume`, but each evaluation that runs it now adds an `Evaluation.warnings` entry: "use evaluation option flat_solids: closed; the step polyhedron(faces) is deprecated and may be removed in a later release". It may be removed in a later release that is listed as breaking. **Do:** if an object uses the step, build the solid from a difference or union and ask for `flat_solids: closed`.
+
+- `opo scene` (sheet) and `opo section` print a warning when an opening does not fit in its straight wall: above the top, below the bottom or past an end. The opening is still cut as given. (`SceneWall::notes`)
+- `opo scene`: a stair going up from a floor and the same stair arriving from below (`"plan": "above"`, same place and turn) are drawn as one plan: the flight up to the break line with UP, then the stair from below with DN. Nothing is drawn or numbered twice.
+- `opo section`: a free object takes `elevation` (metres above the level), as an object in an element does, so a bed on the first floor is drawn there.
 - Curtain walls drawn on a face (a gable or a sloping top): where a sloping head meets a jamb of another width, the joint is now a true mitre through the outer corner. Before, the cut was the bisector of the centre lines and left a step of a few millimetres when the widths differ (the library default: 50 mm head, 30 mm jamb). Equal widths and the apex of a gable are unchanged. No API change.
+- The recipe step `falls_solid` (proposal 0064): the body of a flat roof, or of one of its layers, whose top falls to drain points and drain lines, as exact flat faces (`fall`: one slope everywhere, or `rise`: level outline edges), with a level underside, holes cut straight down, and `draw: "arrows" | "creases" | "lows"` for the plan marks. The result is one `Body::FlatSolid` (a union of them if holes split the roof), exact, no mesh, so IFC writes one `IfcFacetedBrep` and sections cut the layers exactly. No change to existing results; `Op` gains `FallsSolid` (it is `#[non_exhaustive]`-style open: `Op::ALL` is now 32 long).
 - `Body::SpiralStep` and the recipe step `spiral_step` (proposal 0063): a ring sector with a flat top and a helical underside, exact volume, IFC as the screw solid less a half-space. `Body` is open-ended, so applications that match it need a wildcard arm and should name a part they cannot build. Sections and plans of a scene draw the steps behind the cut too, with the underside as one smooth surface.
 
 ## 0.6.1
@@ -43,6 +104,9 @@ A patch for 0.6.0: no change to the Rust API that breaks a build. Go from 0.6.0 
 Upgrade from 0.5.0 straight to this version: the move is described, with before and after lines, in [upgrading-the-engine.md](https://github.com/opo-format/opo/blob/main/docs/applications/upgrading-the-engine.md). Some results and drawings do change, because this release also holds the fixes made since 0.5.0; they are listed below under "Visible changes since 0.5.0".
 
 - `instance` leaves out the items its nested object marks `role: void` (the cut it would make in a host), at every depth and in every representation (proposal 0067, draft). Before, a nested window brought a solid box the size of its opening. No library object is affected.
+
+- An object placed in a roof face now answers for the checks of its own rules: every check that does not hold at its place is a warning on the object, and one of error severity leaves the object out and the roof uncut. Before, a check was only reported for objects in walls. The warning for a vertical opening that stops below the top of the roof now also covers an object placed by face and distances, not only one standing where it is.
+- An object in a roof face reads two more values from it: `run_up` and `run_down`, the distances along the slope from its place to the upper edge (ridge, hip or valley) and to the lower edge (eaves) of the face (proposal 0061 §3). Nothing else changes.
 - A vertical object (`host.direction: vertical`) in a roof whose opening stops below the top of the roof over its place now gives a warning that names the object (`SceneObject::warnings`).
 - `opo section` of a scene cuts the host of objects placed in a roof, slab or covering (`element` objects, `face`/`face_at`), as `opo exact` does.
 - Objects in a face of a pitched roof (proposal 0061): `roof_frame` gives the frame of a face by edge number or plan point, `up` and `along`; `AreaPlacement::in_roof` places a roof window (square to the slope) or a vertical object on the roof; the roof is cut by the object's void, oblique or upright, with a warning that names the object and the edge when the opening crosses an edge (`SceneObject::warnings`). An object standing where it is cuts the roof as any other object does. In IFC a roof window fills its opening, a chimney or pipe that passes through only gets it (`host.direction: vertical`). `opo exact` reads `face`, `face_at`, `up`, `along`.

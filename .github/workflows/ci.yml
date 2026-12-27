@@ -79,6 +79,18 @@ jobs:
           .venv/bin/python -I ci/validate_house_ifc.py house.ifc
           .venv/bin/python -I ci/overlaps_ifc.py house.ifc
           .venv/bin/python -I ci/check_shape_aspects.py house.ifc
+          .venv/bin/python -I ci/check_material_colours.py house.ifc
+          # The file must read right in both of IfcOpenShell's geometry kernels (OpenCascade and
+          # CGAL): each element's volume and each wall's height as read against the engine's.
+          # Walls with a sloped top under a roof once read uncut (6 m high) in OpenCascade.
+          for w in a b; do
+            target/release/opo exact crates/opo-ifc/examples/walls-under-roof/square-$w.json -o walls-under-roof-$w.ifc
+          done
+          .venv/bin/python -I ci/kernel_volumes.py house.ifc walls-under-roof-a.ifc walls-under-roof-b.ifc
+          # The roof house (walls under a hip roof, shed roof, dormer, chimney), in both IFC versions.
+          target/release/opo exact crates/opo-ifc/examples/roof-house/house.json -o roof-house.ifc
+          target/release/opo exact crates/opo-ifc/examples/roof-house/house.json -o roof-house-ifc4.ifc --schema ifc4
+          .venv/bin/python -I ci/kernel_volumes.py roof-house.ifc roof-house-ifc4.ifc
           # The same house in IFC 4: valid, and the same elements and quantities.
           target/release/examples/house_ifc library/build crates/opo-ifc/examples/house/house.json house-ifc4.ifc ifc4
           .venv/bin/python -I ci/compare_ifc_schemas.py house.ifc house-ifc4.ifc
@@ -91,12 +103,19 @@ jobs:
           for r in bathroom kitchen office stair-hall; do
             target/release/examples/house_ifc library/build crates/opo-ifc/examples/rooms/$r.json room-$r.ifc
             .venv/bin/python -I ci/overlaps_ifc.py room-$r.ifc
+            .venv/bin/python -I ci/kernel_volumes.py room-$r.ifc
           done
           # The pavilion (arched and round openings in a round wall): its casings are scribed to
           # the wall, so no pair shares more than the checker's limit (opo-rs#417: unscribed, the
           # arched double door shared 2,735 cm3 with its wall).
           target/release/examples/house_ifc library/build crates/opo-ifc/examples/pavilion/pavilion.json pavilion.ifc
           .venv/bin/python -I ci/overlaps_ifc.py pavilion.ifc
+          # Both of IfcOpenShell's kernels read the pavilion's walls the way the engine measures them.
+          .venv/bin/python -I ci/kernel_volumes.py pavilion.ifc
+          # Window surrounds on walls along arcs, bending either way: scribed to the wall like the
+          # casings (unscribed they shared 2,000 to 5,700 cm3 with it).
+          target/release/opo exact crates/opo-ifc/examples/curved-surrounds/scene.json -o curved-surrounds.ifc
+          .venv/bin/python -I ci/overlaps_ifc.py curved-surrounds.ifc --fine
           # A big generated building must stay within its time budgets (a large slowdown fails).
           python3 -I ci/scale_check.py target/release library/build
           # Every object cut at several places, and every door and window in three wall types.

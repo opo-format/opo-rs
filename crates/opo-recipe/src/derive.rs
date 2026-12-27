@@ -176,8 +176,131 @@ pub fn feature_edges(s: &Solid, angle: f64) -> Vec<[V3; 2]> {
         })
         .map(|(a, b, _)| [a, b])
         .collect();
+    out = without_interior_edges(s, out, cos_max);
     out.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
     out
+}
+
+/// Takes off the edges that lie inside a flat patch of faces: where solids cut into pieces meet
+/// on one plane, the corners of one piece do not meet those of the next (a T-junction), so the
+/// edge between them has a face on one side only and would be drawn as an open edge. An edge is
+/// interior when the point just beside it, on the plane, is covered by a face of that plane.
+fn without_interior_edges(s: &Solid, edges: Vec<[V3; 2]>, cos_max: f64) -> Vec<[V3; 2]> {
+    // The faces by where they are: a grid of cells a metre across.
+    let cell = |v: f64| (v.floor()) as i64;
+    let mut grid: HashMap<(i64, i64, i64), Vec<usize>> = HashMap::new();
+    let mut info: Vec<(V3, f64)> = Vec::new();
+    for (i, f) in s.faces.iter().enumerate() {
+        let p = [s.points[f[0]], s.points[f[1]], s.points[f[2]]];
+        let n = normal(p[0], p[1], p[2]);
+        let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+        if l == 0.0 {
+            info.push(([0.0; 3], 0.0));
+            continue;
+        }
+        let n = [n[0] / l, n[1] / l, n[2] / l];
+        let d = n[0] * p[0][0] + n[1] * p[0][1] + n[2] * p[0][2];
+        info.push((n, d));
+        let (mut lo, mut hi) = ([f64::MAX; 3], [f64::MIN; 3]);
+        for q in &p {
+            for k in 0..3 {
+                lo[k] = lo[k].min(q[k]);
+                hi[k] = hi[k].max(q[k]);
+            }
+        }
+        for x in cell(lo[0])..=cell(hi[0]) {
+            for y in cell(lo[1])..=cell(hi[1]) {
+                for z in cell(lo[2])..=cell(hi[2]) {
+                    grid.entry((x, y, z)).or_default().push(i);
+                }
+            }
+        }
+    }
+    let sub = |a: V3, b: V3| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let dot = |a: V3, b: V3| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let cross = |a: V3, b: V3| {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
+    let inside = |f: &[usize], q: V3, n: V3| {
+        let p = [s.points[f[0]], s.points[f[1]], s.points[f[2]]];
+        (0..3).all(|i| {
+            let (a, b) = (p[i], p[(i + 1) % 3]);
+            dot(cross(sub(b, a), sub(q, a)), n) >= -1e-9
+        })
+    };
+    // The faces on each edge, to know the side it is on.
+    let mut on_edge: HashMap<(Key3, Key3), Vec<usize>> = HashMap::new();
+    for (i, f) in s.faces.iter().enumerate() {
+        for k in 0..3 {
+            let (a, b) = (s.points[f[k]], s.points[f[(k + 1) % 3]]);
+            let (ka, kb) = (key3(a), key3(b));
+            if ka != kb {
+                on_edge
+                    .entry(if ka < kb { (ka, kb) } else { (kb, ka) })
+                    .or_default()
+                    .push(i);
+            }
+        }
+    }
+    edges
+        .into_iter()
+        .filter(|[a, b]| {
+            let (ka, kb) = (key3(*a), key3(*b));
+            let Some(fs) = on_edge.get(&if ka < kb { (ka, kb) } else { (kb, ka) }) else {
+                return true;
+            };
+            if fs.len() != 1 {
+                return true;
+            }
+            let i = fs[0];
+            let (n, _) = info[i];
+            if n == [0.0; 3] {
+                return true;
+            }
+            // The side away from the face: across the edge, in the plane.
+            let m = [
+                (a[0] + b[0]) / 2.0,
+                (a[1] + b[1]) / 2.0,
+                (a[2] + b[2]) / 2.0,
+            ];
+            let e = sub(*b, *a);
+            let mut out = cross(n, e);
+            let l = dot(out, out).sqrt();
+            if l == 0.0 {
+                return true;
+            }
+            // Pointing away from the face's own third corner.
+            let f = &s.faces[i];
+            let third = f
+                .iter()
+                .map(|&v| s.points[v])
+                .find(|p| key3(*p) != ka && key3(*p) != kb)
+                .unwrap_or(m);
+            if dot(out, sub(third, m)) > 0.0 {
+                out = [-out[0], -out[1], -out[2]];
+            }
+            let eps = 1e-4;
+            let q = [
+                m[0] + out[0] / l * eps,
+                m[1] + out[1] / l * eps,
+                m[2] + out[2] / l * eps,
+            ];
+            // Covered on that side by another face of the plane (counted the same way round).
+            let Some(near) = grid.get(&(cell(q[0]), cell(q[1]), cell(q[2]))) else {
+                return true;
+            };
+            !near.iter().any(|&j| {
+                j != i
+                    && dot(info[j].0, n) > cos_max
+                    && (dot(info[j].0, q) - info[j].1).abs() < 5e-4
+                    && inside(&s.faces[j], q, info[j].0)
+            })
+        })
+        .collect()
 }
 
 /// The edges of a solid where it turns from facing up to facing down (or sideways): the outline
@@ -714,6 +837,36 @@ mod tests {
             p[0] = x0 + p[0] * (x1 - x0);
         }
         c
+    }
+
+    #[test]
+    fn pieces_that_meet_on_one_plane_with_unmatched_corners_have_no_edge_between_them() {
+        // A square and, beside it, two rectangles that split its side in two (a T-junction): the
+        // line between them is inside a flat patch, so it is not an edge.
+        let pts = vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [2.0, 0.0, 0.0],
+            [2.0, 0.5, 0.0],
+            [1.0, 0.5, 0.0],
+            [2.0, 1.0, 0.0],
+        ];
+        let faces = vec![
+            [0, 1, 2],
+            [0, 2, 3],
+            [1, 4, 5],
+            [1, 5, 6],
+            [6, 5, 7],
+            [6, 7, 2],
+        ];
+        let s = Solid::new(pts, faces);
+        let lines = feature_edges(&s, 20.0);
+        let seam = |l: &[[f64; 3]; 2]| l.iter().all(|p| (p[0] - 1.0).abs() < 1e-9);
+        assert!(!lines.iter().any(seam), "{lines:?}");
+        // Its outline is still there.
+        assert!(lines.iter().any(|l| l.iter().all(|p| p[1].abs() < 1e-9)));
     }
 
     #[test]

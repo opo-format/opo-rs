@@ -747,6 +747,15 @@ pub fn bounds(body: &Body) -> Option<([f64; 3], [f64; 3])> {
                     }
                 }
             }
+            Body::FlatSolid { faces } => {
+                for q in faces.iter().flat_map(|f| f.outer.iter()) {
+                    *any = true;
+                    for k in 0..3 {
+                        lo[k] = lo[k].min(q[k]);
+                        hi[k] = hi[k].max(q[k]);
+                    }
+                }
+            }
             Body::Union { of } => of.iter().for_each(|x| walk(x, lo, hi, any)),
             Body::Difference { from, .. } => walk(from, lo, hi, any),
         }

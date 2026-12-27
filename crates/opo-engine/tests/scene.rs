@@ -1395,3 +1395,40 @@ fn an_arched_head_is_lower_at_the_side_in_a_section() {
     // Past the side of the opening: nothing.
     assert!((full - section(3.1)).abs() < 1e-9);
 }
+
+#[test]
+fn a_value_the_object_does_not_declare_is_named_with_the_closest_one() {
+    let lib = Library::new(&fixtures());
+    let door = lib
+        .load(&fixtures().join("examples/door/single-swing-door"))
+        .unwrap();
+    // A misspelt value and an unknown one: each is said, with the object and a close name.
+    let values = map_of(json!({"nominal_width": 0.9, "nominal_hieght": 2.1, "colour": "red"}));
+    let said = door.unknown_names(&values, &Map::new());
+    assert_eq!(said.len(), 2, "{said:?}");
+    assert!(
+        said.iter()
+            .any(|w| w.contains("`nominal_hieght`") && w.contains("did you mean `nominal_height`?")),
+        "{said:?}"
+    );
+    assert!(
+        said.iter()
+            .any(|w| w.contains("`colour`") && w.contains("declared:")),
+        "{said:?}"
+    );
+    assert!(
+        said.iter().all(|w| w.contains("single-swing-door")),
+        "{said:?}"
+    );
+    // Declared values are not said, and an evaluation carries the same warnings.
+    assert!(
+        door.unknown_names(&map_of(json!({"nominal_width": 0.9})), &Map::new())
+            .is_empty()
+    );
+    let ev = door
+        .evaluate(&lib, &values, &Map::new(), None)
+        .map(|e| e.warnings().to_vec());
+    if let Ok(w) = ev {
+        assert!(w.iter().any(|w| w.contains("`nominal_hieght`")), "{w:?}");
+    }
+}
