@@ -1661,7 +1661,22 @@ impl Writer {
                 outer,
                 holes,
                 direction,
-            } => Some((self.extrusion(outer, holes, *direction)?, SolidKind::Swept)),
+            } => match split_bridged(outer, holes) {
+                None => Some((self.extrusion(outer, holes, *direction)?, SolidKind::Swept)),
+                Some(pieces) => {
+                    // An outline of pieces joined by a zero-width bridge: one extrusion per
+                    // piece, joined by a union (OpenCascade reads the bridged loop as empty).
+                    let mut acc: Option<String> = None;
+                    for (o, h) in &pieces {
+                        let r = self.extrusion(o, h, *direction)?;
+                        acc = Some(match acc {
+                            None => r,
+                            Some(a) => self.add(format!("IFCBOOLEANRESULT(.UNION.,{a},{r})")),
+                        });
+                    }
+                    acc.map(|a| (a, SolidKind::Csg))
+                }
+            },
             Body::Revolution {
                 outer,
                 holes,
@@ -3828,6 +3843,194 @@ fn indexed(l: &Loop, local: &impl Fn([f64; 3]) -> [f64; 2]) -> Option<Indexed> {
     (!segments.is_empty()).then_some((points, segments))
 }
 
+/// An outline made of straight edges where some edge is walked out and back (a zero-width
+/// bridge joining two pieces, or a spike) split into its simple pieces, each with the holes
+/// that lie in it; `None` when no edge is walked both ways, or the outline has curves.
+///
+/// Edges are first cut at every corner that lies on them, so that partly overlapping edges
+/// cancel too. What is left is chained into loops; loops that turn the way the whole outline
+/// does are pieces, the others are holes.
+fn split_bridged(outer: &Loop, holes: &[Loop]) -> Option<Vec<(Loop, Vec<Loop>)>> {
+    const TOL: f64 = 1e-5;
+    let mut pts: Vec<[f64; 3]> = Vec::new();
+    for c in &outer.0 {
+        if c.degree != 1 || c.points.len() != 2 {
+            return None;
+        }
+        pts.push(c.points[0]);
+    }
+    if pts.len() < 4 {
+        return None;
+    }
+    // The plane's frame, from Newell's normal.
+    let mut n = [0.0; 3];
+    for k in 0..pts.len() {
+        let (a, b) = (pts[k], pts[(k + 1) % pts.len()]);
+        n[0] += (a[1] - b[1]) * (a[2] + b[2]);
+        n[1] += (a[2] - b[2]) * (a[0] + b[0]);
+        n[2] += (a[0] - b[0]) * (a[1] + b[1]);
+    }
+    let z = unit(n)?;
+    let o = pts[0];
+    let x = pts.iter().find_map(|p| {
+        let e = sub(*p, o);
+        unit(sub(e, scale(z, dot(e, z))))
+    })?;
+    let y = cross(z, x);
+    let to2 = |p: [f64; 3]| {
+        let e = sub(p, o);
+        [dot(e, x), dot(e, y)]
+    };
+    let to3 = |q: [f64; 2]| {
+        [
+            o[0] + x[0] * q[0] + y[0] * q[1],
+            o[1] + x[1] * q[0] + y[1] * q[1],
+            o[2] + x[2] * q[0] + y[2] * q[1],
+        ]
+    };
+    // Points, one per corner within TOL.
+    let mut corners: Vec<[f64; 2]> = Vec::new();
+    let id = |q: [f64; 2], corners: &mut Vec<[f64; 2]>| -> usize {
+        if let Some(i) = corners
+            .iter()
+            .position(|c| (c[0] - q[0]).hypot(c[1] - q[1]) < TOL)
+        {
+            return i;
+        }
+        corners.push(q);
+        corners.len() - 1
+    };
+    let ring: Vec<usize> = pts.iter().map(|p| id(to2(*p), &mut corners)).collect();
+    let mut edges: Vec<(usize, usize)> = (0..ring.len())
+        .map(|k| (ring[k], ring[(k + 1) % ring.len()]))
+        .filter(|(a, b)| a != b)
+        .collect();
+    // Cut every edge at the corners that lie on it.
+    let mut k = 0;
+    while k < edges.len() {
+        let (a, b) = edges[k];
+        let (pa, pb) = (corners[a], corners[b]);
+        let d = [pb[0] - pa[0], pb[1] - pa[1]];
+        let len = d[0].hypot(d[1]);
+        let mut cut: Option<(usize, f64)> = None;
+        for (c, q) in corners.iter().enumerate() {
+            if c == a || c == b {
+                continue;
+            }
+            let t = ((q[0] - pa[0]) * d[0] + (q[1] - pa[1]) * d[1]) / (len * len);
+            let off = ((q[0] - pa[0]) * d[1] - (q[1] - pa[1]) * d[0]).abs() / len;
+            if t > 0.0 && t < 1.0 && off < TOL && t * len > TOL && (1.0 - t) * len > TOL {
+                cut = Some((c, t));
+                break;
+            }
+        }
+        if let Some((c, _)) = cut {
+            edges[k] = (a, c);
+            edges.push((c, b));
+        } else {
+            k += 1;
+        }
+    }
+    // Cancel an edge walked both ways.
+    let mut alive = vec![true; edges.len()];
+    let mut cancelled = false;
+    for i in 0..edges.len() {
+        if !alive[i] {
+            continue;
+        }
+        if let Some(j) =
+            (i + 1..edges.len()).find(|&j| alive[j] && edges[j] == (edges[i].1, edges[i].0))
+        {
+            alive[i] = false;
+            alive[j] = false;
+            cancelled = true;
+        }
+    }
+    if !cancelled {
+        return None;
+    }
+    let rest: Vec<(usize, usize)> = edges
+        .iter()
+        .zip(&alive)
+        .filter(|(_, a)| **a)
+        .map(|(e, _)| *e)
+        .collect();
+    // Chain what is left into loops.
+    let mut used = vec![false; rest.len()];
+    let mut loops: Vec<Vec<usize>> = Vec::new();
+    for s in 0..rest.len() {
+        if used[s] {
+            continue;
+        }
+        used[s] = true;
+        let mut l = vec![rest[s].0];
+        let mut at = rest[s].1;
+        while at != l[0] {
+            l.push(at);
+            let next = (0..rest.len()).find(|&e| !used[e] && rest[e].0 == at)?;
+            used[next] = true;
+            at = rest[next].1;
+        }
+        loops.push(l);
+    }
+    let area = |l: &[usize]| -> f64 {
+        (0..l.len())
+            .map(|k| {
+                let (a, b) = (corners[l[k]], corners[l[(k + 1) % l.len()]]);
+                a[0] * b[1] - a[1] * b[0]
+            })
+            .sum::<f64>()
+            / 2.0
+    };
+    let whole: f64 = {
+        let r: Vec<usize> = ring.clone();
+        area(&r)
+    };
+    let inside = |l: &[usize], q: [f64; 2]| -> bool {
+        let mut c = false;
+        for k in 0..l.len() {
+            let (a, b) = (corners[l[k]], corners[l[(k + 1) % l.len()]]);
+            if (a[1] > q[1]) != (b[1] > q[1])
+                && q[0] < (b[0] - a[0]) * (q[1] - a[1]) / (b[1] - a[1]) + a[0]
+            {
+                c = !c;
+            }
+        }
+        c
+    };
+    let (mut pieces, mut inner): (Vec<Vec<usize>>, Vec<Vec<usize>>) = (Vec::new(), Vec::new());
+    for l in loops {
+        if l.len() < 3 || area(&l).abs() < 1e-9 {
+            continue;
+        }
+        if area(&l) * whole >= 0.0 {
+            pieces.push(l);
+        } else {
+            inner.push(l);
+        }
+    }
+    if pieces.is_empty() {
+        return None;
+    }
+    let poly = |l: &[usize]| Loop::polygon(&l.iter().map(|&c| to3(corners[c])).collect::<Vec<_>>());
+    let mut out: Vec<(Loop, Vec<Loop>)> = pieces.iter().map(|l| (poly(l), Vec::new())).collect();
+    for h in inner {
+        let q = corners[h[0]];
+        // A hole the bridge made lies in the piece that holds it.
+        if let Some(i) = pieces.iter().position(|p| inside(p, q)) {
+            out[i].1.push(poly(&h));
+        }
+    }
+    // Holes the outline already had.
+    for h in holes {
+        let q = to2(h.0.first()?.points[0]);
+        if let Some(i) = pieces.iter().position(|p| inside(p, q)) {
+            out[i].1.push(h.clone());
+        }
+    }
+    Some(out)
+}
+
 /// Joins two straight segments that meet on one line and run the same way into one segment,
 /// so a profile has no needless vertex (within 0.01 mm of the line). A wall outline that goes
 /// on in a straight line past a join has such a vertex; it makes the OpenCascade kernel of
@@ -4335,6 +4538,33 @@ fn unit(a: [f64; 3]) -> Option<[f64; 3]> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_outline_with_a_zero_width_bridge_splits_into_its_pieces() {
+        // Two unit squares joined by a bridge along y = 0 that is walked out and back.
+        let l = Loop::polygon(&[
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [2.0, 0.0, 0.0],
+            [3.0, 0.0, 0.0],
+            [3.0, 1.0, 0.0],
+            [2.0, 1.0, 0.0],
+            [2.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+        ]);
+        let pieces = split_bridged(&l, &[]).expect("split");
+        assert_eq!(pieces.len(), 2);
+        // A plain square is left alone.
+        let sq = Loop::polygon(&[
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+        ]);
+        assert!(split_bridged(&sq, &[]).is_none());
+    }
+
     #[test]
     fn a_needless_vertex_in_a_profile_is_dropped() {
         // Three points on one line (the middle one 0.8 micrometres off it) are one segment.
