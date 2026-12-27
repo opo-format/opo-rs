@@ -6,7 +6,8 @@ suspended ceiling, arched doors and windows, round windows and a covered link be
 
     python3 generate.py                       # writes pavilion.json (THETA turns the plan; FAST=1 uses flat heads)
     cargo run --release -p opo-ifc --example house_ifc LIBRARY/build pavilion.json pavilion.ifc
-    python3 -I pictures.py OPO_BINARY LIBRARY/build pavilion.json pavilion.ifc OUT_DIR
+    python3 -I pictures.py OPO_BINARY LIBRARY/build pavilion.json pavilion.ifc OUT_DIR   # 3D views
+    python3 -I drawings.py OPO_BINARY LIBRARY/build pavilion.json OUT_DIR                # plans and sections
 
 The IFC file is generated and is not committed (decision 0016). Outside tools only
 (IfcOpenShell, shapely, numpy, Pillow, Playwright).
