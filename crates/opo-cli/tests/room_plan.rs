@@ -1308,3 +1308,38 @@ fn an_elevation_of_a_cavity_wall_shows_its_window() {
         size(false)
     );
 }
+
+/// The parapet of a flat roof, a named part that is not one of its layers, is cut in a section
+/// and hatched by its material (opo-rs#521).
+#[test]
+fn the_parapet_of_a_flat_roof_is_in_the_section() {
+    let Some(build) = library_build() else {
+        return;
+    };
+    if !build.join("library/objects/roof-flat").exists() {
+        return;
+    }
+    let size = |parapet: bool| {
+        let spec = json!({"root": build, "walls": [], "objects": [],
+            "elements": [{"folder": "library/objects/roof-flat",
+                          "values": {"parapet": parapet}, "inputs": {}}]});
+        let file =
+            std::env::temp_dir().join(format!("opo-parapet-{}-{parapet}.json", std::process::id()));
+        std::fs::write(&file, spec.to_string()).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_opo"))
+            .arg("section")
+            .arg(&file)
+            .args(["--axis", "x", "--at", "2"])
+            .output()
+            .unwrap();
+        std::fs::remove_file(&file).ok();
+        assert!(out.status.success());
+        out.stdout.len()
+    };
+    assert!(
+        size(true) > size(false) + 1000,
+        "{} {}",
+        size(true),
+        size(false)
+    );
+}
