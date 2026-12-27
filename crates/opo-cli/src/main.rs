@@ -1763,7 +1763,8 @@ fn exact(args: &[String]) -> Result<bool, String> {
             _ => return Err("an object in an element has `at` as [x, y]".into()),
         };
         let angle = o.get("angle").and_then(|v| v.as_f64()).unwrap_or(0.0);
-        area_at.push((element, at, angle));
+        let lift = o.get("elevation").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        area_at.push((element, at, angle, lift));
         area_frames.push(frame);
         area_labels.push(o.get("name").and_then(|v| v.as_str()).map(str::to_owned));
     }
@@ -1771,10 +1772,10 @@ fn exact(args: &[String]) -> Result<bool, String> {
         .iter()
         .zip(&area_at)
         .zip(area_frames.iter().zip(&area_labels))
-        .map(|((e, (element, at, angle)), (frame, label))| {
+        .map(|((e, (element, at, angle, lift)), (frame, label))| {
             let p = match frame {
                 Some(f) => opo_engine::AreaPlacement::in_roof(e, *element, f.clone()),
-                None => opo_engine::AreaPlacement::new(e, *element, *at),
+                None => opo_engine::AreaPlacement::new(e, *element, *at).with_elevation(*lift),
             }
             .with_angle(*angle);
             match label {
@@ -1808,6 +1809,7 @@ fn exact(args: &[String]) -> Result<bool, String> {
             .map(|a| {
                 let mut h = opo_ifc::AreaHosted::new(a.object, a.host, a.at);
                 h.angle = a.angle;
+                h.elevation = a.elevation;
                 h.frame = a.frame.clone();
                 h
             })
@@ -2378,6 +2380,8 @@ fn beyond_pieces(body: &opo_recipe::exact::Body) -> Option<Vec<opo_recipe::conve
         Body::Union { of } => Some(of.iter().filter_map(beyond_pieces).flatten().collect()),
         Body::Difference { from, .. } => beyond_pieces(from),
         Body::Revolution { .. } => audit::revolution_pieces(body),
+        // A spiral step (proposal 0063), as the slices the overlap check uses.
+        Body::SpiralStep { .. } => audit::spiral_step_pieces(body, 6.0, 1.5),
         _ => None,
     }
 }

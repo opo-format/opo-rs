@@ -115,19 +115,34 @@ pub fn resolve(j: &mut Value) -> Result<(), String> {
             .map_err(|e| format!("{name}: {e}"))?;
         // The run the hole lies in: one straight piece of the baseline.
         let surface = host_spec.get("inputs").and_then(|i| i.get("surface"));
-        if surface.is_some_and(|s| s.get("face").is_some()) {
-            return Err(format!(
-                "{name}: curtain wall {k} is drawn as a face (a gable or a sloping top): doors and windows are not supported in such a wall yet"
-            ));
-        }
-        let base = surface
-            .and_then(|s| s.get("baseline"))
-            .and_then(Value::as_array)
-            .ok_or_else(|| format!("{name}: curtain wall {k} has no baseline in its surface"))?;
-        let pts: Vec<[f64; 2]> = base
-            .iter()
-            .filter_map(|p| Some([p.get(0)?.as_f64()?, p.get(1)?.as_f64()?]))
-            .collect();
+        // A curtain wall drawn as a vertical face (a gable or a sloping top) is one straight
+        // run along the face's horizontal direction; the hole is clear of its sloping edges.
+        let face = surface
+            .and_then(|s| s.get("face"))
+            .and_then(Value::as_array);
+        let mut face_poly: Option<Vec<[f64; 2]>> = None;
+        // Where the wall's own base is: a hosted object stands on it, not on the storey level.
+        let mut base_z = surface
+            .and_then(|s| s.get("base"))
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        let pts: Vec<[f64; 2]> = if let Some(f) = face {
+            let (start, end, flat, z0) =
+                face_run(f).map_err(|e| format!("{name}: curtain wall {k}: {e}"))?;
+            face_poly = Some(flat);
+            base_z = z0;
+            vec![start, end]
+        } else {
+            let base = surface
+                .and_then(|s| s.get("baseline"))
+                .and_then(Value::as_array)
+                .ok_or_else(|| {
+                    format!("{name}: curtain wall {k} has no baseline or face in its surface")
+                })?;
+            base.iter()
+                .filter_map(|p| Some([p.get(0)?.as_f64()?, p.get(1)?.as_f64()?]))
+                .collect()
+        };
         let (lo, hi) = outline
             .iter()
             .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), q| {
@@ -168,6 +183,31 @@ pub fn resolve(j: &mut Value) -> Result<(), String> {
                 "{name}: its opening ({lo:.3} to {hi:.3} m along the baseline) is not within one straight run of curtain wall {k}: it passes a corner or the end of the run, or the wall is curved"
             ));
         };
+        if let Some(poly) = &face_poly {
+            // The head must clear a sloping edge by the width of the wall's own member there.
+            let margin = host_ev
+                .value("max(mw, tw)")
+                .ok()
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.05);
+            let (upper, lower) = sloping_edge_clearance(poly, &outline);
+            if let Some(d) = lower.filter(|d| *d < 0.0) {
+                return Err(format!(
+                    "{name}: its foot goes {:.3} m below the lower edge of curtain wall {k}, whose base rises there: raise the object (a window's sill height) or move it along the wall",
+                    -d
+                ));
+            }
+            if let Some(d) = upper.filter(|d| *d < margin) {
+                let how = if d < 0.0 {
+                    format!("goes {:.3} m past", -d)
+                } else {
+                    format!("comes within {d:.3} m of")
+                };
+                return Err(format!(
+                    "{name}: its head {how} the sloping edge of curtain wall {k}, which needs {margin:.3} m clear for its own frame: lower the object or move it along the wall"
+                ));
+            }
+        }
         let at = [p0[0] + dir[0] * (u - s0), p0[1] + dir[1] * (u - s0)];
         let angle = dir[1].atan2(dir[0]).to_degrees();
         // Two hosted objects may not overlap.
@@ -211,6 +251,7 @@ pub fn resolve(j: &mut Value) -> Result<(), String> {
         o.insert("element".into(), json!(k));
         o.insert("at".into(), json!(at));
         o.insert("angle".into(), json!(angle));
+        o.insert("elevation".into(), json!(base_z));
     }
     // What the curtain walls say about their holes (a fire stop that runs on behind one).
     let mut hosts: Vec<usize> = seen.iter().map(|(k, _, _)| *k).collect();
@@ -265,4 +306,94 @@ fn say(name: &str, ev: &opo_engine::Evaluated<'_>) {
             );
         }
     }
+}
+
+/// The start and end in plan of an upright face and the face's polygon in its own plane.
+type FaceRun = ([f64; 2], [f64; 2], Vec<[f64; 2]>, f64);
+
+/// A vertical face `[[x, y, z], ...]` as a straight run: the start and end of its lowest
+/// horizontal extent in plan, and the polygon in the plane of the face (u along the run from the
+/// start, v up from the lowest corner) and the z of the lowest corner, which is the wall's own
+/// base where a hosted object stands. A leaning or a horizontal face is refused.
+fn face_run(face: &[Value]) -> Result<FaceRun, String> {
+    let p: Vec<[f64; 3]> = face
+        .iter()
+        .filter_map(|q| {
+            Some([
+                q.get(0)?.as_f64()?,
+                q.get(1)?.as_f64()?,
+                q.get(2)?.as_f64()?,
+            ])
+        })
+        .collect();
+    if p.len() < 3 {
+        return Err("a face has at least three corners".into());
+    }
+    // The normal by Newell's method.
+    let mut n = [0.0f64; 3];
+    for i in 0..p.len() {
+        let (a, b) = (p[i], p[(i + 1) % p.len()]);
+        n[0] += (a[1] - b[1]) * (a[2] + b[2]);
+        n[1] += (a[2] - b[2]) * (a[0] + b[0]);
+        n[2] += (a[0] - b[0]) * (a[1] + b[1]);
+    }
+    let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+    if len < 1e-9 {
+        return Err("the face has no area".into());
+    }
+    if (n[2] / len).abs() > 1e-6 {
+        return Err("it is not an upright face (it leans or is horizontal): doors and windows are only supported in upright faces".into());
+    }
+    // u is horizontal in the plane (as the grid takes it), v is up.
+    let un = (n[0] * n[0] + n[1] * n[1]).sqrt();
+    let u = [-n[1] / un, n[0] / un];
+    let flat: Vec<[f64; 2]> = p
+        .iter()
+        .map(|q| {
+            [
+                (q[0] - p[0][0]) * u[0] + (q[1] - p[0][1]) * u[1],
+                q[2] - p[0][2],
+            ]
+        })
+        .collect();
+    let (u0, u1) = flat
+        .iter()
+        .fold((f64::MAX, f64::MIN), |m, q| (m.0.min(q[0]), m.1.max(q[0])));
+    let v0 = flat.iter().fold(f64::MAX, |m, q| m.min(q[1]));
+    let start = [p[0][0] + u[0] * u0, p[0][1] + u[1] * u0];
+    let end = [p[0][0] + u[0] * u1, p[0][1] + u[1] * u1];
+    let flat = flat.iter().map(|q| [q[0] - u0, q[1] - v0]).collect();
+    Ok((start, end, flat, p[0][2] + v0))
+}
+
+/// The smallest distances from the corners of `outline` to the sloping edges of the convex
+/// polygon `poly` (edges that are neither horizontal nor vertical): to the upper ones (a roof
+/// line or a gable) and to the lower ones (a base that rises). A corner outside the polygon
+/// counts as a negative distance. None where there is no such edge.
+fn sloping_edge_clearance(poly: &[[f64; 2]], outline: &[[f64; 2]]) -> (Option<f64>, Option<f64>) {
+    let area: f64 = (0..poly.len())
+        .map(|i| {
+            let (a, b) = (poly[i], poly[(i + 1) % poly.len()]);
+            a[0] * b[1] - b[0] * a[1]
+        })
+        .sum();
+    let orient = if area >= 0.0 { 1.0 } else { -1.0 };
+    let (mut upper, mut lower): (Option<f64>, Option<f64>) = (None, None);
+    for i in 0..poly.len() {
+        let (a, b) = (poly[i], poly[(i + 1) % poly.len()]);
+        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+        let l = (dx * dx + dy * dy).sqrt();
+        if l < 1e-9 || dx.abs() < 1e-6 || dy.abs() < 1e-6 {
+            continue;
+        }
+        // The inside is above a lower edge: the polygon runs left to right along it.
+        let is_lower = orient * dx > 0.0;
+        for q in outline {
+            // Distance inside the polygon: positive to the left of the edge for a CCW polygon.
+            let d = orient * (dx * (q[1] - a[1]) - dy * (q[0] - a[0])) / l;
+            let slot = if is_lower { &mut lower } else { &mut upper };
+            *slot = Some(slot.map_or(d, |m: f64| m.min(d)));
+        }
+    }
+    (upper, lower)
 }

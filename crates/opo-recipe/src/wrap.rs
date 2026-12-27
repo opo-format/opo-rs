@@ -546,6 +546,7 @@ pub fn void_outline(
                 Body::Revolution { .. }
                 | Body::Loft { .. }
                 | Body::Polyhedron { .. }
+                | Body::SpiralStep { .. }
                 | Body::Face { .. } => {}
             }
         }

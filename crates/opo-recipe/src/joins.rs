@@ -995,7 +995,66 @@ fn height_sets(walls: &[WallPlan], active: &[bool]) -> Vec<Vec<usize>> {
     sets
 }
 
+/// Join the walls marked active (see [`join_active_once`]). Where butt overrides leave a piece
+/// of the plan that the same walls cover without them (three or more walls meeting at one point,
+/// opo-rs#452), that piece goes to the wall that has it without the overrides, so the outline of
+/// the walls together does not depend on the order of the list; the order still decides which
+/// wall runs through.
 fn join_active(
+    walls: &[WallPlan],
+    active: &[bool],
+    overrides: &[JoinOverride],
+    level: Option<f64>,
+) -> Vec<JoinedWall> {
+    let mut out = join_active_once(walls, active, overrides, level);
+    if !overrides.iter().any(|o| o.kind == JoinKind::Butt) {
+        return out;
+    }
+    let plain: Vec<JoinOverride> = overrides
+        .iter()
+        .map(|o| JoinOverride {
+            kind: if o.kind == JoinKind::Butt {
+                JoinKind::Automatic
+            } else {
+                o.kind
+            },
+            ..*o
+        })
+        .collect();
+    let auto = join_active_once(walls, active, &plain, level);
+    let union_of = |j: &[JoinedWall]| {
+        j.iter().fold(MultiPolygon::<f64>(Vec::new()), |acc, w| {
+            union_exact(&acc, &w.shape)
+        })
+    };
+    let missing = difference_exact(&union_of(&auto), &union_of(&out));
+    let pieces: Vec<Polygon<f64>> = missing
+        .0
+        .into_iter()
+        .filter(|p| p.unsigned_area() > 1e-6)
+        .collect();
+    for piece in pieces {
+        let piece = MultiPolygon(vec![piece]);
+        for i in 0..out.len() {
+            let part = piece.intersection(&auto[i].shape);
+            if part.unsigned_area() <= 0.0 {
+                continue;
+            }
+            out[i].shape = union_exact(&out[i].shape, &part);
+            for (k, layer) in out[i].layers.iter_mut().enumerate() {
+                if let Some(al) = auto[i].layers.get(k) {
+                    let part = piece.intersection(&al.0);
+                    if part.unsigned_area() > 0.0 {
+                        layer.0 = union_exact(&layer.0, &part);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn join_active_once(
     walls: &[WallPlan],
     active: &[bool],
     overrides: &[JoinOverride],
@@ -2425,5 +2484,59 @@ mod tests {
         // The room is one ring: the shape has a hole, and no wall end is left open.
         assert_eq!(one[0].shape.0.len(), 1);
         assert_eq!(one[0].shape.0[0].interiors().len(), 1);
+    }
+    /// opo-rs#452: three walls that meet at one point, with butt joins on any of their starts,
+    /// give the same outline whatever the order of the list, and share no space. The order
+    /// still decides which wall runs through.
+    #[test]
+    fn three_butted_walls_give_one_outline_in_every_order() {
+        let perms = [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ];
+        for end in [[-3.0, -3.0], [3.0, -3.0]] {
+            let base = [
+                vec![[0.0, 0.0], [3.0, 0.0]],
+                vec![[0.0, 0.0], [0.0, 3.0]],
+                vec![[0.0, 0.0], end],
+            ];
+            for mask in 0..8u32 {
+                for layers in [false, true] {
+                    let mut areas = Vec::new();
+                    for p in perms {
+                        let list: Vec<_> = p
+                            .iter()
+                            .map(|&i| {
+                                if layers {
+                                    three(base[i].clone(), 0.3)
+                                } else {
+                                    wall(base[i].clone(), 0.3)
+                                }
+                            })
+                            .collect();
+                        let ovs: Vec<_> = (0..3)
+                            .filter(|i| mask >> i & 1 == 1)
+                            .map(|i| ov(i, WallEnd::Start, JoinKind::Butt))
+                            .collect();
+                        let j = join_with(&list, &ovs);
+                        let u = j.iter().fold(MultiPolygon::<f64>(Vec::new()), |u, w| {
+                            union_exact(&u, &w.shape)
+                        });
+                        assert!(overlap(&j) < 1e-6, "end {end:?} mask {mask} order {p:?}");
+                        areas.push(u.unsigned_area());
+                    }
+                    for a in &areas {
+                        assert!(
+                            (a - areas[0]).abs() < 1e-6,
+                            "end {end:?} mask {mask} layers {layers}: {areas:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

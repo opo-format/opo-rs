@@ -47,6 +47,15 @@ fn points(b: &Body, out: &mut Vec<[f64; 3]>) -> bool {
             faces.iter().for_each(|f| out.extend(f.iter().copied()));
             true
         }
+        Body::SpiralStep { .. } => match spiral_step_pieces(b, 5.0, 0.0) {
+            Some(p) => {
+                for c in &p {
+                    out.extend(c.bounds());
+                }
+                true
+            }
+            None => false,
+        },
         Body::Union { of } => of.iter().all(|x| points(x, out)),
         Body::Difference { from, .. } => points(from, out),
         Body::Revolution { .. } => match revolution_pieces(b) {
@@ -118,6 +127,10 @@ pub(crate) fn pieces(b: &Body) -> Option<Vec<Convex>> {
         Body::Loft { sections } => [1, 4, 16, 64]
             .iter()
             .find_map(|k| loft_pieces(sections, *k).and_then(|p| checked(b, p))),
+        // A spiral step (proposal 0063) as the hulls of its slices of at most 5, 2 or 1 degree.
+        Body::SpiralStep { .. } => [1.0, 2.0, 5.0]
+            .iter()
+            .find_map(|d| spiral_step_pieces(b, *d, 0.0).and_then(|p| checked(b, p))),
         _ => convex::from_body(b).or_else(|| convex::from_body(&b.faceted(32))),
     }
 }
@@ -204,6 +217,49 @@ fn revolution_pieces_by(b: &Body, step: f64) -> Option<Vec<Convex>> {
                 left = left.iter().flat_map(|p| p.minus(c)).collect();
             }
             out.extend(left);
+        }
+    }
+    Some(out)
+}
+
+/// A spiral step (proposal 0063) as small convex pieces: the hull of the eight corners of each
+/// slice of at most `step` degrees.
+///
+/// With `ratio` above 1 each slice is also cut into rings whose outer radius is `ratio` times
+/// the inner one: near the column the underside is steep and its slope changes quickly with
+/// the radius, so a drawing needs small cells there to show it as one smooth surface.
+pub(crate) fn spiral_step_pieces(b: &Body, step: f64, ratio: f64) -> Option<Vec<Convex>> {
+    let Body::SpiralStep {
+        inner,
+        outer,
+        angle,
+        top,
+        bottom,
+        ..
+    } = b
+    else {
+        return None;
+    };
+    let n = ((angle.abs() / step).ceil() as usize).max(1);
+    let mut radii = vec![*inner];
+    while ratio > 1.0 && *radii.last()? * ratio < *outer - 1e-9 {
+        radii.push(*radii.last()? * ratio);
+    }
+    radii.push(*outer);
+    let corners = |f: f64, r0: f64, r1: f64| {
+        let zb = bottom[0] + (bottom[1] - bottom[0]) * f;
+        [(r0, *top), (r1, *top), (r0, zb), (r1, zb)]
+            .map(|(r, z)| opo_recipe::exact::spiral_step_point(b, r, f, z))
+    };
+    let mut out = Vec::new();
+    for i in 0..n {
+        for r in radii.windows(2) {
+            let (a, c) = (
+                corners(i as f64 / n as f64, r[0], r[1]),
+                corners((i + 1) as f64 / n as f64, r[0], r[1]),
+            );
+            let pts: Option<Vec<[f64; 3]>> = a.into_iter().chain(c).collect();
+            out.push(Convex::hull(&pts?)?);
         }
     }
     Some(out)
@@ -981,6 +1037,90 @@ fn curtain_corner_scene(lib: &Library, built: &Path, report: &mut impl FnMut((bo
 /// whose top is at 3 m, with an opening the size of the stair's plan (the application's job;
 /// the stair only names it). No part of the stair, railings included, may share space with the
 /// slab outside that opening, or with a wall standing 5 cm clear of the stair's sides.
+/// Stairs with a handrail on a wall (`railing_*_fixing` = wall): a wall stands along each side
+/// of the flight, its face on the outer edge of the steps. The handrail's brackets must reach
+/// the wall and no part may share space with it.
+fn stair_wall_scene(lib: &Library, built: &Path, report: &mut impl FnMut((bool, Value))) {
+    let ctx = opo_engine::Context::new().with_level_elevation(0.0);
+    for id in ["stair-straight", "stair-l-shaped", "stair-u-shaped"] {
+        let Ok(stair_t) = lib.load(&built.join(id)) else {
+            continue;
+        };
+        let params: Map<String, Value> = [
+            ("railing_left", json!(true)),
+            ("railing_left_fixing", json!("wall")),
+            ("railing_right", json!(true)),
+            ("railing_right_fixing", json!("wall")),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+        let none = Map::new();
+        let stair = match stair_t.evaluate_in(lib, &params, &none, None, &ctx) {
+            Ok(e) => e,
+            Err(e) => {
+                report((
+                    false,
+                    json!({"kind": "scene-stair-error", "scene": "stair-wall", "id": id, "message": e.to_string()}),
+                ));
+                continue;
+            }
+        };
+        let Ok(parts) = stair.model(Lod::High) else {
+            continue;
+        };
+        let solids: Vec<&Part> = parts.iter().filter(|p| p.kind() == "solid").collect();
+        let is_railing = |p: &Part| {
+            let n = name(p).to_lowercase();
+            n.contains("rail")
+                || n.contains("baluster")
+                || n.contains("post")
+                || n.contains("bracket")
+        };
+        let mut lo = [f64::MAX; 3];
+        let mut hi = [f64::MIN; 3];
+        for p in solids.iter().filter(|p| !is_railing(p)) {
+            if let Some((a, b)) = bounds(&p.body) {
+                for k in 0..3 {
+                    lo[k] = lo[k].min(a[k]);
+                    hi[k] = hi[k].max(b[k]);
+                }
+            }
+        }
+        if lo[0] > hi[0] {
+            continue;
+        }
+        // The stair's long side is the one with the wall (a flight runs along its longer extent).
+        let across = if hi[0] - lo[0] < hi[1] - lo[1] { 0 } else { 1 };
+        for side in 0..2 {
+            let mut wl = [lo[0] - 1.0, lo[1] - 1.0, lo[2]];
+            let mut wh = [hi[0] + 1.0, hi[1] + 1.0, hi[2] + 3.0];
+            if side == 0 {
+                wl[across] = lo[across] - 0.2;
+                wh[across] = lo[across];
+            } else {
+                wl[across] = hi[across];
+                wh[across] = hi[across] + 0.2;
+            }
+            let wall = Body::cuboid(wl, wh);
+            for p in &solids {
+                let part = name(p);
+                match shared(&wall, &p.body) {
+                    Some(v) if v > OVERLAP => report((
+                        true,
+                        json!({"kind": "stair-in-wall", "scene": "stair-wall", "id": id, "side": side, "part": part, "m3": v}),
+                    )),
+                    Some(_) => {}
+                    None => report((
+                        true,
+                        json!({"kind": "unmeasured", "scene": "stair-wall", "id": id, "part": part}),
+                    )),
+                }
+            }
+        }
+    }
+}
+
 fn stair_scene(lib: &Library, built: &Path, report: &mut impl FnMut((bool, Value))) {
     let Ok(slab_t) = lib.load(&built.join("../templates/IfcSlab")) else {
         return;
@@ -1833,6 +1973,7 @@ pub fn run(
         roof_scene(&lib, &built, &mut report);
         curtain_scene(&lib, &built, &mut report);
         stair_scene(&lib, &built, &mut report);
+        stair_wall_scene(&lib, &built, &mut report);
         curtain_corner_scene(&lib, &built, &mut report);
         gable_curtain_scene(&lib, &built, &mut report);
         println!(

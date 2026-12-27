@@ -159,12 +159,90 @@ fn a_door_close_to_a_corner_post_gives_a_warning() {
     );
 }
 
+fn gable(spec: &mut Value) {
+    spec["elements"][0]["values"]["storey_height"] = json!(3.6);
+    spec["elements"][0]["inputs"]["surface"] = json!({"face":
+        [[0, 0, 0], [4.8, 0, 0], [4.8, 0, 2.4], [2.4, 0, 3.6], [0, 0, 2.4]]});
+}
+
 #[test]
-fn a_curtain_wall_drawn_as_a_face_refuses_a_hosted_object_with_a_message() {
+fn a_door_off_the_middle_of_a_gable_has_posts_and_the_panes_follow_the_slope() {
+    let Some(root) = library_build() else { return };
+    let mut spec = scene(&root, json!([[0, 0], [4.8, 0]]), json!([door(1.5)]));
+    gable(&mut spec);
+    // The glass ends at the jambs (1.05 and 1.95): no pane is cut across them.
+    let svg = run(&["scene", "--view", "plan"], &spec, "gable").unwrap();
+    assert!(svg.contains("L1.05 0.006"), "no glass ending at 1.05 m");
+    assert!(svg.contains("M1.95 -0.006"), "no glass starting at 1.95 m");
+    let ifc = run(&["exact"], &spec, "ifc").unwrap();
+    assert!(ifc.contains("IFCDOOR(") && ifc.contains("IFCRELAGGREGATES"));
+}
+
+#[test]
+fn a_door_whose_head_reaches_the_sloping_edge_is_refused() {
+    let Some(root) = library_build() else { return };
+    // 0.9 m wide at 0.5 m: its head corner at 0.05 m is above the eaves line (2.425 m).
+    let mut spec = scene(
+        &root,
+        json!([[0, 0], [4.8, 0]]),
+        json!([{"folder": "library/objects/door-single-swing", "curtain_wall": 0, "at": 0.5,
+            "values": {"nominal_height": 2.45}}]),
+    );
+    gable(&mut spec);
+    let e = run(&["scene", "--view", "plan"], &spec, "high").unwrap_err();
+    assert!(e.contains("sloping edge"), "{e}");
+}
+
+#[test]
+fn a_leaning_face_refuses_a_hosted_object_with_a_message() {
     let Some(root) = library_build() else { return };
     let mut spec = scene(&root, json!([[0, 0], [4.8, 0]]), json!([door(2.4)]));
     spec["elements"][0]["inputs"]["surface"] =
-        json!({"face": [[0, 0, 0], [4.8, 0, 0], [4.8, 0, 3.3], [0, 0, 2.4]]});
-    let e = run(&["scene", "--view", "plan"], &spec, "face").unwrap_err();
-    assert!(e.contains("drawn as a face"), "{e}");
+        json!({"face": [[0, 0, 0], [4.8, 0, 0], [4.8, 1.0, 3.0], [0, 1.0, 3.0]]});
+    let e = run(&["scene", "--view", "plan"], &spec, "lean").unwrap_err();
+    assert!(e.contains("not an upright face"), "{e}");
+}
+
+/// The lowest z of the void of the first hosted object, from the exact output.
+fn void_low(spec: &Value) -> f64 {
+    let out = run(&["exact"], spec, "exact").unwrap();
+    let j: Value = serde_json::from_str(&out).unwrap();
+    let mut low = f64::MAX;
+    for c in j["objects"][0]["void"]["outer"].as_array().unwrap() {
+        for p in c["points"].as_array().unwrap() {
+            low = low.min(p[2].as_f64().unwrap());
+        }
+    }
+    low
+}
+
+#[test]
+fn a_door_stands_on_the_walls_own_base_not_on_the_storey_level() {
+    let Some(root) = library_build() else { return };
+    // A wall on a plinth: its base is at 0.3 m, and the door's foot is there.
+    let mut spec = scene(&root, json!([[0, 0], [4.8, 0]]), json!([door(2.4)]));
+    spec["elements"][0]["inputs"]["surface"] =
+        json!({"baseline": [[0, 0], [4.8, 0]], "base": 0.3, "top": 3.0});
+    assert!((void_low(&spec) - 0.3).abs() < 1e-6);
+    // The same for a face whose lowest corner is at 0.2 m: not refused, and the foot is there.
+    let mut spec = scene(&root, json!([[0, 0], [4.8, 0]]), json!([door(1.5)]));
+    gable(&mut spec);
+    spec["elements"][0]["inputs"]["surface"] = json!({"face":
+        [[0, 0, 0.2], [4.8, 0, 0.2], [4.8, 0, 2.6], [2.4, 0, 3.8], [0, 0, 2.6]]});
+    assert!((void_low(&spec) - 0.2).abs() < 1e-6);
+}
+
+#[test]
+fn a_door_whose_foot_is_below_a_base_that_rises_is_refused() {
+    let Some(root) = library_build() else { return };
+    let mut spec = scene(&root, json!([[0, 0], [4.8, 0]]), json!([door(3.0)]));
+    spec["elements"][0]["inputs"]["surface"] = json!({"face":
+        [[0, 0, 0], [4.8, 0, 0.6], [4.8, 0, 3.0], [0, 0, 2.4]]});
+    let e = run(&["scene", "--view", "plan"], &spec, "rising").unwrap_err();
+    assert!(e.contains("below the lower edge"), "{e}");
+    // Where the base is still at the lowest corner, nothing is refused: a door at the left end.
+    let mut spec = scene(&root, json!([[0, 0], [4.8, 0]]), json!([door(0.9)]));
+    spec["elements"][0]["inputs"]["surface"] = json!({"face":
+        [[0, 0, 0], [4.8, 0, 0.0], [4.8, 0, 3.0], [0, 0, 2.4]]});
+    assert!(run(&["scene", "--view", "plan"], &spec, "flat").is_ok());
 }

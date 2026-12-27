@@ -525,6 +525,8 @@ pub struct AreaHosted<'a, 'b> {
     pub at: [f64; 2],
     /// Turn about the vertical axis, in degrees, counter-clockwise.
     pub angle: f64,
+    /// How far the object's origin is above the host's own z = 0, in metres.
+    pub elevation: f64,
     /// Its name, description and tag.
     pub info: Info,
     /// For an object in a face of a pitched roof (proposal 0061): where the face puts it.
@@ -540,6 +542,7 @@ impl<'a, 'b> AreaHosted<'a, 'b> {
             host,
             at,
             angle: 0.0,
+            elevation: 0.0,
             info: Info::default(),
             frame: None,
         }
@@ -1003,7 +1006,9 @@ pub fn write_scene_with_areas(
             placements.push(match &a.frame {
                 Some(frame) => opo_engine::AreaPlacement::in_roof(a.object, 0, frame.clone())
                     .with_angle(a.angle),
-                None => opo_engine::AreaPlacement::new(a.object, 0, a.at).with_angle(a.angle),
+                None => opo_engine::AreaPlacement::new(a.object, 0, a.at)
+                    .with_angle(a.angle)
+                    .with_elevation(a.elevation),
             });
         }
         area_scenes.push(if placements.is_empty() {
@@ -1686,6 +1691,7 @@ impl Writer {
             }
             Body::Loft { sections } => Some((self.loft_brep(sections)?, SolidKind::Brep)),
             Body::Polyhedron { faces } => Some((self.faceted_brep(faces)?, SolidKind::Faceted)),
+            Body::SpiralStep { .. } => Some((self.spiral_step(b)?, SolidKind::Csg)),
             // A face is no solid: `shape_and` writes it as a surface model.
             Body::Face { .. } => None,
             Body::Union { of } => {
@@ -1806,6 +1812,58 @@ impl Writer {
         }
         let shell = self.add(format!("IFCOPENSHELL(({}))", out.join(",")));
         Ok(self.add(format!("IFCSHELLBASEDSURFACEMODEL(({shell}))")))
+    }
+
+    /// A spiral step (proposal 0063): the screw-shaped solid of a rectangle that follows the
+    /// underside (as for any screw-shaped part, proposal 0054: smooth faces within a stated
+    /// distance of the true helix), less the half-space above the flat top. The flat top is
+    /// exact; no flat facets stand in for a curved face.
+    fn spiral_step(&mut self, b: &Body) -> Result<String, Error> {
+        let Body::SpiralStep {
+            center,
+            inner,
+            outer,
+            start,
+            angle,
+            top,
+            bottom,
+        } = b
+        else {
+            return Err(Error("not a spiral step".into()));
+        };
+        let rise = bottom[1] - bottom[0];
+        let (u, ztop) = (
+            [start.to_radians().cos(), start.to_radians().sin()],
+            top + rise.abs() + 0.05,
+        );
+        let at = |r: f64, z: f64| [center[0] + r * u[0], center[1] + r * u[1], z];
+        let profile = Loop::polygon(&[
+            at(*inner, bottom[0]),
+            at(*outer, bottom[0]),
+            at(*outer, ztop),
+            at(*inner, ztop),
+        ]);
+        let screw = Body::Revolution {
+            outer: profile,
+            holes: Vec::new(),
+            center: [center[0], center[1], 0.0],
+            axis: [0.0, 0.0, 1.0],
+            angle: *angle,
+            rise,
+        };
+        let Some((screw, _)) = self.solid(&screw)? else {
+            return Err(Error("a spiral step has no screw solid".into()));
+        };
+        let origin = self.point3([center[0], center[1], *top]);
+        let (zd, xd) = (
+            self.direction([0.0, 0.0, 1.0]),
+            self.direction([1.0, 0.0, 0.0]),
+        );
+        let axes = self.add(format!("IFCAXIS2PLACEMENT3D({origin},{zd},{xd})"));
+        let plane = self.add(format!("IFCPLANE({axes})"));
+        // The material of the half-space lies above the plane, the way its normal points.
+        let above = self.add(format!("IFCHALFSPACESOLID({plane},.F.)"));
+        Ok(self.add(format!("IFCBOOLEANRESULT(.DIFFERENCE.,{screw},{above})")))
     }
 
     /// A polyhedron (proposal 0060) as an `IfcFacetedBrep`: one `IfcFace` of one polyloop for
@@ -4465,5 +4523,24 @@ mod tests {
         assert_eq!(f.matches("IFCPOLYLOOP(").count(), 6, "{f}");
         assert!(f.matches("IFCCARTESIANPOINT(").count() >= 8);
         assert!(f.contains("'Brep'"), "{f}");
+    }
+
+    #[test]
+    fn a_spiral_step_is_the_screw_solid_less_a_half_space() {
+        let step = opo_recipe::exact::spiral_step_check(
+            [0.0, 0.0],
+            0.05,
+            0.8,
+            0.0,
+            24.0,
+            0.34,
+            [0.02, 0.19],
+        )
+        .unwrap();
+        let f = file_of(&[step]);
+        assert_eq!(f.matches("IFCADVANCEDBREP(").count(), 1, "{f}");
+        assert_eq!(f.matches("IFCHALFSPACESOLID(").count(), 1, "{f}");
+        assert!(f.contains("IFCBOOLEANRESULT(.DIFFERENCE.,"), "{f}");
+        assert!(f.contains("IFCBSPLINESURFACEWITHKNOTS("), "{f}");
     }
 }
