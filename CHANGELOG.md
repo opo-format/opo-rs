@@ -6,6 +6,12 @@ The rules for what is listed and when it may break are in [BREAKING-CHANGES.md](
 
 For a longer walk through a move, see [upgrading-the-engine.md](https://github.com/opo-format/opo/blob/main/docs/applications/upgrading-the-engine.md) in the standard.
 
+## Unreleased
+
+Fixed only; nothing breaks a build.
+
+- A surround on a window in a wall along an arc is scribed to the wall's face like a casing. Before, its back stood in the wall where the face curves towards the board and left a gap where it curves away: 2,000 to 5,700 cm3 shared with the wall for a flat or stepped surround. Straight walls and every object without a surround are unchanged.
+
 ## 0.6.4
 
 Added and fixed only; nothing breaks a build. Go from any 0.6.x to this version by changing the version number.
