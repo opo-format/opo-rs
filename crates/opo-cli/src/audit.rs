@@ -379,6 +379,15 @@ fn measure(a: &Body, b: &Body) -> Option<f64> {
     Some(total)
 }
 
+/// Whether an evaluated object's own rules refuse it: a check of severity error that does not
+/// hold.
+fn refused_by_rules(ev: &opo_engine::Evaluated<'_>) -> bool {
+    ev.object().definition().checks().iter().any(|c| {
+        matches!(c.severity, opo_model::Severity::Error)
+            && matches!(ev.value(&c.expr), Ok(Value::Bool(false)))
+    })
+}
+
 pub(crate) fn name(p: &Part) -> String {
     format!(
         "{}/{}",
@@ -1942,6 +1951,12 @@ pub fn run(
                     continue;
                 }
             };
+            // A size or option the object's own rules refuse (an error check that does not
+            // hold: the side lights leave no room for the leaf) is not a geometry defect: the
+            // object says it cannot work there, so it is not audited.
+            if refused_by_rules(&ev) {
+                continue;
+            }
             for (lod, label) in [
                 (Lod::Low, "low"),
                 (Lod::Medium, "medium"),
@@ -2138,6 +2153,30 @@ mod tests {
             "pieces {by_pieces} exact {exact}"
         );
         assert!((measure(&a, &b).unwrap() - exact).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_size_the_objects_own_rules_refuse_is_not_audited() {
+        // The example door refuses a leaf under 400 mm (an error check): a 0.3 m door is not a
+        // geometry defect to report, a 0.9 m one is audited.
+        let spec = std::env::var_os("OPO_SPEC_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../opo-spec"));
+        let folder = spec.join("conformance/fixtures/examples/door/single-swing-door");
+        if !folder.exists() {
+            return;
+        }
+        let lib = Library::new(&spec.join("conformance/fixtures"));
+        let door = lib.load(&folder).unwrap();
+        let values = |w: f64| Map::from_iter([("nominal_width".to_string(), json!(w))]);
+        let narrow = door
+            .evaluate(&lib, &values(0.3), &Map::new(), None)
+            .unwrap();
+        assert!(refused_by_rules(&narrow));
+        let normal = door
+            .evaluate(&lib, &values(0.9), &Map::new(), None)
+            .unwrap();
+        assert!(!refused_by_rules(&normal));
     }
 
     #[test]
