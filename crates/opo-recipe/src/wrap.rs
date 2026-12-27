@@ -547,6 +547,7 @@ pub fn void_outline(
                 | Body::Loft { .. }
                 | Body::FlatSolid { .. }
                 | Body::Polyhedron { .. }
+                | Body::SpiralStep { .. }
                 | Body::Face { .. } => {}
             }
         }

@@ -509,6 +509,7 @@ pub fn from_body(body: &Body) -> Option<Vec<Convex>> {
         | Body::Loft { .. }
         | Body::FlatSolid { .. }
         | Body::Polyhedron { .. }
+        | Body::SpiralStep { .. }
         | Body::Face { .. } => None,
         Body::Extrusion {
             outer,

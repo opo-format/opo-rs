@@ -14,6 +14,8 @@ No change to the Rust API that breaks a build: everything below is added, and wh
 
 **Deprecated: the recipe step `polyhedron(faces)`** (added in 0.6.0 by mistake; it is not in the standard, and an author cannot type faces into an object). It still evaluates exactly as in 0.6.0, with `Body::Polyhedron { faces: Vec<Vec<[f64; 3]>> }`, `opo_recipe::exact::polyhedron_check` and `polyhedron_volume`, but each evaluation that runs it now adds an `Evaluation.warnings` entry: "use evaluation option flat_solids: closed; the step polyhedron(faces) is deprecated and may be removed in a later release". It may be removed in a later release that is listed as breaking. **Do:** if an object uses the step, build the solid from a difference or union and ask for `flat_solids: closed`.
 
+- `Body::SpiralStep` and the recipe step `spiral_step` (proposal 0063): a ring sector with a flat top and a helical underside, exact volume, IFC as the screw solid less a half-space. `Body` is open-ended, so applications that match it need a wildcard arm and should name a part they cannot build. Sections and plans of a scene draw the steps behind the cut too, with the underside as one smooth surface.
+
 ## 0.6.1
 
 A patch for 0.6.0: no change to the Rust API that breaks a build. Go from 0.6.0 to this version by changing the version number.
@@ -41,6 +43,9 @@ A patch for 0.6.0: no change to the Rust API that breaks a build. Go from 0.6.0 
 
 Upgrade from 0.5.0 straight to this version: the move is described, with before and after lines, in [upgrading-the-engine.md](https://github.com/opo-format/opo/blob/main/docs/applications/upgrading-the-engine.md). Some results and drawings do change, because this release also holds the fixes made since 0.5.0; they are listed below under "Visible changes since 0.5.0".
 
+- `opo section` of a scene cuts the host of objects placed in a roof, slab or covering (`element` objects, `face`/`face_at`), as `opo exact` does.
+- Objects in a face of a pitched roof (proposal 0061): `roof_frame` gives the frame of a face by edge number or plan point, `up` and `along`; `AreaPlacement::in_roof` places a roof window (square to the slope) or a vertical object on the roof; the roof is cut by the object's void, oblique or upright, with a warning that names the object and the edge when the opening crosses an edge (`SceneObject::warnings`). An object standing where it is cuts the roof as any other object does. In IFC a roof window fills its opening, a chimney or pipe that passes through only gets it (`host.direction: vertical`). `opo exact` reads `face`, `face_at`, `up`, `along`.
+- `opo ifc-objects BUILT_ROOT -o OUT_DIR [--schema ifc4x3|ifc4] [--variants] [--free] [ID...]` (CLI only, no API change) writes every built library object as IFC with the engine's volume beside it, so a library can test its objects against the IFC writer with the `opo` it pins. It replaces the `library_ifc` example, which is removed.
 `opo section` now cuts free objects (furniture, fittings: `objects` entries with `at` [x, y] and `angle`, no `wall`), hatched by their own materials. Curved edges, revolutions (also with a hollow profile, such as a duct bend), unions and differences are drawn too (17 library objects had parts missing before; the drawing pieces never feed a volume, a quantity or the IFC); a part that still cannot be drawn is named on stderr.
 - New recipe step `polyhedron(faces)` and `Body::Polyhedron { faces }` (`#[non_exhaustive]`, so a `match` with a catch-all still compiles): a closed solid of flat faces, each a counter-clockwise loop seen from outside (proposal 0060, opo-rs#369). `opo_recipe::exact::polyhedron_check` refuses a shell that is open, not flat or inward, and `polyhedron_volume` gives the exact volume. It is written to IFC as an `IfcFacetedBrep`. First slice: it is not the body or the cutter of a `difference`. **Do:** build it with your kernel's solid from faces, and sew each loop as given.
 - `opo scene --view above` draws only what an object shows of itself from above: its own underside edges (a stringer or a landing seen through the treads) are hidden, and smooth round parts such as handrails show by their outline. Before, every edge of the object was drawn.
@@ -50,6 +55,7 @@ Upgrade from 0.5.0 straight to this version: the move is described, with before 
 
 ### Visible changes since 0.5.0 (results, not the API)
 
+- Walls: three or more walls that meet at one point with a butt join no longer leave a missing piece at the corner in some orders of the list (#452). The outline of the walls together is the same in every order; the order still decides which wall runs through. Files with a butt on such a corner change only where a piece was missing.
 - Walls: a corner between a curved and a straight wall ends where the two faces cross (#334); a wall whose path comes back to its start joins at the closing corner (#329); a round wall joined by side walls is arcs and lines again, in drawings and IFC (#367); openings in curved walls are cut along the chord in plan (#346).
 - Doors and windows on curved walls: casings and sill boards follow the wall's faces (#372, #385, #387).
 - Volumes: a round hole over another cut (#361) and a cutter that is itself a difference (#388) now remove only what they hold, so those volumes change to the right number.

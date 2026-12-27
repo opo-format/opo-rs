@@ -1443,6 +1443,9 @@ pub struct AreaPlacement<'a, 'b> {
     pub at: [f64; 2],
     /// The turn of the object about the vertical axis, in degrees, counter-clockwise.
     pub angle: f64,
+    /// How far the object's origin is above the host's own z = 0, in metres (the base of a
+    /// curtain wall, which a hosted door or window stands on). Not used in a roof face.
+    pub elevation: f64,
     /// For an object in a face of a pitched roof (proposal 0061): the frame of the face at
     /// its place. Then `at` is not used and `angle` turns the object in the face.
     pub frame: Option<RoofFrame>,
@@ -1458,9 +1461,17 @@ impl<'a, 'b> AreaPlacement<'a, 'b> {
             host,
             at,
             angle: 0.0,
+            elevation: 0.0,
             frame: None,
             label: None,
         }
+    }
+
+    /// How far the object stands above z = 0, in metres.
+    #[must_use]
+    pub fn with_elevation(mut self, elevation: f64) -> Self {
+        self.elevation = elevation;
+        self
     }
 
     /// An object in a face of a pitched roof (proposal 0061), where [`roof_frame`] says.
@@ -1474,6 +1485,7 @@ impl<'a, 'b> AreaPlacement<'a, 'b> {
             host,
             at: [frame.origin[0], frame.origin[1]],
             angle: 0.0,
+            elevation: 0.0,
             frame: Some(frame),
             label: None,
         }

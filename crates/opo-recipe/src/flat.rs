@@ -124,6 +124,7 @@ fn why_not(body: &Body) -> String {
             }
         }
         Body::Revolution { .. } => "it has a curved face (a revolution)".into(),
+        Body::SpiralStep { .. } => "it has a curved face (a spiral step)".into(),
         Body::Loft { .. } => {
             "it holds a loft body, which the engine does not cut into flat faces".into()
         }
