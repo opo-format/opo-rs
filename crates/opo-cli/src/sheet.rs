@@ -283,6 +283,63 @@ fn cut_shape(solids: Vec<opo_recipe::convex::Convex>, cut: f64) -> MultiPolygon<
     shape
 }
 
+/// The plan of a stair that goes up from this floor and the plan of the same stair arriving from
+/// the floor below (`"plan": "above"`) are one drawing: the flight going up to the break line,
+/// then the stair coming from below. This is what the first covers: the hull of what it draws
+/// solid, the cut and what lies below the cut.
+fn cover_of(
+    cut_parts: &[opo_engine::Part],
+    flat: &impl Fn([f64; 3]) -> [f64; 3],
+    h: f64,
+) -> MultiPolygon<f64> {
+    let mut pts: Vec<[f64; 2]> = Vec::new();
+    let mut meshes = Vec::new();
+    for part in cut_parts {
+        let pcs = pieces(&part.body.mapped(flat));
+        for p in rings(&cut_shape(pcs.clone(), h)).iter().flatten() {
+            pts.push(*p);
+        }
+        meshes.extend(opo_recipe::solids::drawing_mesh(&pcs));
+    }
+    let refs: Vec<&opo_recipe::Solid> = meshes.iter().collect();
+    for [a, b] in opo_recipe::derive::visible_edges_below(&refs, h) {
+        pts.push(a);
+        pts.push(b);
+    }
+    let hl = hull(pts);
+    if hl.len() >= 3 {
+        polygon(&hl)
+    } else {
+        MultiPolygon(Vec::new())
+    }
+}
+
+/// The parts of `lines` inside `cover` (or outside it).
+fn clip_lines(
+    cover: &MultiPolygon<f64>,
+    lines: Vec<Vec<[f64; 2]>>,
+    inside: bool,
+) -> Vec<Vec<[f64; 2]>> {
+    use geo::BooleanOps;
+    let ls: Vec<geo::LineString<f64>> = lines
+        .into_iter()
+        .filter(|l| l.len() >= 2)
+        .map(|l| l.into_iter().map(|p| (p[0], p[1])).collect())
+        .collect();
+    cover
+        .clip(&geo::MultiLineString(ls), !inside)
+        .0
+        .into_iter()
+        .map(|l| l.coords().map(|c| [c.x, c.y]).collect())
+        .collect()
+}
+
+/// Whether `cover` holds the point.
+fn covers(cover: &MultiPolygon<f64>, p: [f64; 2]) -> bool {
+    use geo::Intersects;
+    cover.intersects(&geo::Point::new(p[0], p[1]))
+}
+
 fn extend(extent: &mut Option<[[f64; 2]; 2]>, p: [f64; 2]) {
     let e = extent.get_or_insert([p, p]);
     for i in 0..2 {
@@ -1145,7 +1202,47 @@ impl<'a> Drawn<'a> {
         // Objects standing on the floor: what the plane cuts of them, hatched, and their plan
         // symbols, turned and moved to where they stand. Only the floor plan draws them.
         if !o.ceiling {
+            // A stair that goes up from this floor and the same stair arriving from below, one
+            // above the other: the first is drawn inside its cover (up to the break line), the
+            // second outside it, so nothing is drawn twice.
+            let partner = |j: usize| -> Option<usize> {
+                let (ev, at, angle, above) = &free_objects[j];
+                free_objects.iter().position(|(e2, at2, angle2, above2)| {
+                    above2 != above
+                        && e2.object().definition().object.id == ev.object().definition().object.id
+                        && (at2[0] - at[0]).abs() < 1e-6
+                        && (at2[1] - at[1]).abs() < 1e-6
+                        && (angle2 - angle).abs() < 1e-6
+                })
+            };
+            let covers_of: Vec<Option<MultiPolygon<f64>>> = (0..free_objects.len())
+                .map(|j| {
+                    let (ev, at, angle, above) = &free_objects[j];
+                    if *above || partner(j).is_none() {
+                        return None;
+                    }
+                    let (sin, cos) = angle.to_radians().sin_cos();
+                    let flat = |q: [f64; 3]| {
+                        [
+                            at[0] + q[0] * cos - q[1] * sin,
+                            at[1] + q[0] * sin + q[1] * cos,
+                            q[2],
+                        ]
+                    };
+                    let parts = ev.plan_cut(lod).ok()?;
+                    let h = ev.plan_cut_height(lod).unwrap_or(cut);
+                    Some(cover_of(&parts, &flat, h))
+                })
+                .collect();
             for (j, (ev, at, angle, above)) in free_objects.iter().enumerate() {
+                // Where this object is drawn: inside the cover of the stair going up, or outside it.
+                let only: Option<(&MultiPolygon<f64>, bool)> = if *above {
+                    partner(j)
+                        .and_then(|p| covers_of[p].as_ref())
+                        .map(|c| (c, false))
+                } else {
+                    covers_of[j].as_ref().map(|c| (c, true))
+                };
                 let (sin, cos) = angle.to_radians().sin_cos();
                 let flat = |q: [f64; 3]| {
                     [
@@ -1178,6 +1275,9 @@ impl<'a> Drawn<'a> {
                 };
                 for t in &plan_texts {
                     let q = flat([t.at[0], t.at[1], 0.0]);
+                    if only.is_some_and(|(c, inside)| covers(c, [q[0], q[1]]) != inside) {
+                        continue;
+                    }
                     extend(&mut extent, [q[0], q[1]]);
                     texts.push(opo_render::SheetText {
                         value: t.value.clone(),
@@ -1186,7 +1286,10 @@ impl<'a> Drawn<'a> {
                     });
                 }
                 for (k, part) in cut_parts.iter().enumerate() {
-                    let shape = cut_shape(pieces(&part.body.mapped(&flat)), h);
+                    let mut shape = cut_shape(pieces(&part.body.mapped(&flat)), h);
+                    if let Some((c, false)) = only {
+                        shape = difference_exact(&shape, c);
+                    }
                     if !shape.0.is_empty() {
                         layers.push(SheetLayer {
                             shape,
@@ -1207,11 +1310,14 @@ impl<'a> Drawn<'a> {
                         })
                         .collect();
                     let refs: Vec<&opo_recipe::Solid> = meshes.iter().collect();
-                    let lines: Vec<Vec<[f64; 2]>> =
+                    let mut lines: Vec<Vec<[f64; 2]>> =
                         opo_recipe::derive::visible_edges_below(&refs, h)
                             .into_iter()
                             .map(|[a, b]| vec![a, b])
                             .collect();
+                    if let Some((c, inside)) = only {
+                        lines = clip_lines(c, lines, inside);
+                    }
                     lines.iter().flatten().for_each(|p| extend(&mut extent, *p));
                     if !lines.is_empty() {
                         wall_lines.push(SheetLines {
@@ -1238,6 +1344,9 @@ impl<'a> Drawn<'a> {
                             }
                             _ => lines.extend(profile_rings(&a)),
                         }
+                    }
+                    if let Some((c, inside)) = only {
+                        lines = clip_lines(c, lines, inside);
                     }
                     lines.iter().flatten().for_each(|p| extend(&mut extent, *p));
                     wall_lines.push(SheetLines {

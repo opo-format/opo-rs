@@ -903,3 +903,48 @@ fn a_free_object_with_an_elevation_is_drawn_higher_in_the_section() {
         "the table stays on the ground floor"
     );
 }
+
+/// A stair going up from this floor and the same stair arriving from below (`"plan": "above"`)
+/// are one plan: the flight up to the break line with UP, then the stair from below with DN.
+/// Nothing is numbered twice.
+#[test]
+fn a_stair_up_and_the_same_stair_arriving_are_one_plan() {
+    let Some(build) = library_build() else {
+        return;
+    };
+    let stair = |above: bool| {
+        let mut o = json!({"folder": "library/objects/stair-u-shaped", "values": {},
+                           "inputs": {}, "at": [2.2, 0.9], "angle": 0.0});
+        if above {
+            o["plan"] = json!("above");
+        }
+        o
+    };
+    let spec = json!({
+        "root": build,
+        "walls": [{"folder": "library/objects/wall-block", "values": {},
+                   "inputs": {"path": [[0, 0], [8.6, 0]]}}],
+        "objects": [stair(false), stair(true)],
+        "elements": [{"folder": "library/templates/IfcSlab", "values": {},
+                      "inputs": {"boundary": [[0, 0], [8.6, 0], [8.6, 5.4], [0, 5.4]]}}],
+        "context": {"level_elevation": 3.0, "level_height": 3.0, "cut_height": 1.2},
+    });
+    let file = std::env::temp_dir().join(format!("opo-stair-pair-{}.json", std::process::id()));
+    std::fs::write(&file, spec.to_string()).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_opo"))
+        .arg("scene")
+        .arg(&file)
+        .output()
+        .unwrap();
+    std::fs::remove_file(&file).ok();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let svg = String::from_utf8(out.stdout).unwrap();
+    let count = |t: &str| svg.matches(&format!(">{t}</text>")).count();
+    for t in ["UP", "DN", "1", "6", "8", "10", "16"] {
+        assert_eq!(count(t), 1, "{t} is drawn {} times", count(t));
+    }
+}
