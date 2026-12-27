@@ -72,8 +72,11 @@ pub fn uses_aliases(def: &TypeDefinition) -> bool {
     def.parameters.iter().any(|p| {
         p.aliases.as_ref().is_some_and(|a| !a.is_empty())
             || p.option_aliases.as_ref().is_some_and(|a| !a.is_empty())
-            || p.retired_names.as_ref().is_some_and(|a| !a.is_empty())
-    })
+    }) || def
+        .object
+        .retired_names
+        .as_ref()
+        .is_some_and(|a| !a.is_empty())
 }
 
 /// Read the `values` that arrive from outside `def` (an instance, a variant, a nesting object,
@@ -98,11 +101,7 @@ pub fn read_values(def: &TypeDefinition, values: &Map<String, Json>) -> ReadValu
     }
     let id = &def.object.id;
     // Retired names first: they are never read, whatever else the map holds.
-    for retired in def
-        .parameters
-        .iter()
-        .flat_map(|p| p.retired_names.iter().flatten())
-    {
+    for retired in def.object.retired_names.iter().flatten() {
         if out.values.remove(retired).is_some() {
             out.warnings.push(format!(
                 "retired_name: {id}: value `{retired}` is ignored; `{retired}` is a retired name (its meaning changed, so an old value is not read as the new setting)"

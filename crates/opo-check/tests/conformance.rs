@@ -422,17 +422,13 @@ fn aliases_are_checked_and_old_names_work_in_variants() {
     // A retired name taken by a setting.
     let d = copy(&src, "alias-retired");
     edit(&d, |a| {
-        for p in a["opo::parameters"].as_array_mut().unwrap() {
-            if p["name"] == "depth" {
-                p["retired_names"] = serde_json::json!(["width"]);
-            }
-        }
+        a["opo::object"]["retired_names"] = serde_json::json!(["width"]);
     });
     let r = check_dir(&d, &opts);
     assert!(
         r.errors
             .iter()
-            .any(|e| e.contains("retired name `width` of `depth`")),
+            .any(|e| e.contains("retired name `width` is taken again")),
         "{:?}",
         r.errors
     );

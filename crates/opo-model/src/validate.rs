@@ -89,15 +89,12 @@ impl TypeDefinition {
         let named = |n: &str| self.values.iter().flatten().any(|(k, _)| k == n);
         // The settings that list each alias, in order.
         let mut listed: Vec<(&str, &str)> = Vec::new();
-        let retired: Vec<(&str, &str)> = self
-            .parameters
+        let retired: Vec<&str> = self
+            .object
+            .retired_names
             .iter()
-            .flat_map(|p| {
-                p.retired_names
-                    .iter()
-                    .flatten()
-                    .map(move |r| (r.as_str(), p.name.as_str()))
-            })
+            .flatten()
+            .map(String::as_str)
             .collect();
         for p in &self.parameters {
             let at = format!("opo::parameters[{}]", p.name);
@@ -155,11 +152,11 @@ impl TypeDefinition {
                         ),
                     );
                 }
-                if let Some((_, owner)) = retired.iter().find(|(x, _)| *x == name) {
+                if retired.contains(&name) {
                     issue(
                         at.clone(),
                         format!(
-                            "alias `{name}` of `{}` is a retired name (listed by `{owner}`): a retired name is never read again",
+                            "alias `{name}` of `{}` is a retired name of the object: a retired name is never read again",
                             p.name
                         ),
                     );
@@ -201,12 +198,17 @@ impl TypeDefinition {
                 }
             }
         }
-        for (r, owner) in &retired {
-            let at = format!("opo::parameters[{owner}]");
+        let mut seen: Vec<&str> = Vec::new();
+        for r in &retired {
+            let at = "opo::object.retired_names".to_string();
             if !is_snake(r) {
                 issue(at.clone(), format!("retired name `{r}` must be snake_case"));
             }
-            let taken = if let Some(q) = self.parameters.iter().find(|q| q.name == *r) {
+            if seen.contains(r) {
+                issue(at.clone(), format!("retired name `{r}` is listed twice"));
+            }
+            seen.push(r);
+            let taken = if let Some(q) = self.parameters.iter().find(|q| q.name == **r) {
                 Some(format!("the setting `{}`", q.name))
             } else if slots.contains(r) {
                 Some("a slot".into())
@@ -220,10 +222,7 @@ impl TypeDefinition {
                 None
             };
             if let Some(what) = taken {
-                issue(
-                    at,
-                    format!("retired name `{r}` of `{owner}` is taken again by {what}"),
-                );
+                issue(at, format!("retired name `{r}` is taken again by {what}"));
             }
         }
     }

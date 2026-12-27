@@ -543,9 +543,11 @@ mod tests {
         // A parameter record without the new fields still reads (old files), and writes
         // without them.
         let def = TypeDefinition::from_attributes(&minimal()).unwrap();
-        assert!(def.parameters[0].aliases.is_none() && def.parameters[0].retired_names.is_none());
+        assert!(def.parameters[0].aliases.is_none() && def.object.retired_names.is_none());
         let back = serde_json::to_value(&def.parameters[0]).unwrap();
         assert!(back.get("aliases").is_none() && back.get("option_aliases").is_none());
+        let back = serde_json::to_value(&def.object).unwrap();
+        assert!(back.get("retired_names").is_none());
     }
 
     #[test]
@@ -638,21 +640,27 @@ mod tests {
 
     #[test]
     fn a_retired_name_is_never_taken_again() {
-        assert!(with_aliases(|p, _| p[1]["retired_names"] = json!(["fall"])).is_empty());
-        let v = with_aliases(|p, _| p[1]["retired_names"] = json!(["width"]));
+        // The list sits on the object (`opo::object.retired_names`), item 10a.
+        let retire = |names: Json| {
+            move |_: &mut Vec<Json>, a: &mut Map<String, Json>| {
+                a.get_mut("opo::object").unwrap()["retired_names"] = names.clone();
+            }
+        };
+        assert!(with_aliases(retire(json!(["fall"]))).is_empty());
+        let v = with_aliases(retire(json!(["width"])));
         assert!(
             v.iter()
                 .any(|i| i.contains("retired name `width`") && i.contains("setting")),
             "{v:?}"
         );
-        let v = with_aliases(|p, _| p[1]["retired_names"] = json!(["w"]));
+        let v = with_aliases(retire(json!(["w"])));
         assert!(
             v.iter()
                 .any(|i| i.contains("alias `w`") && i.contains("retired")),
             "{v:?}"
         );
         let v = with_aliases(|p, a| {
-            p[1]["retired_names"] = json!(["half", "edge"]);
+            retire(json!(["half", "edge"]))(p, a);
             a.insert(
                 "opo::rules".into(),
                 json!({"derived": [{"name": "half", "expr": "width / 2"}]}),
@@ -669,5 +677,9 @@ mod tests {
                 .any(|i| i.contains("`edge`") && i.contains("named value")),
             "{v:?}"
         );
+        let v = with_aliases(retire(json!(["fall", "fall"])));
+        assert!(v.iter().any(|i| i.contains("listed twice")), "{v:?}");
+        let v = with_aliases(retire(json!(["Not Snake"])));
+        assert!(v.iter().any(|i| i.contains("snake_case")), "{v:?}");
     }
 }

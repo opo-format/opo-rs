@@ -118,7 +118,7 @@ fn the_current_name_wins_and_a_different_alias_value_is_one_warning() {
     let w = &ev.warnings[0];
     assert!(w.starts_with("alias_ignored:"), "{w}");
     assert!(
-        w.contains("`wall_thickness`") && w.contains("`sheet_thickness`"),
+        w.contains("`wall_thickness`") && w.contains("`sheet_thickness`") && w.contains("wins"),
         "{w}"
     );
 }
@@ -142,7 +142,13 @@ fn of_two_aliases_the_one_listed_first_wins() {
         vec![name_pair("wall_thickness", "sheet_thickness")]
     );
     assert_eq!(ev.warnings.len(), 1, "{:?}", ev.warnings);
-    assert!(ev.warnings[0].starts_with("alias_ignored:") && ev.warnings[0].contains("`wall_t`"));
+    assert!(ev.warnings[0].starts_with("alias_ignored:"));
+    // The warning names both the one that was ignored and the one that won.
+    assert!(
+        ev.warnings[0].contains("`wall_t`") && ev.warnings[0].contains("`wall_thickness`"),
+        "{:?}",
+        ev.warnings
+    );
     // Equal values: no warning.
     let ev = with(&plain(), json!({"wall_t": 0.3, "wall_thickness": 0.3}));
     assert!(ev.warnings.is_empty(), "{:?}", ev.warnings);
@@ -198,11 +204,9 @@ fn a_formula_that_uses_an_alias_still_has_an_unknown_name() {
 
 #[test]
 fn a_retired_name_is_ignored_and_the_warning_says_so() {
-    let def = sheet(
-        json!({"retired_names": ["fall"]}),
-        json!({}),
-        "[1, 1, sheet_thickness]",
-    );
+    // `retired_names` sits on the object, not on a parameter.
+    let mut def = plain();
+    def.object.retired_names = Some(vec!["fall".into()]);
     let ev = with(&def, json!({"fall": 0.05, "sheet_thickness": 0.4}));
     assert_eq!(number(&ev, "sheet_thickness"), 0.4);
     assert!(ev.env.get("fall").is_none());
@@ -229,8 +233,8 @@ fn an_object_without_aliases_reads_values_as_they_are() {
         for q in &mut p.parameters {
             q.aliases = None;
             q.option_aliases = None;
-            q.retired_names = None;
         }
+        p.object.retired_names = None;
         p
     };
     let given = map(json!({"wall_thickness": 0.25, "finish": "shiny"}));
