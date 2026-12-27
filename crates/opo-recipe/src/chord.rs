@@ -712,9 +712,43 @@ pub fn bounds(body: &Body) -> Option<([f64; 3], [f64; 3])> {
                     }
                 }
             }
+            // The arcs of a spiral step, sampled every degree, bound it.
+            Body::SpiralStep {
+                center,
+                inner,
+                outer,
+                start,
+                angle,
+                top,
+                bottom,
+            } => {
+                let n = angle.abs().ceil().max(1.0) as usize;
+                for i in 0..=n {
+                    let a = (start + angle * i as f64 / n as f64).to_radians();
+                    for r in [inner, outer] {
+                        for z in [*top, bottom[0].min(bottom[1])] {
+                            let q = [center[0] + r * a.cos(), center[1] + r * a.sin(), z];
+                            *any = true;
+                            for k in 0..3 {
+                                lo[k] = lo[k].min(q[k]);
+                                hi[k] = hi[k].max(q[k]);
+                            }
+                        }
+                    }
+                }
+            }
             // The corners of a polyhedron bound it.
             Body::Polyhedron { faces } => {
                 for q in faces.iter().flatten() {
+                    *any = true;
+                    for k in 0..3 {
+                        lo[k] = lo[k].min(q[k]);
+                        hi[k] = hi[k].max(q[k]);
+                    }
+                }
+            }
+            Body::FlatSolid { faces } => {
+                for q in faces.iter().flat_map(|f| f.outer.iter()) {
                     *any = true;
                     for k in 0..3 {
                         lo[k] = lo[k].min(q[k]);

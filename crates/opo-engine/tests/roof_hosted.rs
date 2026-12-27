@@ -55,6 +55,10 @@ fn the_frame_of_a_face_follows_the_slope() {
         near(f.origin[1], 1.8 * c, 1e-9);
         near(f.x[0], 1.0, 1e-9);
         near(f.z[2], c, 1e-9);
+        // How far the face goes from there: down to the eaves, up to the ridge (3 m of plan).
+        let pv = f.provides();
+        near(pv["run_down"].as_f64().unwrap(), 1.8, 1e-9);
+        near(pv["run_up"].as_f64().unwrap(), 3.0 / c - 1.8, 1e-9);
         // The same face by a point over it.
         let g = roof_frame(&r, RoofFace::At([5.0, 1.0]), 1.8, 2.4, false).unwrap();
         near(g.origin[2], f.origin[2], 1e-9);
@@ -245,4 +249,94 @@ fn an_object_drawn_for_a_wall_is_turned_into_the_face_not_mirrored() {
         }
         assert!(z[2] > 0.0 && y[2] > 0.0);
     }
+}
+
+#[test]
+fn a_chimney_void_that_stops_below_the_roof_warns() {
+    let Some(build) = build() else { return };
+    let lib = Library::new(&build);
+    let roof = lib
+        .load(&build.join("library/objects/roof-pitched"))
+        .unwrap();
+    let chim = lib
+        .load(&build.join("library/objects/chimney-fireplace"))
+        .unwrap();
+    let r = roof
+        .evaluate(&lib, &gable(30.0), &boundary(), None)
+        .unwrap();
+    let host = r.provides().unwrap();
+    for (rise, warns) in [(1.0, true), (2.1, false)] {
+        let c = chim
+            .evaluate(
+                &lib,
+                &map(json!({"rise": rise, "height_above_roof": 0.9, "fireplace": "none"})),
+                &Map::new(),
+                Some(&host),
+            )
+            .unwrap();
+        let s = scene_of(&r, &[AreaPlacement::new(&c, 0, [7.5, 2.7])]);
+        assert_eq!(
+            !s.objects[0].warnings.is_empty(),
+            warns,
+            "{rise}: {:?}",
+            s.objects[0].warnings
+        );
+        // The same standing on the roof by face and distances (a vertical frame).
+        let f = roof_frame(&r, RoofFace::Edge(1), 1.0, 7.5, true).unwrap();
+        let g = chim
+            .evaluate(
+                &lib,
+                &map(json!({"rise": if warns { 0.3 } else { 3.0 }, "height_above_roof": 0.9, "fireplace": "none"})),
+                &Map::new(),
+                Some(&f.provides()),
+            )
+            .unwrap();
+        let s = scene_of(&r, &[AreaPlacement::in_roof(&g, 0, f)]);
+        let short = s.objects[0]
+            .warnings
+            .iter()
+            .any(|w| w.contains("stops below the top of the roof"));
+        assert_eq!(short, warns, "framed {rise}: {:?}", s.objects[0].warnings);
+    }
+}
+
+#[test]
+fn an_object_whose_check_fails_in_a_roof_face_is_left_out_with_its_message() {
+    let Some(build) = build() else { return };
+    let folder = build.join("library/objects/vent-pipe");
+    if !folder.exists() {
+        return;
+    }
+    let lib = Library::new(&build);
+    let roof = lib
+        .load(&build.join("library/objects/roof-pitched"))
+        .unwrap();
+    let pipe = lib.load(&folder).unwrap();
+    let r = roof
+        .evaluate(&lib, &gable(30.0), &boundary(), None)
+        .unwrap();
+    let gross = r.value("roof_volume").unwrap().as_f64().unwrap();
+    let f = roof_frame(&r, RoofFace::Edge(1), 1.8, 2.4, true).unwrap();
+    // A collar narrower than the pipe: the object's own rule `collar_fits` fails (error).
+    let bad = pipe
+        .evaluate(
+            &lib,
+            &map(json!({"collar_width": 0.1})),
+            &Map::new(),
+            Some(&f.provides()),
+        )
+        .unwrap();
+    let s = scene_of(&r, &[AreaPlacement::in_roof(&bad, 0, f.clone())]);
+    assert!(s.objects[0].parts.is_empty());
+    assert!(s.objects[0].warnings[0].contains("collar"));
+    // The roof is left whole.
+    near(s.elements[0].body.volume(), gross, 1e-9);
+    // With a good collar the pipe is placed and the roof is cut.
+    let good = pipe
+        .evaluate(&lib, &Map::new(), &Map::new(), Some(&f.provides()))
+        .unwrap();
+    let s = scene_of(&r, &[AreaPlacement::in_roof(&good, 0, f)]);
+    assert!(s.objects[0].warnings.is_empty());
+    assert!(!s.objects[0].parts.is_empty());
+    assert!(s.elements[0].body.volume() < gross);
 }

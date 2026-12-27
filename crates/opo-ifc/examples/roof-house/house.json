@@ -1,0 +1,282 @@
+{
+ "root": "library/build",
+ "lod": "medium",
+ "scale": 50,
+ "walls": [
+  {
+   "folder": "library/objects/wall-brick-cavity",
+   "values": {
+    "is_external": true,
+    "top_mode": "unconnected",
+    "unconnected_height": 6.0,
+    "top_face_on": true,
+    "top_face_height": 2.9174,
+    "top_face_slope_along": 0.0,
+    "top_face_slope_across": 30.0
+   },
+   "inputs": {
+    "path": [
+     [
+      0.187,
+      0.187
+     ],
+     [
+      13.813,
+      0.187
+     ]
+    ]
+   }
+  },
+  {
+   "folder": "library/objects/wall-brick-cavity",
+   "values": {
+    "is_external": true,
+    "top_mode": "unconnected",
+    "unconnected_height": 6.0,
+    "top_face_on": true,
+    "top_face_height": 2.9174,
+    "top_face_slope_along": 0.0,
+    "top_face_slope_across": 30.0
+   },
+   "inputs": {
+    "path": [
+     [
+      13.813,
+      0.187
+     ],
+     [
+      13.813,
+      13.813
+     ]
+    ]
+   }
+  },
+  {
+   "folder": "library/objects/wall-brick-cavity",
+   "values": {
+    "is_external": true,
+    "top_mode": "unconnected",
+    "unconnected_height": 6.0,
+    "top_face_on": true,
+    "top_face_height": 2.9174,
+    "top_face_slope_along": 0.0,
+    "top_face_slope_across": 30.0
+   },
+   "inputs": {
+    "path": [
+     [
+      13.813,
+      13.813
+     ],
+     [
+      8.187,
+      13.813
+     ]
+    ]
+   }
+  },
+  {
+   "folder": "library/objects/wall-brick-cavity",
+   "values": {
+    "is_external": true,
+    "top_mode": "unconnected",
+    "unconnected_height": 6.0,
+    "top_face_on": true,
+    "top_face_height": 2.9174,
+    "top_face_slope_along": 0.0,
+    "top_face_slope_across": 30.0
+   },
+   "inputs": {
+    "path": [
+     [
+      8.187,
+      13.813
+     ],
+     [
+      8.187,
+      7.813
+     ]
+    ]
+   }
+  },
+  {
+   "folder": "library/objects/wall-brick-cavity",
+   "values": {
+    "is_external": true,
+    "top_mode": "unconnected",
+    "unconnected_height": 6.0,
+    "top_face_on": true,
+    "top_face_height": 2.9174,
+    "top_face_slope_along": 0.0,
+    "top_face_slope_across": 30.0
+   },
+   "inputs": {
+    "path": [
+     [
+      8.187,
+      7.813
+     ],
+     [
+      0.187,
+      7.813
+     ]
+    ]
+   }
+  },
+  {
+   "folder": "library/objects/wall-brick-cavity",
+   "values": {
+    "is_external": true,
+    "top_mode": "unconnected",
+    "unconnected_height": 6.0,
+    "top_face_on": true,
+    "top_face_height": 2.9174,
+    "top_face_slope_along": 0.0,
+    "top_face_slope_across": 30.0
+   },
+   "inputs": {
+    "path": [
+     [
+      0.187,
+      7.813
+     ],
+     [
+      0.187,
+      0.187
+     ]
+    ]
+   }
+  }
+ ],
+ "objects": [
+  {
+   "folder": "library/objects/dormer",
+   "element": 0,
+   "face": 1,
+   "face_at": [
+    5,
+    0.5
+   ],
+   "up": 0.9,
+   "along": 5.4,
+   "values": {
+    "front_height": 1.0,
+    "opening_width": 0.6,
+    "opening_height": 0.6,
+    "sill_height": 0.2
+   },
+   "name": "dormer"
+  },
+  {
+   "folder": "library/objects/window-roof",
+   "element": 0,
+   "face": 1,
+   "face_at": [
+    9,
+    0.5
+   ],
+   "up": 1.6,
+   "along": 9.4,
+   "name": "roof window"
+  },
+  {
+   "folder": "library/objects/chimney-fireplace",
+   "element": 0,
+   "at": [
+    11,
+    11
+   ],
+   "values": {
+    "rise": 6.5,
+    "height_above_roof": 0.9,
+    "fireplace": "none"
+   },
+   "name": "chimney"
+  },
+  {
+   "folder": "library/objects/vent-pipe",
+   "element": 0,
+   "face": 5,
+   "face_at": [
+    4,
+    7.9
+   ],
+   "up": 2.2,
+   "along": 3.0,
+   "name": "vent pipe"
+  }
+ ],
+ "elements": [
+  {
+   "folder": "library/objects/roof-pitched",
+   "values": {
+    "form": "hip",
+    "slope_mode": "angle",
+    "slope": 30,
+    "elevation_offset": 3.0
+   },
+   "inputs": {
+    "boundary": [
+     [
+      -0.4,
+      -0.4
+     ],
+     [
+      14.4,
+      -0.4
+     ],
+     [
+      14.4,
+      14.4
+     ],
+     [
+      7.6,
+      14.4
+     ],
+     [
+      7.6,
+      8.4
+     ],
+     [
+      -0.4,
+      8.4
+     ]
+    ]
+   }
+  },
+  {
+   "folder": "library/objects/roof-pitched",
+   "values": {
+    "form": "shed",
+    "slope_mode": "angle",
+    "slope": 15,
+    "elevation_offset": 1.9,
+    "shed_direction": 180
+   },
+   "inputs": {
+    "boundary": [
+     [
+      14.0,
+      1
+     ],
+     [
+      18,
+      1
+     ],
+     [
+      18,
+      9
+     ],
+     [
+      14.0,
+      9
+     ]
+    ]
+   },
+   "cut_by": [
+    0
+   ]
+  }
+ ],
+ "context": {}
+}

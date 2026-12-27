@@ -696,6 +696,54 @@ impl Profile {
     }
 }
 
+/// A flat face of a polyhedron (proposal 0060): an outer loop, counter-clockwise seen from
+/// outside the solid, and zero or more inner loops (holes), clockwise seen from outside, all in
+/// the plane of the face and inside the outer loop. Loops have no closing point; metres.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct PolyFace {
+    /// The outer loop, at least three points.
+    pub outer: Vec<[f64; 3]>,
+    /// The inner loops (holes), each at least three points. They may touch each other, or the
+    /// outer loop, at a point.
+    pub inner: Vec<Vec<[f64; 3]>>,
+}
+
+impl PolyFace {
+    /// A face with no hole.
+    pub fn new(outer: Vec<[f64; 3]>) -> PolyFace {
+        PolyFace {
+            outer,
+            inner: Vec::new(),
+        }
+    }
+
+    /// The same face with a hole.
+    #[must_use]
+    pub fn with_inner(mut self, inner: Vec<[f64; 3]>) -> PolyFace {
+        self.inner.push(inner);
+        self
+    }
+
+    /// Every loop of the face, the outer one first.
+    pub fn loops(&self) -> impl Iterator<Item = &Vec<[f64; 3]>> {
+        std::iter::once(&self.outer).chain(self.inner.iter())
+    }
+
+    /// The area vector of the face (its outward normal times its area): the outer loop's
+    /// minus the holes' (they run the other way round, so they add negatively).
+    pub fn area_vector(&self) -> [f64; 3] {
+        let mut a = area_vector(&self.outer);
+        for h in &self.inner {
+            let b = area_vector(h);
+            for k in 0..3 {
+                a[k] += b[k];
+            }
+        }
+        a
+    }
+}
+
 /// A solid.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -745,12 +793,40 @@ pub enum Body {
         /// Holes, in the same plane.
         holes: Vec<Loop>,
     },
+    /// A closed solid of flat faces (proposal 0060), as the engine hands it over when the
+    /// evaluation option `flat_solids` is `closed`: only the engine makes one, an author cannot
+    /// type faces. Every face has an outer loop and may have inner loops (holes).
+    FlatSolid {
+        /// The faces, in metres.
+        faces: Vec<PolyFace>,
+    },
     /// A closed solid of flat faces (proposal 0060): each face is a loop of points, counter-clockwise
     /// seen from outside. Build it with [`polyhedron_check`], which refuses what is not closed,
-    /// flat or outward.
+    /// flat or outward. Deprecated: the step `polyhedron(faces)` that makes it is deprecated
+    /// (use the evaluation option `flat_solids: closed`, which gives [`Body::FlatSolid`]); it stays
+    /// as released in 0.6.0 and may be removed in a later release.
     Polyhedron {
         /// The faces: loops of at least three points, in metres.
         faces: Vec<Vec<[f64; 3]>>,
+    },
+    /// A spiral step (proposal 0063): the sector of a ring about a vertical axis, with a flat top
+    /// and an underside that rises evenly with the angle (a helicoid). Build it with
+    /// [`spiral_step_check`].
+    SpiralStep {
+        /// The axis of the ring: `[x, y]`.
+        center: [f64; 2],
+        /// The inner radius, in metres.
+        inner: f64,
+        /// The outer radius, in metres.
+        outer: f64,
+        /// The direction of the first radial edge, degrees counter-clockwise from +x.
+        start: f64,
+        /// The sweep from the first radial edge to the second, in degrees (negative: clockwise).
+        angle: f64,
+        /// The height of the flat top.
+        top: f64,
+        /// The height of the underside at the first and at the second radial edge.
+        bottom: [f64; 2],
     },
     /// The union of bodies.
     Union {
@@ -795,7 +871,20 @@ impl Body {
                 angle.to_radians().abs() * (m(outer) - holes.iter().map(m).sum::<f64>())
             }
             Body::Loft { sections } => loft_volume(sections),
+            Body::FlatSolid { faces } => flat_solid_volume(faces),
             Body::Polyhedron { faces } => polyhedron_volume(faces),
+            Body::SpiralStep {
+                inner,
+                outer,
+                angle,
+                top,
+                bottom,
+                ..
+            } => {
+                (outer * outer - inner * inner) / 2.0
+                    * angle.to_radians().abs()
+                    * (top - (bottom[0] + bottom[1]) / 2.0)
+            }
             // A face has no volume (proposal 0033).
             Body::Face { .. } => 0.0,
             // Space shared by members is counted once. Where that cannot be measured (curved
@@ -827,6 +916,11 @@ impl Body {
     /// volume is then *not measured*, and a quantity list must leave it empty (opo-rs#385).
     pub fn try_volume(&self) -> Result<MeasuredVolume, String> {
         if let Body::Union { .. } = self {
+            // Round tubes that cross at right angles: measured, the space they share counted
+            // once (opo-rs#441).
+            if let Some(m) = self.tube_volume() {
+                return Ok(m);
+            }
             // Straight-edged members that share space are counted once; curved members keep
             // their plain sum, as before (what they share is not measured: opo-rs#441).
             return Ok(MeasuredVolume {
@@ -849,6 +943,15 @@ impl Body {
             }
             Err(why) => why,
         };
+        // Round tubes crossing at right angles, one cut from another (a tee and its bore).
+        if let Some(m) = self.tube_volume() {
+            return Ok(m);
+        }
+        // A board of curved outline cut by an upright ring (a casing scribed to a curved wall):
+        // measured by slices, in milliseconds.
+        if let Some(m) = crate::board_ring::board_in_ring_volume(self) {
+            return Ok(m);
+        }
         // Relative errors of straight chords for a curve (about (pi / n)^2 / 6 of a circle's
         // area, rounded up).
         for (chords, tolerance) in [(512, 1e-5), (128, 2e-4), (48, 2e-3)] {
@@ -859,6 +962,20 @@ impl Body {
             }
         }
         Err(why)
+    }
+
+    /// The volume of round tubes that cross at right angles (a union of cylinders, or one such
+    /// union less others), with the tolerance of the integral that measures it; `None` for any
+    /// other body.
+    pub fn tube_volume(&self) -> Option<MeasuredVolume> {
+        match self {
+            Body::Difference { from, minus } => {
+                let minus: Vec<&Body> = minus.iter().collect();
+                crate::tube_cut::volume(from, &minus)
+            }
+            Body::Union { .. } | Body::Extrusion { .. } => crate::tube_cut::volume(self, &[]),
+            _ => None,
+        }
     }
 
     /// Whether this is a face (a surface with no volume, proposal 0033) or a union of faces
@@ -964,7 +1081,10 @@ impl Body {
             Body::Revolution { .. } => self
                 .upright_ring()
                 .map_or_else(|| self.clone(), |b| b.faceted(per_curve)),
-            Body::Loft { .. } | Body::Polyhedron { .. } => self.clone(),
+            Body::Loft { .. }
+            | Body::FlatSolid { .. }
+            | Body::Polyhedron { .. }
+            | Body::SpiralStep { .. } => self.clone(),
             Body::Union { of } => Body::Union {
                 of: of.iter().map(|b| b.faceted(per_curve)).collect(),
             },
@@ -979,6 +1099,26 @@ impl Body {
     /// when the rectangle touches the axis), as the round extrusion or the difference of two it
     /// is. `None` for any other revolution.
     fn upright_ring(&self) -> Option<Body> {
+        let (c, r0, r1, z0, z1) = self.upright_ring_dims()?;
+        let tiny = 1e-9;
+        let post = |r: f64| Body::Extrusion {
+            outer: Loop::circle(c, r, z0),
+            holes: Vec::new(),
+            direction: [0.0, 0.0, z1 - z0],
+        };
+        Some(if r0 < tiny {
+            post(r1)
+        } else {
+            Body::Difference {
+                from: Box::new(post(r1)),
+                minus: vec![post(r0)],
+            }
+        })
+    }
+
+    /// The centre, inner and outer radius and the bottom and top of an upright ring (see
+    /// [`Body::upright_ring`]); `None` for any other body.
+    pub(crate) fn upright_ring_dims(&self) -> Option<([f64; 2], f64, f64, f64, f64)> {
         let Body::Revolution {
             outer,
             holes,
@@ -1044,20 +1184,7 @@ impl Body {
         {
             return None;
         }
-        let c = [center[0], center[1]];
-        let post = |r: f64| Body::Extrusion {
-            outer: Loop::circle(c, r, z0),
-            holes: Vec::new(),
-            direction: [0.0, 0.0, z1 - z0],
-        };
-        Some(if r0 < tiny {
-            post(r1)
-        } else {
-            Body::Difference {
-                from: Box::new(post(r1)),
-                minus: vec![post(r0)],
-            }
-        })
+        Some(([center[0], center[1]], r0, r1, z0, z1))
     }
 
     /// The volume of the solid, exactly, or why the engine cannot give it (proposal 0017).
@@ -1093,9 +1220,11 @@ impl Body {
             return crate::arc_cut::revolution_minus_volume(from, minus);
         }
         let Some(pieces) = crate::convex::from_body(from) else {
-            return curved_prism_minus_boxes(from, minus).ok_or_else(|| {
-                "the body cut from has curved edges or is itself a difference".to_string()
-            });
+            return curved_prism_minus_boxes(from, minus)
+                .or_else(|| crate::surface_cut::volume(from, minus))
+                .ok_or_else(|| {
+                    "the body cut from has curved edges or is itself a difference".to_string()
+                });
         };
         let mut left = pieces.clone();
         let mut curved = Vec::new();
@@ -1336,6 +1465,28 @@ impl Body {
                         .collect(),
                 }
             }
+            Body::FlatSolid { faces } => {
+                let (a, b, c) = (v([1.0, 0.0, 0.0]), v([0.0, 1.0, 0.0]), v([0.0, 0.0, 1.0]));
+                let det = a[0] * (b[1] * c[2] - b[2] * c[1]) - b[0] * (a[1] * c[2] - a[2] * c[1])
+                    + c[0] * (a[1] * b[2] - a[2] * b[1]);
+                // A mirror reverses every loop, so the faces keep looking outwards.
+                let map = |r: &Vec<[f64; 3]>| {
+                    let mut m: Vec<[f64; 3]> = r.iter().map(|p| f(*p)).collect();
+                    if det < 0.0 {
+                        m.reverse();
+                    }
+                    m
+                };
+                Body::FlatSolid {
+                    faces: faces
+                        .iter()
+                        .map(|face| PolyFace {
+                            outer: map(&face.outer),
+                            inner: face.inner.iter().map(&map).collect(),
+                        })
+                        .collect(),
+                }
+            }
             Body::Polyhedron { faces } => {
                 let (a, b, c) = (v([1.0, 0.0, 0.0]), v([0.0, 1.0, 0.0]), v([0.0, 0.0, 1.0]));
                 let det = a[0] * (b[1] * c[2] - b[2] * c[1]) - b[0] * (a[1] * c[2] - a[2] * c[1])
@@ -1352,6 +1503,36 @@ impl Body {
                             m
                         })
                         .collect(),
+                }
+            }
+            Body::SpiralStep {
+                center,
+                inner,
+                outer,
+                start,
+                angle,
+                top,
+                bottom,
+            } => {
+                // The map keeps the vertical (a move, a turn about a vertical axis, a mirror in
+                // a vertical plane); anything else is refused before it gets here.
+                let o = f([center[0], center[1], 0.0]);
+                let (ex, ey) = (v([1.0, 0.0, 0.0]), v([0.0, 1.0, 0.0]));
+                let phi = ex[1].atan2(ex[0]).to_degrees();
+                let det = ex[0] * ey[1] - ex[1] * ey[0];
+                let (start, angle) = if det < 0.0 {
+                    (phi - start, -angle)
+                } else {
+                    (start + phi, *angle)
+                };
+                Body::SpiralStep {
+                    center: [o[0], o[1]],
+                    inner: *inner,
+                    outer: *outer,
+                    start,
+                    angle,
+                    top: top + o[2],
+                    bottom: [bottom[0] + o[2], bottom[1] + o[2]],
                 }
             }
             Body::Union { of } => Body::Union {
@@ -1915,6 +2096,10 @@ fn union_volume(of: &[Body]) -> Option<f64> {
 /// it take. `None` where bodies that may share space cannot be cut into straight-edged pieces,
 /// or the cutting would take more than a fixed number of steps.
 pub fn union_shares(members: &[&Body]) -> Option<Vec<f64>> {
+    // Round tubes crossing at right angles, each cut by the same bore (a tee).
+    if let Some(s) = crate::tube_cut::shares(members) {
+        return Some(s);
+    }
     let boxes: Vec<Option<[[f64; 3]; 2]>> = members
         .iter()
         .map(|m| crate::chord::bounds(m).map(|(lo, hi)| [lo, hi]))
@@ -2076,6 +2261,114 @@ pub fn loft_faces(sections: &[Vec<[f64; 3]>]) -> Vec<LoftFace> {
         }
     }
     faces
+}
+
+/// Checks the numbers of a spiral step (proposal 0063) and returns it. Refused, naming the
+/// reason: a number that is not finite; `inner` not above 0 or not below `outer`; an `angle`
+/// of 0 or of more than 360 degrees; a `top` that is not above both heights of the underside
+/// by at least 1e-9 m.
+pub fn spiral_step_check(
+    center: [f64; 2],
+    inner: f64,
+    outer: f64,
+    start: f64,
+    angle: f64,
+    top: f64,
+    bottom: [f64; 2],
+) -> Result<Body, String> {
+    let all = [
+        center[0], center[1], inner, outer, start, angle, top, bottom[0], bottom[1],
+    ];
+    if all.iter().any(|x| !x.is_finite()) {
+        return Err("a number is not finite".into());
+    }
+    if inner <= 0.0 || inner >= outer {
+        return Err(format!(
+            "the radii need 0 < inner < outer, got inner {inner} and outer {outer}"
+        ));
+    }
+    if angle == 0.0 || angle.abs() > 360.0 {
+        return Err(format!(
+            "the angle must be above 0 and at most 360 degrees (either way), got {angle}"
+        ));
+    }
+    if top - bottom[0] < 1e-9 || top - bottom[1] < 1e-9 {
+        return Err(format!(
+            "the top ({top}) must be above both heights of the underside ({} and {})",
+            bottom[0], bottom[1]
+        ));
+    }
+    Ok(Body::SpiralStep {
+        center,
+        inner,
+        outer,
+        start,
+        angle,
+        top,
+        bottom,
+    })
+}
+
+/// A point of a spiral step: at radius `r`, a share `f` (0 to 1) of the way round, and height
+/// `z`.
+pub fn spiral_step_point(b: &Body, r: f64, f: f64, z: f64) -> Option<[f64; 3]> {
+    let Body::SpiralStep {
+        center,
+        start,
+        angle,
+        ..
+    } = b
+    else {
+        return None;
+    };
+    let a = (start + angle * f).to_radians();
+    Some([center[0] + r * a.cos(), center[1] + r * a.sin(), z])
+}
+
+impl Body {
+    /// Whether the body is or holds a spiral step (proposal 0063), which only a move, a turn
+    /// about a vertical axis and a mirror in a vertical plane may carry.
+    pub fn has_spiral_step(&self) -> bool {
+        match self {
+            Body::SpiralStep { .. } => true,
+            Body::Union { of } => of.iter().any(Body::has_spiral_step),
+            Body::Difference { from, minus } => {
+                from.has_spiral_step() || minus.iter().any(Body::has_spiral_step)
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Whether an affine map keeps the vertical: up stays up, and horizontal lengths stay as they
+/// are (a move, a turn about a vertical axis, a mirror in a vertical plane).
+pub fn keeps_vertical(f: &impl Fn([f64; 3]) -> [f64; 3]) -> bool {
+    let o = f([0.0; 3]);
+    let d = |p: [f64; 3]| {
+        let q = f(p);
+        [q[0] - o[0], q[1] - o[1], q[2] - o[2]]
+    };
+    let (ex, ey, ez) = (d([1.0, 0.0, 0.0]), d([0.0, 1.0, 0.0]), d([0.0, 0.0, 1.0]));
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+    near(ez[0], 0.0)
+        && near(ez[1], 0.0)
+        && near(ez[2], 1.0)
+        && near(ex[2], 0.0)
+        && near(ey[2], 0.0)
+        && near(ex[0].hypot(ex[1]), 1.0)
+        && near(ey[0].hypot(ey[1]), 1.0)
+        && near(ex[0] * ey[0] + ex[1] * ey[1], 0.0)
+}
+
+/// The volume of a polyhedron, exactly (proposal 0060): by the divergence theorem, a third of
+/// the sum over the faces of the area vector of the face (outer loop minus the holes) dotted
+/// with one of its points. Faces that look outwards give a positive volume.
+pub fn flat_solid_volume(faces: &[PolyFace]) -> f64 {
+    faces
+        .iter()
+        .filter_map(|f| f.outer.first().map(|&p| v_dot(p, f.area_vector())))
+        .sum::<f64>()
+        / 3.0
 }
 
 /// The volume of a polyhedron, exactly (proposal 0060): by the divergence theorem, a third of
@@ -2880,5 +3173,95 @@ mod cone_wedge_tests {
         };
         assert!((m.volume() - 6.0).abs() < 1e-12);
         assert!(polyhedron_check(faces).is_ok());
+    }
+
+    fn example_step() -> Body {
+        spiral_step_check([0.0, 0.0], 0.05, 0.8, 0.0, 24.0, 0.34, [0.02, 0.19]).unwrap()
+    }
+
+    #[test]
+    fn a_spiral_step_has_the_volume_of_proposal_0063() {
+        let v = example_step().volume();
+        assert!((v - 0.031377).abs() < 1e-6, "{v}");
+        // A quarter of a thick ring, flat underside: (r2^2 - r1^2) / 2 * pi/2 * thickness.
+        let flat = spiral_step_check([1.0, 2.0], 0.5, 1.5, 10.0, 90.0, 1.0, [0.5, 0.5]).unwrap();
+        let want = (1.5f64 * 1.5 - 0.25) / 2.0 * std::f64::consts::FRAC_PI_2 * 0.5;
+        assert!((flat.volume() - want).abs() < 1e-12);
+    }
+
+    #[test]
+    fn a_spiral_step_is_refused_when_its_numbers_do_not_make_a_solid() {
+        let ok = |inner, outer, angle, top, b: [f64; 2]| {
+            spiral_step_check([0.0, 0.0], inner, outer, 0.0, angle, top, b)
+        };
+        assert!(ok(0.05, 0.8, 24.0, 0.34, [0.02, 0.19]).is_ok());
+        assert!(
+            ok(0.8, 0.8, 24.0, 0.34, [0.02, 0.19])
+                .unwrap_err()
+                .contains("radii")
+        );
+        assert!(ok(0.0, 0.8, 24.0, 0.34, [0.02, 0.19]).is_err());
+        assert!(
+            ok(0.05, 0.8, 0.0, 0.34, [0.02, 0.19])
+                .unwrap_err()
+                .contains("angle")
+        );
+        assert!(ok(0.05, 0.8, 361.0, 0.34, [0.02, 0.19]).is_err());
+        assert!(
+            ok(0.05, 0.8, 24.0, 0.34, [0.02, 0.34])
+                .unwrap_err()
+                .contains("top")
+        );
+        assert!(ok(0.05, 0.8, 24.0, 0.34, [0.5, 0.1]).is_err());
+        assert!(ok(0.05, f64::NAN, 24.0, 0.34, [0.02, 0.19]).is_err());
+    }
+
+    #[test]
+    fn a_spiral_step_moves_turns_and_mirrors_exactly() {
+        let b = example_step();
+        let v = b.volume();
+        let moved = b.mapped(&|p| [p[0] + 1.0, p[1] + 2.0, p[2] + 3.0]);
+        let Body::SpiralStep {
+            center,
+            top,
+            bottom,
+            ..
+        } = &moved
+        else {
+            panic!()
+        };
+        assert_eq!(*center, [1.0, 2.0]);
+        assert!((top - 3.34).abs() < 1e-12 && (bottom[0] - 3.02).abs() < 1e-12);
+        assert!((moved.volume() - v).abs() < 1e-12);
+        // A quarter turn about the origin.
+        let turned = b.mapped(&|p| [-p[1], p[0], p[2]]);
+        let Body::SpiralStep { start, angle, .. } = &turned else {
+            panic!()
+        };
+        assert!((start - 90.0).abs() < 1e-9 && (angle - 24.0).abs() < 1e-12);
+        // A mirror across x = 0: the first edge at 0 degrees goes to 180, the sweep reverses.
+        let mirrored = b.mapped(&|p| [-p[0], p[1], p[2]]);
+        let Body::SpiralStep { start, angle, .. } = &mirrored else {
+            panic!()
+        };
+        assert!((start - 180.0).abs() < 1e-9 && (angle + 24.0).abs() < 1e-12);
+        assert!((mirrored.volume() - v).abs() < 1e-12);
+        // The sweep ends where it should: the second edge at 24 degrees goes to 156.
+        let p = spiral_step_point(&mirrored, 1.0, 1.0, 0.0).unwrap();
+        assert!((p[0] + 24f64.to_radians().cos()).abs() < 1e-12);
+        assert!((p[1] - 24f64.to_radians().sin()).abs() < 1e-12);
+    }
+
+    #[test]
+    fn only_maps_that_keep_the_vertical_may_carry_a_spiral_step() {
+        assert!(keeps_vertical(&|p: [f64; 3]| [
+            p[0] + 1.0,
+            p[1],
+            p[2] + 2.0
+        ]));
+        assert!(keeps_vertical(&|p: [f64; 3]| [-p[1], p[0], p[2]]));
+        assert!(keeps_vertical(&|p: [f64; 3]| [p[0], -p[1], p[2]]));
+        assert!(!keeps_vertical(&|p: [f64; 3]| [p[0], -p[2], p[1]]));
+        assert!(!keeps_vertical(&|p: [f64; 3]| [p[0], p[1], -p[2]]));
     }
 }

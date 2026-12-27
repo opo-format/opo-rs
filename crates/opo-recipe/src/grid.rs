@@ -700,6 +700,45 @@ fn insert_line(
     lines.insert(pos, (at, cls.to_string()));
 }
 
+/// The normal of the mitre plane between two members that meet at a corner and are `w1` and
+/// `w2` wide, in the plane of the surface. `o` runs on from the end of the first member past the
+/// corner, `e` along the second member away from it. The plane runs through the corner of the
+/// two centre lines and through the outer corner of the two members; for equal widths it is the
+/// bisector.
+fn mitre_normal(o: P2, e: P2, w1: f64, w2: f64) -> P2 {
+    let bisector = poly::unit([o[0] + e[0], o[1] + e[1]]);
+    // The outer side of each member is the one the other member does not lie on: the normal of
+    // the first member that points away from `e`, and the normal of the second that points away
+    // from `-o` (back along the first).
+    let side = |d: P2, away: P2| {
+        let n = [-d[1], d[0]];
+        if n[0] * away[0] + n[1] * away[1] > 0.0 {
+            [-n[0], -n[1]]
+        } else {
+            n
+        }
+    };
+    let n1 = side(o, e);
+    let n2 = side(e, [-o[0], -o[1]]);
+    let det = n1[0] * n2[1] - n1[1] * n2[0];
+    if det.abs() < 1e-9 || (w1 - w2).abs() < 1e-12 {
+        return bisector;
+    }
+    // x . n1 = w1 / 2 and x . n2 = w2 / 2.
+    let (a, b) = (w1 / 2.0, w2 / 2.0);
+    let x = [(a * n2[1] - b * n1[1]) / det, (n1[0] * b - n2[0] * a) / det];
+    let len = poly::len(x);
+    if len < 1e-12 {
+        return bisector;
+    }
+    // The plane contains x, so its normal is square to it, turned the way `o` points.
+    let mut n = poly::unit([-x[1], x[0]]);
+    if n[0] * o[0] + n[1] * o[1] < 0.0 {
+        n = [-n[0], -n[1]];
+    }
+    n
+}
+
 impl Grid {
     /// Lay out `u` along each run of `surface` and `v` up it (both are `layout` argument
     /// contexts), with the default member and cell classes.
@@ -732,10 +771,7 @@ impl Grid {
         let mut ulines: Vec<ULine> = Vec::new();
         let mut columns = Vec::new();
         let last = runs.len() - 1;
-        let hl = match (hole_lines, &poly) {
-            (Some(h), None) => HoleLines::read(h, &runs, hole_scale),
-            _ => None,
-        };
+        let hl = hole_lines.and_then(|h| HoleLines::read(h, &runs, hole_scale));
         for (r, run) in runs.iter().enumerate() {
             let (mut lines, mut bays) = read_layout(&opo_feel::layout(run.length, u))?;
             if let Some(h) = &hl {
@@ -2067,7 +2103,31 @@ impl Grid {
                     match other {
                         Some(e) if (o[0] * e[0] + o[1] * e[1]).abs() > 1e-9 => {
                             trims[end] = 0.0;
-                            cuts[end] = to3(poly::unit([o[0] + e[0], o[1] + e[1]]));
+                            // The mitre runs through the outer and the inner corner of the two
+                            // members: the bisector when they are as wide as each other, and
+                            // tilted when they are not (a head over a narrower jamb).
+                            let w1 = width_of(&sg.id).unwrap_or_else(|| boundary_width(p));
+                            let w2 = self
+                                .segments
+                                .iter()
+                                .filter(|s2| !s2.removed && s2.id != sg.id)
+                                .find(|s2| {
+                                    s2.uv.is_some_and(|[a2, b2]| {
+                                        let far = if poly::len(poly::sub(a2, p)) < 1e-7 {
+                                            b2
+                                        } else if poly::len(poly::sub(b2, p)) < 1e-7 {
+                                            a2
+                                        } else {
+                                            return false;
+                                        };
+                                        let u2 = poly::unit(poly::sub(far, p));
+                                        u2[0] * e[0] + u2[1] * e[1] > 0.999_999
+                                    })
+                                })
+                                .and_then(|s2| width_of(&s2.id))
+                                .unwrap_or(w1);
+                            let tilted = mitre_normal(o, e, w1, w2);
+                            cuts[end] = to3(tilted);
                         }
                         _ => {
                             trims[end] = legacy(self);
@@ -2545,6 +2605,21 @@ mod tests {
 
     const WALL: &str = "{baseline: [[0, 0], [3, 0]], base: 0, top: 2}";
     const U3: &str = r#"{pattern: [{size: 3}], distribution: "count"}"#;
+
+    #[test]
+    fn a_mitre_between_members_of_unequal_width_runs_through_the_outer_corner() {
+        // A member running up (o) meets one running to the right (e), 0.05 and 0.03 wide.
+        let n = mitre_normal([0.0, 1.0], [1.0, 0.0], 0.05, 0.03);
+        // The outer corner is on the left of the first and above the second: the plane runs
+        // through it and through the corner of the centre lines.
+        let outer = [-0.025, 0.015];
+        assert!((n[0] * outer[0] + n[1] * outer[1]).abs() < 1e-12, "{n:?}");
+        assert!(n[1] > 0.0, "points the way the first member runs on: {n:?}");
+        // Equal widths: the bisector.
+        let b = mitre_normal([0.0, 1.0], [1.0, 0.0], 0.04, 0.04);
+        let h = std::f64::consts::FRAC_1_SQRT_2;
+        assert!((b[0] - h).abs() < 1e-9 && (b[1] - h).abs() < 1e-9, "{b:?}");
+    }
 
     #[test]
     fn a_line_inside_a_hole_is_left_out_without_a_head_rail() {

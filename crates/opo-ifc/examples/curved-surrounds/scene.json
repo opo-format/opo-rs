@@ -1,0 +1,99 @@
+{
+ "root": "library/build",
+ "lod": "medium",
+ "walls": [
+  {
+   "folder": "library/objects/wall-brick-cavity",
+   "inputs": {
+    "path": {
+     "type": "path",
+     "closed": false,
+     "segments": [
+      {
+       "arc": {
+        "start": [
+         8,
+         0
+        ],
+        "end": [
+         -8,
+         0
+        ],
+        "center": [
+         0,
+         0
+        ],
+        "ccw": true
+       }
+      }
+     ]
+    }
+   }
+  },
+  {
+   "folder": "library/objects/wall-brick-cavity",
+   "inputs": {
+    "path": {
+     "type": "path",
+     "closed": false,
+     "segments": [
+      {
+       "arc": {
+        "start": [
+         32,
+         0
+        ],
+        "end": [
+         48,
+         0
+        ],
+        "center": [
+         40,
+         0
+        ],
+        "ccw": false
+       }
+      }
+     ]
+    }
+   }
+  }
+ ],
+ "objects": [
+  {
+   "folder": "library/objects/window-casement",
+   "wall": 0,
+   "at": 4.0,
+   "values": {
+    "surround": true,
+    "surround_profile": "stepped"
+   }
+  },
+  {
+   "folder": "library/objects/window-hung",
+   "wall": 0,
+   "at": 12.5,
+   "values": {
+    "surround": true,
+    "surround_profile": "stepped"
+   }
+  },
+  {
+   "folder": "library/objects/window-casement",
+   "wall": 1,
+   "at": 4.0,
+   "values": {
+    "surround": true,
+    "surround_profile": "stepped"
+   }
+  },
+  {
+   "folder": "library/objects/window-fixed",
+   "wall": 1,
+   "at": 12.5,
+   "values": {
+    "surround": true
+   }
+  }
+ ]
+}
