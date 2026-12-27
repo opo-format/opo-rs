@@ -1470,21 +1470,54 @@ pub fn regions_section_svg_beyond(
 ) -> String {
     let (mut defs, mut body, mut bounds) = (String::new(), String::new(), Bounds::new());
     let mut path = String::new();
-    // A line is never wider than a fifth of the thinnest cut part, so a board a few centimetres
-    // thick is not a black bar at a large scale (opo-rs#511).
-    let thinnest = regions
+    // Each cut part has its own line: the heavy cut line, but the thin one where the part, or
+    // the gap to its neighbour, is thinner than about two heavy lines on paper, and never wider
+    // than a fifth of the part, so panes and boards stay readable at any scale (opo-rs#511).
+    let heavy = pen(Some(LineClass::Cut), None).width * scale / 1000.0;
+    let boxes: Vec<Option<([f64; 2], [f64; 2])>> = regions
         .iter()
-        .filter(|r| !r.shape.0.is_empty())
-        .filter_map(|r| {
+        .map(|r| {
+            if r.shape.0.is_empty() {
+                return None;
+            }
             let mut b = Bounds::new();
             for poly in &r.shape {
                 for c in poly.exterior().coords() {
                     b.add([c.x, c.y]);
                 }
             }
-            let side = (b.max[0] - b.min[0]).min(b.max[1] - b.min[1]);
-            (side > 1e-4).then_some(side)
+            Some((b.min, b.max))
         })
+        .collect();
+    let pen_of = |i: usize| -> Pen {
+        let mut p = pen(Some(LineClass::Cut), None);
+        let Some((lo, hi)) = boxes[i] else { return p };
+        let side = (hi[0] - lo[0]).min(hi[1] - lo[1]);
+        let near = boxes.iter().enumerate().any(|(j, o)| {
+            let Some((l2, h2)) = o else { return false };
+            if j == i {
+                return false;
+            }
+            let gx = (l2[0] - hi[0]).max(lo[0] - h2[0]).max(0.0);
+            let gy = (l2[1] - hi[1]).max(lo[1] - h2[1]).max(0.0);
+            let gap = gx.hypot(gy);
+            gap > 1e-4 && gap < 2.0 * heavy
+        });
+        if side < 2.0 * heavy || near {
+            p = pen(Some(LineClass::Projected), None);
+            let wide = p.width * scale / 1000.0;
+            if side > 1e-4 && wide > side / 5.0 {
+                p.width *= side / 5.0 / wide;
+            }
+        }
+        p
+    };
+    // The lines of what lies beyond are never wider than a fifth of the thinnest cut part.
+    let thinnest = boxes
+        .iter()
+        .flatten()
+        .map(|(lo, hi)| (hi[0] - lo[0]).min(hi[1] - lo[1]))
+        .filter(|s| *s > 1e-4)
         .fold(f64::INFINITY, f64::min);
     let limit = |mut p: Pen| {
         let wide = p.width * scale / 1000.0;
@@ -1502,12 +1535,12 @@ pub fn regions_section_svg_beyond(
         let pp = limit(pen(Some(LineClass::Projected), None));
         writeln!(body, "<path d=\"{path}\" {}/>", stroke(&pp, scale)).unwrap();
     }
-    let p = limit(pen(Some(LineClass::Cut), None));
     let mut clip = 9000usize;
-    for r in regions {
+    for (ri, r) in regions.iter().enumerate() {
         if r.shape.0.is_empty() {
             continue;
         }
+        let p = pen_of(ri);
         let (hatch, mass) = material_look(r.def, r.material.as_deref());
         region_fill(
             &r.shape,

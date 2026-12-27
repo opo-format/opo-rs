@@ -1621,6 +1621,33 @@ fn scene_section(args: &[String]) -> Result<bool, String> {
         }
     }
     regions.extend(free_regions);
+    // The named parts of an element that are not its layers (the parapet and the upstand of a
+    // flat roof): cut like any other part and hatched by their own material (opo-rs#521).
+    let mut element_bodies: Vec<opo_recipe::exact::Body> = Vec::new();
+    for ev in &elements {
+        let mut cut_parts: Vec<(Option<String>, opo_recipe::MultiPolygon<f64>)> = Vec::new();
+        for part in ev.model(lod).map_err(|e| e.to_string())? {
+            // The body of the element, and the layers a generic template lists as parts, are cut
+            // above as the element's layers.
+            if part.part.as_deref().is_none_or(|p| p == "Layer") {
+                continue;
+            }
+            element_bodies.push(part.body.clone());
+            let Some(shape) = body_section(&part.body, n, c, axis == 'x') else {
+                continue;
+            };
+            if !shape.0.is_empty() {
+                cut_parts.push((part.material.clone(), shape));
+            }
+        }
+        for (material, shape) in join_by_material(cut_parts) {
+            regions.push(opo_render::SectionRegion::new(
+                shape,
+                ev.object().definition(),
+                material,
+            ));
+        }
+    }
     // What the plane cuts of the objects in walls, hatched by their own materials.
     let mut every_body: Vec<opo_recipe::exact::Body> = Vec::new();
     for (so, ev) in scene.objects.iter().zip(&hosted_evaluated) {
@@ -1650,6 +1677,7 @@ fn scene_section(args: &[String]) -> Result<bool, String> {
     // object, seen from the plane (the same lines as the section of one object).
     every_body.extend(scene.walls.iter().map(|w| w.body.clone()));
     every_body.extend(scene.elements.iter().map(|e| e.body.clone()));
+    every_body.extend(element_bodies);
     for (fi, (spec, ev)) in free_types.iter().map(|t| &t.1).zip(&free_evals).enumerate() {
         let frame = free_frames[fi].as_ref();
         let at: Vec<f64> = spec["at"]
@@ -2531,6 +2559,20 @@ fn main() -> ExitCode {
 /// the lines beyond a cut are a background; the cut itself is exact as far as it is drawn.
 fn beyond_pieces(body: &opo_recipe::exact::Body) -> Option<Vec<opo_recipe::convex::Convex>> {
     use opo_recipe::exact::Body;
+    // A difference of a difference is one difference: the cutters of both come off the base.
+    if let Body::Difference { from, minus } = body
+        && let Body::Difference {
+            from: inner,
+            minus: inner_minus,
+        } = &**from
+    {
+        let mut all = inner_minus.clone();
+        all.extend(minus.iter().cloned());
+        return beyond_pieces(&Body::Difference {
+            from: inner.clone(),
+            minus: all,
+        });
+    }
     // Straight-edged solids, and walls and slabs with straight openings, are exact.
     let straight = |b: &Body| opo_recipe::convex::from_body(b).is_some();
     let exact = match body {

@@ -772,7 +772,7 @@ impl Seams {
             .iter()
             .filter(|p| self.contains(skip, std::array::from_fn(|k| p[k] + n[k] * eps)))
             .count();
-        inside * 2 > samples.len()
+        inside * 2 >= samples.len()
     }
 }
 

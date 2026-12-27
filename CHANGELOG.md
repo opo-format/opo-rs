@@ -21,6 +21,12 @@ Added and fixed only; nothing breaks a build. Go from any 0.6.x to this version 
 
 **Curtain walls on arcs (proposal 0069, first part).** The `baseline` of a `grid` surface may be a curve of lines and arcs (each arc at most 180 degrees). The layout runs along the arc length; every cell on an arc is a flat pane between its two posts and reports `chord`, `sagitta`, `bay_angle` and `arc_length`; posts stand radially (a post at a smooth junction takes the bisector of the line and the first chord, one quarter of a bay turn); a smooth junction gets no corner post; holes and supports are not placed on an arc run. A baseline of points is unchanged.
 
+**Sections: the parapet of a flat roof (#521).** The named parts of an element that are not its layers (the parapet and the upstand of a flat roof) are cut in a section and hatched by their own material. Drawing only.
+
+**Elevations and sections: windows in walls cut by a top face.** A wall cut by a top face is a difference of a difference; its openings were left out of the lines beyond a cut, so only the sills showed. They are taken together now. Faces that lie against another piece are left out more readily, which removes a slanted line across curved walls. Drawing only.
+
+**Sections: heavy line only where it fits.** A cut part, or the gap between two, thinner than two heavy lines on paper is drawn with the thin line, and no line is wider than a fifth of its part: a sliding window at 1:100 or a thin board no longer fills solid. Walls and slabs keep the heavy cut line. Drawing only.
+
 **Dashed outlines fit each ring (#512).** A dashed closed outline (a small circle or box above the plan's cut) is a whole number of dash periods, so it reads as an evenly dashed shape. Drawing only.
 
 **Sections: lines on thin parts (#511).** The outline of a section is never wider than a fifth of the thinnest cut part, so a thin board is not a black bar at a large scale. Drawing only.
