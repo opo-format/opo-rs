@@ -275,7 +275,8 @@ fn object_attribute(src: &Map<String, Json>, lib: &Library, base: &str) -> Resul
         "name".into(),
         json!(s("name").ok_or_else(|| err("object.yaml: name is required"))?),
     );
-    for k in ["kind", "archetype"] {
+    // Proposal 0074: names of dropped settings belong to the object.
+    for k in ["kind", "archetype", "retired_names"] {
         if let Some(v) = src.get(k) {
             o.insert(k.into(), v.clone());
         }
@@ -888,6 +889,49 @@ mod tests {
             json!([{"name": "b", "type": "length"}, {"name": "a", "type": "angle"}])
         );
         assert!(named_list(Some(&json!({"b": {"name": "b"}})), "name", "parameters").is_err());
+    }
+
+    #[test]
+    fn the_alias_keys_of_a_parameter_reach_the_object_file() {
+        // Proposal 0074: `aliases` and `option_aliases` are keys of the parameter in
+        // `object.yaml`; they are copied into the parameter record as they are.
+        let v = named_list(
+            Some(
+                &json!({"sheet_thickness": {"type": "length", "default": 0.001, "label": "T",
+                "group": "G", "aliases": ["wall_thickness"]},
+                "finish": {"type": "choice", "default": "matt", "options": ["matt", "gloss"],
+                "label": "F", "group": "G", "option_aliases": {"shiny": "gloss"}}}),
+            ),
+            "name",
+            "parameters",
+        )
+        .unwrap()
+        .unwrap();
+        let ps: Vec<opo_model::Parameter> = serde_json::from_value(v).unwrap();
+        let by = |n: &str| ps.iter().find(|p| p.name == n).unwrap();
+        assert_eq!(
+            by("sheet_thickness").aliases.as_deref(),
+            Some(&["wall_thickness".to_string()][..])
+        );
+        assert_eq!(
+            by("finish").option_aliases.as_ref().unwrap()["shiny"],
+            "gloss"
+        );
+    }
+
+    #[test]
+    fn retired_names_are_a_key_of_the_object_not_of_a_parameter() {
+        // Proposal 0074 item 10a: the list sits on the object, so it survives a setting that is
+        // removed altogether.
+        let src = json!({"name": "Sheet", "version": "1.0.0", "description": "d",
+                         "retired_names": ["fall"]});
+        let o = object_attribute(src.as_object().unwrap(), &Library::default(), "t/sheet").unwrap();
+        let o: opo_model::Object = serde_json::from_value(o).unwrap();
+        assert_eq!(o.retired_names.as_deref(), Some(&["fall".to_string()][..]));
+        // Not on a parameter: the parameter record is closed.
+        let p = json!([{"name": "w", "type": "length", "default": 1.0, "label": "W",
+                        "group": "G", "retired_names": ["fall"]}]);
+        assert!(serde_json::from_value::<Vec<opo_model::Parameter>>(p).is_err());
     }
 
     #[test]
