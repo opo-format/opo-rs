@@ -23,12 +23,12 @@ pub(crate) fn place(
     lod: Lod,
 ) -> Result<SceneObject, Error> {
     let (sin, cos) = a.angle.to_radians().sin_cos();
-    let at = a.at;
+    let (at, lift) = (a.at, a.elevation);
     let place = move |q: [f64; 3]| {
         [
             at[0] + q[0] * cos - q[1] * sin,
             at[1] + q[0] * sin + q[1] * cos,
-            q[2],
+            q[2] + lift,
         ]
     };
     let void = a.object.void()?.map(|v| v.mapped(&place));

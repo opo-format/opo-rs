@@ -558,7 +558,8 @@ pub(crate) fn scene_sheet(spec: &Value, o: &Options) -> Result<String, String> {
             _ => return Err("an object in an element has `at` as [x, y]".into()),
         };
         let angle = s.get("angle").and_then(Value::as_f64).unwrap_or(0.0);
-        area_at.push((element, at, angle));
+        let lift = s.get("elevation").and_then(Value::as_f64).unwrap_or(0.0);
+        area_at.push((element, at, angle, lift));
     }
     // Objects standing on the floor (fixtures, furniture, stairs): placed by `at` and `angle`.
     let free_types = load(&free_specs)?;
@@ -589,7 +590,11 @@ pub(crate) fn scene_sheet(spec: &Value, o: &Options) -> Result<String, String> {
     let area_placements: Vec<_> = area_objects
         .iter()
         .zip(&area_at)
-        .map(|(e, (element, at, angle))| AreaPlacement::new(e, *element, *at).with_angle(*angle))
+        .map(|(e, (element, at, angle, lift))| {
+            AreaPlacement::new(e, *element, *at)
+                .with_angle(*angle)
+                .with_elevation(*lift)
+        })
         .collect();
     let wall_refs: Vec<_> = walls.iter().collect();
     let element_refs: Vec<_> = elements.iter().collect();
@@ -601,11 +606,11 @@ pub(crate) fn scene_sheet(spec: &Value, o: &Options) -> Result<String, String> {
             .with_area_objects(&area_placements),
     )
     .map_err(|e| e.to_string())?;
-    let hosts: Vec<usize> = area_at.iter().map(|(e, _, _)| *e).collect();
+    let hosts: Vec<usize> = area_at.iter().map(|(e, _, _, _)| *e).collect();
     let area_refs: Vec<(&Evaluated<'_>, [f64; 2], f64)> = area_objects
         .iter()
         .zip(&area_at)
-        .map(|(e, (_, at, angle))| (e, *at, *angle))
+        .map(|(e, (_, at, angle, _))| (e, *at, *angle))
         .collect();
     let sheet = Drawn::new(
         &scene,

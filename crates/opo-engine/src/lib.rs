@@ -1202,6 +1202,9 @@ pub struct AreaPlacement<'a, 'b> {
     pub at: [f64; 2],
     /// The turn of the object about the vertical axis, in degrees, counter-clockwise.
     pub angle: f64,
+    /// How far the object's origin is above the host's own z = 0, in metres (the base of a
+    /// curtain wall, which a hosted door or window stands on).
+    pub elevation: f64,
 }
 
 impl<'a, 'b> AreaPlacement<'a, 'b> {
@@ -1212,7 +1215,15 @@ impl<'a, 'b> AreaPlacement<'a, 'b> {
             host,
             at,
             angle: 0.0,
+            elevation: 0.0,
         }
+    }
+
+    /// How far the object stands above z = 0, in metres.
+    #[must_use]
+    pub fn with_elevation(mut self, elevation: f64) -> Self {
+        self.elevation = elevation;
+        self
     }
 
     /// The turn of the object about the vertical axis, in degrees.

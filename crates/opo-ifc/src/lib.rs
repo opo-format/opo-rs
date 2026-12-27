@@ -525,6 +525,8 @@ pub struct AreaHosted<'a, 'b> {
     pub at: [f64; 2],
     /// Turn about the vertical axis, in degrees, counter-clockwise.
     pub angle: f64,
+    /// How far the object's origin is above the host's own z = 0, in metres.
+    pub elevation: f64,
     /// Its name, description and tag.
     pub info: Info,
 }
@@ -538,6 +540,7 @@ impl<'a, 'b> AreaHosted<'a, 'b> {
             host,
             at,
             angle: 0.0,
+            elevation: 0.0,
             info: Info::default(),
         }
     }
@@ -981,7 +984,11 @@ pub fn write_scene_with_areas(
         let mut placements = Vec::new();
         for (i, a) in areas.iter().enumerate().filter(|(_, a)| a.host == h) {
             area_at[i] = (h, placements.len());
-            placements.push(opo_engine::AreaPlacement::new(a.object, 0, a.at).with_angle(a.angle));
+            placements.push(
+                opo_engine::AreaPlacement::new(a.object, 0, a.at)
+                    .with_angle(a.angle)
+                    .with_elevation(a.elevation),
+            );
         }
         area_scenes.push(if placements.is_empty() {
             None
