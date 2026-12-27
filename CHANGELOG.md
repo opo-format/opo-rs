@@ -14,6 +14,7 @@ Added and fixed only; nothing breaks a build. Go from any 0.6.x to this version 
 
 **What an application will notice since 0.6.3:**
 
+- Plans: an opening in a wall along an arc whose lowest or highest point only touches the plan's cut height no longer breaks the wall layers there (the cut is not through it). Drawing only.
 - One round tube can be cut from another at right angles, exactly (#491): the branch of a round tee now comes out as one closed solid instead of two tubes that overlap.
 - `opo audit` names and counts the sizes it skipped because the object refuses them (#492), and finds an open slit under a window, a notch wider than its sill board (#485).
 

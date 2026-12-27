@@ -2593,8 +2593,8 @@ pub fn build_scene_with(input: &SceneInput<'_>) -> Result<Scene, Error> {
             if let Some(c) = &chord {
                 // The opening in the layer areas, if the void reaches the plan cut.
                 if let Some((lo, hi)) = raw_void.as_ref().and_then(opo_recipe::chord::bounds)
-                    && lo[2] <= h
-                    && h <= hi[2]
+                    && lo[2] + 1e-6 < h
+                    && h < hi[2] - 1e-6
                 {
                     curved_openings[p.wall].push((*c, lo[0], hi[0]));
                 }
