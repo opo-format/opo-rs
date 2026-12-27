@@ -737,3 +737,37 @@ fn an_opening_above_the_cut_height_is_cut_from_the_wall_in_section() {
         "the niche changes nothing in the section ({with} against {without} bytes)"
     );
 }
+
+/// A stair that arrives at this floor (`"plan": "above"`) is seen down the opening: every step
+/// solid, nothing dashed (proposal 0057). Its own floor's plan has the dashed steps above the cut.
+#[test]
+fn a_stair_arriving_at_the_floor_has_no_dashed_steps() {
+    let Some(build) = library_build() else {
+        return;
+    };
+    let dashed = |plan_key: Option<&str>| {
+        let mut stair = json!({"folder": "library/objects/stair-straight",
+                               "values": {"going_mode": "fixed", "going": 0.22},
+                               "at": [1.0, 6.0], "angle": 0.0});
+        if let Some(k) = plan_key {
+            stair["plan"] = json!(k);
+        }
+        let spec = json!({
+            "root": build,
+            "objects": [stair],
+            "context": {"level_elevation": 3.0, "level_height": 3.0, "cut_height": 1.2},
+        });
+        plan("stair-above", &spec)
+            .matches("stroke-dasharray")
+            .count()
+    };
+    assert!(
+        dashed(None) > 0,
+        "the plan of its own floor has dashed steps"
+    );
+    assert_eq!(
+        dashed(Some("above")),
+        0,
+        "the plan from above has dashed lines"
+    );
+}

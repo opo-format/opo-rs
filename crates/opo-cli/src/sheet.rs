@@ -588,12 +588,16 @@ pub(crate) fn scene_sheet(spec: &Value, o: &Options) -> Result<String, String> {
             Some([x, y]) => [x.as_f64().unwrap_or(0.0), y.as_f64().unwrap_or(0.0)],
             _ => return Err("an object on the floor has `at` as [x, y]".into()),
         };
-        free_at.push((at, s.get("angle").and_then(Value::as_f64).unwrap_or(0.0)));
+        free_at.push((
+            at,
+            s.get("angle").and_then(Value::as_f64).unwrap_or(0.0),
+            s.get("plan").and_then(Value::as_str) == Some("above"),
+        ));
     }
-    let free_refs: Vec<(&Evaluated<'_>, [f64; 2], f64)> = free_objects
+    let free_refs: Vec<(&Evaluated<'_>, [f64; 2], f64, bool)> = free_objects
         .iter()
         .zip(&free_at)
-        .map(|(e, (at, angle))| (e, *at, *angle))
+        .map(|(e, (at, angle, above))| (e, *at, *angle, *above))
         .collect();
     let area_placements: Vec<_> = area_objects
         .iter()
@@ -649,7 +653,9 @@ struct Inputs<'a> {
     /// The objects placed in elements, with where each stands (`at`, `angle`).
     area_objects: &'a [(&'a Evaluated<'a>, [f64; 2], f64)],
     /// The objects standing on the floor, with where each stands (`at`, `angle`).
-    free_objects: &'a [(&'a Evaluated<'a>, [f64; 2], f64)],
+    /// The objects standing on the floor: where each stands and whether the plan shows it as
+    /// seen from the floor above, down the stair (`"plan": "above"`).
+    free_objects: &'a [(&'a Evaluated<'a>, [f64; 2], f64, bool)],
     lod: opo_model::Lod,
     cut: f64,
 }
@@ -1091,7 +1097,7 @@ impl<'a> Drawn<'a> {
         // Objects standing on the floor: what the plane cuts of them, hatched, and their plan
         // symbols, turned and moved to where they stand. Only the floor plan draws them.
         if !o.ceiling {
-            for (j, (ev, at, angle)) in free_objects.iter().enumerate() {
+            for (j, (ev, at, angle, above)) in free_objects.iter().enumerate() {
                 let (sin, cos) = angle.to_radians().sin_cos();
                 let flat = |q: [f64; 3]| {
                     [
@@ -1102,13 +1108,25 @@ impl<'a> Drawn<'a> {
                 };
                 let def = ev.object().definition();
                 let element = walls.len() + elements.len() + wall_objects.len() + j;
-                let h = ev.plan_cut_height(lod).unwrap_or(cut);
-                for (k, part) in ev
-                    .plan_cut(lod)
-                    .map_err(|e| e.to_string())?
-                    .iter()
-                    .enumerate()
-                {
+                // The plan of the floor the object stands on, or, for a stair that arrives at
+                // this floor, what is seen down the opening (proposal 0057).
+                let (cut_parts, h, symbols, projects) = if *above {
+                    let pa = ev.plan_above(lod).map_err(|e| e.to_string())?;
+                    (
+                        pa.cut,
+                        pa.cut_height.unwrap_or(cut),
+                        pa.symbols,
+                        ev.plan_above_projects(lod),
+                    )
+                } else {
+                    (
+                        ev.plan_cut(lod).map_err(|e| e.to_string())?,
+                        ev.plan_cut_height(lod).unwrap_or(cut),
+                        ev.plan_symbols(lod).map_err(|e| e.to_string())?,
+                        ev.plan_projects(lod),
+                    )
+                };
+                for (k, part) in cut_parts.iter().enumerate() {
                     let shape = cut_shape(pieces(&part.body.mapped(&flat)), h);
                     if !shape.0.is_empty() {
                         layers.push(SheetLayer {
@@ -1122,9 +1140,8 @@ impl<'a> Drawn<'a> {
                 }
                 // What lies below the cut, seen from above (the steps under the break line of a
                 // stair), as thin lines: the same edges the plan of the object itself draws.
-                if ev.plan_projects(lod) {
-                    let parts = ev.plan_cut(lod).map_err(|e| e.to_string())?;
-                    let meshes: Vec<opo_recipe::Solid> = parts
+                if projects {
+                    let meshes: Vec<opo_recipe::Solid> = cut_parts
                         .iter()
                         .filter_map(|part| {
                             opo_recipe::solids::drawing_mesh(&pieces(&part.body.mapped(&flat)))
@@ -1146,12 +1163,7 @@ impl<'a> Drawn<'a> {
                         });
                     }
                 }
-                for (k, s) in ev
-                    .plan_symbols(lod)
-                    .map_err(|e| e.to_string())?
-                    .iter()
-                    .enumerate()
-                {
+                for (k, s) in symbols.iter().enumerate() {
                     let curves: Vec<_> = s.curves.iter().map(|c| c.mapped(&flat)).collect();
                     let mut lines: Vec<Vec<[f64; 2]>> = curves.iter().map(polyline).collect();
                     if let Some(a) = s.area.as_ref().map(|a| a.mapped(&flat)) {

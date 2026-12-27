@@ -924,7 +924,17 @@ impl Evaluated<'_> {
     /// (`derive.method` is `project` or `cut_or_project`). An application draws them as thin
     /// lines from the parts of [`Evaluated::plan_cut`], as the plan of one object does.
     pub fn plan_projects(&self, lod: Lod) -> bool {
-        let id = format!("plan.{}", lod_suffix(lod));
+        self.plan_projects_in("plan", lod)
+    }
+
+    /// As [`Evaluated::plan_projects`], for the plan of the floor the object arrives at
+    /// ([`Evaluated::plan_above`]).
+    pub fn plan_above_projects(&self, lod: Lod) -> bool {
+        self.plan_projects_in("plan_above", lod)
+    }
+
+    fn plan_projects_in(&self, prefix: &str, lod: Lod) -> bool {
+        let id = format!("{prefix}.{}", lod_suffix(lod));
         self.object
             .def
             .representation(&id)
