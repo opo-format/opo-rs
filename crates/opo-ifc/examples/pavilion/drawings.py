@@ -115,17 +115,46 @@ const { chromium } = require('playwright'); const fs = require('fs');
     os.remove(js)
 
 
-def draw(name, spec, *command):
+def inject(svg_path, extra):
+    s = open(svg_path).read()
+    i = s.rindex("</svg>")
+    open(svg_path, "w").write(s[:i] + extra + s[i:])
+
+
+def ring_area(r):
+    return sum(r[k][0] * r[(k + 1) % len(r)][1] - r[(k + 1) % len(r)][0] * r[k][1] for k in range(len(r))) / 2
+
+
+def room_labels(storey):
+    """The name and area of each room of the storey, as SVG text in the scene's metres."""
+    g = ['<g font-family="Helvetica, Arial, sans-serif">']
+    for r in d["rooms"]:
+        if r["storey"] != storey:
+            continue
+        o = r["outline"]
+        a = ring_area(o)
+        cx = sum((o[k][0] + o[(k + 1) % len(o)][0]) * (o[k][0] * o[(k + 1) % len(o)][1] - o[(k + 1) % len(o)][0] * o[k][1]) for k in range(len(o))) / (6 * a)
+        cy = sum((o[k][1] + o[(k + 1) % len(o)][1]) * (o[k][0] * o[(k + 1) % len(o)][1] - o[(k + 1) % len(o)][0] * o[k][1]) for k in range(len(o))) / (6 * a)
+        area = abs(a) - sum(abs(ring_area(h)) for h in r.get("holes") or [])
+        g.append(f'<text x="{cx:.3f}" y="{-cy:.3f}" font-size="0.24" text-anchor="middle" fill="#a00">{r["name"]} {r["long_name"]}</text>')
+        g.append(f'<text x="{cx:.3f}" y="{-cy + 0.28:.3f}" font-size="0.2" text-anchor="middle" fill="#a00">{area:.1f} m²</text>')
+    g.append("</g>")
+    return "\n".join(g)
+
+
+def draw(name, spec, *command, storey=None):
     path = os.path.join(OUT, f"_{name}.json")
     json.dump(spec, open(path, "w"))
     svg = os.path.join(OUT, f"{name}.svg")
     subprocess.check_call([OPO, command[0], path, *command[1:], "-o", svg], stderr=subprocess.DEVNULL)
     os.remove(path)
+    if storey is not None:
+        inject(svg, room_labels(storey))
     svg_to_png(svg, os.path.join(OUT, f"{name}.png"), 1500)
 
 
-draw("plan-ground", spec_plan(0), "scene")
-draw("plan-gallery", spec_plan(1), "scene")
+draw("plan-ground", spec_plan(0), "scene", storey=0)
+draw("plan-gallery", spec_plan(1), "scene", storey=1)
 sec = spec_section()
 draw("section-hall-west", sec, "section", "--axis", "x", "--at", "3.8")
 draw("section-rotunda", sec, "section", "--axis", "x", "--at", "22.5")
