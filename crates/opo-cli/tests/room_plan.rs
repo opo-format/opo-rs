@@ -410,3 +410,75 @@ fn a_roof_on_its_own_has_a_plan() {
         "the plan of a roof on its own is empty"
     );
 }
+
+/// A wall seen beyond the cut shows its outline and its openings, not the lines where the
+/// solid it is made of is split into pieces (long diagonals across the face).
+#[test]
+fn a_wall_behind_the_cut_has_no_lines_across_its_face() {
+    let Some(build) = library_build() else {
+        return;
+    };
+    let file = std::env::temp_dir().join(format!("opo-wall-beyond-{}.json", std::process::id()));
+    let wall = |path: serde_json::Value| {
+        json!({"folder": "library/objects/wall-brick-cavity",
+               "values": {"top_mode": "unconnected", "unconnected_height": 6.0},
+               "inputs": {"path": path}})
+    };
+    let spec = json!({
+        "root": build,
+        "walls": [
+            wall(json!([[9.813, 0.187], [0.187, 0.187]])),
+            json!({"folder": "library/objects/wall-brick-cavity",
+                   "values": {"top_mode": "unconnected", "unconnected_height": 6.0},
+                   "inputs": {"path": [[9.813, 6.813], [9.813, 0.187]],
+                              "top_line": [[-0.5, 5.5709], [0.0, 5.8596], [3.313, 7.7724],
+                                           [6.626, 5.8596], [7.126, 5.5709]]}}),
+            wall(json!([[0.187, 6.813], [9.813, 6.813]])),
+        ],
+        "objects": [
+            {"folder": "library/objects/door-double-swing", "values": {"flip": {"y": "back"}},
+             "wall": 1, "at": 4.813},
+            {"folder": "library/objects/window-fixed", "values": {"width": 1.0}, "wall": 1, "at": 1.313},
+            {"folder": "library/objects/window-casement", "wall": 1, "at": 4.313, "height": 3.0},
+        ],
+    });
+    std::fs::write(&file, spec.to_string()).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_opo"))
+        .arg("section")
+        .arg(&file)
+        .args(["--axis", "x", "--at", "6.2"])
+        .output()
+        .unwrap();
+    std::fs::remove_file(&file).ok();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let svg = String::from_utf8(out.stdout).unwrap();
+    let num = |s: &str| s.parse::<f64>().unwrap();
+    let mut diagonals = 0;
+    for d in svg.split("d=\"").skip(1) {
+        let d = d.split('"').next().unwrap();
+        for seg in d.split('M').skip(1) {
+            let Some((a, b)) = seg.split_once('L') else {
+                continue;
+            };
+            let (a, b): (Vec<&str>, Vec<&str>) = (
+                a.split_whitespace().collect(),
+                b.split_whitespace().collect(),
+            );
+            if a.len() == 2 && b.len() == 2 {
+                let (dx, dy) = ((num(a[0]) - num(b[0])).abs(), (num(a[1]) - num(b[1])).abs());
+                if dx.hypot(dy) > 1.2 && dx > 0.3 && dy > 0.3 {
+                    diagonals += 1;
+                }
+            }
+        }
+    }
+    // Only the gable's own sloping top edge (4 segments) may run across the view.
+    assert!(
+        diagonals <= 4,
+        "{diagonals} lines run across a wall face behind the cut"
+    );
+}

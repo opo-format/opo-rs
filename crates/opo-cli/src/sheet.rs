@@ -824,7 +824,51 @@ impl<'a> Drawn<'a> {
         }
         // The objects placed in ceilings, by their own plan symbols, or where they have none by
         // their outline seen from below.
+        // A door or window in a curtain wall is not a ceiling object: on the floor plan its
+        // plan symbols (the swing, the leaf) are drawn as in a wall, solid.
+        let mut curtain_wall_lines: Vec<SheetLines> = Vec::new();
         for (k, so) in scene.objects[n_wall_objects..].iter().enumerate() {
+            if !o.ceiling
+                && scene
+                    .elements
+                    .get(hosts[k])
+                    .is_some_and(|e| e.class == "IfcCurtainWall")
+            {
+                let (ev, _, _) = area_objects[k];
+                for (n, sym) in so.symbols.iter().enumerate() {
+                    let mut lines: Vec<Vec<[f64; 2]>> = sym.curves.iter().map(polyline).collect();
+                    match (
+                        sym.area.as_ref().and_then(|a| a.to_polygons()),
+                        &sym.material,
+                    ) {
+                        (Some(shape), Some(_)) if !shape.0.is_empty() => {
+                            // Hatched as in a wall (a door leaf).
+                            shape
+                                .0
+                                .iter()
+                                .flat_map(|p| p.exterior().0.iter())
+                                .for_each(|c| extend(&mut extent, [c.x, c.y]));
+                            layers.push(SheetLayer {
+                                shape,
+                                def: ev.object().definition(),
+                                material: sym.material.clone(),
+                                element: walls.len() + elements.len() + wall_objects.len() + k,
+                                layer: 1000 + n,
+                            });
+                        }
+                        (Some(shape), _) => lines.extend(rings(&shape)),
+                        _ => {}
+                    }
+                    lines.iter().flatten().for_each(|p| extend(&mut extent, *p));
+                    curtain_wall_lines.push(SheetLines {
+                        group: Some(format!("curtain-wall-object-{k}")),
+                        class: class_of(sym.class.as_deref()),
+                        role: sym.role.clone(),
+                        polylines: lines,
+                    });
+                }
+                continue;
+            }
             let mut groups: Vec<(LineClass, Vec<Vec<[f64; 2]>>)> = Vec::new();
             // The object's own reflected ceiling symbol (`rcp.<lod>`), turned and moved to
             // where it stands; without one, its plan symbols.
@@ -905,7 +949,7 @@ impl<'a> Drawn<'a> {
         // or window below the cut), and on the floor plan the objects themselves: the plan
         // of each door or window, its swing, and the parts the plane cuts.
         let mut over = Vec::new();
-        let mut wall_lines = Vec::new();
+        let mut wall_lines = curtain_wall_lines;
         for (j, so) in scene.objects[..n_wall_objects].iter().enumerate() {
             // What the floor plan draws of the object: its cut parts, its areas and its
             // curves. Both sheets have one frame, so the ceiling sheet is as wide as these.
