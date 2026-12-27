@@ -8,6 +8,8 @@ For a longer walk through a move, see [upgrading-the-engine.md](https://github.c
 
 ## Unreleased
 
+**Sections: no stray lines across curved walls with round windows.** A wall made of many convex pieces (over 40) was drawn with the faces that the pieces share, so the seams between pieces showed as slanted and upright lines across a smooth curved wall. Faces that lie against another piece are now left out. Drawing only.
+
 **Elevations of a whole scene (drawing tool only).** `opo section SPEC.json --side north|south|east|west|DEGREES [-o FILE.svg]` draws the outside of the scene seen from that side, with hidden lines removed: walls, openings with their doors and windows, slabs, roofs and what stands free, at any angle (the angle is the way the face looks, counter-clockwise from east). It is the section pipeline with the plane outside the building. Nothing changes in the engine API or the standard.
 
 ## 0.6.4
