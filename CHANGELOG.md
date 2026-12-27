@@ -24,6 +24,7 @@ Upgrade from 0.5.0 straight to this version: the move is described, with before 
 
 ### Visible changes since 0.5.0 (results, not the API)
 
+- Walls: three or more walls that meet at one point with a butt join no longer leave a missing piece at the corner in some orders of the list (#452). The outline of the walls together is the same in every order; the order still decides which wall runs through. Files with a butt on such a corner change only where a piece was missing.
 - Walls: a corner between a curved and a straight wall ends where the two faces cross (#334); a wall whose path comes back to its start joins at the closing corner (#329); a round wall joined by side walls is arcs and lines again, in drawings and IFC (#367); openings in curved walls are cut along the chord in plan (#346).
 - Doors and windows on curved walls: casings and sill boards follow the wall's faces (#372, #385, #387).
 - Volumes: a round hole over another cut (#361) and a cutter that is itself a difference (#388) now remove only what they hold, so those volumes change to the right number.
