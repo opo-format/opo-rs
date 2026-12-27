@@ -22,13 +22,21 @@ fn problem(b: &str) -> String {
 #[test]
 fn a_circle_that_reaches_another_edge_is_refused_with_its_reason() {
     assert_eq!(eval(&format!("roof_planes({CLASH}, 30)")), Value::Null);
-    assert!(problem(CLASH).contains("circle of the concave arc"), "{}", problem(CLASH));
+    assert!(
+        problem(CLASH).contains("circle of the concave arc"),
+        "{}",
+        problem(CLASH)
+    );
 }
 
 #[test]
 fn a_corner_that_turns_the_other_way_is_refused() {
     assert_eq!(eval(&format!("roof_planes({NOTCH}, 30)")), Value::Null);
-    assert!(problem(NOTCH).contains("turns the wrong way"), "{}", problem(NOTCH));
+    assert!(
+        problem(NOTCH).contains("turns the wrong way"),
+        "{}",
+        problem(NOTCH)
+    );
 }
 
 #[test]
