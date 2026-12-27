@@ -21,6 +21,7 @@ mod curve_ops;
 pub mod cuts;
 pub mod derive;
 pub mod exact;
+pub mod falls;
 pub mod flat;
 mod geometry;
 mod grid;

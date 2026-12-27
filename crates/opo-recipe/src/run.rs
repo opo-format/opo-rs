@@ -236,6 +236,10 @@ fn close_flat_solids(def: &TypeDefinition, ev: &mut Evaluation) -> Result<(), Er
             };
             let kind = match body {
                 Body::Difference { .. } => "difference",
+                // Closed solids already (falls_solid): nothing to work out.
+                Body::Union { of } if of.iter().all(|b| matches!(b, Body::FlatSolid { .. })) => {
+                    continue;
+                }
                 Body::Union { of } if !of.is_empty() => "union",
                 _ => continue,
             };
@@ -598,7 +602,9 @@ impl Env for StepEnv<'_> {
             ),
             _ => {
                 self.runner.deprecated(op);
-                ops::apply(op, self.plane, &args)
+                let r = ops::apply(op, self.plane, &args);
+                self.runner.step_warnings();
+                r
             }
         };
         Some(result.map_err(|e| opo_feel::Error::Eval(e.to_string())))
@@ -634,6 +640,17 @@ impl Runner<'_> {
                  deprecated and may be removed in a later release",
                 self.owner
             );
+            let mut all = self.warnings.borrow_mut();
+            if !all.contains(&w) {
+                all.push(w);
+            }
+        }
+    }
+
+    /// Takes the warnings the step just run left (`falls_solid`) into the evaluation's.
+    fn step_warnings(&self) {
+        for w in ops::take_step_warnings() {
+            let w = format!("{}: {w}", self.owner);
             let mut all = self.warnings.borrow_mut();
             if !all.contains(&w) {
                 all.push(w);
@@ -765,8 +782,9 @@ impl Runner<'_> {
                         });
                     }
                     self.deprecated(op);
-                    ops::apply(op, plane, &values)
-                        .map_err(|e| Error::Op(format!("{}: {e}", at(""))))?
+                    let made = ops::apply(op, plane, &values);
+                    self.step_warnings();
+                    made.map_err(|e| Error::Op(format!("{}: {e}", at(""))))?
                 }
             };
             geometry.insert(step.id.clone(), value);
