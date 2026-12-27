@@ -134,7 +134,10 @@ fn checked(b: &Body, p: Vec<Convex>) -> Option<Vec<Convex>> {
 
 /// A revolved or screwed profile as small convex pieces: each triangle of the profile
 /// carried through a step of at most 5°, as the hull of its two positions (the surface is
-/// within a few mm³ of the true one for bodies the size of a stair).
+/// within a few mm³ of the true one for bodies the size of a stair). A hollow profile (a duct)
+/// is each step less the same step of its holes. The pieces are for drawing sections and for
+/// finding overlaps only: a reported volume, a quantity or the IFC never comes from them
+/// (proposal 0029).
 pub(crate) fn revolution_pieces(b: &Body) -> Option<Vec<Convex>> {
     revolution_pieces_by(b, 5.0)
 }
@@ -152,16 +155,18 @@ fn revolution_pieces_by(b: &Body, step: f64) -> Option<Vec<Convex>> {
     else {
         return None;
     };
-    if !holes.is_empty() {
-        return None;
-    }
-    let pts: Vec<[f64; 3]> = outer
-        .faceted(24)
-        .0
-        .iter()
-        .flat_map(|c| c.points.iter().copied())
-        .collect();
-    let tris = convex::flat_triangles(&pts)?;
+    let triangles = |l: &opo_recipe::exact::Loop| {
+        let pts: Vec<[f64; 3]> = l
+            .faceted(24)
+            .0
+            .iter()
+            .flat_map(|c| c.points.iter().copied())
+            .collect();
+        convex::flat_triangles(&pts)
+    };
+    let tris = triangles(outer)?;
+    // A hollow profile (a duct): each step of the outer solid less the same step of each hole.
+    let hole_tris: Vec<_> = holes.iter().map(triangles).collect::<Option<_>>()?;
     let steps = ((angle.abs() / step).ceil() as usize).max(2);
     let a = {
         let l = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
@@ -186,15 +191,21 @@ fn revolution_pieces_by(b: &Body, step: f64) -> Option<Vec<Convex>> {
     let mut out = Vec::new();
     for i in 0..steps {
         let (f0, f1) = (i as f64 / steps as f64, (i + 1) as f64 / steps as f64);
-        for t in &tris {
+        let step_hull = |t: &[[f64; 3]; 3]| {
             let six: Vec<[f64; 3]> = t
                 .iter()
                 .map(|p| at(*p, f0))
                 .chain(t.iter().map(|p| at(*p, f1)))
                 .collect();
-            if let Some(h) = Convex::hull(&six) {
-                out.push(h);
+            Convex::hull(&six)
+        };
+        let cutters: Vec<Convex> = hole_tris.iter().flatten().filter_map(step_hull).collect();
+        for h in tris.iter().filter_map(step_hull) {
+            let mut left = vec![h];
+            for c in &cutters {
+                left = left.iter().flat_map(|p| p.minus(c)).collect();
             }
+            out.extend(left);
         }
     }
     Some(out)
@@ -972,6 +983,90 @@ fn curtain_corner_scene(lib: &Library, built: &Path, report: &mut impl FnMut((bo
 /// whose top is at 3 m, with an opening the size of the stair's plan (the application's job;
 /// the stair only names it). No part of the stair, railings included, may share space with the
 /// slab outside that opening, or with a wall standing 5 cm clear of the stair's sides.
+/// Stairs with a handrail on a wall (`railing_*_fixing` = wall): a wall stands along each side
+/// of the flight, its face on the outer edge of the steps. The handrail's brackets must reach
+/// the wall and no part may share space with it.
+fn stair_wall_scene(lib: &Library, built: &Path, report: &mut impl FnMut((bool, Value))) {
+    let ctx = opo_engine::Context::new().with_level_elevation(0.0);
+    for id in ["stair-straight", "stair-l-shaped", "stair-u-shaped"] {
+        let Ok(stair_t) = lib.load(&built.join(id)) else {
+            continue;
+        };
+        let params: Map<String, Value> = [
+            ("railing_left", json!(true)),
+            ("railing_left_fixing", json!("wall")),
+            ("railing_right", json!(true)),
+            ("railing_right_fixing", json!("wall")),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+        let none = Map::new();
+        let stair = match stair_t.evaluate_in(lib, &params, &none, None, &ctx) {
+            Ok(e) => e,
+            Err(e) => {
+                report((
+                    false,
+                    json!({"kind": "scene-stair-error", "scene": "stair-wall", "id": id, "message": e.to_string()}),
+                ));
+                continue;
+            }
+        };
+        let Ok(parts) = stair.model(Lod::High) else {
+            continue;
+        };
+        let solids: Vec<&Part> = parts.iter().filter(|p| p.kind() == "solid").collect();
+        let is_railing = |p: &Part| {
+            let n = name(p).to_lowercase();
+            n.contains("rail")
+                || n.contains("baluster")
+                || n.contains("post")
+                || n.contains("bracket")
+        };
+        let mut lo = [f64::MAX; 3];
+        let mut hi = [f64::MIN; 3];
+        for p in solids.iter().filter(|p| !is_railing(p)) {
+            if let Some((a, b)) = bounds(&p.body) {
+                for k in 0..3 {
+                    lo[k] = lo[k].min(a[k]);
+                    hi[k] = hi[k].max(b[k]);
+                }
+            }
+        }
+        if lo[0] > hi[0] {
+            continue;
+        }
+        // The stair's long side is the one with the wall (a flight runs along its longer extent).
+        let across = if hi[0] - lo[0] < hi[1] - lo[1] { 0 } else { 1 };
+        for side in 0..2 {
+            let mut wl = [lo[0] - 1.0, lo[1] - 1.0, lo[2]];
+            let mut wh = [hi[0] + 1.0, hi[1] + 1.0, hi[2] + 3.0];
+            if side == 0 {
+                wl[across] = lo[across] - 0.2;
+                wh[across] = lo[across];
+            } else {
+                wl[across] = hi[across];
+                wh[across] = hi[across] + 0.2;
+            }
+            let wall = Body::cuboid(wl, wh);
+            for p in &solids {
+                let part = name(p);
+                match shared(&wall, &p.body) {
+                    Some(v) if v > OVERLAP => report((
+                        true,
+                        json!({"kind": "stair-in-wall", "scene": "stair-wall", "id": id, "side": side, "part": part, "m3": v}),
+                    )),
+                    Some(_) => {}
+                    None => report((
+                        true,
+                        json!({"kind": "unmeasured", "scene": "stair-wall", "id": id, "part": part}),
+                    )),
+                }
+            }
+        }
+    }
+}
+
 fn stair_scene(lib: &Library, built: &Path, report: &mut impl FnMut((bool, Value))) {
     let Ok(slab_t) = lib.load(&built.join("../templates/IfcSlab")) else {
         return;
@@ -1824,6 +1919,7 @@ pub fn run(
         roof_scene(&lib, &built, &mut report);
         curtain_scene(&lib, &built, &mut report);
         stair_scene(&lib, &built, &mut report);
+        stair_wall_scene(&lib, &built, &mut report);
         curtain_corner_scene(&lib, &built, &mut report);
         gable_curtain_scene(&lib, &built, &mut report);
         println!(
@@ -1923,6 +2019,36 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bend_with_a_hollow_section_is_cut_into_pieces_of_its_own_volume() {
+        // A rectangular duct bend: a 0.3 x 0.2 section with a 2 mm wall, turned 90 degrees about
+        // an upright axis 0.45 m from it (the duct-bend object's sheet metal).
+        let rect = |x0: f64, x1: f64, z0: f64, z1: f64| {
+            opo_recipe::exact::Loop::polygon(&[
+                [0.0, x0, z0],
+                [0.0, x1, z0],
+                [0.0, x1, z1],
+                [0.0, x0, z1],
+            ])
+        };
+        let bend = Body::Revolution {
+            outer: rect(-0.15, 0.15, 2.5, 2.7),
+            holes: vec![rect(-0.148, 0.148, 2.502, 2.698)],
+            center: [0.0, 0.45, 2.6],
+            axis: [0.0, 0.0, 1.0],
+            angle: 90.0,
+            rise: 0.0,
+        };
+        let pieces = revolution_pieces(&bend).expect("a hollow bend is cut into pieces");
+        let by_pieces: f64 = pieces.iter().map(Convex::volume).sum();
+        let exact = bend.volume();
+        assert!(exact > 0.0, "{exact}");
+        assert!(
+            (by_pieces - exact).abs() < 0.03 * exact,
+            "{by_pieces} against {exact}"
+        );
+    }
 
     #[test]
     fn the_pieces_measure_agrees_with_the_engines_exact_volume() {

@@ -1420,9 +1420,35 @@ fn scene_section(args: &[String]) -> Result<bool, String> {
             Ok((t, (*o).clone()))
         })
         .collect::<Result<Vec<_>, String>>()?;
+    // An object that names its host (`element`, the position of a ceiling or slab in `elements`)
+    // runs with that element's values as its host, so a light or a diffuser sits in the underside
+    // of the ceiling it is placed in (proposal 0048), as in the ceiling plan.
     let free_evals = free_types
         .iter()
-        .map(|t| eval(&lib, &context, t))
+        .map(|t| match t.1.get("element").and_then(|v| v.as_u64()) {
+            None => eval(&lib, &context, t),
+            Some(i) => {
+                let host = elements
+                    .get(i as usize)
+                    .ok_or_else(|| {
+                        format!("an object names element {i}, which is not in the scene")
+                    })?
+                    .provides()
+                    .map_err(|e| e.to_string())?;
+                let obj = |v: Option<&serde_json::Value>| match v {
+                    Some(serde_json::Value::Object(m)) => m.clone(),
+                    _ => Default::default(),
+                };
+                t.0.evaluate_in(
+                    &lib,
+                    &obj(t.1.get("values")),
+                    &obj(t.1.get("inputs")),
+                    Some(&host),
+                    &context,
+                )
+                .map_err(|e| e.to_string())
+            }
+        })
         .collect::<Result<Vec<_>, _>>()?;
     let mut free_regions = Vec::new();
     for (spec, ev) in free_types.iter().map(|t| &t.1).zip(&free_evals) {
@@ -1681,36 +1707,53 @@ fn exact(args: &[String]) -> Result<bool, String> {
         .iter()
         .map(|w| lib.load(&folder(w)?).map_err(|e| e.to_string()))
         .collect::<Result<Vec<_>, _>>()?;
-    let elements = list("elements")
+    // An element may name the elements that cut it (`cut_by`: places in this list, from 0,
+    // proposal 0062); they are evaluated first and warnings go to the element.
+    let element_items: Vec<opo_engine::CutItem<'_>> = list("elements")
         .iter()
         .zip(&element_types)
-        .map(|(w, t)| {
-            t.evaluate_in(
-                &lib,
-                &obj(w.get("values")),
-                &obj(w.get("inputs")),
-                None,
-                &context,
-            )
-            .map_err(|e| e.to_string())
+        .map(|(w, t)| opo_engine::CutItem {
+            object: t,
+            values: obj(w.get("values")),
+            inputs: obj(w.get("inputs")),
+            cut_by: w
+                .get("cut_by")
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|n| n.as_u64().map(|n| n as usize))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            context,
+            z: 0.0,
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect();
+    let elements =
+        opo_engine::evaluate_cut_items(&lib, &element_items).map_err(|e| e.to_string())?;
     let area_types = area_objects
         .iter()
         .map(|o| lib.load(&folder(o)?).map_err(|e| e.to_string()))
         .collect::<Result<Vec<_>, _>>()?;
     let mut area_evaluated = Vec::new();
     let mut area_at = Vec::new();
+    let mut area_frames: Vec<Option<opo_engine::RoofFrame>> = Vec::new();
+    let mut area_labels: Vec<Option<String>> = Vec::new();
     for (o, t) in area_objects.iter().zip(&area_types) {
         let element =
             o.get("element")
                 .and_then(|v| v.as_u64())
                 .ok_or("`element` is the position of the host in `elements`")? as usize;
-        let host = elements
-            .get(element)
-            .ok_or_else(|| format!("an object names element {element}, which is not in the scene"))?
-            .provides()
-            .map_err(|e| e.to_string())?;
+        let roof = elements.get(element).ok_or_else(|| {
+            format!("an object names element {element}, which is not in the scene")
+        })?;
+        let mut host = roof.provides().map_err(|e| e.to_string())?;
+        let frame = sheet::area_frame(o, roof, t)?;
+        if let Some(f) = &frame {
+            for (k, v) in f.provides() {
+                host.insert(k, v);
+            }
+        }
         area_evaluated.push(
             t.evaluate_in(
                 &lib,
@@ -1728,12 +1771,23 @@ fn exact(args: &[String]) -> Result<bool, String> {
         };
         let angle = o.get("angle").and_then(|v| v.as_f64()).unwrap_or(0.0);
         area_at.push((element, at, angle));
+        area_frames.push(frame);
+        area_labels.push(o.get("name").and_then(|v| v.as_str()).map(str::to_owned));
     }
     let area_placements: Vec<_> = area_evaluated
         .iter()
         .zip(&area_at)
-        .map(|(e, (element, at, angle))| {
-            opo_engine::AreaPlacement::new(e, *element, *at).with_angle(*angle)
+        .zip(area_frames.iter().zip(&area_labels))
+        .map(|((e, (element, at, angle)), (frame, label))| {
+            let p = match frame {
+                Some(f) => opo_engine::AreaPlacement::in_roof(e, *element, f.clone()),
+                None => opo_engine::AreaPlacement::new(e, *element, *at),
+            }
+            .with_angle(*angle);
+            match label {
+                Some(l) => p.with_label(l),
+                None => p,
+            }
         })
         .collect();
     let element_refs: Vec<_> = elements.iter().collect();
@@ -1761,6 +1815,7 @@ fn exact(args: &[String]) -> Result<bool, String> {
             .map(|a| {
                 let mut h = opo_ifc::AreaHosted::new(a.object, a.host, a.at);
                 h.angle = a.angle;
+                h.frame = a.frame.clone();
                 h
             })
             .collect();
@@ -1775,6 +1830,9 @@ fn exact(args: &[String]) -> Result<bool, String> {
                 .with_area_objects(&area_placements),
         )
         .map_err(|e| e.to_string())?;
+        for w in scene.objects.iter().flat_map(|o| &o.warnings) {
+            eprintln!("warning: {w}");
+        }
         serde_json::to_string_pretty(&scene).map_err(|e| e.to_string())?
     };
     match out {
@@ -2304,6 +2362,20 @@ fn beyond_pieces(body: &opo_recipe::exact::Body) -> Option<Vec<opo_recipe::conve
     if exact {
         if let Ok(p) = opo_recipe::solids::pieces(body) {
             return Some(p);
+        }
+    }
+    // A cutter that is curved (a corner cut) is left off, but the straight ones stay: a wall's
+    // top face or top line must still end the wall under the roof.
+    if let Body::Difference { from, minus } = body {
+        let kept: Vec<Body> = minus.iter().filter(|b| straight(b)).cloned().collect();
+        if straight(from) && kept.len() < minus.len() && !kept.is_empty() && kept.len() <= 60 {
+            let partial = Body::Difference {
+                from: from.clone(),
+                minus: kept,
+            };
+            if let Ok(p) = opo_recipe::solids::pieces(&partial) {
+                return Some(p);
+            }
         }
     }
     if let Some(p) = opo_recipe::convex::from_body(&body.faceted(48)) {

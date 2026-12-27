@@ -846,7 +846,11 @@ impl Body {
             Body::Polyhedron { faces } => polyhedron_volume(faces),
             // A face has no volume (proposal 0033).
             Body::Face { .. } => 0.0,
-            Body::Union { of } => of.iter().map(Body::volume).sum(),
+            // Space shared by members is counted once. Where that cannot be measured (curved
+            // members that may overlap) the sum is all there is: `try_volume` says so.
+            Body::Union { of } => {
+                union_volume(of).unwrap_or_else(|| of.iter().map(Body::volume).sum())
+            }
             // Not measurable exactly (curved edges): the straight-edged body with 512 chords
             // to a curve, within a few parts in a million, else the plain difference.
             Body::Difference { from, minus } => {
@@ -870,6 +874,14 @@ impl Body {
     /// with the tolerance of the chords. `Err` with the reason when none could be measured: the
     /// volume is then *not measured*, and a quantity list must leave it empty (opo-rs#385).
     pub fn try_volume(&self) -> Result<MeasuredVolume, String> {
+        if let Body::Union { .. } = self {
+            // Straight-edged members that share space are counted once; curved members keep
+            // their plain sum, as before (what they share is not measured: opo-rs#441).
+            return Ok(MeasuredVolume {
+                value: self.volume(),
+                tolerance: 0.0,
+            });
+        }
         let Body::Difference { .. } = self else {
             return Ok(MeasuredVolume {
                 value: self.volume(),
@@ -1913,6 +1925,85 @@ fn convex_pieces(body: &Body) -> Option<Vec<crate::convex::Convex>> {
         }
         other => crate::convex::from_body(other),
     }
+}
+
+/// The members of a union, nested unions opened and faces (no volume) left out.
+fn union_members<'a>(of: &'a [Body], out: &mut Vec<&'a Body>) {
+    for b in of {
+        match b {
+            Body::Union { of } => union_members(of, out),
+            b if b.is_face() => {}
+            b => out.push(b),
+        }
+    }
+}
+
+/// The convex pieces of a union's member: those of a straight-edged body, or the hull of a loft
+/// whose faces are flat and whose solid is convex (its volume is the hull's).
+fn member_pieces(body: &Body) -> Option<Vec<crate::convex::Convex>> {
+    if let Some(p) = convex_pieces(body) {
+        return Some(p);
+    }
+    if let Body::Loft { sections } = body {
+        let points: Vec<[f64; 3]> = sections.iter().flatten().copied().collect();
+        let hull = crate::convex::Convex::hull(&points)?;
+        let own = loft_volume(sections);
+        return ((hull.volume() - own).abs() <= 1e-9 * own.abs().max(1.0)).then(|| vec![hull]);
+    }
+    None
+}
+
+/// The volume of a union with the space its members share counted once (see
+/// [`union_shares`]); `None` where that cannot be measured.
+fn union_volume(of: &[Body]) -> Option<f64> {
+    let mut members = Vec::new();
+    union_members(of, &mut members);
+    Some(union_shares(&members)?.iter().sum())
+}
+
+/// What each body adds to the union of the bodies before it, in order: the space two of them
+/// share belongs to the first. Their sum is the volume of the union. The sum of the volumes
+/// where their boxes are apart, else the sum of the pieces of each less what the bodies before
+/// it take. `None` where bodies that may share space cannot be cut into straight-edged pieces,
+/// or the cutting would take more than a fixed number of steps.
+pub fn union_shares(members: &[&Body]) -> Option<Vec<f64>> {
+    let boxes: Vec<Option<[[f64; 3]; 2]>> = members
+        .iter()
+        .map(|m| crate::chord::bounds(m).map(|(lo, hi)| [lo, hi]))
+        .collect();
+    let apart = |i: usize, j: usize| match (&boxes[i], &boxes[j]) {
+        (Some(a), Some(b)) => boxes_apart(a, b),
+        _ => false,
+    };
+    let touching: Vec<bool> = (0..members.len())
+        .map(|i| (0..members.len()).any(|j| j != i && !apart(i, j)))
+        .collect();
+    let mut shares = Vec::with_capacity(members.len());
+    let mut earlier: Vec<crate::convex::Convex> = Vec::new();
+    let mut steps = 200_000_usize;
+    for (i, m) in members.iter().enumerate() {
+        if !touching[i] {
+            shares.push(m.volume());
+            continue;
+        }
+        let mut fresh = member_pieces(m)?;
+        for old in &earlier {
+            let ob = old.bounds();
+            let mut next = Vec::with_capacity(fresh.len());
+            for p in fresh {
+                if boxes_apart(&p.bounds(), &ob) {
+                    next.push(p);
+                } else {
+                    steps = steps.checked_sub(1)?;
+                    next.extend(p.minus(old));
+                }
+            }
+            fresh = next;
+        }
+        shares.push(fresh.iter().map(crate::convex::Convex::volume).sum::<f64>());
+        earlier.extend(fresh);
+    }
+    Some(shares)
 }
 
 /// Whether two boxes `[lowest, highest]` do not share volume.

@@ -162,6 +162,62 @@ fn a_section_cuts_an_object_on_the_floor() {
     );
 }
 
+/// An object that names its host in a section (`element`, a ceiling in `elements`) sits in the
+/// underside of that ceiling, as in the ceiling plan: the drawing differs from the same object
+/// with no host, which sits at the storey height.
+#[test]
+fn a_section_puts_a_light_in_the_ceiling_it_names() {
+    let Some(build) = library_build() else {
+        return;
+    };
+    let section = |host: bool| {
+        let file = std::env::temp_dir().join(format!(
+            "opo-room-sec-host-{}-{host}.json",
+            std::process::id()
+        ));
+        let mut light = json!({
+            "folder": "library/objects/light-fixture", "at": [2.0, 1.5], "angle": 0,
+            "values": {"kind": "downlight"}
+        });
+        if host {
+            light["element"] = json!(0);
+        }
+        let spec = json!({
+            "root": build,
+            "walls": [{
+                "folder": "library/objects/wall-block",
+                "inputs": {"path": [[0.0, 0.0], [4.0, 0.0]]},
+                "values": {"top_mode": "unconnected", "unconnected_height": 2.6}
+            }],
+            "elements": [{
+                "folder": "library/objects/covering-suspended-ceiling",
+                "values": {"height": 2.4},
+                "inputs": {"boundary": [[0.1, 0.1], [3.9, 0.1], [3.9, 2.9], [0.1, 2.9]]}
+            }],
+            "objects": [light],
+        });
+        std::fs::write(&file, spec.to_string()).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_opo"))
+            .arg("section")
+            .arg(&file)
+            .args(["--axis", "y", "--at", "1.5"])
+            .output()
+            .unwrap();
+        std::fs::remove_file(&file).ok();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert_ne!(
+        section(true),
+        section(false),
+        "the light does not sit in the ceiling it names"
+    );
+}
+
 /// A curved or hollow part (the washbasin's bowl is a difference of curved solids) is drawn in
 /// a section, and nothing is left out without being named on stderr.
 #[test]
@@ -408,5 +464,155 @@ fn a_roof_on_its_own_has_a_plan() {
     assert!(
         svg.matches("<polyline").count() >= 1,
         "the plan of a roof on its own is empty"
+    );
+}
+
+/// A wall seen beyond the cut shows its outline and its openings, not the lines where the
+/// solid it is made of is split into pieces (long diagonals across the face).
+#[test]
+fn a_wall_behind_the_cut_has_no_lines_across_its_face() {
+    let Some(build) = library_build() else {
+        return;
+    };
+    let file = std::env::temp_dir().join(format!("opo-wall-beyond-{}.json", std::process::id()));
+    let wall = |path: serde_json::Value| {
+        json!({"folder": "library/objects/wall-brick-cavity",
+               "values": {"top_mode": "unconnected", "unconnected_height": 6.0},
+               "inputs": {"path": path}})
+    };
+    let spec = json!({
+        "root": build,
+        "walls": [
+            wall(json!([[9.813, 0.187], [0.187, 0.187]])),
+            json!({"folder": "library/objects/wall-brick-cavity",
+                   "values": {"top_mode": "unconnected", "unconnected_height": 6.0},
+                   "inputs": {"path": [[9.813, 6.813], [9.813, 0.187]],
+                              "top_line": [[-0.5, 5.5709], [0.0, 5.8596], [3.313, 7.7724],
+                                           [6.626, 5.8596], [7.126, 5.5709]]}}),
+            wall(json!([[0.187, 6.813], [9.813, 6.813]])),
+        ],
+        "objects": [
+            {"folder": "library/objects/door-double-swing", "values": {"flip": {"y": "back"}},
+             "wall": 1, "at": 4.813},
+            {"folder": "library/objects/window-fixed", "values": {"width": 1.0}, "wall": 1, "at": 1.313},
+            {"folder": "library/objects/window-casement", "wall": 1, "at": 4.313, "height": 3.0},
+        ],
+    });
+    std::fs::write(&file, spec.to_string()).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_opo"))
+        .arg("section")
+        .arg(&file)
+        .args(["--axis", "x", "--at", "6.2"])
+        .output()
+        .unwrap();
+    std::fs::remove_file(&file).ok();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let svg = String::from_utf8(out.stdout).unwrap();
+    let num = |s: &str| s.parse::<f64>().unwrap();
+    let mut diagonals = 0;
+    for d in svg.split("d=\"").skip(1) {
+        let d = d.split('"').next().unwrap();
+        for seg in d.split('M').skip(1) {
+            let Some((a, b)) = seg.split_once('L') else {
+                continue;
+            };
+            let (a, b): (Vec<&str>, Vec<&str>) = (
+                a.split_whitespace().collect(),
+                b.split_whitespace().collect(),
+            );
+            if a.len() == 2 && b.len() == 2 {
+                let (dx, dy) = ((num(a[0]) - num(b[0])).abs(), (num(a[1]) - num(b[1])).abs());
+                if dx.hypot(dy) > 1.2 && dx > 0.3 && dy > 0.3 {
+                    diagonals += 1;
+                }
+            }
+        }
+    }
+    // Only the gable's own sloping top edge (4 segments) may run across the view.
+    assert!(
+        diagonals <= 4,
+        "{diagonals} lines run across a wall face behind the cut"
+    );
+}
+
+/// A wall seen beyond the cut ends at its top face even when a curved corner cut is among its
+/// solids (the corner cut is left off, the face is not).
+#[test]
+fn a_wall_beyond_the_cut_ends_at_its_top_face_with_a_corner_cut() {
+    let Some(build) = library_build() else {
+        return;
+    };
+    let file = std::env::temp_dir().join(format!("opo-wall-face-{}.json", std::process::id()));
+    let spec = json!({
+        "root": build,
+        "walls": [{"folder": "library/objects/wall-brick-cavity",
+                   "values": serde_json::from_str::<Value>(r#"{"is_external": true, "top_mode": "unconnected", "unconnected_height": 9.0, "top_face_on": true, "top_face_height": 7.3558, "top_face_slope_along": 0.0, "top_face_slope_across": -30.0, "solids": [{"op": "subtract", "solid": {"kind": "revolution", "outer": [{"degree": 1, "knots": [0.0, 0.0, 1.3856381593330918, 1.3856381593330918], "points": [[0.0, 3.0, 7.35575], [-1.19999, 3.00419, 6.66293]], "weights": [1.0, 1.0]}, {"degree": 1, "knots": [0.0, 0.0, 3.537069999999999, 3.537069999999999], "points": [[-1.19999, 3.00419, 6.66293], [-1.19999, 3.00419, 10.2]], "weights": [1.0, 1.0]}, {"degree": 1, "knots": [0.0, 0.0, 1.1999973150803296, 1.1999973150803296], "points": [[-1.19999, 3.00419, 10.2], [0.0, 3.0, 10.2]], "weights": [1.0, 1.0]}, {"degree": 1, "knots": [0.0, 0.0, 2.8442499999999997, 2.8442499999999997], "points": [[0.0, 3.0, 10.2], [0.0, 3.0, 7.35575]], "weights": [1.0, 1.0]}], "holes": [], "center": [0, 3, 0.0], "axis": [0.0, 0.0, 1.0], "angle": 45.4, "rise": 0.0}}, {"op": "subtract", "solid": {"kind": "revolution", "outer": [{"degree": 1, "knots": [0.0, 0.0, 1.3856368414559417, 1.3856368414559417], "points": [[0.0, 7.0, 7.35575], [-0.84556, 7.85148, 6.66293]], "weights": [1.0, 1.0]}, {"degree": 1, "knots": [0.0, 0.0, 3.537069999999999, 3.537069999999999], "points": [[-0.84556, 7.85148, 6.66293], [-0.84556, 7.85148, 10.2]], "weights": [1.0, 1.0]}, {"degree": 1, "knots": [0.0, 0.0, 1.1999957933259597, 1.1999957933259597], "points": [[-0.84556, 7.85148, 10.2], [0.0, 7.0, 10.2]], "weights": [1.0, 1.0]}, {"degree": 1, "knots": [0.0, 0.0, 2.8442499999999997, 2.8442499999999997], "points": [[0.0, 7.0, 10.2], [0.0, 7.0, 7.35575]], "weights": [1.0, 1.0]}], "holes": [], "center": [0, 7, 0.0], "axis": [0.0, 0.0, 1.0], "angle": 45.4, "rise": 0.0}}]}"#).unwrap(),
+                   "inputs": {"path": [[0.0, 3.0], [0.0, 7.0]]}}],
+    });
+    std::fs::write(&file, spec.to_string()).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_opo"))
+        .arg("section")
+        .arg(&file)
+        .args(["--axis", "y", "--at", "5"])
+        .output()
+        .unwrap();
+    std::fs::remove_file(&file).ok();
+    let svg = String::from_utf8_lossy(&out.stdout).to_string();
+    let view = svg.split("viewBox=\"").nth(1).unwrap_or("");
+    let height: f64 = view
+        .split('"')
+        .next()
+        .unwrap_or("")
+        .split_whitespace()
+        .nth(3)
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(f64::NAN);
+    assert!(
+        height < 9.0,
+        "the wall is drawn {height} m high, not to its top face (7.4 m)"
+    );
+}
+
+/// The steps of a straight stair below the plan's cut are drawn in plain lines across the
+/// flight; the steps above it are dashed.
+#[test]
+fn the_steps_below_the_cut_of_a_stair_are_drawn_solid_in_plan() {
+    let Some(build) = library_build() else {
+        return;
+    };
+    let spec = json!({
+        "root": build,
+        "objects": [{"folder": "library/objects/stair-straight",
+                     "values": {"going_mode": "fixed", "going": 0.22},
+                     "at": [1.0, 6.0], "angle": 0.0}],
+        "context": {"level_elevation": 0.0, "level_height": 3.0, "cut_height": 1.2},
+    });
+    let svg = plan("stair-steps", &spec);
+    let mut solid = 0;
+    for chunk in svg.split("<polyline points=\"").skip(1) {
+        let (points, rest) = chunk.split_once('"').unwrap_or(("", ""));
+        let tag = rest.split("/>").next().unwrap_or("");
+        if tag.contains("dasharray") {
+            continue;
+        }
+        let p: Vec<(f64, f64)> = points
+            .split_whitespace()
+            .filter_map(|q| {
+                let (x, y) = q.split_once(',')?;
+                Some((x.parse().ok()?, y.parse().ok()?))
+            })
+            .collect();
+        solid += p
+            .windows(2)
+            .filter(|w| (w[0].0 - w[1].0).abs() < 1e-6 && (w[0].1 - w[1].1).abs() > 0.9)
+            .count();
+    }
+    assert!(
+        solid >= 5,
+        "only {solid} solid lines across the steps below the cut"
     );
 }
