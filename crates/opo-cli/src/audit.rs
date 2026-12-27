@@ -1824,6 +1824,82 @@ fn port_reached(at: [f64; 3], boxes: &[Bounds]) -> bool {
     })
 }
 
+/// How far the box round the solids may differ between two levels of detail (5 mm).
+const LOD_BOX: f64 = 5e-3;
+
+/// The box round all solid parts, or none when there is no solid or one has no known extent.
+fn solid_box(parts: &[Part]) -> Option<Bounds> {
+    parts
+        .iter()
+        .filter(|p| p.kind() == "solid")
+        .map(|p| bounds(&p.body))
+        .collect::<Option<Vec<_>>>()?
+        .into_iter()
+        .reduce(|(l1, h1), (l2, h2)| {
+            (
+                [l1[0].min(l2[0]), l1[1].min(l2[1]), l1[2].min(l2[2])],
+                [h1[0].max(h2[0]), h1[1].max(h2[1]), h1[2].max(h2[2])],
+            )
+        })
+}
+
+/// One level of detail: its label, the box round its solids, and each solid with its box.
+type LodBoxes<'a> = (&'a str, Option<Bounds>, Vec<(String, Bounds)>);
+
+/// Each solid part with its name and its box.
+fn solid_boxes(parts: &[Part]) -> Vec<(String, Bounds)> {
+    parts
+        .iter()
+        .filter(|p| p.kind() == "solid")
+        .filter_map(|p| Some((name(p).to_string(), bounds(&p.body)?)))
+        .collect()
+}
+
+/// The levels of detail of one object must stand in the same place and have the same outer
+/// size: each side of the box round the solids may differ by 5 mm between two levels. A level
+/// that differs is a warning naming the two levels, the side and the difference.
+fn check_lod_boxes(boxes: &[LodBoxes<'_>], base: &Value) -> Vec<(bool, Value)> {
+    let mut out = Vec::new();
+    for (i, (la, a, pa)) in boxes.iter().enumerate() {
+        for (lb, b, pb) in &boxes[i + 1..] {
+            let (Some(a), Some(b)) = (a, b) else { continue };
+            let mut worst = (0.0_f64, "");
+            for k in 0..3 {
+                for (x, y) in [(a.0[k], b.0[k]), (a.1[k], b.1[k])] {
+                    let d = (x - y).abs();
+                    if d > worst.0 {
+                        worst = (d, ["x", "y", "z"][k]);
+                    }
+                }
+            }
+            if worst.0 > LOD_BOX {
+                let mut f = base.clone();
+                f["kind"] = json!("lod-box-differs");
+                f["levels"] = json!([la, lb]);
+                f["axis"] = json!(worst.1);
+                f["difference_m"] = json!(worst.0);
+                f["boxes"] = json!([a, b]);
+                // The parts of either level that stand outside the other level's box.
+                let outside = |parts: &[(String, Bounds)], other: &Bounds| -> Vec<String> {
+                    parts
+                        .iter()
+                        .filter(|(_, (lo, hi))| {
+                            (0..3).any(|k| {
+                                lo[k] < other.0[k] - LOD_BOX || hi[k] > other.1[k] + LOD_BOX
+                            })
+                        })
+                        .map(|(n, _)| n.clone())
+                        .collect()
+                };
+                f["second_parts_outside_first"] = json!(outside(pb, a));
+                f["first_parts_outside_second"] = json!(outside(pa, b));
+                out.push((false, f));
+            }
+        }
+    }
+    out
+}
+
 /// How far a connection point may lie from the geometry that should reach it (1 mm).
 const PORT_REACH: f64 = 1e-3;
 
@@ -2036,6 +2112,19 @@ pub fn floor(spec: &Path) -> Result<bool, String> {
     Ok(clean)
 }
 
+/// What `opo audit` checks besides the overlaps of the parts.
+#[derive(Clone, Copy, Default)]
+pub struct Checks {
+    /// Compare each plan with the 3D model.
+    pub plans: bool,
+    /// Also audit each length at half and twice its value.
+    pub sizes: bool,
+    /// Check that every connection point lies on drawn geometry.
+    pub ports: bool,
+    /// Compare the levels of detail with each other.
+    pub lods: bool,
+}
+
 /// Audit the built objects under `root/library/objects` (all, or those named).
 /// With `in_scenes`, instead try the hosted objects in walls of several kinds ([`scenes`]).
 /// With `sizes`, build only each length at half and twice its default instead.
@@ -2044,12 +2133,16 @@ pub fn floor(spec: &Path) -> Result<bool, String> {
 pub fn run(
     root: &Path,
     only: &[String],
-    plans: bool,
-    sizes: bool,
-    ports: bool,
+    checks: Checks,
     in_scenes: bool,
     known: Option<&Path>,
 ) -> Result<bool, String> {
+    let Checks {
+        plans,
+        sizes,
+        ports,
+        lods,
+    } = checks;
     let use_known = known.is_some();
     let known = match known {
         Some(p) => {
@@ -2120,6 +2213,7 @@ pub fn run(
                 continue;
             }
             audited_variants += 1;
+            let mut lod_boxes: Vec<LodBoxes<'static>> = Vec::new();
             for (lod, label) in [
                 (Lod::Low, "low"),
                 (Lod::Medium, "medium"),
@@ -2129,6 +2223,7 @@ pub fn run(
                 b["lod"] = json!(label);
                 match ev.model(lod) {
                     Ok(parts) => {
+                        lod_boxes.push((label, solid_box(&parts), solid_boxes(&parts)));
                         if plans {
                             check_plan(&ev, &parts, lod, &b)
                                 .into_iter()
@@ -2148,6 +2243,11 @@ pub fn run(
                         report((true, b));
                     }
                 }
+            }
+            if lods {
+                check_lod_boxes(&lod_boxes, &base)
+                    .into_iter()
+                    .for_each(&mut report);
             }
         }
         // An object whose rules refuse every variant would look clean: say so.
@@ -2295,6 +2395,32 @@ mod tests {
         assert_eq!(hit.len(), 1);
         assert!((hit[0].1["m3"].as_f64().unwrap() - 0.5).abs() < 1e-9);
         assert!(found(apart).is_empty());
+    }
+
+    #[test]
+    fn levels_of_detail_that_differ_in_size_or_place_are_found() {
+        let b = |lo: [f64; 3], hi: [f64; 3]| -> Option<Bounds> { Some((lo, hi)) };
+        let same = [
+            ("low", b([0.0; 3], [1.0, 1.0, 2.0]), vec![]),
+            ("medium", b([0.002; 3], [1.0, 1.0, 2.004]), vec![]),
+            ("high", b([0.0; 3], [1.0, 1.0, 2.0]), vec![]),
+        ];
+        assert!(check_lod_boxes(&same, &json!({})).is_empty());
+        let taller = [
+            ("low", b([0.0; 3], [1.0, 1.0, 2.0]), vec![]),
+            (
+                "medium",
+                b([0.0; 3], [1.0, 1.0, 2.9]),
+                vec![("Mast".to_string(), ([0.0; 3], [1.0, 1.0, 2.9]))],
+            ),
+            ("high", None, vec![]),
+        ];
+        let hit = check_lod_boxes(&taller, &json!({}));
+        assert_eq!(hit.len(), 1);
+        assert_eq!(hit[0].1["axis"], "z");
+        assert!((hit[0].1["difference_m"].as_f64().unwrap() - 0.9).abs() < 1e-9);
+        assert!(!hit[0].0, "only a warning");
+        assert_eq!(hit[0].1["second_parts_outside_first"], json!(["Mast"]));
     }
 
     #[test]

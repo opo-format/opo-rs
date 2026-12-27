@@ -29,6 +29,34 @@ pub use opo_recipe::exact::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as Json};
 
+/// A connection point of an object, evaluated for its values (spec §4.9a, proposal 0066).
+/// `shape`, `diameter`, `width`, `height` and `up` are `None` where the port does not give them
+/// (`up` is a unit vector at a right angle to `direction`).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct EvaluatedPort {
+    /// The port's name.
+    pub name: String,
+    /// CABLE, CABLECARRIER, DUCT, PIPE, WIRELESS, USERDEFINED or NOTDEFINED.
+    pub port_type: String,
+    /// The trade size, as the object states it.
+    pub nominal_size: Option<f64>,
+    /// Where the port is, in the object's frame.
+    pub position: [f64; 3],
+    /// Which way the port faces (unit vector), out of the object.
+    pub direction: [f64; 3],
+    /// `"round"`, `"rectangular"` or `"tray"`.
+    pub shape: Option<String>,
+    /// Outside diameter of a round end.
+    pub diameter: Option<f64>,
+    /// Outside width of a rectangular end or a tray.
+    pub width: Option<f64>,
+    /// Outside height of a rectangular end or a tray, along `up`.
+    pub height: Option<f64>,
+    /// The direction the height is measured along.
+    pub up: Option<[f64; 3]>,
+}
+
 /// An engine error, in words for the user.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Error(pub String);
@@ -643,6 +671,166 @@ pub struct DrawingItem {
     pub category: Option<PartCategory>,
 }
 
+/// Which floor an object's slab opening is for (proposal 0068), as [`Evaluated::slab_opening`]
+/// takes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Level {
+    /// The floor the object arrives at: the slab above it.
+    Upper,
+    /// The floor it leaves from, for what reaches below it (a pit).
+    Lower,
+}
+
+/// What the user decided about the cut an object makes in a slab (proposal 0068).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CutMode {
+    /// The object's own outline, following the object.
+    Auto,
+    /// The outline the user edited, exactly as stored.
+    Edited,
+    /// No cut; a stored outline is kept.
+    None,
+}
+
+/// The `slab_cut` setting of one level of a placed object (schema `slab-cut.json`): the mode
+/// and, for an edited cut, the stored outline and the automatic outline it was edited from,
+/// both in the object's own plan coordinates.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct SlabCut {
+    /// The decision.
+    pub mode: CutMode,
+    /// The stored outline (kept also when the mode is `None`).
+    pub outline: Vec<Profile>,
+    /// The automatic outline at the moment of the edit.
+    pub auto_outline: Vec<Profile>,
+}
+
+impl SlabCut {
+    /// The automatic cut.
+    pub fn auto() -> SlabCut {
+        SlabCut {
+            mode: CutMode::Auto,
+            outline: Vec::new(),
+            auto_outline: Vec::new(),
+        }
+    }
+
+    /// Reads one level's setting (`{"mode": …, "outline": …, "auto_outline": …}`, schema
+    /// `slab-cut.json`). Vertices are `[x, y]` or `[x, y, bulge]` (bulge = tan(sweep / 4) of
+    /// the arc to the next vertex), so arcs stay exact arcs. An error names what is wrong.
+    pub fn from_json(v: &Json) -> Result<SlabCut, Error> {
+        let mode = match v.get("mode").and_then(Json::as_str) {
+            Some("auto") => CutMode::Auto,
+            Some("edited") => CutMode::Edited,
+            Some("none") => CutMode::None,
+            other => {
+                return Err(Error(format!(
+                    "slab_cut: mode must be auto, edited or none, not {other:?}"
+                )));
+            }
+        };
+        let region = |key: &str| -> Result<Vec<Profile>, Error> {
+            let Some(r) = v.get(key) else {
+                return Ok(Vec::new());
+            };
+            let loops = r
+                .as_array()
+                .ok_or_else(|| Error(format!("slab_cut: {key} must be a list of outlines")))?;
+            loops.iter().map(|l| outline_profile(key, l)).collect()
+        };
+        let cut = SlabCut {
+            mode,
+            outline: region("outline")?,
+            auto_outline: region("auto_outline")?,
+        };
+        if mode == CutMode::Edited && (cut.outline.is_empty() || cut.auto_outline.is_empty()) {
+            return Err(Error(
+                "slab_cut: mode edited needs `outline` and `auto_outline`".to_owned(),
+            ));
+        }
+        if mode == CutMode::Auto && !(cut.outline.is_empty() && cut.auto_outline.is_empty()) {
+            return Err(Error(
+                "slab_cut: mode auto must not keep an outline (going back to auto drops it)"
+                    .to_owned(),
+            ));
+        }
+        Ok(cut)
+    }
+}
+
+/// One closed outline of `[x, y]` or `[x, y, bulge]` vertices as an exact profile (counter-
+/// clockwise; a clockwise one is turned round).
+fn outline_profile(key: &str, v: &Json) -> Result<Profile, Error> {
+    let bad = || {
+        Error(format!(
+            "slab_cut: {key}: an outline needs 3 or more [x, y] vertices"
+        ))
+    };
+    let vs: Vec<[f64; 3]> = v
+        .as_array()
+        .ok_or_else(bad)?
+        .iter()
+        .map(|p| {
+            let a = p.as_array().ok_or_else(bad)?;
+            let n = |i: usize| a.get(i).and_then(Json::as_f64);
+            match (a.len(), n(0), n(1)) {
+                (2 | 3, Some(x), Some(y)) => Ok([x, y, n(2).unwrap_or(0.0)]),
+                _ => Err(bad()),
+            }
+        })
+        .collect::<Result<_, _>>()?;
+    if vs.len() < 3 {
+        return Err(bad());
+    }
+    let mut curves = Vec::new();
+    for i in 0..vs.len() {
+        let (p, q) = (vs[i], vs[(i + 1) % vs.len()]);
+        let (dx, dy) = (q[0] - p[0], q[1] - p[1]);
+        let d = dx.hypot(dy);
+        if d < 1e-12 {
+            continue;
+        }
+        let b = p[2];
+        if b.abs() < 1e-12 {
+            curves.push(NurbsCurve::line([p[0], p[1], 0.0], [q[0], q[1], 0.0]));
+        } else {
+            let sweep = 4.0 * b.atan();
+            let r = d / (2.0 * (sweep.abs() / 2.0).sin());
+            // The centre lies left of the chord for a counter-clockwise arc under a half turn.
+            let off = (d / 2.0) / (sweep / 2.0).tan();
+            let c = [
+                (p[0] + q[0]) / 2.0 - dy / d * off,
+                (p[1] + q[1]) / 2.0 + dx / d * off,
+            ];
+            let start = (p[1] - c[1]).atan2(p[0] - c[0]);
+            curves.push(NurbsCurve::arc(c, r, start, sweep, 0.0));
+        }
+    }
+    let l = Loop(curves);
+    let outer = if l.vector_area()[2] < 0.0 {
+        l.reversed()
+    } else {
+        l
+    };
+    Ok(Profile::Area {
+        outer,
+        holes: Vec::new(),
+    })
+}
+
+/// The cut to make in a slab for one object and floor, [`Evaluated::resolve_slab_opening`].
+#[derive(Debug, Clone, Default, PartialEq)]
+#[non_exhaustive]
+pub struct SlabOpening {
+    /// The outlines to cut, in the object's own plan coordinates (empty: leave the slab whole).
+    pub outlines: Vec<Profile>,
+    /// What the user should look at; never blocks.
+    pub warnings: Vec<String>,
+}
+
 /// What the plan of the floor an object arrives at draws (proposal 0057), from
 /// [`Evaluated::plan_above`]: the same four things as the plan of its own floor.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -813,6 +1001,126 @@ impl Evaluated<'_> {
     /// the result of a recipe step by its id, such as `g.cells` for a `grid` step `g`).
     pub fn value(&self, expr: &str) -> Result<Json, Error> {
         Ok(self.ev.eval(expr).map_err(err)?.to_json())
+    }
+
+    /// The connection points of the object that exist for these values (spec §4.9a, proposal
+    /// 0066), evaluated, with the problems found in them in words for the user. A port that
+    /// gives a size with a mistake (a `width` without a `height`, a `diameter` beside a `width`,
+    /// a shape that does not fit the sizes, an `up` along the direction) is still returned,
+    /// with the fields it could use, and the problem is reported.
+    pub fn ports(&self) -> (Vec<EvaluatedPort>, Vec<String>) {
+        let (mut out, mut problems) = (Vec::new(), Vec::new());
+        let num = |e: &Option<String>| -> Option<f64> {
+            let v = self.ev.eval(e.as_ref()?).ok()?.to_json();
+            v.as_f64()
+        };
+        let vec3 = |e: &str| -> Option<[f64; 3]> {
+            let v = self.ev.eval(e).ok()?.to_json();
+            let a = v.as_array()?;
+            Some([
+                a.first()?.as_f64()?,
+                a.get(1)?.as_f64()?,
+                a.get(2)?.as_f64()?,
+            ])
+        };
+        for p in self.object.def.ports.iter().flatten() {
+            if let Some(w) = &p.when {
+                if !matches!(self.ev.eval(w), Ok(opo_feel::Value::Bool(true))) {
+                    continue;
+                }
+            }
+            let name = p.name.clone();
+            let mut bad = |m: String| problems.push(format!("port {name}: {m}"));
+            let (Some(position), Some(direction)) = (vec3(&p.position), vec3(&p.direction)) else {
+                bad("its position or direction cannot be evaluated".into());
+                continue;
+            };
+            let norm = |v: [f64; 3]| {
+                let n = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+                [v[0] / n, v[1] / n, v[2] / n]
+            };
+            let dir = norm(direction);
+            let nominal_size = self
+                .ev
+                .eval(&p.nominal_size)
+                .ok()
+                .and_then(|v| v.to_json().as_f64());
+            let (diameter, width, height) = (num(&p.diameter), num(&p.width), num(&p.height));
+            let mut shape = match &p.shape {
+                Some(e) => match self.ev.eval(e).ok().map(|v| v.to_json()) {
+                    Some(Json::String(s))
+                        if ["round", "rectangular", "tray"].contains(&s.as_str()) =>
+                    {
+                        Some(s)
+                    }
+                    _ => {
+                        bad("shape must be \"round\", \"rectangular\" or \"tray\"".into());
+                        None
+                    }
+                },
+                None => None,
+            };
+            if width.is_some() != height.is_some() {
+                bad("give both width and height, or neither".into());
+            }
+            if diameter.is_some() && (width.is_some() || height.is_some()) {
+                bad("a round end has a diameter, not a width and a height".into());
+            }
+            for (k, v) in [("diameter", diameter), ("width", width), ("height", height)] {
+                if v.is_some_and(|v| v.is_nan() || v <= 0.0) {
+                    bad(format!("{k} must be above 0"));
+                }
+            }
+            if shape.is_none() {
+                shape = if diameter.is_some() {
+                    Some("round".into())
+                } else if width.is_some() && height.is_some() {
+                    Some("rectangular".into())
+                } else {
+                    None
+                };
+            }
+            match shape.as_deref() {
+                Some("round") if diameter.is_none() => bad("a round end needs a diameter".into()),
+                Some("rectangular" | "tray") if width.is_none() || height.is_none() => {
+                    bad("a rectangular end or a tray needs a width and a height".into())
+                }
+                _ => {}
+            }
+            // `up`: given (made square to the direction) or the default of proposal 0066.
+            let square = |u: [f64; 3]| {
+                let d = u[0] * dir[0] + u[1] * dir[1] + u[2] * dir[2];
+                let r = [u[0] - d * dir[0], u[1] - d * dir[1], u[2] - d * dir[2]];
+                let n = (r[0] * r[0] + r[1] * r[1] + r[2] * r[2]).sqrt();
+                (n > 1e-9).then(|| [r[0] / n, r[1] / n, r[2] / n])
+            };
+            let mut up = None;
+            if shape.as_deref().is_some_and(|s| s != "round") || p.up.is_some() {
+                up = match &p.up {
+                    Some(e) => match vec3(e).and_then(square) {
+                        Some(u) => Some(u),
+                        None => {
+                            bad("up cannot be evaluated or lies along the direction".into());
+                            None
+                        }
+                    },
+                    None => square([0.0, 0.0, 1.0]).or_else(|| square([1.0, 0.0, 0.0])),
+                };
+            }
+            out.push(EvaluatedPort {
+                name: p.name.clone(),
+                port_type: p.port_type.clone(),
+                nominal_size,
+                position,
+                direction: dir,
+                shape,
+                diameter,
+                width,
+                height,
+                up,
+            });
+        }
+        (out, problems)
     }
 
     /// The 3D model at a level of detail (`model.low`, `model.medium` or `model.high`), as
@@ -1017,6 +1325,113 @@ impl Evaluated<'_> {
             symbols: self.plan_symbols_in("plan_above", lod)?,
             texts: self.plan_texts_in("plan_above", lod)?,
         })
+    }
+
+    /// The opening this object needs in the slab of the floor above it (`Level::Upper`) or
+    /// of the floor below it (`Level::Lower`), as exact outlines in the object's own plan
+    /// coordinates (proposal 0068). The outline is the plan area of what the object puts
+    /// through that floor: the part of a stair above the headroom line, with its rails and
+    /// posts, and the well between flights. Corners are square and arcs stay arcs.
+    /// `clearance` grows every outline by that distance on all sides (metres, 0 for none);
+    /// outlines that touch after growing become one. Empty where the object has no such
+    /// opening (`host.slab_opening.upper` or `.lower` names no geometry). An error that names
+    /// the step where the geometry is not a region made from curves.
+    pub fn slab_opening(&self, level: Level, clearance: f64) -> Result<Vec<Profile>, Error> {
+        let key = match level {
+            Level::Upper => "upper",
+            Level::Lower => "lower",
+        };
+        let step = self
+            .object
+            .def
+            .host
+            .as_ref()
+            .and_then(|h| h.extra.get("slab_opening"))
+            .and_then(|s| s.get(key))
+            .and_then(Json::as_str);
+        let Some(step) = step else {
+            return Ok(Vec::new());
+        };
+        if !clearance.is_finite() || clearance < 0.0 {
+            return Err(Error(format!(
+                "slab_opening: the clearance must be 0 or more, not {clearance}"
+            )));
+        }
+        let mut items = self.ev.items(step).map_err(err)?;
+        if items
+            .iter()
+            .any(|g| !matches!(g.exact, Some(Exact::Profile { .. })))
+        {
+            return Err(Error(format!(
+                "slab_opening.{key}: step {step} is not a region made from curves"
+            )));
+        }
+        if clearance > 0.0 {
+            items = opo_recipe::offset_regions(items, clearance).map_err(err)?;
+        }
+        let flips = self.flips();
+        Ok(items
+            .into_iter()
+            .filter_map(|g| match g.exact {
+                Some(Exact::Profile { profile, .. }) => Some(match flips {
+                    [false, false] => profile,
+                    m => profile.mapped(&|p| opo_recipe::host::mirror_point(p, m)),
+                }),
+                _ => None,
+            })
+            .collect())
+    }
+
+    /// The cut to make in the slab of one floor for this object (proposal 0068), as the user
+    /// decided it in `cut` (the object's `slab_cut` for that level; `None` counts as
+    /// [`CutMode::None`]): the outlines to cut, in the object's own plan coordinates, and the
+    /// warnings. `Auto` gives [`Evaluated::slab_opening`] with `clearance`. `Edited` gives the
+    /// stored outline exactly (no clearance) and never changes it; it warns when the automatic
+    /// outline is no longer the one the user edited from, and when the stored outline leaves
+    /// part of the automatic outline uncovered. `None` gives nothing.
+    pub fn resolve_slab_opening(
+        &self,
+        level: Level,
+        cut: Option<&SlabCut>,
+        clearance: f64,
+    ) -> Result<SlabOpening, Error> {
+        let Some(cut) = cut else {
+            return Ok(SlabOpening::default());
+        };
+        match cut.mode {
+            CutMode::None => Ok(SlabOpening::default()),
+            CutMode::Auto => Ok(SlabOpening {
+                outlines: self.slab_opening(level, clearance)?,
+                warnings: Vec::new(),
+            }),
+            CutMode::Edited => {
+                if cut.outline.is_empty() {
+                    return Err(Error(
+                        "slab_cut: mode edited needs a stored outline".to_owned(),
+                    ));
+                }
+                let now = self.slab_opening(level, 0.0)?;
+                let mut warnings = Vec::new();
+                // Compared as areas: a micro-difference from a move or a turn is not a change.
+                let changed = Profile::uncovered_area(&now, &cut.auto_outline)
+                    + Profile::uncovered_area(&cut.auto_outline, &now);
+                if changed > 1e-6 {
+                    warnings.push(format!(
+                        "slab_cut: the object changed since its cut was edited ({changed:.3} m² of its opening differs)"
+                    ));
+                }
+                let missing = Profile::uncovered_area(&now, &cut.outline);
+                if missing > 1e-4 {
+                    warnings.push(format!(
+                        "slab_cut: the edited cut leaves {missing:.3} m² of the object's opening uncovered (headroom or the object itself may meet the slab)"
+                    ));
+                }
+                Ok(SlabOpening {
+                    outlines: cut.outline.clone(),
+                    warnings,
+                })
+            }
+        }
     }
 
     /// The opening this object cuts in its host, as one exact solid, or `None` if it cuts
