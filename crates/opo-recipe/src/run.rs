@@ -667,6 +667,11 @@ impl Runner<'_> {
         let mut g =
             crate::grid::Grid::build_with(&surface, &u, &v, hole_lines.as_ref(), inset.as_ref())
                 .map_err(|e| Error::Op(format!("{}: {e}", at(""))))?;
+        self.warnings.borrow_mut().extend(
+            g.inset_warnings()
+                .into_iter()
+                .map(|w| format!("{}: {w}", at(""))),
+        );
         // Class rules are FEEL expressions over `segment` and `cell`, evaluated per member.
         if let Some(Json::Object(rules)) = arg("classes") {
             let class = |expr: &Json, name: &str, item: Value| -> Result<Option<String>, Error> {

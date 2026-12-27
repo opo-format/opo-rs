@@ -1006,6 +1006,31 @@ impl Grid {
         Ok(g)
     }
 
+    /// Sentences for the lines that crowd a frame moved inside the outline (proposal 0065), for
+    /// the warnings of the evaluation: each names the line by its axis and position.
+    pub fn inset_warnings(&self) -> Vec<String> {
+        self.clashes
+            .iter()
+            .map(|(axis, at, space)| {
+                let line = if axis == "u" {
+                    format!("the line across at {at:.3} m along the wall")
+                } else {
+                    format!("the line at {at:.3} m up the wall")
+                };
+                if *space < 0.0 {
+                    format!(
+                        "grid: {line} falls on the frame moved inside the outline, which overlaps it by {:.3} m; move the line or put the frame back on the outline",
+                        -space
+                    )
+                } else {
+                    format!(
+                        "grid: {line} leaves only {space:.3} m beside the frame moved inside the outline, less than one member width; move the line or put the frame back on the outline"
+                    )
+                }
+            })
+            .collect()
+    }
+
     fn node(&self, i: usize, j: usize) -> V3 {
         let l = &self.ulines[i];
         self.runs[l.run].at(l.s, self.vlines[j].t)
