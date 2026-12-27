@@ -1725,11 +1725,21 @@ impl Writer {
                 let Some((mut acc, mut kind)) = self.solid(from)? else {
                     return Ok(None);
                 };
+                // One cut with the union of all cutters, not a chain of cuts: a cutter that
+                // touches the result of an earlier cut makes OpenCascade return the wall
+                // uncut (a round pavilion wall read 9 m high instead of 7.4 m).
+                let mut cutters: Option<String> = None;
                 for x in minus {
                     if let Some((r, _)) = self.solid(x)? {
-                        acc = self.add(format!("IFCBOOLEANRESULT(.DIFFERENCE.,{acc},{r})"));
-                        kind = SolidKind::Csg;
+                        cutters = Some(match cutters {
+                            None => r,
+                            Some(c) => self.add(format!("IFCBOOLEANRESULT(.UNION.,{c},{r})")),
+                        });
                     }
+                }
+                if let Some(c) = cutters {
+                    acc = self.add(format!("IFCBOOLEANRESULT(.DIFFERENCE.,{acc},{c})"));
+                    kind = SolidKind::Csg;
                 }
                 Some((acc, kind))
             }
@@ -3839,13 +3849,12 @@ fn merge_collinear(points: &mut Vec<[f64; 2]>, segments: &mut Vec<Vec<usize>>) {
                 continue;
             }
             let u = [points[b][0] - points[a][0], points[b][1] - points[a][1]];
-            let v = [points[c][0] - points[b][0], points[c][1] - points[b][1]];
             let ac = [points[c][0] - points[a][0], points[c][1] - points[a][1]];
             let len = ac[0].hypot(ac[1]);
             let off = (ac[0] * u[1] - ac[1] * u[0]).abs();
-            let dot = u[0] * v[0] + u[1] * v[1];
-            // b lies within 0.01 mm of the line from a to c, and between them.
-            if len > 0.0 && off <= 1e-5 * len && dot > 0.0 {
+            // b lies within 0.01 mm of the line from a to c: between them, or past one of
+            // them (a spike of no width, where the outline runs out and back on one line).
+            if len > 0.0 && off <= 1e-5 * len {
                 found = Some((i, j, c));
                 break;
             }
@@ -4343,6 +4352,11 @@ mod tests {
         // A corner stays a corner.
         let mut points = vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
         let mut segments = vec![vec![0, 1], vec![1, 2], vec![2, 3], vec![3, 0]];
+        merge_collinear(&mut points, &mut segments);
+        assert_eq!((points.len(), segments.len()), (4, 4));
+        // A spike (the outline runs out along a line and back) is dropped.
+        let mut points = vec![[0.0, 0.0], [2.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        let mut segments = vec![vec![0, 1], vec![1, 2], vec![2, 3], vec![3, 4], vec![4, 0]];
         merge_collinear(&mut points, &mut segments);
         assert_eq!((points.len(), segments.len()), (4, 4));
         // A segment from a point to itself is dropped.
