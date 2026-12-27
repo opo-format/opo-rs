@@ -162,3 +162,55 @@ fn an_edited_cut_too_small_for_the_object_says_the_slab_shares_space_with_it() {
     );
     assert!(w.contains("shares") && w.contains("too small"), "{w}");
 }
+
+/// `opo audit --floor` on the scene with the object at the origin, the slab top at `floor_z` and
+/// an optional headroom; its exit status and what it printed.
+fn audit_floor(
+    root: &Path,
+    slab_cut: Option<Value>,
+    floor_z: f64,
+    headroom: Option<f64>,
+) -> (bool, String) {
+    let mut spec = scene(root, slab_cut);
+    spec["objects"][0]["at"] = json!([0.0, 0.0]);
+    spec["elements"][0]["inputs"]["boundary"] = json!([[-5, -5], [12, -5], [12, 9], [-5, 9]]);
+    spec["floor_z"] = json!(floor_z);
+    if let Some(h) = headroom {
+        spec["headroom"] = json!(h);
+    }
+    let file = root.join("floor.json");
+    std::fs::write(&file, spec.to_string()).unwrap();
+    let r = Command::new(env!("CARGO_BIN_EXE_opo"))
+        .args(["audit", "--floor", file.to_str().unwrap()])
+        .output()
+        .unwrap();
+    (
+        r.status.success(),
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&r.stdout),
+            String::from_utf8_lossy(&r.stderr)
+        ),
+    )
+}
+
+#[test]
+fn the_floor_audit_cuts_the_slab_as_the_scene_does_and_checks_the_headroom() {
+    let root = root("floor");
+    // The door is 2.1 m high; a slab with its top at 2.2 m reaches down to 2.0 m (or lower).
+    let (ok, out) = audit_floor(&root, None, 2.2, None);
+    assert!(
+        !ok && out.contains("shares"),
+        "no cut: the door is in the slab: {out}"
+    );
+    let (ok, out) = audit_floor(&root, Some(json!({"mode": "auto"})), 2.2, None);
+    assert!(ok, "the automatic cut leaves the door free: {out}");
+    // A headroom of 1 m: lifted by it the door reaches the slab, unless the slab is opened.
+    let (ok, out) = audit_floor(&root, Some(json!({"mode": "none"})), 3.2, Some(1.0));
+    assert!(
+        !ok && out.contains("less than 1 m"),
+        "no cut, too low: {out}"
+    );
+    let (ok, out) = audit_floor(&root, Some(json!({"mode": "auto"})), 3.2, Some(1.0));
+    assert!(ok, "the opening covers the door: {out}");
+}

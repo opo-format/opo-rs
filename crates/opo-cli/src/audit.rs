@@ -2127,10 +2127,18 @@ fn parse_known(text: &str) -> Result<Vec<Known>, String> {
 /// `opo audit --floor SPEC.json`: the slabs and objects of a `opo scene --view above` spec as
 /// solids, checked for shared space. Each slab is built with its top at `floor_z`, each object
 /// at its base (placement `at`/`angle` must be zero: the objects stand where they were built).
-/// Prints every pair that shares more than a numerical sliver; returns whether none does.
+/// The openings that objects make in slabs (`opened_by`, `slab_cut`, proposal 0068) are cut
+/// first, as `opo scene` does. With a top-level `headroom` (metres), each object is also lifted
+/// by that height and must still share no space with a slab: the clearance under the slab is
+/// nowhere less than the headroom. Parts named Railing, Handrail or Balustrade are left out of
+/// that second test (a guard may stand beside the opening). Prints every pair that fails;
+/// returns whether none does.
 pub fn floor(spec: &Path) -> Result<bool, String> {
     let text = std::fs::read_to_string(spec).map_err(|e| format!("{}: {e}", spec.display()))?;
-    let j: Value = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", spec.display()))?;
+    let mut j: Value =
+        serde_json::from_str(&text).map_err(|e| format!("{}: {e}", spec.display()))?;
+    crate::slab_cut::resolve(&mut j)?;
+    let headroom = j.get("headroom").and_then(Value::as_f64);
     let root = Path::new(j.get("root").and_then(Value::as_str).unwrap_or("."));
     let floor_z = j
         .get("floor_z")
@@ -2201,6 +2209,38 @@ pub fn floor(spec: &Path) -> Result<bool, String> {
                     None => {
                         clean = false;
                         println!("{}: could not be measured", name(p));
+                    }
+                }
+            }
+        }
+        let Some(h) = headroom else { continue };
+        let up = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, h],
+        ];
+        for p in &parts {
+            let n = name(p);
+            if ["Railing", "Handrail", "Balustrade"]
+                .iter()
+                .any(|g| n.starts_with(g))
+            {
+                continue;
+            }
+            let lifted = p.body.transformed(&up);
+            for sp in &slabs {
+                match shared(&sp.body, &lifted) {
+                    Some(v) if v > OVERLAP => {
+                        clean = false;
+                        println!(
+                            "{n}: less than {h} m under a slab ({:.3} cm3 of it is closer)",
+                            v * 1e6
+                        );
+                    }
+                    Some(_) => {}
+                    None => {
+                        clean = false;
+                        println!("{n}: could not be measured against the headroom");
                     }
                 }
             }
