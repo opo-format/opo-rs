@@ -3824,6 +3824,8 @@ fn indexed(l: &Loop, local: &impl Fn([f64; 3]) -> [f64; 2]) -> Option<Indexed> {
 /// IfcOpenShell fail a boolean cut (the wall comes back uncut), and it adds nothing to the
 /// shape. The points no segment uses any more are dropped.
 fn merge_collinear(points: &mut Vec<[f64; 2]>, segments: &mut Vec<Vec<usize>>) {
+    // A straight segment from a point to itself (two corners within 0.01 mm) has no length.
+    segments.retain(|s| !(s.len() == 2 && s[0] == s[1]));
     loop {
         let n = segments.len();
         let mut found = None;
@@ -4324,6 +4326,32 @@ fn unit(a: [f64; 3]) -> Option<[f64; 3]> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_needless_vertex_in_a_profile_is_dropped() {
+        // Three points on one line (the middle one 0.8 micrometres off it) are one segment.
+        let mut points = vec![
+            [0.0, 0.0],
+            [0.0276, 0.0],
+            [0.125, 3.5e-6],
+            [0.125, 1.0],
+            [0.0, 1.0],
+        ];
+        let mut segments = vec![vec![0, 1], vec![1, 2], vec![2, 3], vec![3, 4], vec![4, 0]];
+        merge_collinear(&mut points, &mut segments);
+        assert_eq!(points.len(), 4, "{points:?}");
+        assert_eq!(segments.len(), 4, "{segments:?}");
+        // A corner stays a corner.
+        let mut points = vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        let mut segments = vec![vec![0, 1], vec![1, 2], vec![2, 3], vec![3, 0]];
+        merge_collinear(&mut points, &mut segments);
+        assert_eq!((points.len(), segments.len()), (4, 4));
+        // A segment from a point to itself is dropped.
+        let mut points = vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        let mut segments = vec![vec![0, 1], vec![1, 1], vec![1, 2], vec![2, 3], vec![3, 0]];
+        merge_collinear(&mut points, &mut segments);
+        assert_eq!((points.len(), segments.len()), (4, 4));
+    }
+
     use super::*;
 
     /// A file with one proxy element made of the given solids.

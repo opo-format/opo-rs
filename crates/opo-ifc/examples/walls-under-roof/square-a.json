@@ -1,0 +1,129 @@
+{
+ "root": "library/build",
+ "lod": "medium",
+ "walls": [
+  {
+   "folder": "library/objects/wall-brick-cavity",
+   "values": {
+    "top_mode": "unconnected",
+    "unconnected_height": 6.0,
+    "top_face_on": true,
+    "top_face_height": 2.9174,
+    "top_face_slope_along": 0.0,
+    "top_face_slope_across": 30.0
+   },
+   "inputs": {
+    "path": [
+     [
+      13.813,
+      0.187
+     ],
+     [
+      13.813,
+      13.813
+     ]
+    ]
+   }
+  },
+  {
+   "folder": "library/objects/wall-brick-cavity",
+   "values": {
+    "top_mode": "unconnected",
+    "unconnected_height": 6.0,
+    "top_face_on": true,
+    "top_face_height": 2.9174,
+    "top_face_slope_along": 0.0,
+    "top_face_slope_across": 30.0
+   },
+   "inputs": {
+    "path": [
+     [
+      13.813,
+      13.813
+     ],
+     [
+      0.187,
+      13.813
+     ]
+    ]
+   }
+  },
+  {
+   "folder": "library/objects/wall-brick-cavity",
+   "values": {
+    "top_mode": "unconnected",
+    "unconnected_height": 6.0,
+    "top_face_on": true,
+    "top_face_height": 2.9174,
+    "top_face_slope_along": 0.0,
+    "top_face_slope_across": 30.0
+   },
+   "inputs": {
+    "path": [
+     [
+      0.187,
+      13.813
+     ],
+     [
+      0.187,
+      0.187
+     ]
+    ]
+   }
+  },
+  {
+   "folder": "library/objects/wall-brick-cavity",
+   "values": {
+    "top_mode": "unconnected",
+    "unconnected_height": 6.0,
+    "top_face_on": true,
+    "top_face_height": 2.9174,
+    "top_face_slope_along": 0.0,
+    "top_face_slope_across": 30.0
+   },
+   "inputs": {
+    "path": [
+     [
+      0.187,
+      0.187
+     ],
+     [
+      13.813,
+      0.187
+     ]
+    ]
+   }
+  }
+ ],
+ "elements": [
+  {
+   "folder": "library/objects/roof-pitched",
+   "values": {
+    "form": "hip",
+    "slope_mode": "angle",
+    "slope": 30,
+    "elevation_offset": 3.0
+   },
+   "inputs": {
+    "boundary": [
+     [
+      0,
+      0
+     ],
+     [
+      14,
+      0
+     ],
+     [
+      14,
+      14
+     ],
+     [
+      0,
+      14
+     ]
+    ]
+   }
+  }
+ ]
+}
