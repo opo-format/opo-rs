@@ -3316,7 +3316,8 @@
    "values": {
     "rise_mode": "value",
     "rise_value": 3.6,
-    "outer_diameter": 1.8
+    "outer_diameter": 1.8,
+    "balusters": true
    }
   },
   {
