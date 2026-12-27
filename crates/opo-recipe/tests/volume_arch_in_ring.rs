@@ -281,7 +281,9 @@ fn an_arched_casing_in_a_ring_is_fast_and_agrees_with_the_cut_into_pieces() {
     let start = Instant::now();
     let fast = cut.try_volume().unwrap();
     let t_fast = start.elapsed().as_secs_f64();
-    assert!(t_fast < 0.5, "{t_fast} s");
+    // A debug build (the CI check) is about 20 times slower than a release one; the cut into pieces
+    // took 3 s in release.
+    assert!(t_fast < 5.0, "{t_fast} s");
     let slow = cut.faceted(512).exact_volume().unwrap();
     assert!(
         (fast.value - slow).abs() <= 1e-4 * slow,
