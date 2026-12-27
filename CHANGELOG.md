@@ -6,17 +6,34 @@ The rules for what is listed and when it may break are in [BREAKING-CHANGES.md](
 
 For a longer walk through a move, see [upgrading-the-engine.md](https://github.com/opo-format/opo/blob/main/docs/applications/upgrading-the-engine.md) in the standard.
 
+## 0.6.1
+
+A patch for 0.6.0: no change to the Rust API that breaks a build. Go from 0.6.0 to this version by changing the version number.
+
+### Fixed
+
+- Casings of arched and round heads on a curved wall are fitted to the wall again (#432). In 0.6.0 an early return added for speed (#402) stopped them being fitted: the arched double door shared about 2,700 cm³ with its wall. If you use arched or round doors and windows in curved walls, take this version.
+
+### Visible changes since 0.6.0 (results, not the API)
+
+- Sections: `opo scene` sections show what lies beyond the cut and the objects in walls (#406); a section across a wall cuts the wall above and under an opening (#422); parts of one object in one material are one area (#424); a sheet keeps round walls and solids cut by solids, and names what it leaves out (#419).
+- IFC: parts of a decomposed object (a stair, for example) carry their own materials and named solids (#426); IFC 4 files use the nearest IFC 4 form of classes IFC 4 lacks (#421); the pavilion's walls follow the cone under the rounded roof corners (#415).
+- Doors and windows hosted in a curtain wall, first slice of proposal 0059 (still a draft; #407). A door or window close to a corner post gives a warning (#420).
+
+### Added
+
+- `opo ifc-objects BUILT_ROOT -o OUT_DIR [--schema ifc4x3|ifc4] [--variants] [--free] [ID...]` (CLI only, no API change) writes every built library object as IFC with the engine's volume beside it, so a library can test its objects against the IFC writer with the `opo` it pins. It replaces the `library_ifc` example, which is removed.
+- A wedge of a cone in a wall's `solids` list (proposal 0047, stage 4) may now share space with the straight cuts of the wall (the top face or top line under a roof, the openings): the shared space is taken once and the volume is exact. Before, the entry was refused ("shares space with another cutter"), so a wall with a top face could not take the cone wedge. Nothing changes for files that did not use a wedge.
+- A wall whose body has an arched, pointed or slanted opening now takes a `solids` list (proposal 0047, stage 4 part 2, opo-rs#414). The opening must pass right through the wall's two faces; the engine measures it exactly (its cross-section times the thickness), also in a wall made of several extrusions, and draws the result as the faces of its pieces where they cannot be joined. Before, every entry on such a wall was reported and left out. A wedge of a cone may share space with the wall's top face and openings. Nothing changes for files that did not use a list.
+
 ## 0.6.0 (breaking)
 
 Upgrade from 0.5.0 straight to this version: the move is described, with before and after lines, in [upgrading-the-engine.md](https://github.com/opo-format/opo/blob/main/docs/applications/upgrading-the-engine.md). Some results and drawings do change, because this release also holds the fixes made since 0.5.0; they are listed below under "Visible changes since 0.5.0".
 
-- `opo ifc-objects BUILT_ROOT -o OUT_DIR [--schema ifc4x3|ifc4] [--variants] [--free] [ID...]` (CLI only, no API change) writes every built library object as IFC with the engine's volume beside it, so a library can test its objects against the IFC writer with the `opo` it pins. It replaces the `library_ifc` example, which is removed.
 `opo section` now cuts free objects (furniture, fittings: `objects` entries with `at` [x, y] and `angle`, no `wall`), hatched by their own materials. Curved edges, revolutions, unions and differences are drawn too (17 library objects had parts missing before); a part that still cannot be drawn is named on stderr.
 - New recipe step `polyhedron(faces)` and `Body::Polyhedron { faces }` (`#[non_exhaustive]`, so a `match` with a catch-all still compiles): a closed solid of flat faces, each a counter-clockwise loop seen from outside (proposal 0060, opo-rs#369). `opo_recipe::exact::polyhedron_check` refuses a shell that is open, not flat or inward, and `polyhedron_volume` gives the exact volume. It is written to IFC as an `IfcFacetedBrep`. First slice: it is not the body or the cutter of a `difference`. **Do:** build it with your kernel's solid from faces, and sew each loop as given.
 - `opo scene --view above` draws only what an object shows of itself from above: its own underside edges (a stringer or a landing seen through the treads) are hidden, and smooth round parts such as handrails show by their outline. Before, every edge of the object was drawn.
 
-- A wedge of a cone in a wall's `solids` list (proposal 0047, stage 4) may now share space with the straight cuts of the wall (the top face or top line under a roof, the openings): the shared space is taken once and the volume is exact. Before, the entry was refused ("shares space with another cutter"), so a wall with a top face could not take the cone wedge. Nothing changes for files that did not use a wedge.
-- A wall whose body has an arched, pointed or slanted opening now takes a `solids` list (proposal 0047, stage 4 part 2, opo-rs#414). The opening must pass right through the wall's two faces; the engine measures it exactly (its cross-section times the thickness), also in a wall made of several extrusions, and draws the result as the faces of its pieces where they cannot be joined. Before, every entry on such a wall was reported and left out. A wedge of a cone may share space with the wall's top face and openings. Nothing changes for files that did not use a list.
 - Curtain wall members that run into a sloping edge of a face (a gable under a pitched roof) end at the inside face of the boundary member in the library's stick curtain wall (library `curtain-wall-mullion` 0.3.0 passes the end cuts; before, they were cut square and shared up to 65 cm3 with the sloping member). At a ridge, where two sloping edges meet, the member stops square, far enough back to clear both faces (`opo_recipe::grid`: its `trim` is longer than before). Existing curtain walls on faces with sloping edges change in these members; walls with straight edges do not. A face's edges are the middle lines of the boundary members, so the face is set in half a member from the roof, floor and walls.
 - A wall's `solids` list takes a cone wedge (a revolution of a convex profile) as a subtract (proposal 0047, stage 4): exact volume and IFC, drawn as 64 steps to a turn. Before it was refused.
 
