@@ -924,7 +924,17 @@ impl Evaluated<'_> {
     /// (`derive.method` is `project` or `cut_or_project`). An application draws them as thin
     /// lines from the parts of [`Evaluated::plan_cut`], as the plan of one object does.
     pub fn plan_projects(&self, lod: Lod) -> bool {
-        let id = format!("plan.{}", lod_suffix(lod));
+        self.plan_projects_in("plan", lod)
+    }
+
+    /// As [`Evaluated::plan_projects`], for the plan of the floor the object arrives at
+    /// ([`Evaluated::plan_above`]).
+    pub fn plan_above_projects(&self, lod: Lod) -> bool {
+        self.plan_projects_in("plan_above", lod)
+    }
+
+    fn plan_projects_in(&self, prefix: &str, lod: Lod) -> bool {
+        let id = format!("{prefix}.{}", lod_suffix(lod));
         self.object
             .def
             .representation(&id)
@@ -2529,6 +2539,21 @@ pub fn build_scene_with(input: &SceneInput<'_>) -> Result<Scene, Error> {
                 for (area, _) in &mut layer_areas[p.wall] {
                     *area = opo_recipe::joins::difference_exact(area, &foot);
                 }
+                // An opening that does not reach the cut height (a niche or a duct hole high in
+                // the wall) has no footprint there: its footprint at its own mid height is what
+                // the solids of the layers are cut by.
+                let foot_v = match raw_void.as_ref().and_then(opo_recipe::chord::bounds) {
+                    Some((lo, hi)) if foot.0.is_empty() => opo_recipe::host::void_footprint(
+                        &p.object.object.def,
+                        &p.object.ev,
+                        o,
+                        d,
+                        seat,
+                        (lo[2] + hi[2]) / 2.0,
+                    )
+                    .map_err(err)?,
+                    _ => foot.clone(),
+                };
                 match &raw_void {
                     // An opening with notches: each solid is cut from the pieces by itself.
                     Some(Body::Union { of }) if of.len() > 1 => {
@@ -2549,7 +2574,7 @@ pub fn build_scene_with(input: &SceneInput<'_>) -> Result<Scene, Error> {
                                     &mut void_boxes,
                                     &mut through,
                                     p.wall,
-                                    &foot,
+                                    &foot_v,
                                     (o, d),
                                     lo[2] + lift,
                                     hi[2] + lift,
@@ -2589,7 +2614,7 @@ pub fn build_scene_with(input: &SceneInput<'_>) -> Result<Scene, Error> {
                                 &mut void_boxes,
                                 &mut through,
                                 p.wall,
-                                &foot,
+                                &foot_v,
                                 (o, d),
                                 lo[2] + lift,
                                 hi[2] + lift,

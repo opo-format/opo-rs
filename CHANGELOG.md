@@ -17,12 +17,16 @@ A patch for 0.6.0: no change to the Rust API that breaks a build. Go from 0.6.0 
 
 ### Fixed
 
+- `opo scene --view roof` draws the roofs and what stands in them seen from above (eaves, ridges, hips, valleys, roof windows, chimneys). Sections and plans no longer draw a line where two bodies of one smooth surface meet (the joints between steps of a smooth stair underside).
 - Casings of arched and round heads on a curved wall are fitted to the wall again (#432). In 0.6.0 an early return added for speed (#402) stopped them being fitted: the arched double door shared about 2,700 cm³ with its wall. If you use arched or round doors and windows in curved walls, take this version.
 
 ### Visible changes since 0.6.0 (results, not the API)
 
 - Sections: `opo scene` sections show what lies beyond the cut and the objects in walls (#406); a section across a wall cuts the wall above and under an opening (#422); parts of one object in one material are one area (#424); a sheet keeps round walls and solids cut by solids, and names what it leaves out (#419).
 - IFC: parts of a decomposed object (a stair, for example) carry their own materials and named solids (#426); IFC 4 files use the nearest IFC 4 form of classes IFC 4 lacks (#421); the pavilion's walls follow the cone under the rounded roof corners (#415).
+- Sections and cut layers: an opening that does not reach the plan's cut height (a niche or a duct hole high in a wall) now takes its place out of `SceneWall::cut` (the layer solids the cut and the sections use). Before, those solids still filled the opening, so a section hatched inside the hole and `CutPart::volume` was too large by the opening. The layer volumes (`SceneWall::layer_volumes`), the wall's `body` and the IFC export were already right and do not change.
+- Plans: `Evaluated::plan_projects` and `Evaluated::plan_above_projects` say whether a plan also shows the edges below the cut seen from above. The `opo scene` command draws them for free objects (the steps below a stair's break line), and a free object entry with `"plan": "above"` is drawn as seen from the floor it arrives at (proposal 0057). That key is an instruction of the `opo` command's scene file, not of the standard.
+- Plans (`opo scene`): the reflected ceiling plan no longer draws the sides of door and window openings (the wall above them is whole at its cut); an object wholly above the plan's cut (an exit sign over a door) is drawn dashed; the texts of an object's plan (step numbers, `UP`, `DN`) are drawn.
 - Doors and windows hosted in a curtain wall, first slice of proposal 0059 (still a draft; #407). A door or window close to a corner post gives a warning (#420).
 
 ### Added

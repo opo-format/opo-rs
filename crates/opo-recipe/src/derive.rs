@@ -383,7 +383,24 @@ pub fn visible_edges_below(solids: &[&Solid], h: f64) -> Vec<[[f64; 2]; 2]> {
     };
     let tol = 1e-3 + 2.0 * depth.px;
     let mut out = Vec::new();
-    for s in solids {
+    // All the solids as one mesh, so an edge where two bodies meet in a continuous surface (the
+    // underside of the steps of a stair, each a body of its own) is not an edge: the faces of the
+    // two bodies at the seam cancel, as the faces of one body do.
+    let merged = {
+        let mut points = Vec::new();
+        let mut faces = Vec::new();
+        for s in solids {
+            let base = points.len();
+            points.extend(s.points.iter().copied());
+            faces.extend(
+                s.faces
+                    .iter()
+                    .map(|f| [f[0] + base, f[1] + base, f[2] + base]),
+            );
+        }
+        Solid { points, faces }
+    };
+    for s in std::iter::once(&merged) {
         let edges = feature_edges(s, 20.0)
             .into_iter()
             .chain(silhouette_edges(s, 20.0));
@@ -689,6 +706,31 @@ mod tests {
             [3, 4, 7],
         ];
         Solid::new(points, faces)
+    }
+
+    fn slab(x0: f64, x1: f64) -> Solid {
+        let mut c = cube(0.0, 0.0, 1.0);
+        for p in &mut c.points {
+            p[0] = x0 + p[0] * (x1 - x0);
+        }
+        c
+    }
+
+    #[test]
+    fn two_bodies_that_meet_in_one_surface_have_no_edge_at_the_seam() {
+        // Two blocks side by side, as the steps of a stair with a smooth underside: the line
+        // where their tops meet is not an edge.
+        let (a, b) = (slab(0.0, 1.0), slab(1.0, 2.0));
+        let lines = visible_edges_below(&[&a, &b], 10.0);
+        let seam = |l: &[[f64; 2]; 2]| (l[0][0] - 1.0).abs() < 1e-6 && (l[1][0] - 1.0).abs() < 1e-6;
+        assert!(!lines.iter().any(seam), "{lines:?}");
+        // The outline of the two together is still drawn.
+        assert!(lines.iter().any(|l| l.iter().all(|p| p[0].abs() < 1e-6)));
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.iter().all(|p| (p[0] - 2.0).abs() < 1e-6))
+        );
     }
 
     #[test]
