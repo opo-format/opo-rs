@@ -1413,9 +1413,35 @@ fn scene_section(args: &[String]) -> Result<bool, String> {
             Ok((t, (*o).clone()))
         })
         .collect::<Result<Vec<_>, String>>()?;
+    // An object that names its host (`element`, the position of a ceiling or slab in `elements`)
+    // runs with that element's values as its host, so a light or a diffuser sits in the underside
+    // of the ceiling it is placed in (proposal 0048), as in the ceiling plan.
     let free_evals = free_types
         .iter()
-        .map(|t| eval(&lib, &context, t))
+        .map(|t| match t.1.get("element").and_then(|v| v.as_u64()) {
+            None => eval(&lib, &context, t),
+            Some(i) => {
+                let host = elements
+                    .get(i as usize)
+                    .ok_or_else(|| {
+                        format!("an object names element {i}, which is not in the scene")
+                    })?
+                    .provides()
+                    .map_err(|e| e.to_string())?;
+                let obj = |v: Option<&serde_json::Value>| match v {
+                    Some(serde_json::Value::Object(m)) => m.clone(),
+                    _ => Default::default(),
+                };
+                t.0.evaluate_in(
+                    &lib,
+                    &obj(t.1.get("values")),
+                    &obj(t.1.get("inputs")),
+                    Some(&host),
+                    &context,
+                )
+                .map_err(|e| e.to_string())
+            }
+        })
         .collect::<Result<Vec<_>, _>>()?;
     let mut free_regions = Vec::new();
     for (spec, ev) in free_types.iter().map(|t| &t.1).zip(&free_evals) {

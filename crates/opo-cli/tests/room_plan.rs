@@ -162,6 +162,62 @@ fn a_section_cuts_an_object_on_the_floor() {
     );
 }
 
+/// An object that names its host in a section (`element`, a ceiling in `elements`) sits in the
+/// underside of that ceiling, as in the ceiling plan: the drawing differs from the same object
+/// with no host, which sits at the storey height.
+#[test]
+fn a_section_puts_a_light_in_the_ceiling_it_names() {
+    let Some(build) = library_build() else {
+        return;
+    };
+    let section = |host: bool| {
+        let file = std::env::temp_dir().join(format!(
+            "opo-room-sec-host-{}-{host}.json",
+            std::process::id()
+        ));
+        let mut light = json!({
+            "folder": "library/objects/light-fixture", "at": [2.0, 1.5], "angle": 0,
+            "values": {"kind": "downlight"}
+        });
+        if host {
+            light["element"] = json!(0);
+        }
+        let spec = json!({
+            "root": build,
+            "walls": [{
+                "folder": "library/objects/wall-block",
+                "inputs": {"path": [[0.0, 0.0], [4.0, 0.0]]},
+                "values": {"top_mode": "unconnected", "unconnected_height": 2.6}
+            }],
+            "elements": [{
+                "folder": "library/objects/covering-suspended-ceiling",
+                "values": {"height": 2.4},
+                "inputs": {"boundary": [[0.1, 0.1], [3.9, 0.1], [3.9, 2.9], [0.1, 2.9]]}
+            }],
+            "objects": [light],
+        });
+        std::fs::write(&file, spec.to_string()).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_opo"))
+            .arg("section")
+            .arg(&file)
+            .args(["--axis", "y", "--at", "1.5"])
+            .output()
+            .unwrap();
+        std::fs::remove_file(&file).ok();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert_ne!(
+        section(true),
+        section(false),
+        "the light does not sit in the ceiling it names"
+    );
+}
+
 /// A curved or hollow part (the washbasin's bowl is a difference of curved solids) is drawn in
 /// a section, and nothing is left out without being named on stderr.
 #[test]
