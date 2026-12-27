@@ -2533,6 +2533,12 @@ impl Writer {
                 segments.join(",")
             ));
         }
+        // Lines and quadratic curves only (a roof cell with conic ridges): one closed rational
+        // B-spline, exact, because IfcOpenShell cannot read a composite curve with a B-spline
+        // segment as a profile.
+        if let Some(one) = self.merged_quadratic(l, local) {
+            return one;
+        }
         // A loop of one curve (an ellipse, a spline) is that curve: a composite of one segment
         // is valid, but some readers (IfcOpenShell) cannot read a profile made that way.
         if let [c] = l.0.as_slice() {
@@ -2548,6 +2554,70 @@ impl Writer {
                 })
                 .collect();
         self.add(format!("IFCCOMPOSITECURVE(({}),.F.)", segments.join(",")))
+    }
+
+    /// A loop of lines and quadratic NURBS curves (two or more) as one closed rational quadratic
+    /// B-spline: every line becomes a quadratic (its middle point in the middle), the pieces
+    /// share a control point at each joint, where the knot repeats twice (a corner is allowed).
+    /// `None` for a loop with any other degree.
+    fn merged_quadratic(
+        &mut self,
+        l: &Loop,
+        local: &impl Fn([f64; 3]) -> [f64; 2],
+    ) -> Option<String> {
+        if l.0.len() < 2 || l.0.iter().any(|c| c.degree == 0 || c.degree > 2) {
+            return None;
+        }
+        let mut pts: Vec<[f64; 2]> = Vec::new();
+        let mut weights: Vec<f64> = Vec::new();
+        let mut knots: Vec<f64> = Vec::new();
+        for c in &l.0 {
+            let (p, w, k): (Vec<[f64; 2]>, Vec<f64>, Vec<f64>) = if c.degree == 1 {
+                if c.points.len() != 2 {
+                    return None;
+                }
+                let (a, b) = (local(c.points[0]), local(c.points[1]));
+                let (t0, t1) = (c.knots[0], c.knots[c.knots.len() - 1]);
+                (
+                    vec![a, [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0], b],
+                    vec![1.0; 3],
+                    vec![t0, t0, t0, t1, t1, t1],
+                )
+            } else {
+                (
+                    c.points.iter().map(|q| local(*q)).collect(),
+                    c.weights.clone(),
+                    c.knots.clone(),
+                )
+            };
+            if pts.is_empty() {
+                pts = p;
+                weights = w;
+                knots = k;
+            } else {
+                // Shift the knots to continue where the last curve ended; the joint keeps two.
+                let shift = knots[knots.len() - 1] - k[0];
+                knots.pop();
+                knots.extend(k[3..].iter().map(|t| t + shift));
+                pts.extend(p.into_iter().skip(1));
+                weights.extend(w.into_iter().skip(1));
+            }
+        }
+        let (mults, values) = knot_runs(&knots);
+        let cp: Vec<String> = pts.iter().map(|q| self.point2(*q)).collect();
+        let mults: Vec<String> = mults.iter().map(|m| m.to_string()).collect();
+        let values: Vec<String> = values.iter().map(|k| real(*k)).collect();
+        let head = format!(
+            "2,({}),.UNSPECIFIED.,.T.,.F.,({}),({}),.UNSPECIFIED.",
+            cp.join(","),
+            mults.join(","),
+            values.join(",")
+        );
+        let weights: Vec<String> = weights.iter().map(|w| real(*w)).collect();
+        Some(self.add(format!(
+            "IFCRATIONALBSPLINECURVEWITHKNOTS({head},({}))",
+            weights.join(",")
+        )))
     }
 
     /// One NURBS curve in profile coordinates.
@@ -4807,6 +4877,36 @@ mod tests {
         }]);
         assert!(f.contains("IFCRATIONALBSPLINECURVEWITHKNOTS("), "{f}");
         assert!(!f.contains("IFCCOMPOSITECURVE("), "{f}");
+    }
+
+    #[test]
+    fn a_profile_of_lines_and_conics_is_one_closed_spline() {
+        // A roof cell: two lines and a parabola between their ends. IfcOpenShell cannot read a
+        // composite curve with a B-spline segment as a profile, so the loop is one curve.
+        let conic = NurbsCurve {
+            degree: 2,
+            knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            points: vec![[4.5, 0.0, 0.0], [3.6, 0.9, 0.0], [2.8, 2.8, 0.0]],
+            weights: vec![1.0, 1.0, 1.0],
+        };
+        let outer = Loop(vec![
+            NurbsCurve::line([0.0, 0.0, 0.0], [4.5, 0.0, 0.0]),
+            conic,
+            NurbsCurve::line([2.8, 2.8, 0.0], [0.0, 0.0, 0.0]),
+        ]);
+        let f = file_of(&[Body::Extrusion {
+            outer,
+            holes: Vec::new(),
+            direction: [0.0, 0.0, 1.0],
+        }]);
+        assert_eq!(
+            f.matches("IFCRATIONALBSPLINECURVEWITHKNOTS(").count(),
+            1,
+            "{f}"
+        );
+        assert!(!f.contains("IFCCOMPOSITECURVE("), "{f}");
+        // Seven control points, the corners with the knot twice: (3,2,2,3).
+        assert!(f.contains(",.T.,.F.,(3,2,2,3),("), "{f}");
     }
 
     #[test]
