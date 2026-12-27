@@ -7,6 +7,7 @@
 //! void that passes through it a hole. A void outside a layer takes nothing from it.
 
 use opo_recipe::exact::{Body, Profile};
+use serde_json::Value as Json;
 
 use crate::{AreaPlacement, Error, Lod, SceneElement, SceneObject, cut_from, err};
 
@@ -22,6 +23,27 @@ pub(crate) fn place(
     host: &mut SceneElement,
     lod: Lod,
 ) -> Result<SceneObject, Error> {
+    // The checks of the object's rules that do not hold at its place in the roof. One of
+    // error severity leaves the object out and the roof uncut: its solids would be nonsense.
+    let mut failed = Vec::new();
+    let mut refused = false;
+    if a.frame.is_some() {
+        for c in a.object.object().definition().checks() {
+            if matches!(a.object.value(&c.expr), Ok(Json::Bool(false))) {
+                refused |= matches!(c.severity, opo_model::Severity::Error);
+                failed.push(c.message.clone());
+            }
+        }
+    }
+    if refused {
+        return Ok(SceneObject {
+            parts: Vec::new(),
+            symbols: Vec::new(),
+            plan_cut: Vec::new(),
+            void: None,
+            warnings: failed,
+        });
+    }
     let (sin, cos) = a.angle.to_radians().sin_cos();
     let (at, lift) = (a.at, a.elevation);
     let m = a.frame.as_ref().map(|f| f.matrix(a.angle));
@@ -71,7 +93,7 @@ pub(crate) fn place(
         .collect();
     // A curtain wall (proposal 0059) is not cut by the object's void: its hole is in its
     // grid, from the object's main opening.
-    let mut warnings = Vec::new();
+    let mut warnings = failed;
     if let Some(void) = void.as_ref().filter(|_| host.class != "IfcCurtainWall") {
         if a.frame.is_some() {
             if let Some(why) = roof_refusal(a, void) {

@@ -250,3 +250,44 @@ fn an_object_drawn_for_a_wall_is_turned_into_the_face_not_mirrored() {
         assert!(z[2] > 0.0 && y[2] > 0.0);
     }
 }
+
+#[test]
+fn an_object_whose_check_fails_in_a_roof_face_is_left_out_with_its_message() {
+    let Some(build) = build() else { return };
+    let folder = build.join("library/objects/vent-pipe");
+    if !folder.exists() {
+        return;
+    }
+    let lib = Library::new(&build);
+    let roof = lib
+        .load(&build.join("library/objects/roof-pitched"))
+        .unwrap();
+    let pipe = lib.load(&folder).unwrap();
+    let r = roof
+        .evaluate(&lib, &gable(30.0), &boundary(), None)
+        .unwrap();
+    let gross = r.value("roof_volume").unwrap().as_f64().unwrap();
+    let f = roof_frame(&r, RoofFace::Edge(1), 1.8, 2.4, true).unwrap();
+    // A collar narrower than the pipe: the object's own rule `collar_fits` fails (error).
+    let bad = pipe
+        .evaluate(
+            &lib,
+            &map(json!({"collar_width": 0.1})),
+            &Map::new(),
+            Some(&f.provides()),
+        )
+        .unwrap();
+    let s = scene_of(&r, &[AreaPlacement::in_roof(&bad, 0, f.clone())]);
+    assert!(s.objects[0].parts.is_empty());
+    assert!(s.objects[0].warnings[0].contains("collar"));
+    // The roof is left whole.
+    near(s.elements[0].body.volume(), gross, 1e-9);
+    // With a good collar the pipe is placed and the roof is cut.
+    let good = pipe
+        .evaluate(&lib, &Map::new(), &Map::new(), Some(&f.provides()))
+        .unwrap();
+    let s = scene_of(&r, &[AreaPlacement::in_roof(&good, 0, f)]);
+    assert!(s.objects[0].warnings.is_empty());
+    assert!(!s.objects[0].parts.is_empty());
+    assert!(s.elements[0].body.volume() < gross);
+}
