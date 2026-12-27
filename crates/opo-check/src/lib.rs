@@ -402,6 +402,16 @@ fn structure(
 /// are entered by key, lists by the `name` or `id` of an element, and a list of strings (the
 /// `options` of a choice) by the string itself.
 pub fn provenance_names_value(attrs: &Map<String, Json>, path: &str) -> bool {
+    // Of a material only the density, the thermal conductivity and the colour take a source
+    // (proposal 0071): `materials.<id>.<field>`.
+    if let Some(rest) = path.strip_prefix("materials.") {
+        let field = rest.rsplit('.').next().unwrap_or_default();
+        if rest.matches('.').count() != 1
+            || !["density", "thermal_conductivity", "colour"].contains(&field)
+        {
+            return false;
+        }
+    }
     opo_model::check_provenance_path(path).is_ok() && provenance_target(attrs, path).is_some()
 }
 

@@ -594,6 +594,15 @@ pub fn compile(
                 .materials
                 .get(id)
                 .ok_or_else(|| err(format!("material '{id}' is not in styles/materials.yaml")))?;
+            // The source and status of a density, a thermal conductivity or a colour go to
+            // `opo::provenance` at `materials.<id>.<field>`; the material keeps the plain
+            // value (proposal 0071).
+            let mut m = m.clone();
+            for field in ["density", "thermal_conductivity", "colour"] {
+                if let Some(x) = m.get_mut(field) {
+                    strip(x, &format!("materials.{id}.{field}"), &mut prov)?;
+                }
+            }
             mats.insert(id.clone(), m.clone());
             for role in ["cut", "surface"] {
                 if let Some(h) = m
@@ -844,6 +853,35 @@ mod tests {
             let mut b = bad;
             assert!(strip(&mut b, "p", &mut Map::new()).is_err());
         }
+    }
+
+    #[test]
+    fn a_materials_density_and_colour_may_give_their_source() {
+        // Proposal 0071: the material keeps the plain value; the source goes to provenance.
+        let mut prov = Map::new();
+        let mut m = json!({
+            "label": "Steel", "cut": {"hatch": "steel"},
+            "colour": {"value": "#4a4f57", "status": "illustrative", "note": "A grey."},
+            "density": {"value": 7850, "source": "en-10027", "status": "typical", "note": "Steel."},
+            "thermal_conductivity": 50.0
+        });
+        for field in ["density", "thermal_conductivity", "colour"] {
+            strip(
+                m.get_mut(field).unwrap(),
+                &format!("materials.steel.{field}"),
+                &mut prov,
+            )
+            .unwrap();
+        }
+        assert_eq!(m["density"], json!(7850));
+        assert_eq!(m["colour"], json!("#4a4f57"));
+        assert_eq!(m["thermal_conductivity"], json!(50.0));
+        assert_eq!(prov.len(), 2);
+        assert_eq!(prov["materials.steel.density"]["source"], json!("en-10027"));
+        assert_eq!(
+            prov["materials.steel.colour"]["status"],
+            json!("illustrative")
+        );
     }
 
     #[test]
