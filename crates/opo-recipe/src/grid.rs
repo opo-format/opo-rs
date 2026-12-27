@@ -50,11 +50,53 @@ struct Run {
     up: V3,
     length: f64,
     normal: V3,
+    /// Set on a run along an arc: u is then the arc length (proposal 0069).
+    arc: Option<ArcRun>,
+}
+
+/// An arc in plan: `(cx, cy) + radius (cos a, sin a)` with `a = a0 + sign s / radius`.
+#[derive(Debug, Clone, Copy)]
+struct ArcRun {
+    cx: f64,
+    cy: f64,
+    radius: f64,
+    a0: f64,
+    sign: f64,
 }
 
 impl Run {
     fn at(&self, s: f64, t: f64) -> V3 {
-        add(self.origin, add(mul(self.dir, s), mul(self.up, t)))
+        match &self.arc {
+            None => add(self.origin, add(mul(self.dir, s), mul(self.up, t))),
+            Some(a) => {
+                let ang = a.a0 + a.sign * s / a.radius;
+                [
+                    a.cx + a.radius * ang.cos(),
+                    a.cy + a.radius * ang.sin(),
+                    self.origin[2] + self.up[2] * t,
+                ]
+            }
+        }
+    }
+
+    /// The direction of u at `s` (the tangent on an arc).
+    fn dir_at(&self, s: f64) -> V3 {
+        match &self.arc {
+            None => self.dir,
+            Some(a) => {
+                let ang = a.a0 + a.sign * s / a.radius;
+                [-a.sign * ang.sin(), a.sign * ang.cos(), 0.0]
+            }
+        }
+    }
+
+    /// The front normal of the chord from `s0` to `s1` (the run's normal on a straight run).
+    fn chord_normal(&self, s0: f64, s1: f64) -> V3 {
+        if self.arc.is_none() {
+            return self.normal;
+        }
+        let (a, b) = (self.at(s0, 0.0), self.at(s1, 0.0));
+        unit([b[1] - a[1], -(b[0] - a[0]), 0.0])
     }
 }
 
@@ -323,8 +365,11 @@ fn surface_of(surface: &Value) -> Result<Surface, Error> {
     if lean <= -80.0 || lean >= 80.0 {
         return Err(op("lean must be between -80 and 80 degrees"));
     }
+    if let Value::Context(_) = baseline {
+        return curve_surface(baseline, base, top, lean);
+    }
     let Value::List(pts) = baseline else {
-        return Err(op("baseline must be a list of points"));
+        return Err(op("baseline must be a list of points or a curve"));
     };
     let p: Vec<[f64; 2]> = pts
         .iter()
@@ -359,6 +404,7 @@ fn surface_of(surface: &Value) -> Result<Surface, Error> {
             up,
             length: len,
             normal: unit(cross(dir, up)),
+            arc: None,
         });
     }
     Ok(Surface {
@@ -367,6 +413,86 @@ fn surface_of(surface: &Value) -> Result<Surface, Error> {
         poly: None,
         level_scale: 1.0 / cos,
         hole_scale: 1.0 / cos,
+    })
+}
+
+/// A surface over a baseline given as a curve of lines and arcs (proposal 0069).
+fn curve_surface(baseline: &Value, base: f64, top: f64, lean: f64) -> Result<Surface, Error> {
+    use opo_feel::curve::{Curve, Piece};
+    if lean != 0.0 {
+        return Err(op("lean needs a baseline of one straight segment"));
+    }
+    let curve = Curve::from_value(baseline, false).map_err(op)?;
+    if curve.closed {
+        return Err(op(
+            "a curved baseline must be open (a closed one is not supported yet)",
+        ));
+    }
+    let up = [0.0, 0.0, 1.0];
+    let mut runs: Vec<Run> = Vec::new();
+    for (k, piece) in curve.pieces.iter().enumerate() {
+        match piece {
+            Piece::Line { a, b } => {
+                let d = [b[0] - a[0], b[1] - a[1], 0.0];
+                let len = norm(d);
+                if len < EPSILON {
+                    return Err(op("baseline has a zero-length segment"));
+                }
+                let dir = unit(d);
+                runs.push(Run {
+                    origin: [a[0], a[1], base],
+                    dir,
+                    up,
+                    length: len,
+                    normal: unit(cross(dir, up)),
+                    arc: None,
+                });
+            }
+            Piece::Arc(a) => {
+                let (a0, sweep) = a.plan_angles();
+                if a.sweep > std::f64::consts::PI + 1e-9 {
+                    return Err(op(format!(
+                        "piece {} of the baseline is an arc of more than 180 degrees; give it as two arcs",
+                        k + 1
+                    )));
+                }
+                let sign = if sweep >= 0.0 { 1.0 } else { -1.0 };
+                let arc = ArcRun {
+                    cx: a.c[0],
+                    cy: a.c[1],
+                    radius: a.r,
+                    a0,
+                    sign,
+                };
+                let mut run = Run {
+                    origin: [a.at_angle(0.0)[0], a.at_angle(0.0)[1], base],
+                    dir: [0.0; 3],
+                    up,
+                    length: a.r * a.sweep,
+                    normal: [0.0; 3],
+                    arc: Some(arc),
+                };
+                run.dir = run.dir_at(0.0);
+                run.normal = unit(cross(run.dir, up));
+                runs.push(run);
+            }
+            Piece::Spline(_) => {
+                return Err(op(format!(
+                    "piece {} of the baseline is a spline; only lines and arcs are supported",
+                    k + 1
+                )));
+            }
+        }
+    }
+    if runs.is_empty() {
+        return Err(op("baseline needs at least one piece"));
+    }
+    Ok(Surface {
+        runs,
+        height: top - base,
+        poly: None,
+        level_scale: 1.0,
+        hole_scale: 1.0,
     })
 }
 
@@ -449,6 +575,7 @@ fn face_surface(face: &Value) -> Result<Surface, Error> {
             up: v,
             length: w,
             normal: n,
+            arc: None,
         }],
         height: h,
         poly: (!rectangle).then_some(flat),
@@ -774,7 +901,8 @@ impl Grid {
         let hl = hole_lines.and_then(|h| HoleLines::read(h, &runs, hole_scale));
         for (r, run) in runs.iter().enumerate() {
             let (mut lines, mut bays) = read_layout(&opo_feel::layout(run.length, u))?;
-            if let Some(h) = &hl {
+            // Holes are not placed on an arc run in this version (proposal 0069 §5).
+            if let Some(h) = hl.as_ref().filter(|_| run.arc.is_none()) {
                 for (a, b) in h.dropped(r) {
                     remove_lines_inside(&mut lines, &mut bays, a, b);
                 }
@@ -787,15 +915,57 @@ impl Grid {
                     continue; // the corner line, already added as the end of the last run
                 }
                 let end_of_run = k == lines.len() - 1;
+                let smooth = end_of_run && r < last && {
+                    // Where the tangent does not change (a line running into an arc, or two
+                    // arcs) there is no corner and no corner post (proposal 0069).
+                    let t1 = run.dir_at(run.length);
+                    let t2 = runs[r + 1].dir_at(0.0);
+                    (run.arc.is_some() || runs[r + 1].arc.is_some())
+                        && dot(t1, t2) > 0.0
+                        && norm(cross(t1, t2)) < (0.1f64).to_radians().sin()
+                };
                 let cls = if (k == 0 && r == 0) || (end_of_run && r == last) {
                     "border".to_string()
+                } else if smooth {
+                    "division".to_string()
                 } else if end_of_run {
                     "corner".to_string()
                 } else {
                     cls.clone()
                 };
                 let normal = if end_of_run && r < last {
-                    unit(add(run.normal, runs[r + 1].normal))
+                    // The bisector of the last chord of this run and the first of the next
+                    // (the normals themselves on a straight run).
+                    let before = bays
+                        .last()
+                        .map_or(run.normal, |b| run.chord_normal(b.0, b.1));
+                    let nx = &runs[r + 1];
+                    let first = if nx.arc.is_some() {
+                        let (n0, _) = read_layout(&opo_feel::layout(nx.length, u))
+                            .map(|(l, _)| (l.get(1).map_or(nx.length, |x| x.0), ()))?;
+                        nx.chord_normal(0.0, n0)
+                    } else {
+                        nx.normal
+                    };
+                    unit(add(before, first))
+                } else if let Some(b) = bays
+                    .iter()
+                    .find(|b| (b.1 - at).abs() < 1e-9)
+                    .zip(bays.iter().find(|b| (b.0 - at).abs() < 1e-9))
+                {
+                    if run.arc.is_some() {
+                        unit(add(
+                            run.chord_normal(b.0.0, b.0.1),
+                            run.chord_normal(b.1.0, b.1.1),
+                        ))
+                    } else {
+                        run.normal
+                    }
+                } else if run.arc.is_some() {
+                    let e = bays
+                        .iter()
+                        .find(|b| (b.0 - at).abs() < 1e-9 || (b.1 - at).abs() < 1e-9);
+                    e.map_or(run.normal, |b| run.chord_normal(b.0, b.1))
                 } else {
                     run.normal
                 };
@@ -885,7 +1055,8 @@ impl Grid {
                     cls: cls.into(),
                     start: [0.0; 3],
                     end: [0.0; 3],
-                    normal: self.runs[self.columns[c].run].normal,
+                    normal: self.runs[self.columns[c].run]
+                        .chord_normal(self.columns[c].s0, self.columns[c].s1),
                     trim_start: 0.0,
                     trim_end: 0.0,
                     start_cut_normal: [0.0; 3],
@@ -1057,6 +1228,33 @@ impl Grid {
                 (o.clone(), s1 - s0, t1 - t0, o[0])
             }
         };
+        // On an arc run a flat cell spans the chord between its two posts (proposal 0069).
+        let on_arc = run.arc.is_some() && c.shape.is_none();
+        let chord = if on_arc {
+            norm(sub(outline[1], outline[0]))
+        } else {
+            0.0
+        };
+        let (width, x_axis, cell_normal) = if on_arc {
+            (
+                chord,
+                unit(sub(outline[1], outline[0])),
+                run.chord_normal(s0, s1),
+            )
+        } else {
+            (width, run.dir, run.normal)
+        };
+        let sagitta = match (&run.arc, on_arc) {
+            (Some(a), true) => {
+                let half = (s1 - s0) / a.radius / 2.0;
+                a.radius * (1.0 - half.cos())
+            }
+            _ => 0.0,
+        };
+        let bay_angle = match (&run.arc, on_arc) {
+            (Some(a), true) => ((s1 - s0) / a.radius).to_degrees(),
+            _ => 0.0,
+        };
         let area = match &c.shape {
             Some(sh) => poly::area(sh),
             None => width * height,
@@ -1090,9 +1288,13 @@ impl Grid {
             ("height", Value::Number(height)),
             ("area", Value::Number(area)),
             ("origin", v3(origin)),
-            ("x_axis", v3(run.dir)),
+            ("x_axis", v3(x_axis)),
             ("y_axis", v3(run.up)),
-            ("normal", v3(run.normal)),
+            ("normal", v3(cell_normal)),
+            ("chord", Value::Number(chord)),
+            ("sagitta", Value::Number(sagitta)),
+            ("bay_angle", Value::Number(bay_angle)),
+            ("arc_length", Value::Number(s1 - s0)),
             ("segments", Value::List(ids.iter().map(|i| s(i)).collect())),
             ("component", c.component.clone()),
             ("empty", Value::Bool(c.empty)),
@@ -1156,6 +1358,9 @@ impl Grid {
     }
 
     fn rule_supports(&self, r: usize, rule: &Value) -> Option<Vec<Support>> {
+        if self.runs.get(r)?.arc.is_some() {
+            return None;
+        }
         let direction: &'static str = match text(rule, "direction")?.as_str() {
             "upright" => "upright",
             "level" => "level",
@@ -1622,6 +1827,9 @@ impl Grid {
         let [run] = touched.as_slice() else {
             return None;
         };
+        if self.runs[*run].arc.is_some() {
+            return None;
+        }
         let local: Vec<P2> = pts.iter().map(|q| [q[0] - offset[*run], q[1]]).collect();
         let height = self.vlines.last()?.t;
         let raw = holes::polygon(&local);
@@ -2619,6 +2827,56 @@ mod tests {
         let b = mitre_normal([0.0, 1.0], [1.0, 0.0], 0.04, 0.04);
         let h = std::f64::consts::FRAC_1_SQRT_2;
         assert!((b[0] - h).abs() < 1e-9 && (b[1] - h).abs() < 1e-9, "{b:?}");
+    }
+
+    /// A quarter circle of radius 6 m (proposal 0069): the grid runs along the arc length.
+    const QUARTER: &str = "{baseline: {start: [6, 0], segments: [{arc: {through: [4.242640687119285, 4.242640687119285], to: [0, 6]}}]}, base: 0, top: 3}";
+
+    #[test]
+    fn a_curtain_wall_on_an_arc_has_bays_along_the_arc_and_flat_cells() {
+        let u = r#"{pattern: [{size: 1.2, flexible: true}], distribution: "best_division"}"#;
+        let v = r#"{pattern: [{size: 3}], distribution: "count"}"#;
+        let g = grid(QUARTER, u, v);
+        let value = g.value();
+        let cells = match field(&value, "cells") {
+            Some(Value::List(l)) => l.clone(),
+            _ => panic!(),
+        };
+        let arc = 6.0 * std::f64::consts::FRAC_PI_2;
+        assert_eq!(cells.len(), 24, "8 bays of about 1.2 m, 3 rows");
+        let bay = arc / 8.0;
+        let theta = bay / 6.0;
+        for c in &cells {
+            let chord = num(field(c, "chord").unwrap()).unwrap();
+            let sag = num(field(c, "sagitta").unwrap()).unwrap();
+            assert!(
+                (chord - 2.0 * 6.0 * (theta / 2.0).sin()).abs() < 1e-9,
+                "{chord}"
+            );
+            assert!(
+                (sag - 6.0 * (1.0 - (theta / 2.0).cos())).abs() < 1e-9,
+                "{sag}"
+            );
+            assert!(
+                (num(field(c, "bay_angle").unwrap()).unwrap() - theta.to_degrees()).abs() < 1e-9
+            );
+            assert!((num(field(c, "width").unwrap()).unwrap() - chord).abs() < 1e-9);
+        }
+        // The posts stand radially: the normal of the first post is along (cos a, sin a).
+        let segs = match field(&value, "segments") {
+            Some(Value::List(l)) => l.clone(),
+            _ => panic!(),
+        };
+        let post = segs
+            .iter()
+            .find(|x| text(x, "id").as_deref() == Some("v1.0"))
+            .unwrap();
+        let n = point(field(post, "normal").unwrap()).unwrap();
+        let a = theta;
+        assert!(
+            (n[0] - a.cos()).abs() < 1e-9 && (n[1] - a.sin()).abs() < 1e-9,
+            "{n:?}"
+        );
     }
 
     #[test]

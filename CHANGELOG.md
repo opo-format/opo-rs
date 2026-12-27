@@ -8,6 +8,8 @@ For a longer walk through a move, see [upgrading-the-engine.md](https://github.c
 
 ## Unreleased
 
+**Curtain walls on arcs (proposal 0069, first part).** The `baseline` of a `grid` surface may be a curve of lines and arcs (each arc at most 180 degrees). The layout runs along the arc length; every cell on an arc is a flat pane between its two posts and reports `chord`, `sagitta`, `bay_angle` and `arc_length`; posts stand radially (a post at a smooth junction takes the bisector of the line and the first chord, one quarter of a bay turn); a smooth junction gets no corner post; holes and supports are not placed on an arc run. A baseline of points is unchanged.
+
 **Dashed outlines fit each ring (#512).** A dashed closed outline (a small circle or box above the plan's cut) is a whole number of dash periods, so it reads as an evenly dashed shape. Drawing only.
 
 **Sections: lines on thin parts (#511).** The outline of a section is never wider than a fifth of the thinnest cut part, so a thin board is not a black bar at a large scale. Drawing only.
