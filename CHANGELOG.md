@@ -8,6 +8,7 @@ For a longer walk through a move, see [upgrading-the-engine.md](https://github.c
 
 ## Unreleased
 
+- Curtain walls drawn on a face (a gable or a sloping top): where a sloping head meets a jamb of another width, the joint is now a true mitre through the outer corner. Before, the cut was the bisector of the centre lines and left a step of a few millimetres when the widths differ (the library default: 50 mm head, 30 mm jamb). Equal widths and the apex of a gable are unchanged. No API change.
 - `Body::SpiralStep` and the recipe step `spiral_step` (proposal 0063): a ring sector with a flat top and a helical underside, exact volume, IFC as the screw solid less a half-space. `Body` is open-ended, so applications that match it need a wildcard arm and should name a part they cannot build. Sections and plans of a scene draw the steps behind the cut too, with the underside as one smooth surface.
 
 ## 0.6.1
@@ -39,6 +40,7 @@ Upgrade from 0.5.0 straight to this version: the move is described, with before 
 
 - An object placed in a roof face now answers for the checks of its own rules: every check that does not hold at its place is a warning on the object, and one of error severity leaves the object out and the roof uncut. Before, a check was only reported for objects in walls.
 - An object in a roof face reads two more values from it: `run_up` and `run_down`, the distances along the slope from its place to the upper edge (ridge, hip or valley) and to the lower edge (eaves) of the face (proposal 0061 §3). Nothing else changes.
+- A vertical object (`host.direction: vertical`) in a roof whose opening stops below the top of the roof over its place now gives a warning that names the object (`SceneObject::warnings`).
 - `opo section` of a scene cuts the host of objects placed in a roof, slab or covering (`element` objects, `face`/`face_at`), as `opo exact` does.
 - Objects in a face of a pitched roof (proposal 0061): `roof_frame` gives the frame of a face by edge number or plan point, `up` and `along`; `AreaPlacement::in_roof` places a roof window (square to the slope) or a vertical object on the roof; the roof is cut by the object's void, oblique or upright, with a warning that names the object and the edge when the opening crosses an edge (`SceneObject::warnings`). An object standing where it is cuts the roof as any other object does. In IFC a roof window fills its opening, a chimney or pipe that passes through only gets it (`host.direction: vertical`). `opo exact` reads `face`, `face_at`, `up`, `along`.
 - `opo ifc-objects BUILT_ROOT -o OUT_DIR [--schema ifc4x3|ifc4] [--variants] [--free] [ID...]` (CLI only, no API change) writes every built library object as IFC with the engine's volume beside it, so a library can test its objects against the IFC writer with the `opo` it pins. It replaces the `library_ifc` example, which is removed.

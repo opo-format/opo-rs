@@ -103,6 +103,10 @@ pub(crate) fn place(
             }
         } else {
             cut_host(a, host, void)?;
+            // A chimney or pipe that stands where it is must reach the top of the roof.
+            if let Some(why) = short_void(a, host, void) {
+                warnings.push(why);
+            }
         }
     }
     Ok(SceneObject {
@@ -350,4 +354,47 @@ fn framed_footprint(
         }
     }
     Ok(out)
+}
+
+/// A void of a vertical object (`host.direction: vertical`) in a roof that stops below the
+/// roof over its own plan: the hole is then not through, which is almost never meant
+/// (proposal 0061). The warning names the object.
+fn short_void(a: &AreaPlacement<'_, '_>, host: &SceneElement, void: &Body) -> Option<String> {
+    if host.class != "IfcRoof" {
+        return None;
+    }
+    let vertical = a
+        .object
+        .object
+        .def
+        .host
+        .as_ref()
+        .and_then(|h| h.extra.get("direction"))
+        .and_then(|d| d.as_str())
+        == Some("vertical");
+    if !vertical {
+        return None;
+    }
+    let (lo, hi) = opo_recipe::chord::bounds(void)?;
+    // Everything over the void's plan, above where it stops.
+    let probe = Body::cuboid([lo[0], lo[1], hi[2]], [hi[0], hi[1], hi[2] + 100.0]);
+    let above: f64 = host
+        .layers
+        .iter()
+        .filter(|l| l.volume > 0.0)
+        .map(|l| {
+            let kept = cut_from(l.body.clone(), probe.clone());
+            (l.body.volume() - kept.volume()).max(0.0)
+        })
+        .sum();
+    if above <= 1e-6 {
+        return None;
+    }
+    let who = a
+        .label
+        .clone()
+        .unwrap_or_else(|| a.object.object.def.object.name.clone());
+    Some(format!(
+        "{who}: its opening stops below the top of the roof over its place, so the roof is not cut through; it must reach the highest point of the roof there"
+    ))
 }

@@ -252,6 +252,39 @@ fn an_object_drawn_for_a_wall_is_turned_into_the_face_not_mirrored() {
 }
 
 #[test]
+fn a_chimney_void_that_stops_below_the_roof_warns() {
+    let Some(build) = build() else { return };
+    let lib = Library::new(&build);
+    let roof = lib
+        .load(&build.join("library/objects/roof-pitched"))
+        .unwrap();
+    let chim = lib
+        .load(&build.join("library/objects/chimney-fireplace"))
+        .unwrap();
+    let r = roof
+        .evaluate(&lib, &gable(30.0), &boundary(), None)
+        .unwrap();
+    let host = r.provides().unwrap();
+    for (rise, warns) in [(1.0, true), (2.1, false)] {
+        let c = chim
+            .evaluate(
+                &lib,
+                &map(json!({"rise": rise, "height_above_roof": 0.9, "fireplace": "none"})),
+                &Map::new(),
+                Some(&host),
+            )
+            .unwrap();
+        let s = scene_of(&r, &[AreaPlacement::new(&c, 0, [7.5, 2.7])]);
+        assert_eq!(
+            !s.objects[0].warnings.is_empty(),
+            warns,
+            "{rise}: {:?}",
+            s.objects[0].warnings
+        );
+    }
+}
+
+#[test]
 fn an_object_whose_check_fails_in_a_roof_face_is_left_out_with_its_message() {
     let Some(build) = build() else { return };
     let folder = build.join("library/objects/vent-pipe");
