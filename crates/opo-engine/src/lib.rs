@@ -1667,6 +1667,20 @@ impl Evaluated<'_> {
         Ok(opo_recipe::chord::on_chord_plane(&self.provides()?, chord))
     }
 
+    /// The values this wall provides to an object placed at distance `at` along its path,
+    /// with its curvature there (proposal 0073): `radius`, `face_front_radius` and
+    /// `face_back_radius`, signed (positive when the wall bends towards the object's front),
+    /// and `null` where the wall is straight. Pass the result as the host when evaluating
+    /// the object, so that it can refuse or change shape on a curve.
+    pub fn provides_hosted(&self, at: f64) -> Result<Map<String, Json>, Error> {
+        let plan = opo_recipe::joins::WallPlan::from_evaluation(&self.ev).map_err(err)?;
+        Ok(opo_recipe::chord::with_curvature(
+            &self.provides()?,
+            plan.curve.as_ref(),
+            at,
+        ))
+    }
+
     /// The values a host (a wall) provides to the objects placed in it (proposal 0004).
     pub fn provides(&self) -> Result<Map<String, Json>, Error> {
         opo_recipe::host::provides(&self.object.def, &self.ev).map_err(err)

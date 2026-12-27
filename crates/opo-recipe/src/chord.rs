@@ -99,6 +99,56 @@ pub fn chord(curve: &Curve, at: f64, width: f64) -> Result<Chord, Error> {
     })
 }
 
+/// The radius of the wall's location line at distance `at` along `curve`, with a sign
+/// (proposal 0073): positive when the line bends towards the object's front (the left of the
+/// direction of travel, so the centre of the arc is on the front side), negative when it bends
+/// away. `None` where the wall is straight there, or on a piece that is not a circular arc.
+pub fn radius_at(curve: &Curve, at: f64) -> Option<f64> {
+    let mut start = 0.0;
+    let last = curve.pieces.len().checked_sub(1)?;
+    for (i, piece) in curve.pieces.iter().enumerate() {
+        let len = piece.length();
+        if at <= start + len || i == last {
+            return match piece {
+                Piece::Arc(a) => {
+                    // `e2` is a quarter turn from `e1` in the direction of travel: the turn is
+                    // to the left (centre on the left) when e1 x e2 points up.
+                    let turn = a.e1[0] * a.e2[1] - a.e1[1] * a.e2[0];
+                    Some(if turn >= 0.0 { a.r } else { -a.r })
+                }
+                _ => None,
+            };
+        }
+        start += len;
+    }
+    None
+}
+
+/// The host's values with the curvature of the wall at distance `at` (proposal 0073):
+/// `radius` of the location line, `face_front_radius` and `face_back_radius` of the finished
+/// faces, all with the sign of [`radius_at`], and `null` where the wall is straight. `curve`
+/// is the wall's curve, `None` for a wall of straight legs only.
+pub fn with_curvature(
+    host: &Map<String, Json>,
+    curve: Option<&Curve>,
+    at: f64,
+) -> Map<String, Json> {
+    let mut out = host.clone();
+    let radius = curve.and_then(|c| radius_at(c, at));
+    let g = |k: &str| host.get(k).and_then(Json::as_f64).unwrap_or(0.0);
+    let value = |r: Option<f64>| r.map_or(Json::Null, Json::from);
+    out.insert("radius".into(), value(radius));
+    out.insert(
+        "face_front_radius".into(),
+        value(radius.map(|r| r - g("face_front"))),
+    );
+    out.insert(
+        "face_back_radius".into(),
+        value(radius.map(|r| r + g("face_back"))),
+    );
+    out
+}
+
 /// The host's values with every offset measured from the chord plane at the middle of the
 /// chord instead of from the path (proposal 0013 §4, point 5): `face_front`, `core_front`,
 /// `y_max` and `y_min` move by the signed sagitta, `face_back` and `core_back` the other way.
@@ -769,6 +819,29 @@ pub fn bounds(body: &Body) -> Option<([f64; 3], [f64; 3])> {
 mod tests {
     use super::*;
     use opo_feel::{Scope, eval_str};
+
+    #[test]
+    fn the_host_gives_a_signed_radius_and_null_on_a_straight_wall() {
+        // `quarter(r, true)` turns left (ccw): the centre is on the front side.
+        let host: Map<String, Json> = serde_json::from_value(
+            serde_json::json!({"face_front": 0.1, "face_back": 0.15, "thickness": 0.25}),
+        )
+        .unwrap();
+        let left = with_curvature(&host, Some(&quarter(5.0, true)), 3.0);
+        assert_eq!(left["radius"], serde_json::json!(5.0));
+        assert_eq!(left["face_front_radius"], serde_json::json!(4.9));
+        assert_eq!(left["face_back_radius"], serde_json::json!(5.15));
+        // The same wall the other way round: the centre is behind, every value is negative.
+        let right = with_curvature(&host, Some(&quarter(5.0, false)), 3.0);
+        assert_eq!(right["radius"], serde_json::json!(-5.0));
+        assert_eq!(right["face_front_radius"], serde_json::json!(-5.1));
+        assert_eq!(right["face_back_radius"], serde_json::json!(-4.85));
+        // A straight wall: null.
+        let straight = with_curvature(&host, None, 1.0);
+        for k in ["radius", "face_front_radius", "face_back_radius"] {
+            assert!(straight[k].is_null(), "{k}");
+        }
+    }
 
     #[test]
     fn the_opening_strip_has_the_chords_parallel_sides() {

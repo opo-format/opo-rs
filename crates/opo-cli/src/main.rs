@@ -641,6 +641,13 @@ fn walls(args: &[String]) -> Result<bool, String> {
             .get(wall)
             .ok_or_else(|| format!("an object names wall {wall}, which is not in the scene"))?;
         let provided = opo_recipe::host::provides(wdef, wev).map_err(|e| e.to_string())?;
+        // The wall's curvature where the object stands (proposal 0073).
+        let provided = {
+            let plan =
+                opo_recipe::joins::WallPlan::from_evaluation(wev).map_err(|e| e.to_string())?;
+            let at = o.get("at").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            opo_recipe::chord::with_curvature(&provided, plan.curve.as_ref(), at)
+        };
         let def = type_of(folder)?;
         let values = obj(o.get("values"));
         let input = opo_recipe::Input::new()
