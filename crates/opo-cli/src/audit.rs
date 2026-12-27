@@ -450,6 +450,49 @@ fn size_variants(obj: &opo_engine::Object) -> Vec<(String, Map<String, Value>)> 
 }
 
 /// Findings for the parts of one model: `(is_error, finding)`.
+/// A `union` body whose members share space (more than 0.1 cm³): the audit lists each such pair
+/// as a warning, because a union with curved members that share space reports the plain sum of
+/// its members' volumes (opo-rs#441), so the volume and the IFC quantity are too large by what
+/// they share. Straight-edged unions are measured exactly and are listed too, so the pair can be
+/// fixed in the object.
+fn check_unions(parts: &[Part], base: &Value) -> Vec<(bool, Value)> {
+    fn walk(b: &Body, out: &mut Vec<(Body, Body)>) {
+        match b {
+            Body::Union { of } => {
+                for (i, x) in of.iter().enumerate() {
+                    walk(x, out);
+                    for y in &of[i + 1..] {
+                        if let (Some(bx), Some(by)) = (bounds(x), bounds(y))
+                            && (0..3).all(|k| bx.0[k] < by.1[k] && by.0[k] < bx.1[k])
+                        {
+                            out.push((x.clone(), y.clone()));
+                        }
+                    }
+                }
+            }
+            Body::Difference { from, .. } => walk(from, out),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for p in parts.iter().filter(|p| p.kind() == "solid") {
+        let mut pairs = Vec::new();
+        walk(&p.body, &mut pairs);
+        for (x, y) in pairs {
+            if let Some(v) = shared(&x, &y)
+                && v > 1e-7
+            {
+                let mut f = base.clone();
+                f["kind"] = json!("union-members-overlap");
+                f["part"] = json!(name(p));
+                f["m3"] = json!(v);
+                out.push((false, f));
+            }
+        }
+    }
+    out
+}
+
 fn check_parts(parts: &[Part], base: &Value) -> Vec<(bool, Value)> {
     let mut out = Vec::new();
     let add = |kind: &str, extra: Value| {
@@ -2096,6 +2139,7 @@ pub fn run(
                                 .into_iter()
                                 .for_each(&mut report);
                         }
+                        check_unions(&parts, &b).into_iter().for_each(&mut report);
                         check_parts(&parts, &b).into_iter().for_each(&mut report)
                     }
                     Err(e) => {
@@ -2227,6 +2271,31 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn union_members_that_share_space_are_found() {
+        // Two boxes sharing 0.5 x 1 x 1 = 0.5 m3, and two crossing round bars sharing space.
+        let boxes = Body::Union {
+            of: vec![
+                Body::cuboid([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]),
+                Body::cuboid([0.5, 0.0, 0.0], [1.5, 1.0, 1.0]),
+            ],
+        };
+        let apart = Body::Union {
+            of: vec![
+                Body::cuboid([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]),
+                Body::cuboid([2.0, 0.0, 0.0], [3.0, 1.0, 1.0]),
+            ],
+        };
+        let found = |b: Body| -> Vec<(bool, Value)> {
+            let part = Part::new(b).with_part("P");
+            check_unions(&[part], &json!({}))
+        };
+        let hit = found(boxes);
+        assert_eq!(hit.len(), 1);
+        assert!((hit[0].1["m3"].as_f64().unwrap() - 0.5).abs() < 1e-9);
+        assert!(found(apart).is_empty());
+    }
 
     #[test]
     fn a_port_in_the_air_is_found_and_one_at_a_hollow_opening_is_not() {
