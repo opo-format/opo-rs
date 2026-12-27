@@ -14,7 +14,7 @@ use serde_json::{Map, Value, json};
 type Bounds = ([f64; 3], [f64; 3]);
 
 /// Overlaps smaller than this (m³) are rounding.
-const OVERLAP: f64 = 1e-7;
+pub(crate) const OVERLAP: f64 = 1e-7;
 /// A post of a guard may be set this far (m³) into a step, and any two parts may share this
 /// much (5 cm³) where they join.
 const SET_IN: f64 = 2e-5;
@@ -22,7 +22,7 @@ const JOINT: f64 = 5e-6;
 /// Parts closer than this (m) touch.
 const TOUCH: f64 = 1e-6;
 
-fn points(b: &Body, out: &mut Vec<[f64; 3]>) -> bool {
+pub(crate) fn points(b: &Body, out: &mut Vec<[f64; 3]>) -> bool {
     match b {
         Body::Extrusion {
             outer, direction, ..
@@ -345,7 +345,7 @@ static UNMEASURED: AtomicUsize = AtomicUsize::new(0);
 
 /// The volume two solids share, or `None` when it cannot be measured (counted: the audit
 /// reports every pair it could not measure as an error, and how many it measured).
-fn shared(a: &Body, b: &Body) -> Option<f64> {
+pub(crate) fn shared(a: &Body, b: &Body) -> Option<f64> {
     let v = measure(a, b);
     let counter = if v.is_some() { &MEASURED } else { &UNMEASURED };
     counter.fetch_add(1, Ordering::Relaxed);
