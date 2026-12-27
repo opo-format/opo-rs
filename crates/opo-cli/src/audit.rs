@@ -1942,6 +1942,18 @@ pub fn run(
                     continue;
                 }
             };
+            // A size the object's own rules refuse (an error check that does not hold) is a
+            // size nobody can use: say so, and do not look for overlaps in it.
+            if let Some(c) = ev.object().definition().checks().iter().find(|c| {
+                matches!(c.severity, opo_model::Severity::Error)
+                    && matches!(ev.value(&c.expr), Ok(Value::Bool(false)))
+            }) {
+                let mut f = base;
+                f["kind"] = json!("variant-refused");
+                f["message"] = json!(c.message);
+                report((false, f));
+                continue;
+            }
             for (lod, label) in [
                 (Lod::Low, "low"),
                 (Lod::Medium, "medium"),
@@ -2057,7 +2069,7 @@ pub fn run(
         }
         for k in &known {
             let audited = ids.contains(&k.id);
-            if audited && !seen.contains_key(&(k.id.clone(), k.a.clone(), k.b.clone())) {
+            if audited && !sizes && !seen.contains_key(&(k.id.clone(), k.a.clone(), k.b.clone())) {
                 errors += 1;
                 println!(
                     "error {}",
