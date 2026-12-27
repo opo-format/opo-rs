@@ -8,6 +8,10 @@ For a longer walk through a move, see [upgrading-the-engine.md](https://github.c
 
 ## Unreleased
 
+**Dashed outlines fit each ring (#512).** A dashed closed outline (a small circle or box above the plan's cut) is a whole number of dash periods, so it reads as an evenly dashed shape. Drawing only.
+
+**Sections: lines on thin parts (#511).** The outline of a section is never wider than a fifth of the thinnest cut part, so a thin board is not a black bar at a large scale. Drawing only.
+
 **Holes on curved roofs (engine only).** `overlap_area` accepts a closed curve (lines and arcs) as an argument, taken as its polygon of chords; a curved upright prism less a plane or cone cutter and any number of upright hole prisms has an exact volume and a display mesh. Nothing changes in the API.
 
 **Sections: no stray lines across curved walls with round windows.** A wall made of many convex pieces (over 40) was drawn with the faces that the pieces share, so the seams between pieces showed as slanted and upright lines across a smooth curved wall. Faces that lie against another piece are now left out. Drawing only.

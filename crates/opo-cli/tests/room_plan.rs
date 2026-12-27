@@ -1176,3 +1176,32 @@ fn an_elevation_shows_the_windows_of_the_wall_that_faces_the_viewer() {
     assert!(size("south", true) > size("south", false) + 300);
     assert!(size("south", false) > 250, "the wall is drawn");
 }
+
+/// The lines of a section are never wider than a fifth of the thinnest cut part: a thin board is
+/// not drawn as a black bar at a large scale (opo-rs#511).
+#[test]
+fn the_lines_of_a_section_are_thinner_than_a_thin_part() {
+    let Some(build) = library_build() else {
+        return;
+    };
+    if !build.join("library/objects/classroom-whiteboard").exists() {
+        return;
+    }
+    let spec = json!({"root": build, "lod": "medium", "scale": 20, "walls": [],
+        "objects": [{"folder": "library/objects/classroom-whiteboard", "at": [0, 0], "angle": 0}]});
+    let file = std::env::temp_dir().join(format!("opo-thin-{}.json", std::process::id()));
+    std::fs::write(&file, spec.to_string()).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_opo"))
+        .arg("section")
+        .arg(&file)
+        .args(["--axis", "x", "--at", "0"])
+        .output()
+        .unwrap();
+    std::fs::remove_file(&file).ok();
+    assert!(out.status.success());
+    let svg = String::from_utf8(out.stdout).unwrap();
+    for w in svg.split("stroke-width=\"").skip(1) {
+        let w: f64 = w.split('"').next().unwrap().parse().unwrap();
+        assert!(w <= 0.003, "a line {w} m wide on a board 0.012 m thick");
+    }
+}

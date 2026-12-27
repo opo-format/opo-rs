@@ -154,12 +154,24 @@ fn dashed_polyline(points: &[[f64; 2]], p: &Pen, scale: f64, body: &mut String) 
         let pat: Vec<f64> = p.dash.iter().map(|x| x * k).collect();
         let period: f64 = pat.iter().sum();
         let first = pat[0];
-        // Whole periods plus a closing dash fill the piece exactly.
-        let reps = ((len - first) / period).round().max(0.0);
-        let f = if reps < 1.0 {
-            1.0
+        let closed = pieces.len() == 1
+            && piece.len() > 2
+            && (piece[0][0] - piece[piece.len() - 1][0])
+                .hypot(piece[0][1] - piece[piece.len() - 1][1])
+                < 1e-9;
+        let f = if closed {
+            // A closed outline (a circle) is a whole number of periods, so its first dash and its
+            // last do not run together (opo-rs#512).
+            let reps = (len / period).round().max(1.0);
+            len / (reps * period)
         } else {
-            len / (reps * period + first)
+            // Whole periods plus a closing dash fill the piece exactly.
+            let reps = ((len - first) / period).round().max(0.0);
+            if reps < 1.0 {
+                1.0
+            } else {
+                len / (reps * period + first)
+            }
         };
         let d: Vec<String> = pat.iter().map(|x| n(x * f)).collect();
         let pts: Vec<String> = piece
@@ -1458,16 +1470,39 @@ pub fn regions_section_svg_beyond(
 ) -> String {
     let (mut defs, mut body, mut bounds) = (String::new(), String::new(), Bounds::new());
     let mut path = String::new();
+    // A line is never wider than a fifth of the thinnest cut part, so a board a few centimetres
+    // thick is not a black bar at a large scale (opo-rs#511).
+    let thinnest = regions
+        .iter()
+        .filter(|r| !r.shape.0.is_empty())
+        .filter_map(|r| {
+            let mut b = Bounds::new();
+            for poly in &r.shape {
+                for c in poly.exterior().coords() {
+                    b.add([c.x, c.y]);
+                }
+            }
+            let side = (b.max[0] - b.min[0]).min(b.max[1] - b.min[1]);
+            (side > 1e-4).then_some(side)
+        })
+        .fold(f64::INFINITY, f64::min);
+    let limit = |mut p: Pen| {
+        let wide = p.width * scale / 1000.0;
+        if thinnest.is_finite() && wide > thinnest / 5.0 {
+            p.width *= thinnest / 5.0 / wide;
+        }
+        p
+    };
     for [a, b] in beyond {
         bounds.add(*a);
         bounds.add(*b);
         write!(path, "M{} {}L{} {}", n(a[0]), n(-a[1]), n(b[0]), n(-b[1])).unwrap();
     }
     if !path.is_empty() {
-        let pp = pen(Some(LineClass::Projected), None);
+        let pp = limit(pen(Some(LineClass::Projected), None));
         writeln!(body, "<path d=\"{path}\" {}/>", stroke(&pp, scale)).unwrap();
     }
-    let p = pen(Some(LineClass::Cut), None);
+    let p = limit(pen(Some(LineClass::Cut), None));
     let mut clip = 9000usize;
     for r in regions {
         if r.shape.0.is_empty() {
@@ -1532,10 +1567,12 @@ fn region_svg(
 ) {
     let k = scale / 1000.0;
     let mut d = String::new();
+    let mut rings: Vec<Vec<[f64; 2]>> = Vec::new();
     for poly in shape {
         for ring in std::iter::once(poly.exterior()).chain(poly.interiors()) {
             let pts: Vec<[f64; 2]> = ring.coords().map(|c| [c.x, c.y]).collect();
             pts.iter().for_each(|q| bounds.add([q[0], q[1]]));
+            rings.push(pts.clone());
             d.push_str(&ring_path(pts.into_iter(), -1.0));
             d.push(' ');
         }
@@ -1632,12 +1669,24 @@ fn region_svg(
         }
         _ => {}
     }
-    writeln!(
-        body,
-        "<path d=\"{d}\" fill-rule=\"evenodd\" {}/>",
-        stroke(p, scale)
-    )
-    .unwrap();
+    if p.dash.is_empty() {
+        writeln!(
+            body,
+            "<path d=\"{d}\" fill-rule=\"evenodd\" {}/>",
+            stroke(p, scale)
+        )
+        .unwrap();
+    } else {
+        // A dashed outline is fitted to each ring, so a small circle is an even dashed circle.
+        writeln!(
+            body,
+            "<path d=\"{d}\" fill-rule=\"evenodd\" stroke=\"none\"/>"
+        )
+        .unwrap();
+        for ring in &rings {
+            dashed_polyline(ring, p, scale, body);
+        }
+    }
 }
 
 /// The 2D items of a representation as SVG: clip and pattern definitions, the drawing, and its
@@ -2421,6 +2470,36 @@ fn base64(data: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// A small closed outline is dashed in whole periods, so its first dash and its last do not
+    /// run together (opo-rs#512).
+    #[test]
+    fn a_small_circle_is_a_whole_number_of_dash_periods() {
+        let ring: Vec<[f64; 2]> = (0..=64)
+            .map(|i| {
+                let a = i as f64 / 64.0 * std::f64::consts::TAU;
+                [0.1 * a.cos(), 0.1 * a.sin()]
+            })
+            .collect();
+        let pen = Pen {
+            width: 0.18,
+            dash: &[3.0, 1.5],
+            colour: "#000",
+        };
+        let mut svg = String::new();
+        dashed_polyline(&ring, &pen, 50.0, &mut svg);
+        let da = svg.split("stroke-dasharray=\"").nth(1).unwrap();
+        let da: Vec<f64> = da
+            .split('"')
+            .next()
+            .unwrap()
+            .split(' ')
+            .map(|v| v.parse().unwrap())
+            .collect();
+        let len = 2.0 * std::f64::consts::PI * 0.1;
+        let reps = len / (da[0] + da[1]);
+        assert!((reps - reps.round()).abs() < 0.02, "{reps} periods");
+    }
+
     #[test]
     fn clip_numbers_are_moved_in_ids_and_references_only() {
         let svg = r##"<clipPath id="c1"><path d="M0 0 L1 1"/></clipPath><g clip-path="url(#c1)" fill="#c1c1c1"/>"##;
