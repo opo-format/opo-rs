@@ -107,3 +107,73 @@ fn mistakes_are_reported_and_the_port_is_still_returned() {
         "{all}"
     );
 }
+
+fn spec_conformance() -> PathBuf {
+    fixtures().join("../objects/ports-sizes.json")
+}
+
+/// `conformance/objects/ports-sizes.json`: the shape, sizes and `up` of seven ports. It exists
+/// once the spec pinned here has proposal 0066; before that the test says so and passes.
+#[test]
+fn the_conformance_case_of_proposal_0066() {
+    let Ok(text) = std::fs::read_to_string(spec_conformance()) else {
+        eprintln!("ports-sizes.json is not in the pinned spec yet: skipped");
+        return;
+    };
+    let suite: Value = serde_json::from_str(&text).unwrap();
+    let lib = Library::new(&fixtures());
+    let folder = fixtures()
+        .join("../objects")
+        .join(suite["object"].as_str().unwrap());
+    let obj = lib.load(&folder).unwrap();
+    let none = Map::new();
+    let ev = obj.evaluate(&lib, &none, &none, None).unwrap();
+    let (got, problems) = ev.ports();
+    assert!(problems.is_empty(), "{problems:?}");
+    let want = suite["cases"][0]["expected"]["ports"].as_object().unwrap();
+    assert_eq!(got.len(), want.len());
+    let close = |a: f64, b: f64| (a - b).abs() <= 1e-9 * b.abs().max(1.0);
+    for p in got {
+        let w = &want[&p.name];
+        let unit = |v: &Value| -> Vec<f64> {
+            let v: Vec<f64> = v
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|x| x.as_f64().unwrap())
+                .collect();
+            let n = v.iter().map(|x| x * x).sum::<f64>().sqrt();
+            v.iter().map(|x| x / n).collect()
+        };
+        let vec_ok = |got: [f64; 3], want: &Value| {
+            want.as_array().is_some() && {
+                let w = unit(want);
+                got.iter().zip(&w).all(|(a, b)| close(*a, *b))
+            }
+        };
+        let num_ok = |got: Option<f64>, want: &Value| match got {
+            Some(g) => want.as_f64().is_some_and(|w| close(g, w)),
+            None => want.is_null(),
+        };
+        assert_eq!(
+            p.nominal_size.unwrap(),
+            w["nominal_size"].as_f64().unwrap(),
+            "{} nominal_size",
+            p.name
+        );
+        assert!(
+            vec_ok(p.direction, &w["direction"]),
+            "{} direction {:?}",
+            p.name,
+            p.direction
+        );
+        assert_eq!(p.shape.as_deref(), w["shape"].as_str(), "{} shape", p.name);
+        assert!(num_ok(p.diameter, &w["diameter"]), "{} diameter", p.name);
+        assert!(num_ok(p.width, &w["width"]), "{} width", p.name);
+        assert!(num_ok(p.height, &w["height"]), "{} height", p.name);
+        match p.up {
+            Some(u) => assert!(vec_ok(u, &w["up"]), "{} up {u:?}", p.name),
+            None => assert!(w["up"].is_null(), "{} up", p.name),
+        }
+    }
+}
