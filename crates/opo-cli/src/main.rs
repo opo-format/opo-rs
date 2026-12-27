@@ -2306,6 +2306,8 @@ fn beyond_pieces(body: &opo_recipe::exact::Body) -> Option<Vec<opo_recipe::conve
         Body::Union { of } => Some(of.iter().filter_map(beyond_pieces).flatten().collect()),
         Body::Difference { from, .. } => beyond_pieces(from),
         Body::Revolution { .. } => audit::revolution_pieces(body),
+        // A spiral step (proposal 0063), as the slices the overlap check uses.
+        Body::SpiralStep { .. } => audit::spiral_step_pieces(body, 6.0, 1.5),
         _ => None,
     }
 }
