@@ -186,8 +186,13 @@ pub fn resolve(j: &mut Value) -> Result<(), String> {
                 .unwrap_or(0.05);
             if let Some(d) = sloping_edge_clearance(poly, &outline) {
                 if d < margin {
+                    let how = if d < 0.0 {
+                        format!("goes {:.3} m past", -d)
+                    } else {
+                        format!("comes within {d:.3} m of")
+                    };
                     return Err(format!(
-                        "{name}: its head comes within {d:.3} m of the sloping edge of curtain wall {k}, which needs {margin:.3} m for its own frame: lower the object or move it along the wall"
+                        "{name}: its head {how} the sloping edge of curtain wall {k}, which needs {margin:.3} m clear for its own frame: lower the object or move it along the wall"
                     ));
                 }
             }
