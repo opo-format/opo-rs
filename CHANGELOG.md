@@ -6,9 +6,16 @@ The rules for what is listed and when it may break are in [BREAKING-CHANGES.md](
 
 For a longer walk through a move, see [upgrading-the-engine.md](https://github.com/opo-format/opo/blob/main/docs/applications/upgrading-the-engine.md) in the standard.
 
-## Unreleased
+## 0.6.2
 
-No change to the Rust API that breaks a build: everything below is added, and what slipped into 0.6.0 stays as released.
+No change to the Rust API that breaks a build: everything below is added, and what slipped into 0.6.0 stays as released. Go from 0.6.1 (or 0.6.0) to this version by changing the version number.
+
+**What an application will notice since 0.6.1** (results, not the API):
+
+- Scene plans and sections draw more: a floor opening and the stair from above in plans, roof-face objects and high openings in sections (#459); steps below the cut of a free object drawn from above in scene plans (#451); the elevation of a free object in a scene section (#471); holes of objects placed in a roof or slab in a scene section (#454); doors and windows in gables and sloping-top curtain walls (#448).
+- Joints: the mitre of unequal boundary members in a curtain wall runs through their outer corner (#468); walls butted at one point leave no missing piece, in any order of the list (#458); faces of one plane are joined in one operation, so a pipe no longer panics the overlay (#467).
+- Speed: the volume of an arched casing cut by a curved wall takes milliseconds (#447).
+- Volumes: a union counts shared space once (#450, in 0.6.1) with tests (#455).
 
 **New: the evaluation option `flat_solids`** (proposal 0060, opo-rs#369). With `Context::new().with_flat_solids(FlatSolids::Closed)` (or `Input::with_flat_solids` in `opo-recipe`, or `"context": {"flat_solids": "closed"}` in the spec of `opo exact`), a `difference`, or the solids of one `union` step, whose faces are all flat comes back from `Evaluated::model` as closed solids in place of the boolean: one new `Body::FlatSolid` for each connected piece (a cut that splits the solid gives several parts, with the material, part and category of the item, ordered by the lowest corner). Its `faces` are `Vec<PolyFace>` (an outer loop and inner loops each); coplanar faces are merged, a face with an opening is one face with inner loops, and only real corners are vertices. The standard calls this a "polyhedron body"; in Rust and in the JSON of `opo exact` its name is `FlatSolid` / `"kind": "flat_solid"`, so the `Body::Polyhedron` of 0.6.0 keeps its name and its shape. A body with a curved face, or that cannot be cut exactly, stays as it is and `Evaluated::warnings` says so, naming the body and the reason. The default, `FlatSolids::AsGiven`, changes no result. Volumes with `closed` equal those as given (a `union` step whose solids overlap counts the shared space once). Flatness and welding are 1e-8 m. **Do:** nothing, unless you want it; if you do, build each `Body::FlatSolid` with your kernel's solid from faces (outer loop counter-clockwise, inner loops clockwise, as seen from outside) and sew the loops as given. `Body`, `Context` and `Input` are `#[non_exhaustive]`, so the new variant and field break no code that has a catch-all arm. IFC writes a `FlatSolid` as an `IfcFacetedBrep` with an `IfcFaceBound` for each inner loop.
 
