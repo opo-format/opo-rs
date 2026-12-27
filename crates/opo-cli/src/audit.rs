@@ -1497,7 +1497,8 @@ fn scenes(lib: &Library, built: &Path, ids: &[&String], report: &mut impl FnMut(
                     continue;
                 }
             };
-            let provides = match wev.provides() {
+            // With the curvature of the wall where the first object stands (proposal 0073).
+            let provides = match wev.provides_hosted(ats.first().copied().unwrap_or(0.0)) {
                 Ok(p) => p,
                 Err(e) => {
                     report((
@@ -1539,6 +1540,14 @@ fn scenes(lib: &Library, built: &Path, ids: &[&String], report: &mut impl FnMut(
                             continue;
                         }
                     };
+                    // The object's own rules refuse this wall (a bay window on a curved
+                    // wall, proposal 0073): it says it cannot stand there, so nothing to audit.
+                    if refused_by_rules(&oev) {
+                        let mut f = base;
+                        f["kind"] = json!("scene-refused");
+                        report((false, f));
+                        continue;
+                    }
                     let placements: Vec<Placement> =
                         ats.iter().map(|at| Placement::new(&oev, 0, *at)).collect();
                     let walls: Vec<&opo_engine::Evaluated> = match &t_wall {

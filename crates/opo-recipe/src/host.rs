@@ -157,6 +157,22 @@ pub fn swapped(host: &Map<String, Json>) -> Map<String, Json> {
             h.insert(k.into(), v);
         }
     }
+    // Seen from the back the wall bends the other way (proposal 0073): the radius changes
+    // sign and the two faces change places.
+    let neg_r = |k: &str| match host.get(k) {
+        Some(Json::Number(n)) => n.as_f64().map(|v| json!(-v)),
+        Some(Json::Null) => Some(Json::Null),
+        _ => None,
+    };
+    for (k, v) in [
+        ("radius", neg_r("radius")),
+        ("face_front_radius", neg_r("face_back_radius")),
+        ("face_back_radius", neg_r("face_front_radius")),
+    ] {
+        if let Some(v) = v {
+            h.insert(k.into(), v);
+        }
+    }
     if let Some(e) = host.get("exterior").and_then(Json::as_str) {
         let e = match e {
             "front" => "back",
@@ -651,6 +667,21 @@ mod tests {
             .as_object()
             .unwrap()
             .clone()
+    }
+
+    #[test]
+    fn seen_from_the_back_the_wall_bends_the_other_way() {
+        let host: Map<String, Json> = serde_json::from_value(json!({
+            "face_front": 0.1, "face_back": 0.1, "radius": 5.0,
+            "face_front_radius": 4.9, "face_back_radius": 5.1
+        }))
+        .unwrap();
+        let s = swapped(&host);
+        assert_eq!(s["radius"], json!(-5.0));
+        assert_eq!(s["face_front_radius"], json!(-5.1));
+        assert_eq!(s["face_back_radius"], json!(-4.9));
+        let straight: Map<String, Json> = serde_json::from_value(json!({"radius": null})).unwrap();
+        assert!(swapped(&straight)["radius"].is_null());
     }
 
     #[test]
