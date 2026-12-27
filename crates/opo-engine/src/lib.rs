@@ -3414,7 +3414,6 @@ pub fn build_scene_with(input: &SceneInput<'_>) -> Result<Scene, Error> {
             openings.push((w, foot, o, d, frame));
         }
         if chord.is_none()
-            && corner.is_none()
             && let Some(raw) = &raw_void
         {
             // Each solid of the void is cut from the layers as it is: an opening with notches
@@ -3452,7 +3451,11 @@ pub fn build_scene_with(input: &SceneInput<'_>) -> Result<Scene, Error> {
                     along,
                     opo_recipe::wrap::SectionVoid {
                         z: [lo[2] + lift, hi[2] + lift],
-                        frame: if is_main { frame } else { None },
+                        frame: if is_main && corner.is_none() {
+                            frame
+                        } else {
+                            None
+                        },
                         across: (!through).then_some(across),
                         outline: opo_recipe::wrap::void_outline(&solid.mapped(&place), o, d, at),
                         notch: !is_main,
