@@ -616,3 +616,25 @@ fn the_steps_below_the_cut_of_a_stair_are_drawn_solid_in_plan() {
         "only {solid} solid lines across the steps below the cut"
     );
 }
+
+/// The floor the plan stands on shows the edge of its openings (a stair opening), seen from
+/// above, though the slab lies below the cut.
+#[test]
+fn the_opening_in_the_floor_is_drawn_in_plan() {
+    let Some(build) = library_build() else {
+        return;
+    };
+    let spec = json!({
+        "root": build,
+        "elements": [{"folder": "library/templates/IfcSlab",
+                      "values": {"elevation_offset": 0.0},
+                      "inputs": {"boundary": [[0, 0], [6, 0], [6, 4], [0, 4]],
+                                 "holes": [[[1, 1], [2, 1], [2, 3], [1, 3]]]}}],
+        "context": {"level_elevation": 3.0, "level_height": 3.0, "cut_height": 1.2},
+    });
+    let svg = plan("floor-opening", &spec);
+    assert!(
+        svg.contains("class=\"floor-opening-0\""),
+        "the slab's opening is not drawn"
+    );
+}

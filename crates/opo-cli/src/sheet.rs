@@ -719,10 +719,77 @@ impl<'a> Drawn<'a> {
                 }
             }
         }
+        // The edges of the openings in the floor the plan stands on, seen from above (the stair
+        // opening of a slab): the slab lies below the cut, so only its holes show.
+        let mut floor_edges: Vec<SheetLines> = Vec::new();
         // The other elements of the scene.
         for (ei, (e, ev)) in scene.elements.iter().zip(elements).enumerate() {
             match kind_of(&e.class) {
                 Kind::Ceiling => {
+                    if !o.ceiling && e.class == "IfcSlab" {
+                        let pcs = pieces(&e.body);
+                        let top = pcs
+                            .iter()
+                            .flat_map(|p| p.points())
+                            .map(|p| p[2])
+                            .fold(f64::NEG_INFINITY, f64::max);
+                        if top <= cut + 1e-6 && top >= -0.3 {
+                            // The walls hide the slab's edge where they stand on it: only
+                            // what lies outside them is drawn (a notch for a stair, a hole).
+                            let mut walls_shape = MultiPolygon(Vec::new());
+                            for l in layers.iter().filter(|l| l.element < walls.len()) {
+                                walls_shape = union_exact(&walls_shape, &l.shape);
+                            }
+                            let under_wall = |p: [f64; 2]| {
+                                !walls_shape.0.is_empty()
+                                    && geo::Contains::contains(
+                                        &walls_shape,
+                                        &geo::Point::new(p[0], p[1]),
+                                    )
+                            };
+                            let mut lines: Vec<Vec<[f64; 2]>> = Vec::new();
+                            for poly in &footprint(&e.body, None).0 {
+                                let rings =
+                                    std::iter::once(poly.exterior()).chain(poly.interiors());
+                                for ring in rings {
+                                    let pts: Vec<[f64; 2]> =
+                                        ring.coords().map(|c| [c.x, c.y]).collect();
+                                    for w in pts.windows(2) {
+                                        let len = (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]);
+                                        let n = ((len / 0.05).ceil() as usize).max(1);
+                                        let mut run: Vec<[f64; 2]> = Vec::new();
+                                        for k in 0..=n {
+                                            let t = k as f64 / n as f64;
+                                            let p = [
+                                                w[0][0] + (w[1][0] - w[0][0]) * t,
+                                                w[0][1] + (w[1][1] - w[0][1]) * t,
+                                            ];
+                                            if under_wall(p) {
+                                                if run.len() >= 2 {
+                                                    lines.push(vec![run[0], run[run.len() - 1]]);
+                                                }
+                                                run.clear();
+                                            } else {
+                                                run.push(p);
+                                            }
+                                        }
+                                        if run.len() >= 2 {
+                                            lines.push(vec![run[0], run[run.len() - 1]]);
+                                        }
+                                    }
+                                }
+                            }
+                            lines.iter().flatten().for_each(|p| extend(&mut extent, *p));
+                            if !lines.is_empty() {
+                                floor_edges.push(SheetLines {
+                                    group: Some(format!("floor-opening-{ei}")),
+                                    class: LineClass::Projected,
+                                    role: None,
+                                    polylines: lines,
+                                });
+                            }
+                        }
+                    }
                     let mut drawn: Vec<(LineClass, Vec<Vec<[f64; 2]>>)> = Vec::new();
                     let hole_union = holes
                         .iter()
@@ -950,6 +1017,7 @@ impl<'a> Drawn<'a> {
         // of each door or window, its swing, and the parts the plane cuts.
         let mut over = Vec::new();
         let mut wall_lines = curtain_wall_lines;
+        wall_lines.extend(floor_edges);
         for (j, so) in scene.objects[..n_wall_objects].iter().enumerate() {
             // What the floor plan draws of the object: its cut parts, its areas and its
             // curves. Both sheets have one frame, so the ceiling sheet is as wide as these.
