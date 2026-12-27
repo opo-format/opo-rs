@@ -86,6 +86,12 @@ jobs:
           # A full round wall joined by two side walls must mesh in IfcOpenShell within a minute.
           target/release/examples/house_ifc library/build crates/opo-ifc/examples/round-wall/house.json round-wall.ifc
           .venv/bin/python -I ci/check_round_wall_ifc.py round-wall.ifc 60
+          # Whole rooms (bathroom, kitchen, office, stair hall): the objects of a room against its
+          # walls, floor and ceiling and against each other must not share space.
+          for r in bathroom kitchen office stair-hall; do
+            target/release/examples/house_ifc library/build crates/opo-ifc/examples/rooms/$r.json room-$r.ifc
+            .venv/bin/python -I ci/overlaps_ifc.py room-$r.ifc
+          done
           # The pavilion (arched and round openings in a round wall): its casings are scribed to
           # the wall, so no pair shares more than the checker's limit (opo-rs#417: unscribed, the
           # arched double door shared 2,735 cm3 with its wall).
