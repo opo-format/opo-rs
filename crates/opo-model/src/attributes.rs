@@ -840,6 +840,7 @@ impl Op {
                     "holes",
                     "widths",
                     "hole_lines",
+                    "inset",
                     "supports",
                 ],
             ),

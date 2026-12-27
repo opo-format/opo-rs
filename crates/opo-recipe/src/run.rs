@@ -656,8 +656,17 @@ impl Runner<'_> {
             },
             None => None,
         };
-        let mut g = crate::grid::Grid::build_with(&surface, &u, &v, hole_lines.as_ref())
-            .map_err(|e| Error::Op(format!("{}: {e}", at(""))))?;
+        // Border lines moved in (proposal 0065): `inset` is a context, or null for none.
+        let inset = match arg("inset") {
+            Some(a) => match senv.eval(a, &at("inset"))? {
+                Value::Null => None,
+                v => Some(v),
+            },
+            None => None,
+        };
+        let mut g =
+            crate::grid::Grid::build_with(&surface, &u, &v, hole_lines.as_ref(), inset.as_ref())
+                .map_err(|e| Error::Op(format!("{}: {e}", at(""))))?;
         // Class rules are FEEL expressions over `segment` and `cell`, evaluated per member.
         if let Some(Json::Object(rules)) = arg("classes") {
             let class = |expr: &Json, name: &str, item: Value| -> Result<Option<String>, Error> {

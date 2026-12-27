@@ -199,6 +199,8 @@ pub struct Grid {
     holes: Vec<Hole>,
     unused_holes: Vec<Value>,
     open: Vec<Open>,
+    /// Division lines that crowd a frame moved in (proposal 0065): axis, position, space left.
+    clashes: Vec<(String, f64, f64)>,
 }
 
 /// A valid hole (proposal 0029 §1), in the plane of one run.
@@ -700,12 +702,151 @@ fn insert_line(
     lines.insert(pos, (at, cls.to_string()));
 }
 
+/// How far the border lines move in (proposal 0065): at the base, at the top, and at the start
+/// and end of the surface, in metres, and the width of a member (for the clash check).
+#[derive(Debug, Clone, Copy, Default)]
+struct Inset {
+    base: f64,
+    top: f64,
+    start: f64,
+    end: f64,
+    member: f64,
+}
+
+impl Inset {
+    fn read(v: &Value) -> Result<Option<Inset>, Error> {
+        let get = |k: &str| -> Result<f64, Error> {
+            match field(v, k) {
+                None => Ok(0.0),
+                Some(x) => match x.as_number() {
+                    Some(n) if n >= 0.0 && n.is_finite() => Ok(n),
+                    _ => Err(op(format!("inset.{k} must be a number, not negative"))),
+                },
+            }
+        };
+        let i = Inset {
+            base: get("base")?,
+            top: get("top")?,
+            start: get("start")?,
+            end: get("end")?,
+            member: get("member")?,
+        };
+        Ok((i.base + i.top + i.start + i.end > 0.0).then_some(i))
+    }
+}
+
+/// The convex polygon `pts` (counter-clockwise) moved in square to each edge: a vertical edge
+/// by `start` (on the left) or `end`, a level one by `base` (below) or `top` (above), a
+/// sloping one by `top` when the wall lies below it and by `base` when above it. None when
+/// nothing is left.
+fn inset_polygon(pts: &[P2], i: &Inset) -> Option<Vec<P2>> {
+    let n = pts.len();
+    let mut lines = Vec::new();
+    for k in 0..n {
+        let (a, b) = (pts[k], pts[(k + 1) % n]);
+        let d = poly::sub(b, a);
+        let l = poly::len(d);
+        let inward = [-d[1] / l, d[0] / l];
+        let dist = if d[1].abs() < 1e-9 * l {
+            if inward[1] > 0.0 { i.base } else { i.top }
+        } else if d[0].abs() < 1e-9 * l {
+            if inward[0] > 0.0 { i.start } else { i.end }
+        } else if inward[1] > 0.0 {
+            i.base
+        } else {
+            i.top
+        };
+        lines.push(([a[0] + inward[0] * dist, a[1] + inward[1] * dist], d));
+    }
+    let mut out = Vec::new();
+    for k in 0..n {
+        let (p, d) = lines[(k + n - 1) % n];
+        let (q, e) = lines[k];
+        let den = poly::cross(d, e);
+        if den.abs() < 1e-12 {
+            out.push(q);
+            continue;
+        }
+        let t = poly::cross(poly::sub(q, p), e) / den;
+        out.push([p[0] + d[0] * t, p[1] + d[1] * t]);
+    }
+    // Still turning the same way, with every edge pointing the way it did.
+    let area: f64 = (0..n)
+        .map(|k| poly::cross(out[k], out[(k + 1) % n]))
+        .sum::<f64>()
+        / 2.0;
+    let same_way = (0..n).all(|k| {
+        let (e0, e1) = (
+            poly::sub(pts[(k + 1) % n], pts[k]),
+            poly::sub(out[(k + 1) % n], out[k]),
+        );
+        e0[0] * e1[0] + e0[1] * e1[1] > 0.0
+    });
+    (area > 1e-9 && same_way).then_some(out)
+}
+
+/// Move the first and last line of a layout in by `a` and `b` (a bay's ends follow), leaving the
+/// division lines where they are. A division line that falls inside the moved border is left out;
+/// each line within one member width of the frame, or left out, is reported in `clashes` as
+/// `(axis, position, space)` with `from` the position of the border and `sign` its direction.
+fn move_borders(
+    lines: &mut Vec<(f64, String)>,
+    bays: &mut Vec<(f64, f64, String)>,
+    (a, b): (f64, f64),
+    clashes: &mut Vec<(String, f64, f64)>,
+    axis: &str,
+    member: f64,
+) {
+    let end = lines.last().map_or(0.0, |l| l.0);
+    let near = |x: f64| -> Option<f64> {
+        // Distance from the outline of the nearer moved border, less the frame (twice the
+        // inset) and half the member's own width.
+        let ds = (a > 0.0).then(|| x - 2.0 * a - member / 2.0);
+        let de = (b > 0.0).then(|| end - x - 2.0 * b - member / 2.0);
+        match (ds, de) {
+            (Some(p), Some(q)) => Some(p.min(q)),
+            (p, q) => p.or(q),
+        }
+    };
+    let mut k = 1;
+    while k + 1 < lines.len() {
+        let x = lines[k].0;
+        let gone = x <= a + 1e-3 || x >= end - b - 1e-3;
+        if lines[k].1 != "corner" && lines[k].1 != "border" {
+            if let Some(space) = near(x) {
+                if gone || space < member {
+                    clashes.push((axis.to_string(), x, space));
+                }
+            }
+            if gone {
+                lines.remove(k);
+                if let Some(i) = bays.iter().position(|q| (q.1 - x).abs() < 1e-9) {
+                    if i + 1 < bays.len() {
+                        let next = bays.remove(i + 1);
+                        bays[i].1 = next.1;
+                    }
+                }
+                continue;
+            }
+        }
+        k += 1;
+    }
+    if let (Some(f), Some(bay)) = (lines.first_mut(), bays.first_mut()) {
+        f.0 += a;
+        bay.0 += a;
+    }
+    if let (Some(l), Some(bay)) = (lines.last_mut(), bays.last_mut()) {
+        l.0 -= b;
+        bay.1 -= b;
+    }
+}
+
 impl Grid {
     /// Lay out `u` along each run of `surface` and `v` up it (both are `layout` argument
     /// contexts), with the default member and cell classes.
     #[allow(dead_code)]
     pub fn build(surface: &Value, u: &Value, v: &Value) -> Result<Grid, Error> {
-        Grid::build_with(surface, u, v, None)
+        Grid::build_with(surface, u, v, None, None)
     }
 
     /// Like [`Grid::build`], with grid lines driven by holes (proposal 0059): `hole_lines` is
@@ -721,14 +862,45 @@ impl Grid {
         u: &Value,
         v: &Value,
         hole_lines: Option<&Value>,
+        inset: Option<&Value>,
     ) -> Result<Grid, Error> {
         let Surface {
             runs,
             height,
-            poly,
+            mut poly,
             level_scale,
             hole_scale,
         } = surface_of(surface)?;
+        // Border lines moved in (proposal 0065): per side, on a polygon the polygon moves in.
+        let mut inset = match inset {
+            Some(v) => Inset::read(v)?,
+            None => None,
+        };
+        let width: f64 = runs.iter().map(|r| r.length).sum();
+        if let Some(i) = inset {
+            if let Some(pts) = &poly {
+                let moved = inset_polygon(pts, &i).ok_or_else(|| {
+                    op("the inset leaves no wall: it is larger than the surface allows")
+                })?;
+                let x0 = moved.iter().map(|q| q[0]).fold(f64::MAX, f64::min);
+                let x1 = moved.iter().map(|q| q[0]).fold(f64::MIN, f64::max);
+                let y0 = moved.iter().map(|q| q[1]).fold(f64::MAX, f64::min);
+                let y1 = moved.iter().map(|q| q[1]).fold(f64::MIN, f64::max);
+                inset = Some(Inset {
+                    start: x0,
+                    end: width - x1,
+                    base: y0,
+                    top: height - y1,
+                    ..i
+                });
+                poly = Some(moved);
+            } else if i.start + i.end >= width - 1e-6 || i.base + i.top >= height - 1e-6 {
+                return Err(op(
+                    "the inset leaves no wall: it is larger than the surface",
+                ));
+            }
+        }
+        let mut clashes: Vec<(String, f64, f64)> = Vec::new();
         let mut ulines: Vec<ULine> = Vec::new();
         let mut columns = Vec::new();
         let last = runs.len() - 1;
@@ -742,6 +914,13 @@ impl Grid {
                 for at in h.u_lines(r, run.length) {
                     insert_line(&mut lines, &mut bays, at, h.snap, "division");
                 }
+            }
+            if let Some(i) = &inset {
+                let ends = (
+                    if r == 0 { i.start } else { 0.0 },
+                    if r == last { i.end } else { 0.0 },
+                );
+                move_borders(&mut lines, &mut bays, ends, &mut clashes, "u", i.member);
             }
             for (k, (at, cls)) in lines.iter().enumerate() {
                 if k == 0 && r > 0 {
@@ -783,6 +962,16 @@ impl Grid {
                 insert_line(&mut vl, &mut vb, at, h.snap, "division");
             }
         }
+        if let Some(i) = &inset {
+            move_borders(
+                &mut vl,
+                &mut vb,
+                (i.base, i.top),
+                &mut clashes,
+                "v",
+                i.member,
+            );
+        }
         let vlines: Vec<VLine> = vl.into_iter().map(|(t, cls)| VLine { cls, t }).collect();
         let rows: Vec<Row> = vb
             .into_iter()
@@ -807,6 +996,7 @@ impl Grid {
             holes: Vec::new(),
             unused_holes: Vec::new(),
             open: Vec::new(),
+            clashes,
         };
         match poly {
             Some(pts) => g.topology_poly(pts)?,
@@ -2273,7 +2463,14 @@ impl Grid {
         }
         // Edges on no grid line are boundary segments of their own, split where grid lines
         // meet them; corners and meeting points that are not line crossings are nodes.
-        let (w, h) = (run.length, self.vlines.last().map_or(0.0, |l| l.t));
+        let (w, h) = (
+            self.ulines.last().map_or(0.0, |l| l.s),
+            self.vlines.last().map_or(0.0, |l| l.t),
+        );
+        let (x0, y0) = (
+            self.ulines.first().map_or(0.0, |l| l.s),
+            self.vlines.first().map_or(0.0, |l| l.t),
+        );
         let mut extra = Vec::new();
         let crossing = |q: P2| {
             self.ulines.iter().any(|u| near(u.s, q[0]))
@@ -2284,8 +2481,8 @@ impl Grid {
             if !crossing(a) {
                 extra.push((format!("nc{k}"), a));
             }
-            let on_line = (near(a[1], b[1]) && (near(a[1], 0.0) || near(a[1], h)))
-                || (near(a[0], b[0]) && (near(a[0], 0.0) || near(a[0], w)));
+            let on_line = (near(a[1], b[1]) && (near(a[1], y0) || near(a[1], h)))
+                || (near(a[0], b[0]) && (near(a[0], x0) || near(a[0], w)));
             if on_line {
                 continue;
             }
@@ -2378,8 +2575,9 @@ impl Grid {
         if self.runs.len() != 1 {
             return None;
         }
-        let (w, h) = (self.runs[0].length, self.vlines.last()?.t);
-        Some(vec![[0.0, 0.0], [w, 0.0], [w, h], [0.0, h]])
+        let (w, h) = (self.ulines.last()?.s, self.vlines.last()?.t);
+        let (x0, y0) = (self.ulines.first()?.s, self.vlines.first()?.t);
+        Some(vec![[x0, y0], [w, y0], [w, h], [x0, h]])
     }
 
     /// The grid as a FEEL value.
@@ -2514,6 +2712,21 @@ impl Grid {
                 ),
             ),
             ("unused_supports", Value::List(self.unused_supports.clone())),
+            (
+                "inset_clashes",
+                Value::List(
+                    self.clashes
+                        .iter()
+                        .map(|(axis, at, space)| {
+                            ctx(vec![
+                                ("axis", s(axis)),
+                                ("at", Value::Number(*at)),
+                                ("space", Value::Number(*space)),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
         ])
     }
 }
@@ -2543,6 +2756,90 @@ mod tests {
     const WALL: &str = "{baseline: [[0, 0], [3, 0]], base: 0, top: 2}";
     const U3: &str = r#"{pattern: [{size: 3}], distribution: "count"}"#;
 
+    fn built(surface: &str, inset: &str) -> Result<Value, Error> {
+        let u = val(r#"{pattern: [{size: 6}], distribution: "count"}"#);
+        let v = val(r#"{pattern: [{size: 3}], distribution: "count"}"#);
+        let mut g = Grid::build_with(&val(surface), &u, &v, None, Some(&val(inset)))?;
+        g.finish("u_continuous", &BTreeMap::new()).unwrap();
+        Ok(g.value())
+    }
+
+    fn node_points(v: &Value) -> Vec<[f64; 3]> {
+        match field(v, "nodes") {
+            Some(Value::List(l)) => l
+                .iter()
+                .map(|n| {
+                    let p = point(field(n, "point").unwrap()).unwrap();
+                    [p[0], p[1], p[2]]
+                })
+                .collect(),
+            _ => panic!(),
+        }
+    }
+
+    #[test]
+    fn border_lines_move_in_and_the_lines_between_stay() {
+        let v = built(
+            "{baseline: [[0, 0], [6, 0]], base: 0, top: 3}",
+            "{base: 0.025, top: 0.03, start: 0.04, end: 0.05}",
+        )
+        .unwrap();
+        let p = node_points(&v);
+        let min = |k: usize| p.iter().map(|q| q[k]).fold(f64::MAX, f64::min);
+        let max = |k: usize| p.iter().map(|q| q[k]).fold(f64::MIN, f64::max);
+        assert!((min(0) - 0.04).abs() < 1e-9 && (max(0) - 5.95).abs() < 1e-9);
+        assert!((min(2) - 0.025).abs() < 1e-9 && (max(2) - 2.97).abs() < 1e-9);
+        assert!(
+            p.iter().any(|q| (q[0] - 3.0).abs() < 1e-9),
+            "lines between stay"
+        );
+        assert!(field(&v, "inset_clashes").is_some());
+    }
+
+    #[test]
+    fn a_gable_top_moves_in_square_to_its_slope() {
+        let face = "{face: [[0, 0, 0], [6, 0, 0], [6, 0, 3], [3, 0, 4], [0, 0, 3]]}";
+        let v = built(face, "{top: 0.05}").unwrap();
+        let p = node_points(&v);
+        let top = p.iter().map(|q| q[2]).fold(f64::MIN, f64::max);
+        // The ridge goes down by 0.05 / cos(slope): the slope is 1:3, so the peak lies lower by
+        // 0.05 * sqrt(10) / 3 below the original 4 (the bottom stays on the line).
+        assert!(top < 4.0 - 0.05, "the ridge moved down: {top}");
+        let bottom = p.iter().map(|q| q[2]).fold(f64::MAX, f64::min);
+        assert!(bottom.abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_line_crowded_by_the_frame_is_reported_and_one_inside_it_is_left_out() {
+        // A frame of 0.96 m (inset 0.48) leaves 15 mm between it and the member of the line at
+        // 1 m, less than the member's own width.
+        let v = built(
+            "{baseline: [[0, 0], [6, 0]], base: 0, top: 3}",
+            "{start: 0.48, member: 0.05}",
+        )
+        .unwrap();
+        match field(&v, "inset_clashes") {
+            Some(Value::List(l)) => assert_eq!(l.len(), 1, "{l:?}"),
+            _ => panic!(),
+        }
+    }
+
+    #[test]
+    fn an_inset_that_leaves_no_wall_is_refused() {
+        let e = built(
+            "{baseline: [[0, 0], [6, 0]], base: 0, top: 3}",
+            "{base: 1.5, top: 1.5}",
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("no wall"), "{e}");
+        let e = built(
+            "{baseline: [[0, 0], [6, 0]], base: 0, top: 3}",
+            "{base: -0.1}",
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("not negative"), "{e}");
+    }
+
     #[test]
     fn a_line_inside_a_hole_is_left_out_without_a_head_rail() {
         let surface = val("{baseline: [[0, 0], [6, 0]], base: 0, top: 3}");
@@ -2553,7 +2850,7 @@ mod tests {
                 "{{holes: [{{id: \"d\", outline: [[2.5, 0], [3.5, 0], [3.5, 2.1], [2.5, 2.1]]}}], \
                  offset_u: 0, offset_v: 0, snap: 0.1, keep_inside: {keep}}}"
             ));
-            let mut g = Grid::build_with(&surface, &u, &v, Some(&h)).unwrap();
+            let mut g = Grid::build_with(&surface, &u, &v, Some(&h), None).unwrap();
             g.finish("u_continuous", &BTreeMap::new()).unwrap();
             ids(&g.value(), "cells").len()
         };
@@ -2570,7 +2867,7 @@ mod tests {
             "{holes: [{id: \"d\", outline: [[2.05, 0], [2.95, 0], [2.95, 2.1], [2.05, 2.1]]}], \
              offset_u: 0.025, offset_v: 0.025, snap: 0.1}",
         );
-        let mut g = Grid::build_with(&surface, &u, &v, Some(&h)).unwrap();
+        let mut g = Grid::build_with(&surface, &u, &v, Some(&h), None).unwrap();
         g.finish("u_continuous", &BTreeMap::new()).unwrap();
         let v = g.value();
         let cells = ids(&v, "cells");
