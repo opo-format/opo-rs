@@ -2033,7 +2033,7 @@ pub fn run(
             }
         }
         // An object whose rules refuse every variant would look clean: say so.
-        if audited_variants == 0 {
+        if audited_variants == 0 && refused > 0 {
             report((
                 true,
                 json!({ "kind": "all-variants-refused", "id": id, "refused": refused }),
