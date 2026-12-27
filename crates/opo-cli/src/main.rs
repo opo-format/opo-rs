@@ -1862,6 +1862,10 @@ fn exact(args: &[String]) -> Result<bool, String> {
     let (area_objects, objects): (Vec<_>, Vec<_>) = list("objects")
         .into_iter()
         .partition(|o| o.get("element").is_some());
+    // An object with neither `wall` nor `element` stands free, at `at` as [x, y] (an object
+    // that opens a slab: proposal 0068). It is written to IFC where it stands.
+    let (objects, free_objects): (Vec<_>, Vec<_>) =
+        objects.into_iter().partition(|o| o.get("wall").is_some());
     let object_types = objects
         .iter()
         .map(|o| lib.load(&folder(o)?).map_err(|e| e.to_string()))
@@ -2005,6 +2009,24 @@ fn exact(args: &[String]) -> Result<bool, String> {
         })
         .collect();
     let element_refs: Vec<_> = elements.iter().collect();
+    let free_types = free_objects
+        .iter()
+        .map(|o| lib.load(&folder(o)?).map_err(|e| e.to_string()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let free_evaluated = free_objects
+        .iter()
+        .zip(&free_types)
+        .map(|(o, t)| {
+            t.evaluate_in(
+                &lib,
+                &obj(o.get("values")),
+                &obj(o.get("inputs")),
+                None,
+                &context,
+            )
+            .map_err(|e| e.to_string())
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     let text = if out
         .as_ref()
         .is_some_and(|f| f.extension().is_some_and(|x| x.eq_ignore_ascii_case("ifc")))
@@ -2020,10 +2042,21 @@ fn exact(args: &[String]) -> Result<bool, String> {
             .iter()
             .map(|p| opo_ifc::Hosted::new(*p))
             .collect();
-        let free: Vec<_> = elements
+        let mut free: Vec<_> = elements
             .iter()
             .map(|e| opo_ifc::Free::new(e, [0.0, 0.0]))
             .collect();
+        // Areas name their host by its place among the elements, so the free objects follow.
+        for (o, e) in free_objects.iter().zip(&free_evaluated) {
+            let at = match o.get("at").and_then(|v| v.as_array()).map(Vec::as_slice) {
+                Some([x, y]) => [x.as_f64().unwrap_or(0.0), y.as_f64().unwrap_or(0.0)],
+                _ => return Err("an object that stands free needs `at` as [x, y]".into()),
+            };
+            let f = |k: &str| o.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let mut free_one = opo_ifc::Free::new(e, at).with_rotation(f("angle"));
+            free_one.height = f("elevation");
+            free.push(free_one);
+        }
         let areas: Vec<_> = area_placements
             .iter()
             .map(|a| {
@@ -2037,6 +2070,12 @@ fn exact(args: &[String]) -> Result<bool, String> {
         opo_ifc::write_scene_with_areas(&walls, &hosted, &free, &[], &areas, &options)
             .map_err(|e| e.to_string())?
     } else {
+        if !free_objects.is_empty() {
+            return Err(
+                "objects that stand free (no `wall`, no `element`) are written to IFC only: use -o FILE.ifc"
+                    .into(),
+            );
+        }
         let scene = opo_engine::build_scene_with(
             &opo_engine::SceneInput::new(lod)
                 .with_walls(&wall_refs)
