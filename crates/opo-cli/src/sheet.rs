@@ -606,17 +606,11 @@ pub(crate) fn scene_sheet(spec: &Value, o: &Options) -> Result<String, String> {
         if let Some(f) = &frame {
             host.extend(f.provides());
         }
+        let framed = frame.is_some();
         area_frames.push(frame);
-        area_objects.push(
-            t.evaluate_in(
-                &lib,
-                &obj(s.get("values")),
-                &obj(s.get("inputs")),
-                Some(&host),
-                &context,
-            )
-            .map_err(|e| e.to_string())?,
-        );
+        area_objects.push(evaluate_in_element(
+            &lib, t, s, roof, &host, framed, &context,
+        )?);
         let at = match (
             s.get("at").and_then(Value::as_array).map(Vec::as_slice),
             &area_frames[area_frames.len() - 1],
@@ -1413,6 +1407,35 @@ impl<'a> Drawn<'a> {
             scale,
         )
     }
+}
+
+/// Evaluate the object of a scene entry placed in an element (a slab, a covering or a roof):
+/// with the values the element gives it and, when it reads `host.top_max` or `host.top_min`
+/// and stands where `at` puts it (not in a face of a pitched roof), those two measured under
+/// its footprint (proposal 0075).
+pub(crate) fn evaluate_in_element<'a>(
+    lib: &opo_engine::Library,
+    object: &'a opo_engine::Object,
+    spec: &Value,
+    roof: &Evaluated<'_>,
+    host: &serde_json::Map<String, Value>,
+    framed: bool,
+    context: &Context,
+) -> Result<Evaluated<'a>, String> {
+    let (values, inputs) = (obj(spec.get("values")), obj(spec.get("inputs")));
+    if framed {
+        return object
+            .evaluate_in(lib, &values, &inputs, Some(host), context)
+            .map_err(|e| e.to_string());
+    }
+    let at = match spec.get("at").and_then(Value::as_array).map(Vec::as_slice) {
+        Some([x, y]) => [x.as_f64().unwrap_or(0.0), y.as_f64().unwrap_or(0.0)],
+        _ => [0.0, 0.0],
+    };
+    let angle = spec.get("angle").and_then(Value::as_f64).unwrap_or(0.0);
+    object
+        .evaluate_over(lib, &values, &inputs, roof, host, at, angle, context)
+        .map_err(|e| e.to_string())
 }
 
 /// The frame of an object in a face of a pitched roof (proposal 0061), from the keys `face`
