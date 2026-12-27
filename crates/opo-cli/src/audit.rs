@@ -1784,8 +1784,13 @@ const PORT_REACH: f64 = 1e-3;
 /// Every connection point of the object that exists must lie on or within 1 mm of the box round
 /// the solid parts at this detail level: a port in the air (a duct ending above an air terminal
 /// whose plenum is drawn at high detail only) is an error naming the object, the port and the
-/// level. The test is on the whole box, so a port at the opening of a hollow fitting is reached.
-fn check_ports(ev: &opo_engine::Evaluated, parts: &[Part], base: &Value) -> Vec<(bool, Value)> {
+/// level; at low detail it is only a warning. The test is on the whole box, so a port at the opening of a hollow fitting is reached.
+fn check_ports(
+    ev: &opo_engine::Evaluated,
+    parts: &[Part],
+    lod: Lod,
+    base: &Value,
+) -> Vec<(bool, Value)> {
     let Some(ports) = ev.object().definition().ports.as_ref() else {
         return Vec::new();
     };
@@ -1816,7 +1821,8 @@ fn check_ports(ev: &opo_engine::Evaluated, parts: &[Part], base: &Value) -> Vec<
             f["kind"] = json!("port-in-the-air");
             f["port"] = json!(port.name);
             f["position"] = json!(at);
-            out.push((true, f));
+            // Low detail is a simplified shape and need not reach its ports: only listed.
+            out.push((lod != Lod::Low, f));
         }
     }
     out
@@ -2083,7 +2089,7 @@ pub fn run(
                                 .for_each(&mut report);
                         }
                         if ports {
-                            check_ports(&ev, &parts, &b)
+                            check_ports(&ev, &parts, lod, &b)
                                 .into_iter()
                                 .for_each(&mut report);
                         }
