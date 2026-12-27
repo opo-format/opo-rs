@@ -731,7 +731,25 @@ impl<'a> Drawn<'a> {
                         }
                         drawn.push((class, lines));
                     }
-                    if drawn.iter().all(|(_, l)| l.is_empty()) {
+                    if drawn.iter().all(|(_, l)| l.is_empty()) && e.layers.is_empty() {
+                        // A roof with no plan of its own: its edges seen from above (eaves,
+                        // ridges, hips, valleys, the lines where the planes meet).
+                        let pcs = pieces(&e.body);
+                        let mesh = opo_recipe::solids::drawing_mesh(&pcs);
+                        let lines: Vec<Vec<[f64; 2]>> = mesh
+                            .map(|m| opo_recipe::derive::visible_edges_below(&[&m], 1e6))
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|[a, b]| vec![a, b])
+                            .collect();
+                        if lines.is_empty() {
+                            eprintln!(
+                                "{}: nothing of it can be drawn in plan: it has no solid made of straight-edged pieces",
+                                e.class
+                            );
+                        }
+                        drawn.push((LineClass::Projected, lines));
+                    } else if drawn.iter().all(|(_, l)| l.is_empty()) {
                         // No plan of its own: the outline of what is left of its layers.
                         let mut all = MultiPolygon(Vec::new());
                         for l in &e.layers {
@@ -1032,6 +1050,11 @@ impl<'a> Drawn<'a> {
             under.extend(self.objects);
             lines.extend(self.over);
         } else {
+            // A plan with nothing cut in it (a roof or a slab on its own) is the thing seen from
+            // above, not an empty sheet.
+            if self.layers.is_empty() && self.wall_lines.is_empty() && self.objects.is_empty() {
+                lines.extend(self.ceiling);
+            }
             // On the floor plan the ceiling is above the cut: what is placed in it shows dashed.
             lines.extend(self.objects.into_iter().map(|mut l| {
                 l.class = LineClass::Overhead;
