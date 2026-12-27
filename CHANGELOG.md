@@ -6,6 +6,10 @@ The rules for what is listed and when it may break are in [BREAKING-CHANGES.md](
 
 For a longer walk through a move, see [upgrading-the-engine.md](https://github.com/opo-format/opo/blob/main/docs/applications/upgrading-the-engine.md) in the standard.
 
+## Unreleased
+
+**Elevations of a whole scene (drawing tool only).** `opo section SPEC.json --side north|south|east|west|DEGREES [-o FILE.svg]` draws the outside of the scene seen from that side, with hidden lines removed: walls, openings with their doors and windows, slabs, roofs and what stands free, at any angle (the angle is the way the face looks, counter-clockwise from east). It is the section pipeline with the plane outside the building. Nothing changes in the engine API or the standard.
+
 ## 0.6.4
 
 Added and fixed only; nothing breaks a build. Go from any 0.6.x to this version by changing the version number.
