@@ -6,6 +6,12 @@ The rules for what is listed and when it may break are in [BREAKING-CHANGES.md](
 
 For a longer walk through a move, see [upgrading-the-engine.md](https://github.com/opo-format/opo/blob/main/docs/applications/upgrading-the-engine.md) in the standard.
 
+## Unreleased
+
+Added only; nothing breaks a build.
+
+- `Object::unknown_names(values, inputs)` (and `opo_recipe::unknown_names`): the values and inputs an application gives an object that it does not declare, as warnings that name the object, the wrong name and the closest declared one. An evaluation carries the same warnings in `Evaluated::warnings()`; before, a misspelt value (`top_shape` for `outline_mode`) was ignored without a word at the top level (a nested object already got the warning). `opo scene`, `section`, `render --in` and `exact` print them on standard error.
+
 ## 0.6.2
 
 No change to the Rust API that breaks a build: everything below is added, and what slipped into 0.6.0 stays as released. Go from 0.6.1 (or 0.6.0) to this version by changing the version number.

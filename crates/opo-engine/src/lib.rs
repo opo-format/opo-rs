@@ -241,6 +241,17 @@ impl Object {
             .collect()
     }
 
+    /// The values and inputs that this object does not declare, as warnings: each names the
+    /// object, the wrong name and the closest declared one (a misspelt value is ignored by
+    /// an evaluation, which carries the same warnings).
+    pub fn unknown_names(
+        &self,
+        values: &Map<String, Json>,
+        inputs: &Map<String, Json>,
+    ) -> Vec<String> {
+        opo_recipe::unknown_names(&self.def, values, inputs)
+    }
+
     /// Evaluate with the user's parameter `values` and slot `inputs` (missing ones take their
     /// defaults), and, for a hosted object, the values its host provides
     /// ([`Evaluated::provides`] of the host). A hosted object's flips are values too:

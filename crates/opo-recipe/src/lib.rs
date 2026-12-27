@@ -42,7 +42,9 @@ use std::fmt;
 pub use flat::FlatSolids;
 pub use geo::{Area, BooleanOps, LineString, MultiPolygon, Polygon};
 pub use geometry::{Geometry, Plane, Shape, Solid, flatten};
-pub use run::{Evaluation, Input, MAX_DEPTH, NoNesting, Resolver, resolve_material, run};
+pub use run::{
+    Evaluation, Input, MAX_DEPTH, NoNesting, Resolver, resolve_material, run, unknown_names,
+};
 
 /// An error running a recipe.
 #[derive(Debug, Clone, PartialEq)]

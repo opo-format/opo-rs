@@ -162,6 +162,17 @@ pub fn run(
     }
     .run(def, &input.values, &input.inputs)?;
     let mut found = warnings.into_inner();
+    // What the caller gave this object itself and it does not declare: ignored, but said, so
+    // a misspelt value (`top_shape` for `outline_mode`) does not pass without a word.
+    let id = &def.object.id;
+    found.extend(unknown_arguments(
+        id,
+        "the caller",
+        id,
+        def,
+        &input.values,
+        &input.inputs,
+    ));
     found.dedup();
     ev.warnings = found;
     ev.flat_solids = input.flat_solids;
@@ -291,6 +302,18 @@ fn closest<'a>(name: &str, declared: &[&'a str]) -> Option<&'a str> {
                 || (d.len() >= 3 && name.contains(*d))
         })
         .min_by_key(|d| distance(name, d))
+}
+
+/// The values and inputs an application gives an object that it does not declare, one warning
+/// for each, naming the object, the wrong name and the closest declared one (the same
+/// warnings an evaluation of the object carries).
+pub fn unknown_names(
+    def: &TypeDefinition,
+    values: &Map<String, Json>,
+    inputs: &Map<String, Json>,
+) -> Vec<String> {
+    let id = &def.object.id;
+    unknown_arguments(id, "the caller", id, def, values, inputs)
 }
 
 /// The values and inputs given to a nested object that it does not declare: a value must be
