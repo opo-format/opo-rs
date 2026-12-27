@@ -920,6 +920,23 @@ impl Evaluated<'_> {
         self.parts(&d.from, items, true)
     }
 
+    /// Whether the plan at a level of detail also shows the edges below the cut, seen from above
+    /// (`derive.method` is `project` or `cut_or_project`). An application draws them as thin
+    /// lines from the parts of [`Evaluated::plan_cut`], as the plan of one object does.
+    pub fn plan_projects(&self, lod: Lod) -> bool {
+        let id = format!("plan.{}", lod_suffix(lod));
+        self.object
+            .def
+            .representation(&id)
+            .and_then(|r| r.derive.as_ref())
+            .is_some_and(|d| {
+                matches!(
+                    d.method,
+                    opo_model::DeriveMethod::Project | opo_model::DeriveMethod::CutOrProject
+                )
+            })
+    }
+
     /// The height a plan at a level of detail is cut at: its own `derive.cut_height` where it
     /// has one (proposal 0056), else the view's, which is `None` here so that the application
     /// uses its own `Context::cut_height`. Cut [`Evaluated::plan_cut`] at this height.
