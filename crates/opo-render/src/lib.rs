@@ -11,7 +11,7 @@
 //! paper metres) and multiplied by the scale.
 
 mod sheet;
-pub use sheet::{PlanSheet, SheetLayer, SheetLines, plan_sheet_svg};
+pub use sheet::{PlanSheet, SheetLayer, SheetLines, SheetText, plan_sheet_svg};
 
 use std::fmt::Write as _;
 
@@ -154,12 +154,24 @@ fn dashed_polyline(points: &[[f64; 2]], p: &Pen, scale: f64, body: &mut String) 
         let pat: Vec<f64> = p.dash.iter().map(|x| x * k).collect();
         let period: f64 = pat.iter().sum();
         let first = pat[0];
-        // Whole periods plus a closing dash fill the piece exactly.
-        let reps = ((len - first) / period).round().max(0.0);
-        let f = if reps < 1.0 {
-            1.0
+        let closed = pieces.len() == 1
+            && piece.len() > 2
+            && (piece[0][0] - piece[piece.len() - 1][0])
+                .hypot(piece[0][1] - piece[piece.len() - 1][1])
+                < 1e-9;
+        let f = if closed {
+            // A closed outline (a circle) is a whole number of periods, so its first dash and its
+            // last do not run together (opo-rs#512).
+            let reps = (len / period).round().max(1.0);
+            len / (reps * period)
         } else {
-            len / (reps * period + first)
+            // Whole periods plus a closing dash fill the piece exactly.
+            let reps = ((len - first) / period).round().max(0.0);
+            if reps < 1.0 {
+                1.0
+            } else {
+                len / (reps * period + first)
+            }
         };
         let d: Vec<String> = pat.iter().map(|x| n(x * f)).collect();
         let pts: Vec<String> = piece
@@ -337,20 +349,106 @@ fn dash_array(dashes: &[f64]) -> Vec<f64> {
     out
 }
 
+/// The outline of a closed ring as an SVG path. Runs of points on one circle, as the edges of an
+/// arc wall are written by the engine, are written as arcs (`A`) about the same centre with the
+/// same start and end, not as thousands of short lines.
 fn ring_path(points: impl Iterator<Item = [f64; 2]>, flip: f64) -> String {
+    let mut pts: Vec<[f64; 2]> = points.map(|p| [p[0], p[1] * flip]).collect();
+    // The ring's closing point repeats its first.
+    if pts.len() > 1 && pts[0] == pts[pts.len() - 1] {
+        pts.pop();
+    }
     let mut d = String::new();
-    for (i, p) in points.enumerate() {
-        write!(
-            d,
-            "{}{} {} ",
-            if i == 0 { "M" } else { "L" },
-            n(p[0]),
-            n(p[1] * flip)
-        )
-        .unwrap();
+    let Some(first) = pts.first() else {
+        return "Z".into();
+    };
+    write!(d, "M{} {} ", n(first[0]), n(first[1])).unwrap();
+    let (mut i, m) = (0, pts.len());
+    while i + 1 < m {
+        match arc_run(&pts, i) {
+            Some((end, r, sweep)) => {
+                let q = pts[end];
+                write!(
+                    d,
+                    "A{} {} 0 0 {} {} {} ",
+                    n(r),
+                    n(r),
+                    sweep,
+                    n(q[0]),
+                    n(q[1])
+                )
+                .unwrap();
+                i = end;
+            }
+            None => {
+                i += 1;
+                write!(d, "L{} {} ", n(pts[i][0]), n(pts[i][1])).unwrap();
+            }
+        }
     }
     d.push('Z');
     d
+}
+
+/// The longest run of points from `from` that lie on one circle, finely enough to be an arc drawn
+/// as a polyline (a step of a few degrees at most), as far as one SVG arc of under 170 degrees
+/// goes: the index of its last point, the radius and the sweep flag (as the points turn on the
+/// page, y down). `None` where there are fewer than five points on it.
+fn arc_run(pts: &[[f64; 2]], from: usize) -> Option<(usize, f64, u8)> {
+    const MIN_POINTS: usize = 5;
+    const TOLERANCE: f64 = 2e-5;
+    let at = |k: usize| pts[k];
+    if from + MIN_POINTS > pts.len() {
+        return None;
+    }
+    // The circle through the first, a middle and the fifth point.
+    let (a, b, c) = (
+        at(from),
+        at(from + MIN_POINTS / 2),
+        at(from + MIN_POINTS - 1),
+    );
+    let d = 2.0 * (a[0] * (b[1] - c[1]) + b[0] * (c[1] - a[1]) + c[0] * (a[1] - b[1]));
+    if d.abs() < 1e-12 {
+        return None;
+    }
+    let sq = |p: [f64; 2]| p[0] * p[0] + p[1] * p[1];
+    let cx = (sq(a) * (b[1] - c[1]) + sq(b) * (c[1] - a[1]) + sq(c) * (a[1] - b[1])) / d;
+    let cy = (sq(a) * (c[0] - b[0]) + sq(b) * (a[0] - c[0]) + sq(c) * (b[0] - a[0])) / d;
+    let r = (a[0] - cx).hypot(a[1] - cy);
+    if !r.is_finite() || r < 1e-6 {
+        return None;
+    }
+    let angle = |p: [f64; 2]| (p[1] - cy).atan2(p[0] - cx);
+    let turn = |from_p: [f64; 2], to_p: [f64; 2]| {
+        let mut t = angle(to_p) - angle(from_p);
+        while t > std::f64::consts::PI {
+            t -= 2.0 * std::f64::consts::PI;
+        }
+        while t < -std::f64::consts::PI {
+            t += 2.0 * std::f64::consts::PI;
+        }
+        t
+    };
+    let sign = turn(a, at(from + 1)).signum();
+    let mut total = 0.0;
+    let mut end = from;
+    for k in from..pts.len() - 1 {
+        let (p, q) = (at(k), at(k + 1));
+        let step = turn(p, q);
+        let on = ((q[0] - cx).hypot(q[1] - cy) - r).abs() < TOLERANCE
+            && (p[0] - cx).hypot(p[1] - cy) > 0.0;
+        // The same way round, in steps of a few degrees, and not past 170 degrees in all.
+        if !on
+            || step.signum() != sign
+            || step.abs() > 0.2
+            || (total + step).abs() > 170f64.to_radians()
+        {
+            break;
+        }
+        total += step;
+        end = k + 1;
+    }
+    (end >= from + MIN_POINTS - 1).then_some((end, r, u8::from(sign > 0.0)))
 }
 
 /// Draw a 2D representation as an SVG plan at a scale (e.g. 50 for 1:50).
@@ -1372,16 +1470,39 @@ pub fn regions_section_svg_beyond(
 ) -> String {
     let (mut defs, mut body, mut bounds) = (String::new(), String::new(), Bounds::new());
     let mut path = String::new();
+    // A line is never wider than a fifth of the thinnest cut part, so a board a few centimetres
+    // thick is not a black bar at a large scale (opo-rs#511).
+    let thinnest = regions
+        .iter()
+        .filter(|r| !r.shape.0.is_empty())
+        .filter_map(|r| {
+            let mut b = Bounds::new();
+            for poly in &r.shape {
+                for c in poly.exterior().coords() {
+                    b.add([c.x, c.y]);
+                }
+            }
+            let side = (b.max[0] - b.min[0]).min(b.max[1] - b.min[1]);
+            (side > 1e-4).then_some(side)
+        })
+        .fold(f64::INFINITY, f64::min);
+    let limit = |mut p: Pen| {
+        let wide = p.width * scale / 1000.0;
+        if thinnest.is_finite() && wide > thinnest / 5.0 {
+            p.width *= thinnest / 5.0 / wide;
+        }
+        p
+    };
     for [a, b] in beyond {
         bounds.add(*a);
         bounds.add(*b);
         write!(path, "M{} {}L{} {}", n(a[0]), n(-a[1]), n(b[0]), n(-b[1])).unwrap();
     }
     if !path.is_empty() {
-        let pp = pen(Some(LineClass::Projected), None);
+        let pp = limit(pen(Some(LineClass::Projected), None));
         writeln!(body, "<path d=\"{path}\" {}/>", stroke(&pp, scale)).unwrap();
     }
-    let p = pen(Some(LineClass::Cut), None);
+    let p = limit(pen(Some(LineClass::Cut), None));
     let mut clip = 9000usize;
     for r in regions {
         if r.shape.0.is_empty() {
@@ -1446,10 +1567,12 @@ fn region_svg(
 ) {
     let k = scale / 1000.0;
     let mut d = String::new();
+    let mut rings: Vec<Vec<[f64; 2]>> = Vec::new();
     for poly in shape {
         for ring in std::iter::once(poly.exterior()).chain(poly.interiors()) {
             let pts: Vec<[f64; 2]> = ring.coords().map(|c| [c.x, c.y]).collect();
             pts.iter().for_each(|q| bounds.add([q[0], q[1]]));
+            rings.push(pts.clone());
             d.push_str(&ring_path(pts.into_iter(), -1.0));
             d.push(' ');
         }
@@ -1546,12 +1669,24 @@ fn region_svg(
         }
         _ => {}
     }
-    writeln!(
-        body,
-        "<path d=\"{d}\" fill-rule=\"evenodd\" {}/>",
-        stroke(p, scale)
-    )
-    .unwrap();
+    if p.dash.is_empty() {
+        writeln!(
+            body,
+            "<path d=\"{d}\" fill-rule=\"evenodd\" {}/>",
+            stroke(p, scale)
+        )
+        .unwrap();
+    } else {
+        // A dashed outline is fitted to each ring, so a small circle is an even dashed circle.
+        writeln!(
+            body,
+            "<path d=\"{d}\" fill-rule=\"evenodd\" stroke=\"none\"/>"
+        )
+        .unwrap();
+        for ring in &rings {
+            dashed_polyline(ring, p, scale, body);
+        }
+    }
 }
 
 /// The 2D items of a representation as SVG: clip and pattern definitions, the drawing, and its
@@ -2335,6 +2470,36 @@ fn base64(data: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// A small closed outline is dashed in whole periods, so its first dash and its last do not
+    /// run together (opo-rs#512).
+    #[test]
+    fn a_small_circle_is_a_whole_number_of_dash_periods() {
+        let ring: Vec<[f64; 2]> = (0..=64)
+            .map(|i| {
+                let a = i as f64 / 64.0 * std::f64::consts::TAU;
+                [0.1 * a.cos(), 0.1 * a.sin()]
+            })
+            .collect();
+        let pen = Pen {
+            width: 0.18,
+            dash: &[3.0, 1.5],
+            colour: "#000",
+        };
+        let mut svg = String::new();
+        dashed_polyline(&ring, &pen, 50.0, &mut svg);
+        let da = svg.split("stroke-dasharray=\"").nth(1).unwrap();
+        let da: Vec<f64> = da
+            .split('"')
+            .next()
+            .unwrap()
+            .split(' ')
+            .map(|v| v.parse().unwrap())
+            .collect();
+        let len = 2.0 * std::f64::consts::PI * 0.1;
+        let reps = len / (da[0] + da[1]);
+        assert!((reps - reps.round()).abs() < 0.02, "{reps} periods");
+    }
+
     #[test]
     fn clip_numbers_are_moved_in_ids_and_references_only() {
         let svg = r##"<clipPath id="c1"><path d="M0 0 L1 1"/></clipPath><g clip-path="url(#c1)" fill="#c1c1c1"/>"##;
@@ -2468,5 +2633,58 @@ mod tests {
     fn colours_parse() {
         assert_eq!(hex("#ff0080"), [255.0, 0.0, 128.0]);
         assert_eq!(hex("red"), [187.0; 3]);
+    }
+}
+
+#[cfg(test)]
+mod arc_path_tests {
+    use super::ring_path;
+
+    /// A ring made of a quarter circle of radius 2.5 about (1, 1), sampled finely, and a chord
+    /// back, is written as one arc and one line: same radius, same start and end.
+    #[test]
+    fn a_polyline_on_a_circle_is_written_as_an_arc() {
+        let r = 2.5;
+        let pts: Vec<[f64; 2]> = (0..=90)
+            .map(|k| {
+                let a = (k as f64).to_radians();
+                [1.0 + r * a.cos(), 1.0 + r * a.sin()]
+            })
+            .collect();
+        let d = ring_path(pts.iter().copied(), 1.0);
+        assert!(d.contains("A2.5 2.5 0 0 1 1 3.5"), "{d}");
+        assert!(!d.contains("L3.2"), "{d}");
+        assert!(d.starts_with("M3.5 1 "), "{d}");
+        assert_eq!(d.matches('L').count(), 0, "{d}");
+    }
+
+    /// A coarse polygon whose corners happen to lie on a circle (a hexagon) stays lines.
+    #[test]
+    fn a_hexagon_stays_lines() {
+        let pts: Vec<[f64; 2]> = (0..6)
+            .map(|k| {
+                let a = (k as f64 * 60.0).to_radians();
+                [a.cos(), a.sin()]
+            })
+            .collect();
+        let d = ring_path(pts.into_iter(), 1.0);
+        assert!(!d.contains('A'), "{d}");
+    }
+
+    /// A full circle is several arcs, none of them over 170 degrees.
+    #[test]
+    fn a_full_circle_is_several_arcs() {
+        let pts: Vec<[f64; 2]> = (0..360)
+            .map(|k| {
+                let a = (k as f64).to_radians();
+                [3.0 * a.cos(), 3.0 * a.sin()]
+            })
+            .collect();
+        let d = ring_path(pts.into_iter(), 1.0);
+        assert!(d.matches('A').count() >= 3, "{d}");
+        assert!(
+            !d.contains(" 0 1 0 ") && !d.contains(" 0 1 1 "),
+            "no large arc: {d}"
+        );
     }
 }

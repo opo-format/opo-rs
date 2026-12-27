@@ -47,6 +47,21 @@ fn points(b: &Body, out: &mut Vec<[f64; 3]>) -> bool {
             faces.iter().for_each(|f| out.extend(f.iter().copied()));
             true
         }
+        Body::FlatSolid { faces } => {
+            faces
+                .iter()
+                .for_each(|f| out.extend(f.outer.iter().copied()));
+            true
+        }
+        Body::SpiralStep { .. } => match spiral_step_pieces(b, 5.0, 0.0) {
+            Some(p) => {
+                for c in &p {
+                    out.extend(c.bounds());
+                }
+                true
+            }
+            None => false,
+        },
         Body::Union { of } => of.iter().all(|x| points(x, out)),
         Body::Difference { from, .. } => points(from, out),
         Body::Revolution { .. } => match revolution_pieces(b) {
@@ -118,6 +133,13 @@ pub(crate) fn pieces(b: &Body) -> Option<Vec<Convex>> {
         Body::Loft { sections } => [1, 4, 16, 64]
             .iter()
             .find_map(|k| loft_pieces(sections, *k).and_then(|p| checked(b, p))),
+        // A spiral step (proposal 0063) as the hulls of its slices of at most 5, 2 or 1 degree.
+        Body::SpiralStep { .. } => [1.0, 2.0, 5.0]
+            .iter()
+            .find_map(|d| spiral_step_pieces(b, *d, 0.0).and_then(|p| checked(b, p))),
+        // A roof or slab of flat faces (proposal 0064's falls_solid) is exact: a convex piece
+        // between each top triangle and each bottom triangle above it.
+        Body::FlatSolid { faces } => convex::from_flat_solid(faces),
         _ => convex::from_body(b).or_else(|| convex::from_body(&b.faceted(32))),
     }
 }
@@ -204,6 +226,49 @@ fn revolution_pieces_by(b: &Body, step: f64) -> Option<Vec<Convex>> {
                 left = left.iter().flat_map(|p| p.minus(c)).collect();
             }
             out.extend(left);
+        }
+    }
+    Some(out)
+}
+
+/// A spiral step (proposal 0063) as small convex pieces: the hull of the eight corners of each
+/// slice of at most `step` degrees.
+///
+/// With `ratio` above 1 each slice is also cut into rings whose outer radius is `ratio` times
+/// the inner one: near the column the underside is steep and its slope changes quickly with
+/// the radius, so a drawing needs small cells there to show it as one smooth surface.
+pub(crate) fn spiral_step_pieces(b: &Body, step: f64, ratio: f64) -> Option<Vec<Convex>> {
+    let Body::SpiralStep {
+        inner,
+        outer,
+        angle,
+        top,
+        bottom,
+        ..
+    } = b
+    else {
+        return None;
+    };
+    let n = ((angle.abs() / step).ceil() as usize).max(1);
+    let mut radii = vec![*inner];
+    while ratio > 1.0 && *radii.last()? * ratio < *outer - 1e-9 {
+        radii.push(*radii.last()? * ratio);
+    }
+    radii.push(*outer);
+    let corners = |f: f64, r0: f64, r1: f64| {
+        let zb = bottom[0] + (bottom[1] - bottom[0]) * f;
+        [(r0, *top), (r1, *top), (r0, zb), (r1, zb)]
+            .map(|(r, z)| opo_recipe::exact::spiral_step_point(b, r, f, z))
+    };
+    let mut out = Vec::new();
+    for i in 0..n {
+        for r in radii.windows(2) {
+            let (a, c) = (
+                corners(i as f64 / n as f64, r[0], r[1]),
+                corners((i + 1) as f64 / n as f64, r[0], r[1]),
+            );
+            let pts: Option<Vec<[f64; 3]>> = a.into_iter().chain(c).collect();
+            out.push(Convex::hull(&pts?)?);
         }
     }
     Some(out)
@@ -317,6 +382,15 @@ fn measure(a: &Body, b: &Body) -> Option<f64> {
     Some(total)
 }
 
+/// Whether an evaluated object's own rules refuse it: a check of severity error that does not
+/// hold.
+fn refused_by_rules(ev: &opo_engine::Evaluated<'_>) -> bool {
+    ev.object().definition().checks().iter().any(|c| {
+        matches!(c.severity, opo_model::Severity::Error)
+            && matches!(ev.value(&c.expr), Ok(Value::Bool(false)))
+    })
+}
+
 pub(crate) fn name(p: &Part) -> String {
     format!(
         "{}/{}",
@@ -376,6 +450,49 @@ fn size_variants(obj: &opo_engine::Object) -> Vec<(String, Map<String, Value>)> 
 }
 
 /// Findings for the parts of one model: `(is_error, finding)`.
+/// A `union` body whose members share space (more than 0.1 cm³): the audit lists each such pair
+/// as a warning, because a union with curved members that share space reports the plain sum of
+/// its members' volumes (opo-rs#441), so the volume and the IFC quantity are too large by what
+/// they share. Straight-edged unions are measured exactly and are listed too, so the pair can be
+/// fixed in the object.
+fn check_unions(parts: &[Part], base: &Value) -> Vec<(bool, Value)> {
+    fn walk(b: &Body, out: &mut Vec<(Body, Body)>) {
+        match b {
+            Body::Union { of } => {
+                for (i, x) in of.iter().enumerate() {
+                    walk(x, out);
+                    for y in &of[i + 1..] {
+                        if let (Some(bx), Some(by)) = (bounds(x), bounds(y))
+                            && (0..3).all(|k| bx.0[k] < by.1[k] && by.0[k] < bx.1[k])
+                        {
+                            out.push((x.clone(), y.clone()));
+                        }
+                    }
+                }
+            }
+            Body::Difference { from, .. } => walk(from, out),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for p in parts.iter().filter(|p| p.kind() == "solid") {
+        let mut pairs = Vec::new();
+        walk(&p.body, &mut pairs);
+        for (x, y) in pairs {
+            if let Some(v) = shared(&x, &y)
+                && v > 1e-7
+            {
+                let mut f = base.clone();
+                f["kind"] = json!("union-members-overlap");
+                f["part"] = json!(name(p));
+                f["m3"] = json!(v);
+                out.push((false, f));
+            }
+        }
+    }
+    out
+}
+
 fn check_parts(parts: &[Part], base: &Value) -> Vec<(bool, Value)> {
     let mut out = Vec::new();
     let add = |kind: &str, extra: Value| {
@@ -1428,9 +1545,10 @@ fn scenes(lib: &Library, built: &Path, ids: &[&String], report: &mut impl FnMut(
                         Some(t) => vec![&wev, t],
                         None => vec![&wev],
                     };
-                    let plain_volume = build_scene(&walls, &[], Lod::High)
-                        .map(|s| s.walls[0].body.volume())
-                        .unwrap_or(0.0);
+                    let plain_body = build_scene(&walls, &[], Lod::High)
+                        .map(|s| s.walls[0].body.clone())
+                        .unwrap_or_else(|_| Body::cuboid([0.0; 3], [0.0; 3]));
+                    let plain_volume = plain_body.volume();
                     let scene = match build_scene(&walls, &placements, Lod::High) {
                         Ok(s) => s,
                         Err(e) => {
@@ -1511,6 +1629,19 @@ fn scenes(lib: &Library, built: &Path, ids: &[&String], report: &mut impl FnMut(
                     for obj in &scene.objects {
                         let solids: Vec<&Part> =
                             obj.parts.iter().filter(|p| p.kind() == "solid").collect();
+                        if straight && label == "straight" {
+                            let named: Vec<(String, &Body)> =
+                                solids.iter().map(|p| (name(p), &p.body)).collect();
+                            if let Some(slit) =
+                                slit_under_sill(&plain_body, &scene.walls[0].body, &named)
+                                && slit > 1e-6
+                            {
+                                let mut f = base.clone();
+                                f["kind"] = json!("open-slit-under-sill");
+                                f["m3"] = json!(slit);
+                                report((true, f));
+                            }
+                        }
                         // Trim laid flat on a curved wall face stands in it by the sag of the arc.
                         let trim = |p: &Part| {
                             p.part.as_deref().is_some_and(|n| {
@@ -1584,6 +1715,36 @@ fn scenes(lib: &Library, built: &Path, ids: &[&String], report: &mut impl FnMut(
     }
 }
 
+/// The volume of wall that an opening takes away under the top of its sill boards and that no
+/// sill board fills: an open slit under the window (a notch wider than its board). `plain` is
+/// the wall before the opening, `cut` after it, `parts` every solid of the object by name.
+/// `None` when the object has no sill board (or the wall is not under it) or a volume cannot be
+/// measured.
+fn slit_under_sill(plain: &Body, cut: &Body, parts: &[(String, &Body)]) -> Option<f64> {
+    let boards: Vec<&Body> = parts
+        .iter()
+        .filter(|(n, _)| n.starts_with("Sill"))
+        .map(|(_, b)| *b)
+        .collect();
+    let top = boards
+        .iter()
+        .filter_map(|b| bounds(b))
+        .map(|b| b.1[2])
+        .fold(f64::MIN, f64::max);
+    let floor = bounds(plain)?.0[2];
+    if boards.is_empty() || top - floor < 1e-3 {
+        return None;
+    }
+    let slab = Body::cuboid([-1e4, -1e3, floor - 1.0], [1e4, 1e3, top]);
+    let removed = shared(plain, &slab)? - shared(cut, &slab)?;
+    let mut filled = 0.0;
+    for b in boards {
+        // A board counts by what it shares with the plain wall: the part of the notch it fills.
+        filled += shared(plain, b)?;
+    }
+    Some(removed - filled)
+}
+
 /// The plan-view box (x, y) of points.
 fn xy_box(pts: impl Iterator<Item = [f64; 3]>) -> Option<[f64; 4]> {
     let mut b = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
@@ -1646,6 +1807,71 @@ pub(crate) fn plan_box(ev: &opo_engine::Evaluated, lod: Lod) -> Option<[f64; 4]>
         }
     }
     xy_box(pts.into_iter())
+}
+
+/// Whether a port at `at` lies on or within 1 mm of the box round all the solid `boxes` together.
+/// A pipe or duct opening is the empty middle of a hollow part, so the test is on the whole
+/// box, not on each part.
+fn port_reached(at: [f64; 3], boxes: &[Bounds]) -> bool {
+    let whole = boxes.iter().copied().reduce(|(l1, h1), (l2, h2)| {
+        (
+            [l1[0].min(l2[0]), l1[1].min(l2[1]), l1[2].min(l2[2])],
+            [h1[0].max(h2[0]), h1[1].max(h2[1]), h1[2].max(h2[2])],
+        )
+    });
+    whole.is_some_and(|(lo, hi)| {
+        (0..3).all(|k| at[k] >= lo[k] - PORT_REACH && at[k] <= hi[k] + PORT_REACH)
+    })
+}
+
+/// How far a connection point may lie from the geometry that should reach it (1 mm).
+const PORT_REACH: f64 = 1e-3;
+
+/// Every connection point of the object that exists must lie on or within 1 mm of the box round
+/// the solid parts at this detail level: a port in the air (a duct ending above an air terminal
+/// whose plenum is drawn at high detail only) is an error naming the object, the port and the
+/// level; at low detail it is only a warning. The test is on the whole box, so a port at the opening of a hollow fitting is reached.
+fn check_ports(
+    ev: &opo_engine::Evaluated,
+    parts: &[Part],
+    lod: Lod,
+    base: &Value,
+) -> Vec<(bool, Value)> {
+    let Some(ports) = ev.object().definition().ports.as_ref() else {
+        return Vec::new();
+    };
+    let boxes: Vec<Bounds> = parts
+        .iter()
+        .filter(|p| p.kind() == "solid")
+        .filter_map(|p| bounds(&p.body))
+        .collect();
+    let mut out = Vec::new();
+    for port in ports {
+        if let Some(w) = &port.when
+            && !matches!(ev.value(w), Ok(Value::Bool(true)))
+        {
+            continue;
+        }
+        let at = match ev.value(&port.position) {
+            Ok(Value::Array(a)) if a.len() == 3 => {
+                let n: Vec<f64> = a.iter().filter_map(Value::as_f64).collect();
+                if n.len() != 3 {
+                    continue;
+                }
+                [n[0], n[1], n[2]]
+            }
+            _ => continue,
+        };
+        if !port_reached(at, &boxes) {
+            let mut f = base.clone();
+            f["kind"] = json!("port-in-the-air");
+            f["port"] = json!(port.name);
+            f["position"] = json!(at);
+            // Low detail is a simplified shape and need not reach its ports: only listed.
+            out.push((lod != Lod::Low, f));
+        }
+    }
+    out
 }
 
 /// The plan must reach as far as the 3D model does in x and y, and no further (1 cm).
@@ -1820,6 +2046,7 @@ pub fn run(
     only: &[String],
     plans: bool,
     sizes: bool,
+    ports: bool,
     in_scenes: bool,
     known: Option<&Path>,
 ) -> Result<bool, String> {
@@ -1860,10 +2087,12 @@ pub fn run(
         }
         println!("{} {f}", if is_error { "error" } else { "warning" });
     };
+    let mut refused_total = 0_usize;
     for id in ids.iter().filter(|_| !in_scenes) {
         let obj = lib
             .load(&built.join(id))
             .map_err(|e| format!("{id}: {e}"))?;
+        let (mut refused, mut audited_variants) = (0_usize, 0_usize);
         for (variant, values) in if sizes {
             size_variants(&obj)
         } else {
@@ -1880,6 +2109,17 @@ pub fn run(
                     continue;
                 }
             };
+            // A size or option the object's own rules refuse (an error check that does not
+            // hold: the side lights leave no room for the leaf) is not a geometry defect: the
+            // object says it cannot work there, so it is not audited.
+            if refused_by_rules(&ev) {
+                refused += 1;
+                let mut f = base;
+                f["kind"] = json!("variant-refused");
+                report((false, f));
+                continue;
+            }
+            audited_variants += 1;
             for (lod, label) in [
                 (Lod::Low, "low"),
                 (Lod::Medium, "medium"),
@@ -1894,6 +2134,12 @@ pub fn run(
                                 .into_iter()
                                 .for_each(&mut report);
                         }
+                        if ports {
+                            check_ports(&ev, &parts, lod, &b)
+                                .into_iter()
+                                .for_each(&mut report);
+                        }
+                        check_unions(&parts, &b).into_iter().for_each(&mut report);
                         check_parts(&parts, &b).into_iter().for_each(&mut report)
                     }
                     Err(e) => {
@@ -1904,6 +2150,14 @@ pub fn run(
                 }
             }
         }
+        // An object whose rules refuse every variant would look clean: say so.
+        if audited_variants == 0 && refused > 0 {
+            report((
+                true,
+                json!({ "kind": "all-variants-refused", "id": id, "refused": refused }),
+            ));
+        }
+        refused_total += refused;
     }
     if in_scenes {
         let hosted: Vec<&String> = ids
@@ -2006,7 +2260,7 @@ pub fn run(
         }
     }
     println!(
-        "audited {} objects: {errors} errors, {warnings} warnings; {} pairs measured, {} not measured",
+        "audited {} objects: {errors} errors, {warnings} warnings; {} pairs measured, {} not measured; {refused_total} sizes or options skipped because the object's own rules refuse them (listed as variant-refused)",
         ids.len(),
         MEASURED.load(Ordering::Relaxed),
         UNMEASURED.load(Ordering::Relaxed)
@@ -2017,6 +2271,45 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn union_members_that_share_space_are_found() {
+        // Two boxes sharing 0.5 x 1 x 1 = 0.5 m3, and two crossing round bars sharing space.
+        let boxes = Body::Union {
+            of: vec![
+                Body::cuboid([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]),
+                Body::cuboid([0.5, 0.0, 0.0], [1.5, 1.0, 1.0]),
+            ],
+        };
+        let apart = Body::Union {
+            of: vec![
+                Body::cuboid([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]),
+                Body::cuboid([2.0, 0.0, 0.0], [3.0, 1.0, 1.0]),
+            ],
+        };
+        let found = |b: Body| -> Vec<(bool, Value)> {
+            let part = Part::new(b).with_part("P");
+            check_unions(&[part], &json!({}))
+        };
+        let hit = found(boxes);
+        assert_eq!(hit.len(), 1);
+        assert!((hit[0].1["m3"].as_f64().unwrap() - 0.5).abs() < 1e-9);
+        assert!(found(apart).is_empty());
+    }
+
+    #[test]
+    fn a_port_in_the_air_is_found_and_one_at_a_hollow_opening_is_not() {
+        // A plenum box drawn at 0..0.3 and a short duct stub above it: the port at the stub's
+        // end is reached, one 5 cm above the stub is in the air, and the 1 mm margin holds.
+        let boxes: Vec<Bounds> = vec![
+            ([0.0, 0.0, 0.0], [0.3, 0.3, 0.2]),
+            ([0.1, 0.1, 0.2], [0.2, 0.2, 0.35]),
+        ];
+        assert!(port_reached([0.15, 0.15, 0.35], &boxes));
+        assert!(port_reached([0.15, 0.15, 0.3509], &boxes));
+        assert!(!port_reached([0.15, 0.15, 0.4], &boxes));
+        assert!(!port_reached([0.15, 0.15, 0.4], &[]));
+    }
 
     #[test]
     fn a_bend_with_a_hollow_section_is_cut_into_pieces_of_its_own_volume() {
@@ -2076,6 +2369,63 @@ mod tests {
             "pieces {by_pieces} exact {exact}"
         );
         assert!((measure(&a, &b).unwrap() - exact).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_notch_wider_than_its_board_is_an_open_slit() {
+        // A wall 0.2 thick, an opening from z 0.9 with a notch under it for a sill board.
+        let plain = Body::cuboid([0.0, -0.1, 0.0], [4.0, 0.1, 3.0]);
+        let cut = |notch: [f64; 2]| Body::Difference {
+            from: Box::new(plain.clone()),
+            minus: vec![
+                Body::cuboid([1.0, -0.2, 0.9], [2.0, 0.2, 2.0]),
+                Body::cuboid([notch[0], -0.2, 0.87], [notch[1], 0.2, 0.9]),
+            ],
+        };
+        let frame = Body::cuboid([1.0, -0.05, 0.9], [2.0, 0.05, 2.0]);
+        let board = Body::cuboid([0.97, -0.1, 0.87], [2.03, 0.1, 0.9]);
+        let parts = |b: &Body, f: &Body| {
+            vec![
+                ("Frame/x".to_string(), f.clone()),
+                ("Sill/x".to_string(), b.clone()),
+            ]
+        };
+        // The notch is as wide as the board: nothing is open.
+        let ok = parts(&board, &frame);
+        let named: Vec<(String, &Body)> = ok.iter().map(|(n, b)| (n.clone(), b)).collect();
+        let v = slit_under_sill(&plain, &cut([0.97, 2.03]), &named).unwrap();
+        assert!(v.abs() < 1e-9, "{v}");
+        // The notch is 2 cm wider on each side: 2 x 0.02 x 0.2 x 0.03 is open.
+        let v = slit_under_sill(&plain, &cut([0.95, 2.05]), &named).unwrap();
+        assert!((v - 2.0 * 0.02 * 0.2 * 0.03).abs() < 1e-9, "{v}");
+        // An object with no sill board has nothing to measure.
+        let low = Body::cuboid([1.0, -0.05, 0.0], [2.0, 0.05, 2.0]);
+        let floor = vec![("Frame/x".to_string(), &low)];
+        assert!(slit_under_sill(&plain, &cut([0.97, 2.03]), &floor).is_none());
+    }
+
+    #[test]
+    fn a_size_the_objects_own_rules_refuse_is_not_audited() {
+        // The example door refuses a leaf under 400 mm (an error check): a 0.3 m door is not a
+        // geometry defect to report, a 0.9 m one is audited.
+        let spec = std::env::var_os("OPO_SPEC_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../opo-spec"));
+        let folder = spec.join("conformance/fixtures/examples/door/single-swing-door");
+        if !folder.exists() {
+            return;
+        }
+        let lib = Library::new(&spec.join("conformance/fixtures"));
+        let door = lib.load(&folder).unwrap();
+        let values = |w: f64| Map::from_iter([("nominal_width".to_string(), json!(w))]);
+        let narrow = door
+            .evaluate(&lib, &values(0.3), &Map::new(), None)
+            .unwrap();
+        assert!(refused_by_rules(&narrow));
+        let normal = door
+            .evaluate(&lib, &values(0.9), &Map::new(), None)
+            .unwrap();
+        assert!(!refused_by_rules(&normal));
     }
 
     #[test]

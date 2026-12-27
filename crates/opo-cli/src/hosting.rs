@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 /// Rewrite the objects hosted in a curtain wall (see the module). A scene without such an
 /// object is left as it is.
 pub fn resolve(j: &mut Value) -> Result<(), String> {
+    warn_unknown_names(j);
     let hosted: Vec<usize> = j
         .get("objects")
         .and_then(Value::as_array)
@@ -399,4 +400,50 @@ fn sloping_edge_clearance(poly: &[[f64; 2]], outline: &[[f64; 2]]) -> (Option<f6
         }
     }
     (upper, lower)
+}
+
+/// Says on standard error, for every object of a scene, the values and inputs it was given
+/// that it does not declare (a misspelt name is ignored, so it must not pass in silence). The
+/// curtain walls and objects hosted in them say it themselves with their other warnings.
+fn warn_unknown_names(j: &Value) {
+    let root = std::path::PathBuf::from(j.get("root").and_then(Value::as_str).unwrap_or("."));
+    let lib = opo_engine::Library::new(&root);
+    let obj = |v: Option<&Value>| match v {
+        Some(Value::Object(m)) => m.clone(),
+        _ => Default::default(),
+    };
+    let hosts: Vec<u64> = j
+        .get("objects")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|o| o.get("curtain_wall").and_then(Value::as_u64))
+        .collect();
+    let mut seen = std::collections::BTreeSet::new();
+    for kind in ["walls", "elements", "objects", "areas"] {
+        for (i, spec) in j
+            .get(kind)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            if (kind == "elements" && hosts.contains(&(i as u64)))
+                || (kind == "objects" && spec.get("curtain_wall").is_some())
+            {
+                continue;
+            }
+            let Some(folder) = spec.get("folder").and_then(Value::as_str) else {
+                continue;
+            };
+            let Ok(t) = lib.load(&root.join(folder)) else {
+                continue;
+            };
+            for w in t.unknown_names(&obj(spec.get("values")), &obj(spec.get("inputs"))) {
+                if seen.insert(w.clone()) {
+                    eprintln!("warning: {w}");
+                }
+            }
+        }
+    }
 }

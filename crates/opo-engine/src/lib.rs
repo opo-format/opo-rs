@@ -21,8 +21,11 @@ pub use roof_frame::{RoofFace, RoofFrame, roof_frame};
 mod elements;
 mod shaped;
 pub use elements::{CutPart, SceneElement, merge_by_layer, merge_by_material};
+pub use opo_recipe::FlatSolids;
 use opo_recipe::exact::Exact;
-pub use opo_recipe::exact::{Body, LoftFace, Loop, NurbsCurve, Profile, area_vector, loft_faces};
+pub use opo_recipe::exact::{
+    Body, LoftFace, Loop, NurbsCurve, PolyFace, Profile, area_vector, loft_faces,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as Json};
 
@@ -104,6 +107,11 @@ pub struct Context {
     pub level_height: f64,
     /// Height of the plan cut above the storey (`view.cut_height`).
     pub cut_height: f64,
+    /// The evaluation option `flat_solids` (proposal 0060): with [`FlatSolids::Closed`] a
+    /// difference or union of solids with flat faces only comes back as closed polyhedra
+    /// ([`Body::FlatSolid`]), one for each connected piece, from [`Evaluated::model`]. The
+    /// default, [`FlatSolids::AsGiven`], changes nothing.
+    pub flat_solids: FlatSolids,
 }
 
 impl Default for Context {
@@ -113,6 +121,7 @@ impl Default for Context {
             level_elevation: 0.0,
             level_height: 3.0,
             cut_height: 1.2,
+            flat_solids: FlatSolids::AsGiven,
         }
     }
 }
@@ -122,6 +131,12 @@ impl Context {
     /// [`Context::default`]).
     pub fn new() -> Context {
         Context::default()
+    }
+
+    /// The same context with the evaluation option `flat_solids` (proposal 0060).
+    pub fn with_flat_solids(mut self, flat_solids: FlatSolids) -> Context {
+        self.flat_solids = flat_solids;
+        self
     }
 
     /// The same context at another elevation of the storey, in metres.
@@ -226,6 +241,17 @@ impl Object {
             .collect()
     }
 
+    /// The values and inputs that this object does not declare, as warnings: each names the
+    /// object, the wrong name and the closest declared one (a misspelt value is ignored by
+    /// an evaluation, which carries the same warnings).
+    pub fn unknown_names(
+        &self,
+        values: &Map<String, Json>,
+        inputs: &Map<String, Json>,
+    ) -> Vec<String> {
+        opo_recipe::unknown_names(&self.def, values, inputs)
+    }
+
     /// Evaluate with the user's parameter `values` and slot `inputs` (missing ones take their
     /// defaults), and, for a hosted object, the values its host provides
     /// ([`Evaluated::provides`] of the host). A hosted object's flips are values too:
@@ -272,7 +298,8 @@ impl Object {
         let input = opo_recipe::Input::new()
             .with_values(values.clone())
             .with_inputs(inputs.clone())
-            .with_context(ctx);
+            .with_context(ctx)
+            .with_flat_solids(context.flat_solids);
         let ev = opo_recipe::run(&self.def, &input, &library.resolver).map_err(err)?;
         Ok(Evaluated { object: self, ev })
     }
@@ -864,7 +891,13 @@ impl Evaluated<'_> {
             {
                 continue;
             }
-            for g in self.ev.items(&item.geometry).map_err(err)? {
+            for (index, g) in self
+                .ev
+                .items(&item.geometry)
+                .map_err(err)?
+                .into_iter()
+                .enumerate()
+            {
                 if g.solid().is_none() && !matches!(g.shape, opo_recipe::Shape::Face(_)) {
                     continue;
                 }
@@ -880,12 +913,16 @@ impl Evaluated<'_> {
                 if is_nothing(&body) {
                     continue;
                 }
-                out.push(Part {
-                    body: self.mirrored(&body),
-                    material: material_key(item, &self.ev, &g)?,
-                    part: item.part.clone(),
-                    category: item.category,
-                });
+                // With `flat_solids: closed` a difference of flat solids is one closed solid
+                // for each connected piece, all parts of this item (proposal 0060).
+                for body in self.ev.flat_bodies(&item.geometry, index, &body) {
+                    out.push(Part {
+                        body: self.mirrored(&body),
+                        material: material_key(item, &self.ev, &g)?,
+                        part: item.part.clone(),
+                        category: item.category,
+                    });
+                }
             }
         }
         Ok(out)
@@ -924,7 +961,17 @@ impl Evaluated<'_> {
     /// (`derive.method` is `project` or `cut_or_project`). An application draws them as thin
     /// lines from the parts of [`Evaluated::plan_cut`], as the plan of one object does.
     pub fn plan_projects(&self, lod: Lod) -> bool {
-        let id = format!("plan.{}", lod_suffix(lod));
+        self.plan_projects_in("plan", lod)
+    }
+
+    /// As [`Evaluated::plan_projects`], for the plan of the floor the object arrives at
+    /// ([`Evaluated::plan_above`]).
+    pub fn plan_above_projects(&self, lod: Lod) -> bool {
+        self.plan_projects_in("plan_above", lod)
+    }
+
+    fn plan_projects_in(&self, prefix: &str, lod: Lod) -> bool {
+        let id = format!("{prefix}.{}", lod_suffix(lod));
         self.object
             .def
             .representation(&id)
@@ -2500,6 +2547,42 @@ pub fn build_scene_with(input: &SceneInput<'_>) -> Result<Scene, Error> {
                 }
             }
         }
+        // An opening that does not fit in its wall: above the top of a flat wall, below its
+        // bottom, or past an end of its path. It is cut as given; the note says so.
+        if let (Some(void), None) = (&placed_void, &chord)
+            && let Some((lo, hi)) = opo_recipe::chord::bounds(void)
+        {
+            let plan = &plans[p.wall];
+            let name = p.object.object.def.object.name.clone();
+            if top_lines[p.wall].is_none() && plan.top.is_finite() && hi[2] > plan.top + 1e-9 {
+                scene_walls[p.wall].notes.push(format!(
+                    "{name} at {at:.3} m along the wall reaches {:.3} m, above the top of the wall ({:.3} m): it does not fit",
+                    hi[2], plan.top
+                ));
+            }
+            if bottom_lines[p.wall].is_none()
+                && plan.bottom.is_finite()
+                && lo[2] < plan.bottom - 1e-9
+            {
+                scene_walls[p.wall].notes.push(format!(
+                    "{name} at {at:.3} m along the wall starts at {:.3} m, below the bottom of the wall ({:.3} m): it does not fit",
+                    lo[2], plan.bottom
+                ));
+            }
+            if let Some((rlo, rhi)) = raw_void.as_ref().and_then(opo_recipe::chord::bounds) {
+                let length: f64 = plan
+                    .path
+                    .windows(2)
+                    .map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]))
+                    .sum();
+                let (from, to) = (at + rlo[0], at + rhi[0]);
+                if from < -1e-9 || to > length + 1e-9 {
+                    scene_walls[p.wall].notes.push(format!(
+                        "{name} between {from:.3} m and {to:.3} m along the wall goes past an end of the wall (0 to {length:.3} m): it does not fit"
+                    ));
+                }
+            }
+        }
         if let Some(void) = placed_void.clone() {
             let w = &mut scene_walls[p.wall];
             w.body = cut_from(
@@ -2510,8 +2593,8 @@ pub fn build_scene_with(input: &SceneInput<'_>) -> Result<Scene, Error> {
             if let Some(c) = &chord {
                 // The opening in the layer areas, if the void reaches the plan cut.
                 if let Some((lo, hi)) = raw_void.as_ref().and_then(opo_recipe::chord::bounds)
-                    && lo[2] <= h
-                    && h <= hi[2]
+                    && lo[2] + 1e-6 < h
+                    && h < hi[2] - 1e-6
                 {
                     curved_openings[p.wall].push((*c, lo[0], hi[0]));
                 }
@@ -2529,6 +2612,21 @@ pub fn build_scene_with(input: &SceneInput<'_>) -> Result<Scene, Error> {
                 for (area, _) in &mut layer_areas[p.wall] {
                     *area = opo_recipe::joins::difference_exact(area, &foot);
                 }
+                // An opening that does not reach the cut height (a niche or a duct hole high in
+                // the wall) has no footprint there: its footprint at its own mid height is what
+                // the solids of the layers are cut by.
+                let foot_v = match raw_void.as_ref().and_then(opo_recipe::chord::bounds) {
+                    Some((lo, hi)) if foot.0.is_empty() => opo_recipe::host::void_footprint(
+                        &p.object.object.def,
+                        &p.object.ev,
+                        o,
+                        d,
+                        seat,
+                        (lo[2] + hi[2]) / 2.0,
+                    )
+                    .map_err(err)?,
+                    _ => foot.clone(),
+                };
                 match &raw_void {
                     // An opening with notches: each solid is cut from the pieces by itself.
                     Some(Body::Union { of }) if of.len() > 1 => {
@@ -2549,7 +2647,7 @@ pub fn build_scene_with(input: &SceneInput<'_>) -> Result<Scene, Error> {
                                     &mut void_boxes,
                                     &mut through,
                                     p.wall,
-                                    &foot,
+                                    &foot_v,
                                     (o, d),
                                     lo[2] + lift,
                                     hi[2] + lift,
@@ -2589,7 +2687,7 @@ pub fn build_scene_with(input: &SceneInput<'_>) -> Result<Scene, Error> {
                                 &mut void_boxes,
                                 &mut through,
                                 p.wall,
-                                &foot,
+                                &foot_v,
                                 (o, d),
                                 lo[2] + lift,
                                 hi[2] + lift,
@@ -2634,9 +2732,12 @@ pub fn build_scene_with(input: &SceneInput<'_>) -> Result<Scene, Error> {
                     }
                     continue;
                 }
-                // Casings stand against a face. (Sill boards lie partly in the opening, in
+                // Casings and surrounds stand against a face. (Sill boards lie partly in the opening, in
                 // notches of the wall's void: left as they are for now.)
-                let board = part.part.as_deref().is_some_and(|n| n.contains("Casing"));
+                let board = part
+                    .part
+                    .as_deref()
+                    .is_some_and(|n| n.contains("Casing") || n.contains("Surround"));
                 if !board {
                     continue;
                 }

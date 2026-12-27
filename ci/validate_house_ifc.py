@@ -178,6 +178,18 @@ def main(path):
         for e in f.by_type(cls):
             if not e.Representation and not element.get_parts(e):
                 problems.append(f"{cls} {e.Name} has no shape")
+    # Everything standing on a storey stands at or above its floor: furniture upstairs is not
+    # at the ground-floor height (walls, slabs, roofs, stairs and openings run through floors).
+    settings = ifcopenshell.geom.settings()
+    settings.set("use-world-coords", True)
+    through = ("IfcWall", "IfcSlab", "IfcRoof", "IfcStair", "IfcOpeningElement", "IfcCurtainWall", "IfcRailing")
+    for e in f.by_type("IfcElement"):
+        if e.is_a() in through or not e.ContainedInStructure or not e.Representation:
+            continue
+        st = e.ContainedInStructure[0].RelatingStructure
+        low, _ = box(settings, e)
+        if low[2] < st.Elevation - 0.02:
+            problems.append(f"{e.is_a()} {e.Name} is on {st.Name} (floor at {st.Elevation} m) but starts at {low[2]:.2f} m")
     problems += circulation(f)
     for p in problems:
         print(p)

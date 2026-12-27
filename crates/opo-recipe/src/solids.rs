@@ -287,8 +287,13 @@ fn validate(body: &Body) -> Result<(), String> {
              unions of them, are)"
                 .into(),
         ),
-        Body::Polyhedron { .. } => Err(
+        Body::FlatSolid { .. } | Body::Polyhedron { .. } => Err(
             "a polyhedron is not supported in a list yet (extrusions with straight edges, and \
+             unions of them, are)"
+                .into(),
+        ),
+        Body::SpiralStep { .. } => Err(
+            "a spiral step is not supported in a list yet (extrusions with straight edges, and \
              unions of them, are)"
                 .into(),
         ),
@@ -454,7 +459,8 @@ pub fn pieces(body: &Body) -> Result<Vec<Convex>, String> {
         }
         Body::Revolution { .. } => revolution_pieces(body),
         Body::Loft { .. } => Err("it contains a loft body".into()),
-        Body::Polyhedron { .. } => Err("it contains a polyhedron".into()),
+        Body::FlatSolid { .. } | Body::Polyhedron { .. } => Err("it contains a polyhedron".into()),
+        Body::SpiralStep { .. } => Err("it contains a spiral step".into()),
         Body::Face { .. } => Err("it contains a face".into()),
     }
 }
@@ -666,14 +672,108 @@ fn drawing_mesh_with_seams(pieces: &[Convex]) -> Option<Solid> {
     }
     let mut points = Vec::new();
     let mut faces = Vec::new();
-    for piece in pieces {
+    // Where there are many pieces their faces that lie against another piece are inside the
+    // solid, not on its surface, and are left out: a face is inside when the points just in front
+    // of it (at its middle and near each corner) are all inside some other piece.
+    let seams = Seams::new(pieces);
+    for (pi, piece) in pieces.iter().enumerate() {
         for t in piece.triangles() {
+            if let Some(seams) = &seams
+                && seams.is_inside(pi, t)
+            {
+                continue;
+            }
             let i = points.len();
             points.extend(t);
             faces.push([i, i + 1, i + 2]);
         }
     }
     (!faces.is_empty()).then(|| Solid::new(points, faces))
+}
+
+/// The convex pieces as half-spaces with their boxes, to ask whether a point is inside one.
+struct Seams {
+    pieces: Vec<SeamPiece>,
+}
+
+/// A piece's box (min, max) and its planes (unit outward normal, offset).
+type SeamPiece = ([f64; 3], [f64; 3], Vec<([f64; 3], f64)>);
+
+impl Seams {
+    fn new(pieces: &[Convex]) -> Option<Seams> {
+        if pieces.len() <= 40 || pieces.len() > 4000 {
+            return None;
+        }
+        let mut out = Vec::new();
+        for p in pieces {
+            let (mut lo, mut hi) = ([f64::MAX; 3], [f64::MIN; 3]);
+            let mut planes = Vec::new();
+            for f in p.faces() {
+                for q in f {
+                    for k in 0..3 {
+                        lo[k] = lo[k].min(q[k]);
+                        hi[k] = hi[k].max(q[k]);
+                    }
+                }
+                let mut n = [0.0; 3];
+                for i in 0..f.len() {
+                    let (a, b) = (f[i], f[(i + 1) % f.len()]);
+                    n[0] += (a[1] - b[1]) * (a[2] + b[2]);
+                    n[1] += (a[2] - b[2]) * (a[0] + b[0]);
+                    n[2] += (a[0] - b[0]) * (a[1] + b[1]);
+                }
+                let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+                if l < 1e-12 {
+                    continue;
+                }
+                let n = [n[0] / l, n[1] / l, n[2] / l];
+                planes.push((n, n[0] * f[0][0] + n[1] * f[0][1] + n[2] * f[0][2]));
+            }
+            out.push((lo, hi, planes));
+        }
+        Some(Seams { pieces: out })
+    }
+
+    fn contains(&self, skip: usize, q: [f64; 3]) -> bool {
+        const TOL: f64 = 1e-7;
+        self.pieces.iter().enumerate().any(|(i, (lo, hi, planes))| {
+            i != skip
+                && (0..3).all(|k| q[k] >= lo[k] - TOL && q[k] <= hi[k] + TOL)
+                && planes
+                    .iter()
+                    .all(|(n, d)| n[0] * q[0] + n[1] * q[1] + n[2] * q[2] - d <= TOL)
+        })
+    }
+
+    /// Whether the triangle (of piece `skip`) is inside the solid.
+    fn is_inside(&self, skip: usize, t: [[f64; 3]; 3]) -> bool {
+        let u = [t[1][0] - t[0][0], t[1][1] - t[0][1], t[1][2] - t[0][2]];
+        let v = [t[2][0] - t[0][0], t[2][1] - t[0][1], t[2][2] - t[0][2]];
+        let n = [
+            u[1] * v[2] - u[2] * v[1],
+            u[2] * v[0] - u[0] * v[2],
+            u[0] * v[1] - u[1] * v[0],
+        ];
+        let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+        if l < 1e-14 {
+            return false;
+        }
+        let eps = 2e-5 / l;
+        let c = [
+            (t[0][0] + t[1][0] + t[2][0]) / 3.0,
+            (t[0][1] + t[1][1] + t[2][1]) / 3.0,
+            (t[0][2] + t[1][2] + t[2][2]) / 3.0,
+        ];
+        let mut samples = vec![c];
+        for corner in &t {
+            samples.push(std::array::from_fn(|k| 0.8 * c[k] + 0.2 * corner[k]));
+        }
+        let inside = samples
+            .iter()
+            .filter(|p| self.contains(skip, std::array::from_fn(|k| p[k] + n[k] * eps)))
+            .count();
+        inside * 2 > samples.len()
+    }
 }
 
 /// The mesh without the triangles that lie against a triangle of the opposite facing in the same
@@ -751,6 +851,29 @@ fn without_internal_faces(s: Solid) -> Solid {
         points: s.points,
         faces,
     }
+}
+
+/// The union of faces that lie in one plane, given by their corners in the plane's (u, v)
+/// coordinates; `reverse` turns faces that run clockwise there round first.
+///
+/// All the faces are joined in one operation. Joining them one after the other fed the result
+/// of each step, whose corners the overlay library had rounded to its own grid, into the next,
+/// and for the faces of a thin round part (a pipe 21 mm across) it failed on corners 1e-10 m
+/// apart (opo-rs#460).
+pub(crate) fn union_of_faces(faces: &[Vec<[f64; 2]>], reverse: bool) -> MultiPolygon<f64> {
+    let mut polys = Vec::with_capacity(faces.len());
+    for f in faces {
+        let mut pts: Vec<Coord<f64>> = f.iter().map(|c| Coord { x: c[0], y: c[1] }).collect();
+        if reverse {
+            pts.reverse();
+        }
+        let poly = Polygon::new(LineString::new(pts), vec![]).orient(Direction::Default);
+        if poly.unsigned_area() < 1e-14 {
+            continue;
+        }
+        polys.push(poly);
+    }
+    geo::unary_union(&polys)
 }
 
 fn mesh_of(pieces: &[Convex]) -> Option<Solid> {
@@ -832,19 +955,18 @@ fn mesh_of(pieces: &[Convex]) -> Option<Solid> {
         // The union of the faces of one side, in this plane's (u, v) coordinates; the faces of
         // the other side turn clockwise there, so they are turned round first.
         let region = |faces: &[Vec<V>], reverse: bool| -> MultiPolygon<f64> {
-            let mut acc = MultiPolygon::<f64>(vec![]);
-            for f in faces {
-                let mut pts: Vec<Coord<f64>> = f.iter().map(|p| to2(*p)).collect();
-                if reverse {
-                    pts.reverse();
-                }
-                let poly = Polygon::new(LineString::new(pts), vec![]).orient(Direction::Default);
-                if poly.unsigned_area() < 1e-14 {
-                    continue;
-                }
-                acc = acc.union(&MultiPolygon(vec![poly]));
-            }
-            acc
+            let flat: Vec<Vec<[f64; 2]>> = faces
+                .iter()
+                .map(|f| {
+                    f.iter()
+                        .map(|p| {
+                            let c = to2(*p);
+                            [c.x, c.y]
+                        })
+                        .collect()
+                })
+                .collect();
+            union_of_faces(&flat, reverse)
         };
         let plus = region(&clusters[i].faces, false);
         let minus = match opposite {
@@ -1889,7 +2011,52 @@ pub(crate) fn apply(
 
 #[cfg(test)]
 mod tests {
+    /// Pieces that lie side by side: the faces they share are inside the solid, so the seams
+    /// are left out and only the outside faces of the row remain.
+    #[test]
+    fn the_faces_that_pieces_share_are_not_on_the_surface() {
+        let cube = |x: f64| {
+            let (lo, hi) = ([x, 0.0, 0.0], [x + 1.0, 1.0, 1.0]);
+            let pts: Vec<[f64; 3]> = (0..8)
+                .map(|i| {
+                    [
+                        if i & 1 == 0 { lo[0] } else { hi[0] },
+                        if i & 2 == 0 { lo[1] } else { hi[1] },
+                        if i & 4 == 0 { lo[2] } else { hi[2] },
+                    ]
+                })
+                .collect();
+            Convex::hull(&pts).unwrap()
+        };
+        let row: Vec<Convex> = (0..50).map(|i| cube(i as f64)).collect();
+        let seams = Seams::new(&row).expect("many pieces");
+        let mut kept = 0;
+        for (i, piece) in row.iter().enumerate() {
+            for t in piece.triangles() {
+                if !seams.is_inside(i, t) {
+                    kept += 1;
+                }
+            }
+        }
+        // 4 long sides of 50 squares and 2 ends: 2 triangles each.
+        assert_eq!(kept, (4 * 50 + 2) * 2);
+    }
+
     use super::*;
+
+    #[test]
+    fn the_faces_of_a_thin_pipe_in_one_plane_join_without_the_overlay_library_failing() {
+        // The faces of a pipe of 21 mm across, cut by a plane, as `opo section` meets them
+        // (opo-rs#460): the overlay library panics on them unless the corners are snapped.
+        let (reverse, faces): (bool, Vec<Vec<[f64; 2]>>) = serde_json::from_str(include_str!(
+            "../tests/fixtures/pipe-faces-in-one-plane.json"
+        ))
+        .unwrap();
+        let joined = union_of_faces(&faces, reverse);
+        let area: f64 = joined.0.iter().map(|p| p.unsigned_area()).sum();
+        // About 76 mm² of faces: the exact figure is not the point, a result is.
+        assert!(area > 5e-5 && area < 1e-3, "{area}");
+    }
     use crate::exact::Loop;
     use serde_json::json;
 

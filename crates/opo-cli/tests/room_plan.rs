@@ -616,3 +616,592 @@ fn the_steps_below_the_cut_of_a_stair_are_drawn_solid_in_plan() {
         "only {solid} solid lines across the steps below the cut"
     );
 }
+
+/// The floor the plan stands on shows the edge of its openings (a stair opening), seen from
+/// above, though the slab lies below the cut.
+#[test]
+fn the_opening_in_the_floor_is_drawn_in_plan() {
+    let Some(build) = library_build() else {
+        return;
+    };
+    let spec = json!({
+        "root": build,
+        "elements": [{"folder": "library/templates/IfcSlab",
+                      "values": {"elevation_offset": 0.0},
+                      "inputs": {"boundary": [[0, 0], [6, 0], [6, 4], [0, 4]],
+                                 "holes": [[[1, 1], [2, 1], [2, 3], [1, 3]]]}}],
+        "context": {"level_elevation": 3.0, "level_height": 3.0, "cut_height": 1.2},
+    });
+    let svg = plan("floor-opening", &spec);
+    assert!(
+        svg.contains("class=\"floor-opening-0\""),
+        "the slab's opening is not drawn"
+    );
+}
+
+/// An object in a face of a pitched roof (`face`, `face_at`, `up`, `along`) is in a section of
+/// the scene, as the chimney placed by `at` is.
+#[test]
+fn an_object_in_a_roof_face_is_in_the_section() {
+    let Some(build) = library_build() else {
+        return;
+    };
+    let section = |with_window: bool| {
+        let mut objects = Vec::new();
+        if with_window {
+            objects.push(
+                json!({"folder": "library/objects/window-roof", "element": 0,
+                                "face": 1, "face_at": [3, 1], "up": 1.4, "along": 2.5}),
+            );
+        }
+        let spec = json!({
+            "root": build,
+            "elements": [{"folder": "library/objects/roof-pitched",
+                          "values": {"form": "gable", "slope_mode": "angle", "slope": 30},
+                          "inputs": {"boundary": [[0, 0], [10, 0], [10, 6], [0, 6]]}}],
+            "objects": objects,
+        });
+        let file = std::env::temp_dir().join(format!(
+            "opo-roof-window-{}-{with_window}.json",
+            std::process::id()
+        ));
+        std::fs::write(&file, spec.to_string()).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_opo"))
+            .arg("section")
+            .arg(&file)
+            .args(["--axis", "y", "--at", "2.0"])
+            .output()
+            .unwrap();
+        std::fs::remove_file(&file).ok();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out.stdout.len()
+    };
+    assert!(
+        section(true) > section(false) + 1000,
+        "the roof window is not in the section"
+    );
+}
+
+/// An opening high in a wall (a niche for a duct) that does not reach the plan's cut height
+/// still stops the hatch of the wall in a section along the wall.
+#[test]
+fn an_opening_above_the_cut_height_is_cut_from_the_wall_in_section() {
+    let Some(build) = library_build() else {
+        return;
+    };
+    let section = |with_niche: bool| {
+        let mut objects = Vec::new();
+        if with_niche {
+            objects.push(
+                json!({"folder": "library/objects/opening-niche", "at": 0.45, "wall": 0,
+                                "values": {"width": 0.4, "height": 0.4, "sill_height": 3.17,
+                                           "depth": 0.216}}),
+            );
+        }
+        let b = json!([[-0.1, -0.1], [8.1, -0.1], [8.1, 2.1], [-0.1, 2.1]]);
+        let spec = json!({
+            "root": build,
+            "walls": [{"folder": "library/objects/wall-block",
+                       "inputs": {"path": [[4.0, 0.0], [4.0, 2.0]]},
+                       "values": {"top_mode": "unconnected", "unconnected_height": 3.6}}],
+            "objects": objects,
+            "elements": [{"folder": "library/objects/slab-concrete", "inputs": {"boundary": b},
+                          "values": {"elevation_offset": 0.0}}],
+        });
+        let file = std::env::temp_dir().join(format!(
+            "opo-niche-{}-{with_niche}.json",
+            std::process::id()
+        ));
+        std::fs::write(&file, spec.to_string()).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_opo"))
+            .arg("section")
+            .arg(&file)
+            .args(["--axis", "x", "--at", "4"])
+            .output()
+            .unwrap();
+        std::fs::remove_file(&file).ok();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out.stdout.len()
+    };
+    let (with, without) = (section(true), section(false));
+    assert!(
+        with.abs_diff(without) > 200,
+        "the niche changes nothing in the section ({with} against {without} bytes)"
+    );
+}
+
+/// A stair that arrives at this floor (`"plan": "above"`) is seen down the opening: every step
+/// solid, nothing dashed (proposal 0057). Its own floor's plan has the dashed steps above the cut.
+#[test]
+fn a_stair_arriving_at_the_floor_has_no_dashed_steps() {
+    let Some(build) = library_build() else {
+        return;
+    };
+    let dashed = |plan_key: Option<&str>| {
+        let mut stair = json!({"folder": "library/objects/stair-straight",
+                               "values": {"going_mode": "fixed", "going": 0.22},
+                               "at": [1.0, 6.0], "angle": 0.0});
+        if let Some(k) = plan_key {
+            stair["plan"] = json!(k);
+        }
+        let spec = json!({
+            "root": build,
+            "objects": [stair],
+            "context": {"level_elevation": 3.0, "level_height": 3.0, "cut_height": 1.2},
+        });
+        plan("stair-above", &spec)
+            .matches("stroke-dasharray")
+            .count()
+    };
+    assert!(
+        dashed(None) > 0,
+        "the plan of its own floor has dashed steps"
+    );
+    assert_eq!(
+        dashed(Some("above")),
+        0,
+        "the plan from above has dashed lines"
+    );
+}
+
+/// The texts of an object's plan (the numbers of the steps, `UP`) are on the scene plan.
+#[test]
+fn the_step_numbers_of_a_stair_are_on_the_scene_plan() {
+    let Some(build) = library_build() else {
+        return;
+    };
+    let spec = json!({
+        "root": build,
+        "objects": [{"folder": "library/objects/stair-straight",
+                     "values": {"going_mode": "fixed", "going": 0.22},
+                     "at": [1.0, 6.0], "angle": 0.0}],
+        "context": {"level_elevation": 0.0, "level_height": 3.0, "cut_height": 1.2},
+    });
+    let svg = plan("stair-numbers", &spec);
+    assert!(svg.contains(">1</text>") && svg.contains(">16</text>"));
+    assert!(svg.contains(">UP</text>"));
+}
+
+/// An object wholly above the plan's cut (an exit sign over a door) is drawn dashed.
+#[test]
+fn an_object_above_the_cut_is_dashed_in_plan() {
+    let Some(build) = library_build() else {
+        return;
+    };
+    let spec = json!({
+        "root": build,
+        "walls": [{"folder": "library/objects/wall-block",
+                   "inputs": {"path": [[0.0, 0.0], [5.0, 0.0]]},
+                   "values": {"top_mode": "unconnected", "unconnected_height": 3.0}}],
+        "objects": [{"folder": "library/objects/exit-sign", "wall": 0, "at": 2.0},
+                    {"folder": "library/objects/furniture-table", "at": [2.5, 2.0], "angle": 0.0}],
+        "context": {"level_elevation": 0.0, "level_height": 3.0, "cut_height": 1.2},
+    });
+    let svg = plan("exit-sign", &spec);
+    let start = svg
+        .find("<g class=\"wall-object-0\">")
+        .expect("the sign has plan lines");
+    let group = &svg[start..start + svg[start..].find("</g>").unwrap()];
+    assert!(group.contains("stroke-dasharray"), "{group}");
+}
+
+/// `--view roof` draws the roof seen from above: its edges and ridge, and what stands in it.
+#[test]
+fn the_roof_plan_has_the_roof_and_the_chimney() {
+    let Some(build) = library_build() else {
+        return;
+    };
+    let spec = json!({
+        "root": build,
+        "elements": [{"folder": "library/objects/roof-pitched",
+                      "values": {"form": "gable", "slope_mode": "angle", "slope": 30},
+                      "inputs": {"boundary": [[0, 0], [10, 0], [10, 6], [0, 6]]}}],
+        "objects": [{"folder": "library/objects/chimney-fireplace", "element": 0,
+                     "at": [7.5, 2.7],
+                     "values": {"rise": 2.1, "height_above_roof": 0.9, "fireplace": "none"}}],
+    });
+    let file = std::env::temp_dir().join(format!("opo-roof-plan-{}.json", std::process::id()));
+    std::fs::write(&file, spec.to_string()).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_opo"))
+        .arg("scene")
+        .arg(&file)
+        .args(["--view", "roof"])
+        .output()
+        .unwrap();
+    std::fs::remove_file(&file).ok();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let svg = String::from_utf8(out.stdout).unwrap();
+    let points = group_points(&svg, "roof");
+    // The eaves (10 by 6 m, and a little more for the overhang) and the chimney's stack.
+    let (min_x, max_x) = points
+        .iter()
+        .fold((f64::MAX, f64::MIN), |(a, b), p| (a.min(p[0]), b.max(p[0])));
+    assert!(max_x - min_x > 9.9, "the eaves are not drawn: {points:?}");
+    assert!(points.len() > 12, "the ridge and the chimney are not drawn");
+}
+
+/// A free object with `elevation` stands that many metres above the level in a section, as it
+/// does in 3D: a bed on the first floor is not drawn on the ground floor.
+#[test]
+fn a_free_object_with_an_elevation_is_drawn_higher_in_the_section() {
+    let Some(build) = library_build() else {
+        return;
+    };
+    let height = |elevation: f64| {
+        let spec = json!({
+            "root": build,
+            "walls": [{"folder": "library/objects/wall-block", "start": [0, 0], "end": [4, 0],
+                       "values": {}}],
+            "objects": [{"folder": "library/objects/furniture-table", "at": [2.0, 1.0],
+                         "elevation": elevation}],
+        });
+        let file = std::env::temp_dir().join(format!(
+            "opo-free-elevation-{}-{elevation}.json",
+            std::process::id()
+        ));
+        std::fs::write(&file, spec.to_string()).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_opo"))
+            .arg("section")
+            .arg(&file)
+            .args(["--axis", "x", "--at", "2.0"])
+            .output()
+            .unwrap();
+        std::fs::remove_file(&file).ok();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let svg = String::from_utf8(out.stdout).unwrap();
+        let vb = svg
+            .split("viewBox=\"")
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap();
+        vb.split_whitespace()
+            .nth(3)
+            .unwrap()
+            .parse::<f64>()
+            .unwrap()
+    };
+    assert!(
+        height(6.0) > height(0.0) + 2.0,
+        "the table stays on the ground floor"
+    );
+}
+
+/// A stair going up from this floor and the same stair arriving from below (`"plan": "above"`)
+/// are one plan: the flight up to the break line with UP, then the stair from below with DN.
+/// Nothing is numbered twice.
+#[test]
+fn a_stair_up_and_the_same_stair_arriving_are_one_plan() {
+    let Some(build) = library_build() else {
+        return;
+    };
+    let stair = |above: bool| {
+        let mut o = json!({"folder": "library/objects/stair-u-shaped", "values": {},
+                           "inputs": {}, "at": [2.2, 0.9], "angle": 0.0});
+        if above {
+            o["plan"] = json!("above");
+        }
+        o
+    };
+    let spec = json!({
+        "root": build,
+        "walls": [{"folder": "library/objects/wall-block", "values": {},
+                   "inputs": {"path": [[0, 0], [8.6, 0]]}}],
+        "objects": [stair(false), stair(true)],
+        "elements": [{"folder": "library/templates/IfcSlab", "values": {},
+                      "inputs": {"boundary": [[0, 0], [8.6, 0], [8.6, 5.4], [0, 5.4]]}}],
+        "context": {"level_elevation": 3.0, "level_height": 3.0, "cut_height": 1.2},
+    });
+    let file = std::env::temp_dir().join(format!("opo-stair-pair-{}.json", std::process::id()));
+    std::fs::write(&file, spec.to_string()).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_opo"))
+        .arg("scene")
+        .arg(&file)
+        .output()
+        .unwrap();
+    std::fs::remove_file(&file).ok();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let svg = String::from_utf8(out.stdout).unwrap();
+    let count = |t: &str| svg.matches(&format!(">{t}</text>")).count();
+    for t in ["UP", "DN", "1", "6", "8", "10", "16"] {
+        assert_eq!(count(t), 1, "{t} is drawn {} times", count(t));
+    }
+}
+
+/// An opening that goes past the end of its wall, or above its top, is cut as given and the
+/// scene says it does not fit.
+#[test]
+fn an_opening_that_does_not_fit_in_its_wall_is_reported() {
+    let Some(build) = library_build() else {
+        return;
+    };
+    let run = |at: f64| {
+        let spec = json!({
+            "root": build,
+            "walls": [{"folder": "library/objects/wall-block", "values": {},
+                       "inputs": {"path": [[0, 0], [4, 0]]}}],
+            "objects": [{"folder": "library/objects/window-casement", "values": {},
+                         "wall": 0, "at": at}],
+            "elements": [{"folder": "library/templates/IfcSlab", "values": {},
+                          "inputs": {"boundary": [[0, -1], [4, -1], [4, 3], [0, 3]]}}],
+        });
+        let file = std::env::temp_dir().join(format!("opo-nofit-{}-{at}.json", std::process::id()));
+        std::fs::write(&file, spec.to_string()).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_opo"))
+            .arg("scene")
+            .arg(&file)
+            .output()
+            .unwrap();
+        std::fs::remove_file(&file).ok();
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    assert!(run(3.9).contains("does not fit"), "{}", run(3.9));
+    assert!(!run(2.0).contains("does not fit"), "{}", run(2.0));
+}
+
+/// A round window in a wall, seen in a section, is a closed ring, as a window with straight edges
+/// is: its curved opening is taken off the wall and its frame is drawn.
+#[test]
+fn a_round_window_is_drawn_in_a_section() {
+    let Some(build) = library_build() else {
+        return;
+    };
+    let size = |with_window: bool| {
+        let mut objects = Vec::new();
+        if with_window {
+            objects.push(
+                json!({"folder": "library/objects/window-casement", "wall": 0,
+                "at": 2.0, "height": 1.2,
+                "values": {"outline_mode": "round", "width": 1.2, "height": 1.2,
+                           "sill_height": 0.0, "interior_sill": false,
+                           "exterior_sill": false}}),
+            );
+        }
+        let spec = json!({
+            "root": build,
+            "walls": [{"folder": "library/objects/wall-block", "values": {},
+                       "inputs": {"path": [[0, 0], [4, 0]]}}],
+            "objects": objects,
+        });
+        let file = std::env::temp_dir().join(format!(
+            "opo-round-window-{}-{with_window}.json",
+            std::process::id()
+        ));
+        std::fs::write(&file, spec.to_string()).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_opo"))
+            .arg("section")
+            .arg(&file)
+            .args(["--axis", "y", "--at", "0.6"])
+            .output()
+            .unwrap();
+        std::fs::remove_file(&file).ok();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out.stdout.len()
+    };
+    assert!(
+        size(true) > size(false) + 600,
+        "the round window is not in the section"
+    );
+}
+
+/// The plan of an arc wall keeps the arcs: its layer edges are `A` commands about one centre,
+/// not thousands of short lines.
+#[test]
+fn the_plan_of_an_arc_wall_has_arcs() {
+    let Some(build) = library_build() else {
+        return;
+    };
+    let out = Command::new(env!("CARGO_BIN_EXE_opo"))
+        .arg("render")
+        .arg(build.join("library/objects/wall-block"))
+        .arg("--root")
+        .arg(&build)
+        .args(["--view", "plan", "--values"])
+        .arg(
+            r#"{"path": {"start": [0,0], "segments": [{"arc": {"through": [2,1], "to": [4,0]}}], "closed": false}, "height": 2.7}"#,
+        )
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let svg = String::from_utf8(out.stdout).unwrap();
+    let arcs = svg.matches(" A").count() + svg.matches("\"A").count();
+    assert!(arcs >= 4, "no arcs in the plan: {arcs}");
+    assert!(
+        svg.matches('L').count() < 100,
+        "the arcs are still polylines"
+    );
+}
+
+/// Windows in a wall seen at an angle (20 degrees to the cut) and in a wall along an arc are in
+/// a section: their frames and openings are not lost behind the wall.
+#[test]
+fn windows_in_oblique_and_curved_walls_are_in_the_section() {
+    let Some(build) = library_build() else {
+        return;
+    };
+    let size = |path: serde_json::Value, shape: &str, with_window: bool, at: f64| {
+        let mut objects = Vec::new();
+        if with_window {
+            let values = if shape == "round" {
+                json!({"outline_mode": "round", "width": 1.2, "height": 1.2,
+                       "sill_height": 0.0, "interior_sill": false, "exterior_sill": false})
+            } else {
+                json!({})
+            };
+            objects.push(
+                json!({"folder": "library/objects/window-casement", "wall": 0,
+                                "at": at, "height": 1.2, "values": values}),
+            );
+        }
+        let spec = json!({
+            "root": build,
+            "walls": [{"folder": "library/objects/wall-block", "values": {}, "inputs": {"path": path}}],
+            "objects": objects,
+        });
+        let file = std::env::temp_dir().join(format!(
+            "opo-oblique-{}-{shape}-{with_window}.json",
+            std::process::id()
+        ));
+        std::fs::write(&file, spec.to_string()).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_opo"))
+            .arg("section")
+            .arg(&file)
+            .args(["--axis", "x", "--at", "-0.5"])
+            .output()
+            .unwrap();
+        std::fs::remove_file(&file).ok();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out.stdout.len()
+    };
+    // A wall 20 degrees off the plane's direction (it runs mostly along y), x from 0 to 1.4.
+    let oblique = json!([[0.0, 0.0], [1.4, 4.0]]);
+    for shape in ["rect", "round"] {
+        let (a, b) = (
+            size(oblique.clone(), shape, true, 2.1),
+            size(oblique.clone(), shape, false, 2.1),
+        );
+        assert!(
+            a > b + 400,
+            "{shape} window in a wall at 20 degrees: {a} {b}"
+        );
+    }
+    // A wall along an arc, seen along x through its middle.
+    let arc = json!({"start": [0, 0], "segments": [{"arc": {"through": [2, 1], "to": [4, 0]}}],
+                     "closed": false});
+    for shape in ["rect", "round"] {
+        let (a, b) = (
+            size(arc.clone(), shape, true, 2.0),
+            size(arc.clone(), shape, false, 2.0),
+        );
+        assert!(a > b + 400, "{shape} window in an arc wall: {a} {b}");
+    }
+}
+
+/// An elevation of a scene (`opo section --side`) is the outside of the building seen from one
+/// side: a window in the wall is in it, and a window in the far wall is not.
+#[test]
+fn an_elevation_shows_the_windows_of_the_wall_that_faces_the_viewer() {
+    let Some(build) = library_build() else {
+        return;
+    };
+    let size = |side: &str, with_window: bool| {
+        let mut objects = Vec::new();
+        if with_window {
+            objects.push(
+                json!({"folder": "library/objects/window-casement", "wall": 0,
+                "at": 2.0, "height": 0.9,
+                "values": {"width": 1.2, "height": 1.2, "sill_height": 0.0}}),
+            );
+        }
+        let spec = json!({
+            "root": build,
+            "walls": [{"folder": "library/objects/wall-block", "values": {},
+                       "inputs": {"path": [[0, 0], [4, 0]]}}],
+            "objects": objects,
+        });
+        let file = std::env::temp_dir().join(format!(
+            "opo-elevation-{}-{side}-{with_window}.json",
+            std::process::id()
+        ));
+        std::fs::write(&file, spec.to_string()).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_opo"))
+            .arg("section")
+            .arg(&file)
+            .args(["--side", side])
+            .output()
+            .unwrap();
+        std::fs::remove_file(&file).ok();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out.stdout.len()
+    };
+    // The wall runs along x at y = 0: the south side looks at its outside, the north side at
+    // its inside; both see the same wall edges, but only a window that is seen adds lines.
+    assert!(size("south", true) > size("south", false) + 300);
+    assert!(size("south", false) > 250, "the wall is drawn");
+}
+
+/// The lines of a section are never wider than a fifth of the thinnest cut part: a thin board is
+/// not drawn as a black bar at a large scale (opo-rs#511).
+#[test]
+fn the_lines_of_a_section_are_thinner_than_a_thin_part() {
+    let Some(build) = library_build() else {
+        return;
+    };
+    if !build.join("library/objects/classroom-whiteboard").exists() {
+        return;
+    }
+    let spec = json!({"root": build, "lod": "medium", "scale": 20, "walls": [],
+        "objects": [{"folder": "library/objects/classroom-whiteboard", "at": [0, 0], "angle": 0}]});
+    let file = std::env::temp_dir().join(format!("opo-thin-{}.json", std::process::id()));
+    std::fs::write(&file, spec.to_string()).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_opo"))
+        .arg("section")
+        .arg(&file)
+        .args(["--axis", "x", "--at", "0"])
+        .output()
+        .unwrap();
+    std::fs::remove_file(&file).ok();
+    assert!(out.status.success());
+    let svg = String::from_utf8(out.stdout).unwrap();
+    for w in svg.split("stroke-width=\"").skip(1) {
+        let w: f64 = w.split('"').next().unwrap().parse().unwrap();
+        assert!(w <= 0.003, "a line {w} m wide on a board 0.012 m thick");
+    }
+}

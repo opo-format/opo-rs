@@ -697,6 +697,11 @@ pub enum Op {
     Loft,
     /// A closed solid of flat faces, each a list of 3D points (proposal 0060).
     Polyhedron,
+    /// A ring sector with a flat top and a helical underside (proposal 0063).
+    SpiralStep,
+    /// A roof or slab with a level underside whose top falls to drain points and lines, as exact
+    /// flat faces (proposal 0064).
+    FallsSolid,
     /// A flat surface with no thickness from a region (proposal 0033).
     Face,
     Revolve,
@@ -714,7 +719,7 @@ pub enum Op {
 
 impl Op {
     /// Every operation.
-    pub const ALL: [Op; 30] = [
+    pub const ALL: [Op; 32] = [
         Op::Rectangle,
         Op::Polygon,
         Op::Region,
@@ -733,6 +738,8 @@ impl Op {
         Op::Sweep,
         Op::Loft,
         Op::Polyhedron,
+        Op::SpiralStep,
+        Op::FallsSolid,
         Op::Face,
         Op::Revolve,
         Op::Box,
@@ -768,6 +775,8 @@ impl Op {
             Op::Sweep => "sweep",
             Op::Loft => "loft",
             Op::Polyhedron => "polyhedron",
+            Op::SpiralStep => "spiral_step",
+            Op::FallsSolid => "falls_solid",
             Op::Face => "face",
             Op::Revolve => "revolve",
             Op::Box => "box",
@@ -820,6 +829,16 @@ impl Op {
             ),
             Op::Loft => (&["sections"], &[]),
             Op::Polyhedron => (&["faces"], &[]),
+            Op::SpiralStep => (
+                &[
+                    "center", "inner", "outer", "start", "angle", "top", "bottom",
+                ],
+                &[],
+            ),
+            Op::FallsSolid => (
+                &["outline", "lows", "top"],
+                &["bottom", "fall", "rise", "holes", "layer", "draw"],
+            ),
             Op::Face => (&["region"], &["holes"]),
             Op::Revolve => (
                 &["profile", "center", "axis", "angle"],

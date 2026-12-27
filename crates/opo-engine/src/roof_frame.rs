@@ -90,6 +90,11 @@ impl RoofFrame {
         m.insert("pitch".into(), Json::from(self.slope_angle));
         m.insert("y_min".into(), Json::from(-self.thickness));
         m.insert("y_max".into(), Json::from(0.0));
+        // How far the face goes up and down the slope from the origin, along the slope (to the
+        // ridge, hip or valley, and to the eaves).
+        let (down, up) = self.run_limits();
+        m.insert("run_up".into(), Json::from(up));
+        m.insert("run_down".into(), Json::from(down));
         // In the object's own coordinates its origin is on the top surface (a roof window
         // stands square to the slope): the top is 0 and the underside one thickness below.
         // A vertical object stands in the world's z: these two are then the roof's own heights
@@ -102,6 +107,27 @@ impl RoofFrame {
         m.insert("top".into(), Json::from(top));
         m.insert("bottom".into(), Json::from(bottom));
         m
+    }
+
+    /// The distances from the origin, along the slope, down to the lower and up to the upper
+    /// limit of the face on the line up the slope through the origin: `(down, up)`, both
+    /// zero or more.
+    fn run_limits(&self) -> (f64, f64) {
+        let (s0, t0) = (self.pos[0], self.pos[1]);
+        let mut lo = 0.0_f64;
+        let mut hi = 0.0_f64;
+        let n = self.face.len();
+        for i in 0..n {
+            let a = self.face[i];
+            let b = self.face[(i + 1) % n];
+            if (a[0] - s0) * (b[0] - s0) > 0.0 || (a[0] - b[0]).abs() < 1e-12 {
+                continue;
+            }
+            let t = a[1] + (b[1] - a[1]) * (s0 - a[0]) / (b[0] - a[0]);
+            lo = lo.max(t0 - t);
+            hi = hi.max(t - t0);
+        }
+        (lo, hi)
     }
 
     /// The face coordinates (along the eaves from the start of the edge, up the slope) of the
