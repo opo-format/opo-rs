@@ -643,7 +643,6 @@ pub struct DrawingItem {
     pub category: Option<PartCategory>,
 }
 
-/// What the plan of the floor an object arrives at draws (proposal 0057), from
 /// Which floor an object's slab opening is for (proposal 0068), as [`Evaluated::slab_opening`]
 /// takes it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -655,6 +654,156 @@ pub enum Level {
     Lower,
 }
 
+/// What the user decided about the cut an object makes in a slab (proposal 0068).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CutMode {
+    /// The object's own outline, following the object.
+    Auto,
+    /// The outline the user edited, exactly as stored.
+    Edited,
+    /// No cut; a stored outline is kept.
+    None,
+}
+
+/// The `slab_cut` setting of one level of a placed object (schema `slab-cut.json`): the mode
+/// and, for an edited cut, the stored outline and the automatic outline it was edited from,
+/// both in the object's own plan coordinates.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct SlabCut {
+    /// The decision.
+    pub mode: CutMode,
+    /// The stored outline (kept also when the mode is `None`).
+    pub outline: Vec<Profile>,
+    /// The automatic outline at the moment of the edit.
+    pub auto_outline: Vec<Profile>,
+}
+
+impl SlabCut {
+    /// The automatic cut.
+    pub fn auto() -> SlabCut {
+        SlabCut {
+            mode: CutMode::Auto,
+            outline: Vec::new(),
+            auto_outline: Vec::new(),
+        }
+    }
+
+    /// Reads one level's setting (`{"mode": …, "outline": …, "auto_outline": …}`, schema
+    /// `slab-cut.json`). Vertices are `[x, y]` or `[x, y, bulge]` (bulge = tan(sweep / 4) of
+    /// the arc to the next vertex), so arcs stay exact arcs. An error names what is wrong.
+    pub fn from_json(v: &Json) -> Result<SlabCut, Error> {
+        let mode = match v.get("mode").and_then(Json::as_str) {
+            Some("auto") => CutMode::Auto,
+            Some("edited") => CutMode::Edited,
+            Some("none") => CutMode::None,
+            other => {
+                return Err(Error(format!(
+                    "slab_cut: mode must be auto, edited or none, not {other:?}"
+                )));
+            }
+        };
+        let region = |key: &str| -> Result<Vec<Profile>, Error> {
+            let Some(r) = v.get(key) else {
+                return Ok(Vec::new());
+            };
+            let loops = r
+                .as_array()
+                .ok_or_else(|| Error(format!("slab_cut: {key} must be a list of outlines")))?;
+            loops.iter().map(|l| outline_profile(key, l)).collect()
+        };
+        let cut = SlabCut {
+            mode,
+            outline: region("outline")?,
+            auto_outline: region("auto_outline")?,
+        };
+        if mode == CutMode::Edited && (cut.outline.is_empty() || cut.auto_outline.is_empty()) {
+            return Err(Error(
+                "slab_cut: mode edited needs `outline` and `auto_outline`".to_owned(),
+            ));
+        }
+        if mode == CutMode::Auto && !(cut.outline.is_empty() && cut.auto_outline.is_empty()) {
+            return Err(Error(
+                "slab_cut: mode auto must not keep an outline (going back to auto drops it)"
+                    .to_owned(),
+            ));
+        }
+        Ok(cut)
+    }
+}
+
+/// One closed outline of `[x, y]` or `[x, y, bulge]` vertices as an exact profile (counter-
+/// clockwise; a clockwise one is turned round).
+fn outline_profile(key: &str, v: &Json) -> Result<Profile, Error> {
+    let bad = || {
+        Error(format!(
+            "slab_cut: {key}: an outline needs 3 or more [x, y] vertices"
+        ))
+    };
+    let vs: Vec<[f64; 3]> = v
+        .as_array()
+        .ok_or_else(bad)?
+        .iter()
+        .map(|p| {
+            let a = p.as_array().ok_or_else(bad)?;
+            let n = |i: usize| a.get(i).and_then(Json::as_f64);
+            match (a.len(), n(0), n(1)) {
+                (2 | 3, Some(x), Some(y)) => Ok([x, y, n(2).unwrap_or(0.0)]),
+                _ => Err(bad()),
+            }
+        })
+        .collect::<Result<_, _>>()?;
+    if vs.len() < 3 {
+        return Err(bad());
+    }
+    let mut curves = Vec::new();
+    for i in 0..vs.len() {
+        let (p, q) = (vs[i], vs[(i + 1) % vs.len()]);
+        let (dx, dy) = (q[0] - p[0], q[1] - p[1]);
+        let d = dx.hypot(dy);
+        if d < 1e-12 {
+            continue;
+        }
+        let b = p[2];
+        if b.abs() < 1e-12 {
+            curves.push(NurbsCurve::line([p[0], p[1], 0.0], [q[0], q[1], 0.0]));
+        } else {
+            let sweep = 4.0 * b.atan();
+            let r = d / (2.0 * (sweep.abs() / 2.0).sin());
+            // The centre lies left of the chord for a counter-clockwise arc under a half turn.
+            let off = (d / 2.0) / (sweep / 2.0).tan();
+            let c = [
+                (p[0] + q[0]) / 2.0 - dy / d * off,
+                (p[1] + q[1]) / 2.0 + dx / d * off,
+            ];
+            let start = (p[1] - c[1]).atan2(p[0] - c[0]);
+            curves.push(NurbsCurve::arc(c, r, start, sweep, 0.0));
+        }
+    }
+    let l = Loop(curves);
+    let outer = if l.vector_area()[2] < 0.0 {
+        l.reversed()
+    } else {
+        l
+    };
+    Ok(Profile::Area {
+        outer,
+        holes: Vec::new(),
+    })
+}
+
+/// The cut to make in a slab for one object and floor, [`Evaluated::resolve_slab_opening`].
+#[derive(Debug, Clone, Default, PartialEq)]
+#[non_exhaustive]
+pub struct SlabOpening {
+    /// The outlines to cut, in the object's own plan coordinates (empty: leave the slab whole).
+    pub outlines: Vec<Profile>,
+    /// What the user should look at; never blocks.
+    pub warnings: Vec<String>,
+}
+
+/// What the plan of the floor an object arrives at draws (proposal 0057), from
 /// [`Evaluated::plan_above`]: the same four things as the plan of its own floor.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[non_exhaustive]
@@ -1083,6 +1232,58 @@ impl Evaluated<'_> {
                 _ => None,
             })
             .collect())
+    }
+
+    /// The cut to make in the slab of one floor for this object (proposal 0068), as the user
+    /// decided it in `cut` (the object's `slab_cut` for that level; `None` counts as
+    /// [`CutMode::None`]): the outlines to cut, in the object's own plan coordinates, and the
+    /// warnings. `Auto` gives [`Evaluated::slab_opening`] with `clearance`. `Edited` gives the
+    /// stored outline exactly (no clearance) and never changes it; it warns when the automatic
+    /// outline is no longer the one the user edited from, and when the stored outline leaves
+    /// part of the automatic outline uncovered. `None` gives nothing.
+    pub fn resolve_slab_opening(
+        &self,
+        level: Level,
+        cut: Option<&SlabCut>,
+        clearance: f64,
+    ) -> Result<SlabOpening, Error> {
+        let Some(cut) = cut else {
+            return Ok(SlabOpening::default());
+        };
+        match cut.mode {
+            CutMode::None => Ok(SlabOpening::default()),
+            CutMode::Auto => Ok(SlabOpening {
+                outlines: self.slab_opening(level, clearance)?,
+                warnings: Vec::new(),
+            }),
+            CutMode::Edited => {
+                if cut.outline.is_empty() {
+                    return Err(Error(
+                        "slab_cut: mode edited needs a stored outline".to_owned(),
+                    ));
+                }
+                let now = self.slab_opening(level, 0.0)?;
+                let mut warnings = Vec::new();
+                // Compared as areas: a micro-difference from a move or a turn is not a change.
+                let changed = Profile::uncovered_area(&now, &cut.auto_outline)
+                    + Profile::uncovered_area(&cut.auto_outline, &now);
+                if changed > 1e-6 {
+                    warnings.push(format!(
+                        "slab_cut: the object changed since its cut was edited ({changed:.3} m² of its opening differs)"
+                    ));
+                }
+                let missing = Profile::uncovered_area(&now, &cut.outline);
+                if missing > 1e-4 {
+                    warnings.push(format!(
+                        "slab_cut: the edited cut leaves {missing:.3} m² of the object's opening uncovered (headroom or the object itself may meet the slab)"
+                    ));
+                }
+                Ok(SlabOpening {
+                    outlines: cut.outline.clone(),
+                    warnings,
+                })
+            }
+        }
     }
 
     /// The opening this object cuts in its host, as one exact solid, or `None` if it cuts

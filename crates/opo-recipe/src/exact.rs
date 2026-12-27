@@ -560,6 +560,41 @@ impl Profile {
         }
     }
 
+    /// The profile with every curve cut into `per_curve` chords (see [`Loop::faceted`]), for
+    /// measuring and display only.
+    pub fn faceted(&self, per_curve: usize) -> Profile {
+        match self {
+            Profile::Area { outer, holes } => Profile::Area {
+                outer: outer.faceted(per_curve),
+                holes: holes.iter().map(|h| h.faceted(per_curve)).collect(),
+            },
+            Profile::Union { of } => Profile::Union {
+                of: of.iter().map(|p| p.faceted(per_curve)).collect(),
+            },
+            Profile::Difference { from, minus } => Profile::Difference {
+                from: Box::new(from.faceted(per_curve)),
+                minus: minus.iter().map(|p| p.faceted(per_curve)).collect(),
+            },
+        }
+    }
+
+    /// The area of `of` that lies outside every profile of `covered`, in the plane (m²).
+    /// Curves are measured as 64 chords each, so the figure is good to about 1e-4 of an arc's
+    /// area; for checks and warnings, not for quantities.
+    pub fn uncovered_area(of: &[Profile], covered: &[Profile]) -> f64 {
+        use geo::{Area, BooleanOps};
+        let all = |ps: &[Profile]| {
+            let mut m = MultiPolygon::<f64>(Vec::new());
+            for p in ps {
+                if let Some(q) = p.faceted(64).to_polygons() {
+                    m = m.union(&q);
+                }
+            }
+            m
+        };
+        all(of).difference(&all(covered)).unsigned_area()
+    }
+
     /// The area of the profile in its plane: the outer loop less the holes; a union adds its
     /// profiles (which must not overlap) and a difference takes away profiles that lie inside.
     pub fn area(&self) -> f64 {
