@@ -35,6 +35,7 @@ mod poly;
 mod run;
 mod slot_check;
 pub mod solids;
+mod surface_cut;
 pub mod top_line;
 pub mod wrap;
 

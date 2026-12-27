@@ -11,6 +11,7 @@ For a longer walk through a move, see [upgrading-the-engine.md](https://github.c
 Added only; nothing breaks a build.
 
 - `Object::unknown_names(values, inputs)` (and `opo_recipe::unknown_names`): the values and inputs an application gives an object that it does not declare, as warnings that name the object, the wrong name and the closest declared one. An evaluation carries the same warnings in `Evaluated::warnings()`; before, a misspelt value (`top_shape` for `outline_mode`) was ignored without a word at the top level (a nested object already got the warning). `opo scene`, `section`, `render --in` and `exact` print them on standard error.
+- Roofs over arcs, stage 3d (proposal 0041): each slope `roof_planes` returns has an `outline` (a closed curve of lines, arcs and, for curved ridges, rational quadratic splines), and a prism over it can be cut exactly by a plane or a cone: the volume of such a difference is measured exactly and its mesh is built for display (`difference` of a curved upright extrusion with one plane or cone cutter on each side). IFC: a profile of lines and quadratic curves is written as one closed rational B-spline, which IfcOpenShell can read (a composite curve with a B-spline segment it cannot).
 
 ## 0.6.2
 
