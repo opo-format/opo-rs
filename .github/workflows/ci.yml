@@ -86,6 +86,10 @@ jobs:
             target/release/opo exact crates/opo-ifc/examples/walls-under-roof/square-$w.json -o walls-under-roof-$w.ifc
           done
           .venv/bin/python -I ci/kernel_volumes.py house.ifc walls-under-roof-a.ifc walls-under-roof-b.ifc
+          # The roof house (walls under a hip roof, shed roof, dormer, chimney), in both IFC versions.
+          target/release/opo exact crates/opo-ifc/examples/roof-house/house.json -o roof-house.ifc
+          target/release/opo exact crates/opo-ifc/examples/roof-house/house.json -o roof-house-ifc4.ifc --schema ifc4
+          .venv/bin/python -I ci/kernel_volumes.py roof-house.ifc roof-house-ifc4.ifc
           # The same house in IFC 4: valid, and the same elements and quantities.
           target/release/examples/house_ifc library/build crates/opo-ifc/examples/house/house.json house-ifc4.ifc ifc4
           .venv/bin/python -I ci/compare_ifc_schemas.py house.ifc house-ifc4.ifc
