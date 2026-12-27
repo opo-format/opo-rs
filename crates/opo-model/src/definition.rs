@@ -519,4 +519,155 @@ mod tests {
         }
         assert_eq!(Op::from_name("fillet"), None);
     }
+
+    // ---- proposal 0074: aliases, option aliases and retired names
+
+    /// The minimal object with a second setting, a choice and the given edits.
+    fn with_aliases(edit: impl FnOnce(&mut Vec<Json>, &mut Map<String, Json>)) -> Vec<String> {
+        issues(|a| {
+            let mut params = vec![
+                json!({"name": "width", "type": "length", "default": 0.9, "label": "Width",
+                       "group": "Size", "aliases": ["w", "old_width"]}),
+                json!({"name": "depth", "type": "length", "default": 0.1, "label": "Depth", "group": "Size"}),
+                json!({"name": "finish", "type": "choice", "default": "matt", "options": ["matt", "gloss"],
+                       "label": "Finish", "group": "Size", "option_aliases": {"shiny": "gloss"}}),
+            ];
+            edit(&mut params, a);
+            a.insert("opo::parameters".into(), Json::Array(params));
+        })
+    }
+
+    #[test]
+    fn valid_aliases_and_old_files_without_them() {
+        assert_eq!(with_aliases(|_, _| {}), Vec::<String>::new());
+        // A parameter record without the new fields still reads (old files), and writes
+        // without them.
+        let def = TypeDefinition::from_attributes(&minimal()).unwrap();
+        assert!(def.parameters[0].aliases.is_none() && def.parameters[0].retired_names.is_none());
+        let back = serde_json::to_value(&def.parameters[0]).unwrap();
+        assert!(back.get("aliases").is_none() && back.get("option_aliases").is_none());
+    }
+
+    #[test]
+    fn an_alias_is_not_the_name_of_anything_else_of_the_object() {
+        let v = with_aliases(|p, _| p[0]["aliases"] = json!(["depth"]));
+        assert!(
+            v.iter()
+                .any(|i| i.contains("alias `depth` of `width`") && i.contains("setting")),
+            "{v:?}"
+        );
+        let v = with_aliases(|p, a| {
+            p[0]["aliases"] = json!(["half"]);
+            a.insert(
+                "opo::rules".into(),
+                json!({"derived": [{"name": "half", "expr": "width / 2"}]}),
+            );
+        });
+        assert!(
+            v.iter()
+                .any(|i| i.contains("alias `half`") && i.contains("derived value")),
+            "{v:?}"
+        );
+        let v = with_aliases(|p, a| {
+            p[0]["aliases"] = json!(["path"]);
+            a.insert(
+                "opo::slots".into(),
+                json!([{"name": "path", "type": "polyline"}]),
+            );
+        });
+        assert!(
+            v.iter()
+                .any(|i| i.contains("alias `path`") && i.contains("slot")),
+            "{v:?}"
+        );
+        let v = with_aliases(|p, a| {
+            p[0]["aliases"] = json!(["edge"]);
+            a.insert("opo::values".into(), json!({"edge": 0.2}));
+        });
+        assert!(
+            v.iter()
+                .any(|i| i.contains("alias `edge`") && i.contains("named value")),
+            "{v:?}"
+        );
+        let v = with_aliases(|p, _| p[0]["aliases"] = json!(["flip"]));
+        assert!(v.iter().any(|i| i.contains("alias `flip`")), "{v:?}");
+    }
+
+    #[test]
+    fn an_alias_is_listed_once_and_under_one_setting() {
+        let v = with_aliases(|p, _| p[0]["aliases"] = json!(["w", "w"]));
+        assert!(
+            v.iter()
+                .any(|i| i.contains("alias `w` of `width` is listed twice")),
+            "{v:?}"
+        );
+        let v = with_aliases(|p, _| p[1]["aliases"] = json!(["old_width"]));
+        assert!(
+            v.iter().any(
+                |i| i.contains("alias `old_width` is listed under two settings")
+                    && i.contains("`width`")
+                    && i.contains("`depth`")
+            ),
+            "{v:?}"
+        );
+        let v = with_aliases(|p, _| p[0]["aliases"] = json!(["Not Snake"]));
+        assert!(v.iter().any(|i| i.contains("snake_case")), "{v:?}");
+    }
+
+    #[test]
+    fn an_option_alias_names_a_former_option_of_a_choice() {
+        let v = with_aliases(|p, _| p[2]["option_aliases"] = json!({"matt": "gloss"}));
+        assert!(
+            v.iter()
+                .any(|i| i.contains("option alias `matt`") && i.contains("current option")),
+            "{v:?}"
+        );
+        let v = with_aliases(|p, _| p[2]["option_aliases"] = json!({"shiny": "satin"}));
+        assert!(
+            v.iter()
+                .any(|i| i.contains("`satin`, which is not an option")),
+            "{v:?}"
+        );
+        let v = with_aliases(|p, _| p[1]["option_aliases"] = json!({"a": "b"}));
+        assert!(
+            v.iter()
+                .any(|i| i.contains("option_aliases are for a choice")),
+            "{v:?}"
+        );
+    }
+
+    #[test]
+    fn a_retired_name_is_never_taken_again() {
+        assert!(with_aliases(|p, _| p[1]["retired_names"] = json!(["fall"])).is_empty());
+        let v = with_aliases(|p, _| p[1]["retired_names"] = json!(["width"]));
+        assert!(
+            v.iter()
+                .any(|i| i.contains("retired name `width`") && i.contains("setting")),
+            "{v:?}"
+        );
+        let v = with_aliases(|p, _| p[1]["retired_names"] = json!(["w"]));
+        assert!(
+            v.iter()
+                .any(|i| i.contains("alias `w`") && i.contains("retired")),
+            "{v:?}"
+        );
+        let v = with_aliases(|p, a| {
+            p[1]["retired_names"] = json!(["half", "edge"]);
+            a.insert(
+                "opo::rules".into(),
+                json!({"derived": [{"name": "half", "expr": "width / 2"}]}),
+            );
+            a.insert("opo::values".into(), json!({"edge": 0.2}));
+        });
+        assert!(
+            v.iter()
+                .any(|i| i.contains("`half`") && i.contains("derived value")),
+            "{v:?}"
+        );
+        assert!(
+            v.iter()
+                .any(|i| i.contains("`edge`") && i.contains("named value")),
+            "{v:?}"
+        );
+    }
 }

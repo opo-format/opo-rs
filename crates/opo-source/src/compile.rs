@@ -891,6 +891,38 @@ mod tests {
     }
 
     #[test]
+    fn the_alias_keys_of_a_parameter_reach_the_object_file() {
+        // Proposal 0074: `aliases`, `option_aliases` and `retired_names` are keys of the
+        // parameter in `object.yaml`; they are copied into the parameter record as they are.
+        let v = named_list(
+            Some(
+                &json!({"sheet_thickness": {"type": "length", "default": 0.001, "label": "T",
+                "group": "G", "aliases": ["wall_thickness"], "retired_names": ["fall"]},
+                "finish": {"type": "choice", "default": "matt", "options": ["matt", "gloss"],
+                "label": "F", "group": "G", "option_aliases": {"shiny": "gloss"}}}),
+            ),
+            "name",
+            "parameters",
+        )
+        .unwrap()
+        .unwrap();
+        let ps: Vec<opo_model::Parameter> = serde_json::from_value(v).unwrap();
+        let by = |n: &str| ps.iter().find(|p| p.name == n).unwrap();
+        assert_eq!(
+            by("sheet_thickness").aliases.as_deref(),
+            Some(&["wall_thickness".to_string()][..])
+        );
+        assert_eq!(
+            by("sheet_thickness").retired_names.as_deref(),
+            Some(&["fall".to_string()][..])
+        );
+        assert_eq!(
+            by("finish").option_aliases.as_ref().unwrap()["shiny"],
+            "gloss"
+        );
+    }
+
+    #[test]
     fn shared_rulesets_are_added_unless_the_object_has_its_own() {
         let mut lib = Library::default();
         let uk = json!({"kind": "ruleset", "id": "stairs", "label": "UK", "source": "s", "values": {"riser_max": "0.22"}});

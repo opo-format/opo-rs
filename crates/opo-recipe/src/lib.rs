@@ -11,6 +11,7 @@
 //! = 48 is a 48-gon) but every region also keeps its exact form, with true arcs. Drawn inputs may
 //! be curve values of lines, arcs and splines (`region`, `polyline`, `sweep`; proposal 0012).
 
+pub mod aliases;
 mod arc_cut;
 mod board_ring;
 pub mod chord;
@@ -43,6 +44,7 @@ pub mod wrap;
 
 use std::fmt;
 
+pub use aliases::Renamed;
 pub use flat::FlatSolids;
 pub use geo::{Area, BooleanOps, LineString, MultiPolygon, Polygon};
 pub use geometry::{Geometry, Plane, Shape, Solid, flatten};

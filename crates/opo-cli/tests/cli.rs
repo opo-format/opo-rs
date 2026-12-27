@@ -855,3 +855,63 @@ fn a_full_circle_wall_has_no_spike_at_its_closing_point_in_plan() {
         assert!(hi - lo < 1e-3, "radii from {lo} to {hi}");
     }
 }
+
+/// Proposal 0074: `opo render --values` reads a former name of a setting as the current one,
+/// and `opo check` refuses an alias that is another setting's name.
+#[test]
+fn render_values_and_check_read_aliases() {
+    let spec = spec_dir().join("conformance/fixtures");
+    let door = spec.join("examples/door/single-swing-door");
+    let copy = std::env::temp_dir().join(format!("opo-cli-alias-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&copy);
+    std::fs::create_dir_all(&copy).unwrap();
+    let edit = |aliases: serde_json::Value| {
+        let mut doc: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(door.join("object.ifcx")).unwrap())
+                .unwrap();
+        for n in doc["data"].as_array_mut().unwrap() {
+            if let Some(ps) = n["attributes"].get_mut("opo::parameters") {
+                for p in ps.as_array_mut().unwrap() {
+                    if p["name"] == "nominal_width" {
+                        p["aliases"] = aliases.clone();
+                    }
+                }
+            }
+        }
+        std::fs::write(copy.join("object.ifcx"), doc.to_string()).unwrap();
+    };
+    let render = |values: &str| {
+        let out = opo()
+            .args(["render", "--root"])
+            .arg(&spec)
+            .arg(&copy)
+            .args(["--values", values])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    edit(serde_json::json!(["door_width"]));
+    let by_name = render("{\"nominal_width\": 1.2}");
+    assert_eq!(by_name, render("{\"door_width\": 1.2}"));
+    assert_ne!(by_name, render("{}"), "the width reaches the drawing");
+
+    edit(serde_json::json!(["nominal_height"]));
+    let out = opo()
+        .args(["check", "--root"])
+        .arg(&spec)
+        .arg(&copy)
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(!out.status.success(), "{text}");
+    assert!(
+        text.contains("alias `nominal_height` of `nominal_width`"),
+        "{text}"
+    );
+    std::fs::remove_dir_all(&copy).unwrap();
+}

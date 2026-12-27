@@ -22,6 +22,8 @@ mod elements;
 mod shaped;
 pub use elements::{CutPart, SceneElement, merge_by_layer, merge_by_material};
 pub use opo_recipe::FlatSolids;
+pub use opo_recipe::Renamed;
+pub use opo_recipe::aliases::ReadValues;
 use opo_recipe::exact::Exact;
 pub use opo_recipe::exact::{
     Body, LoftFace, Loop, NurbsCurve, PolyFace, Profile, area_vector, loft_faces,
@@ -278,6 +280,17 @@ impl Object {
         inputs: &Map<String, Json>,
     ) -> Vec<String> {
         opo_recipe::unknown_names(&self.def, values, inputs)
+    }
+
+    /// `values` read by the current names of this object's settings (proposal 0074): a value
+    /// under a former name (`aliases`) becomes the value of its setting, a choice value that is
+    /// a former option (`option_aliases`) becomes the current option, and a value under a
+    /// retired name is dropped. Returns the values, the pairs that were translated (see
+    /// [`Object::evaluate`], whose result lists the same) and the `alias_ignored` and
+    /// retired-name warnings. An application calls this to rewrite its saved values without
+    /// evaluating.
+    pub fn read_values(&self, values: &Map<String, Json>) -> ReadValues {
+        opo_recipe::aliases::read_values(&self.def, values)
     }
 
     /// Evaluate with the user's parameter `values` and slot `inputs` (missing ones take their
@@ -938,6 +951,17 @@ impl Evaluated<'_> {
     /// list and why. Such an entry is left out, so the object is as it was before it.
     pub fn warnings(&self) -> &[String] {
         &self.ev.warnings
+    }
+
+    /// The names and options that were read through an alias (proposal 0074): `{alias, name}`
+    /// for a setting and `{option_alias, option, name}` for a choice, in the order they were
+    /// met and without repeats, for the evaluated object and every object nested in it (a
+    /// pair from a nested object also names its `object`). The values were read as the
+    /// current names; an application may rewrite its saved values with them at the next save
+    /// (proposal 0074 item 7: only when the saved file refers to an object version that
+    /// declares the new names). Empty for an object with no aliases.
+    pub fn renamed(&self) -> &[opo_recipe::Renamed] {
+        &self.ev.renamed
     }
 
     /// Whether the object is mirrored across x = 0 (flip `x`, a door's hinge side) and across

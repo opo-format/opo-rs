@@ -1,5 +1,6 @@
 //! Running an object: environment, derived values, recipe steps, nested objects.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
@@ -7,6 +8,7 @@ use opo_feel::{Env, Scope, Value, eval_str};
 use opo_model::{Op, RepresentationItem, TypeDefinition};
 use serde_json::{Map, Value as Json};
 
+use crate::aliases::{self, Renamed};
 use crate::geometry::{Geometry, Plane, flatten, list_value};
 use crate::{Error, ops};
 
@@ -90,6 +92,12 @@ pub struct Evaluation {
     /// declare (`unknown_arguments`). Filled on the outermost evaluation only, and covers
     /// every nested object it ran.
     pub warnings: Vec<String>,
+    /// Every name and option that was read through an alias (proposal 0074): `{alias, name}`
+    /// and `{option_alias, option, name}`, in the order they were met, without repeats. An
+    /// application may rewrite its saved values with the current names (see
+    /// [`Renamed`]). Filled on the outermost evaluation only, and covers every nested object
+    /// it ran (those pairs name their `object`).
+    pub renamed: Vec<Renamed>,
     /// The option `flat_solids` this evaluation was made with.
     pub flat_solids: crate::flat::FlatSolids,
     /// With `flat_solids` `closed`: the bodies that replace the exact body of an item, by the
@@ -153,15 +161,18 @@ pub fn run(
     resolver: &dyn Resolver,
 ) -> Result<Evaluation, Error> {
     let warnings = RefCell::new(Vec::new());
+    let renamed = RefCell::new(Vec::new());
     let mut ev = Runner {
         resolver,
         context: &input.context,
         depth: 0,
         owner: &def.object.id,
         warnings: &warnings,
+        renamed: &renamed,
     }
     .run(def, &input.values, &input.inputs)?;
     let mut found = warnings.into_inner();
+    ev.renamed = renamed.into_inner();
     // What the caller gave this object itself and it does not declare: ignored, but said, so
     // a misspelt value (`top_shape` for `outline_mode`) does not pass without a word.
     let id = &def.object.id;
@@ -170,7 +181,7 @@ pub fn run(
         "the caller",
         id,
         def,
-        &input.values,
+        &read_names(def, &input.values),
         &input.inputs,
     ));
     found.dedup();
@@ -317,7 +328,21 @@ pub fn unknown_names(
     inputs: &Map<String, Json>,
 ) -> Vec<String> {
     let id = &def.object.id;
-    unknown_arguments(id, "the caller", id, def, values, inputs)
+    // A former name is read, not unknown (proposal 0074): look at the names after reading.
+    unknown_arguments(id, "the caller", id, def, &read_names(def, values), inputs)
+}
+
+/// The values by the current names of `def`'s settings, without the warnings and pairs of
+/// [`aliases::read_values`]; the values themselves when the object has no aliases.
+fn read_names<'v>(
+    def: &TypeDefinition,
+    values: &'v Map<String, Json>,
+) -> Cow<'v, Map<String, Json>> {
+    if aliases::uses_aliases(def) {
+        Cow::Owned(aliases::read_values(def, values).values)
+    } else {
+        Cow::Borrowed(values)
+    }
 }
 
 /// The values and inputs given to a nested object that it does not declare: a value must be
@@ -577,6 +602,42 @@ struct Runner<'a> {
     owner: &'a str,
     /// Warnings of the whole run, shared with nested runners.
     warnings: &'a RefCell<Vec<String>>,
+    /// Names read through an alias in the whole run, shared with nested runners.
+    renamed: &'a RefCell<Vec<Renamed>>,
+}
+
+impl Runner<'_> {
+    /// Read the values given to `def` from outside by the current names of its settings
+    /// (proposal 0074), noting the pairs and warnings of the whole run. Values of an object
+    /// without aliases are returned as they are.
+    fn read<'v>(
+        &self,
+        def: &TypeDefinition,
+        values: &'v Map<String, Json>,
+    ) -> Cow<'v, Map<String, Json>> {
+        if !aliases::uses_aliases(def) {
+            return Cow::Borrowed(values);
+        }
+        let read = aliases::read_values(def, values);
+        let mut all = self.warnings.borrow_mut();
+        for w in read.warnings {
+            if !all.contains(&w) {
+                all.push(w);
+            }
+        }
+        let mut seen = self.renamed.borrow_mut();
+        for r in read.renamed {
+            let r = if self.depth > 0 {
+                r.in_object(&def.object.id)
+            } else {
+                r
+            };
+            if !seen.contains(&r) {
+                seen.push(r);
+            }
+        }
+        Cow::Owned(read.values)
+    }
 }
 
 /// Names visible to a recipe step: `for_each` variables, then step results, then the
@@ -690,7 +751,8 @@ impl Runner<'_> {
         if self.depth > MAX_DEPTH {
             return Err(Error::Op(format!("objects nested deeper than {MAX_DEPTH}")));
         }
-        let env = environment(def, values, inputs, self.context)?;
+        let values = self.read(def, values);
+        let env = environment(def, &values, inputs, self.context)?;
         let mut geometry = BTreeMap::new();
         for step in &def.recipe {
             let plane = step.plane.map(plane_of).unwrap_or(Plane::Xy);
@@ -821,6 +883,7 @@ impl Runner<'_> {
             env,
             geometry,
             warnings: Vec::new(),
+            renamed: Vec::new(),
             flat_solids: crate::flat::FlatSolids::AsGiven,
             closed: BTreeMap::new(),
         })
@@ -960,21 +1023,27 @@ impl Runner<'_> {
         if self.depth >= MAX_DEPTH {
             return Err(Error::Op(format!("objects nested deeper than {MAX_DEPTH}")));
         }
+        // A value given under a former name is read as the current one (proposal 0074).
+        let given = to_json_map(values);
+        let deeper = Runner {
+            resolver: self.resolver,
+            context: self.context,
+            depth: self.depth + 1,
+            owner: self.owner,
+            warnings: self.warnings,
+            renamed: self.renamed,
+        };
+        let given = deeper.read(&def, &given);
         self.warnings.borrow_mut().extend(unknown_arguments(
             self.owner,
             &format!("reported({id}, {name})"),
             id,
             &def,
-            &to_json_map(values),
+            &given,
             &to_json_map(inputs),
         ));
         // Reported values are derived values: the nested recipe does not run.
-        let env = environment(
-            &def,
-            &to_json_map(values),
-            &to_json_map(inputs),
-            self.context,
-        )?;
+        let env = environment(&def, &given, &to_json_map(inputs), self.context)?;
         Ok(env.get(name).cloned().unwrap_or(Value::Null))
     }
 
@@ -1011,22 +1080,26 @@ impl Runner<'_> {
                 )));
             }
         }
-        self.warnings.borrow_mut().extend(unknown_arguments(
-            self.owner,
-            site,
-            &id,
-            &def,
-            &to_json_map(values),
-            &to_json_map(inputs),
-        ));
         let sub = Runner {
             resolver: self.resolver,
             context: self.context,
             depth: self.depth + 1,
             owner: &def.object.id,
             warnings: self.warnings,
-        }
-        .run(&def, &to_json_map(values), &to_json_map(inputs))?;
+            renamed: self.renamed,
+        };
+        // A value given under a former name is read as the current one (proposal 0074).
+        let given = to_json_map(values);
+        let read = sub.read(&def, &given);
+        self.warnings.borrow_mut().extend(unknown_arguments(
+            self.owner,
+            site,
+            &id,
+            &def,
+            &read,
+            &to_json_map(inputs),
+        ));
+        let sub = sub.run(&def, &read, &to_json_map(inputs))?;
         let rep = def.representation(representation).ok_or_else(|| {
             Error::Resolve(format!("{id} has no representation {representation}"))
         })?;

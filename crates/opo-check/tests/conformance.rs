@@ -355,3 +355,129 @@ fn provenance_paths_follow_the_conformance_cases() {
     }
     assert!(problems.is_empty(), "{problems:#?}");
 }
+
+/// Proposal 0074: aliases and retired names, checked in an object's own file. A copy of the
+/// boiler template, `mount_height` renamed to `outlet_height` with the old name as an alias.
+#[test]
+fn aliases_are_checked_and_old_names_work_in_variants() {
+    let spec = spec_dir().join("conformance/fixtures");
+    let (resolver, ifc) = options(&spec);
+    let opts = Options::new(&resolver).with_ifc(&ifc);
+    let src = spec.join("library/templates/IfcBoiler");
+    let rename = |a: &mut serde_json::Map<String, serde_json::Value>| {
+        // Rename the setting in its record and in every formula that reads it.
+        for p in a["opo::parameters"].as_array_mut().unwrap() {
+            if p["name"] == "mount_height" {
+                p["name"] = "outlet_height".into();
+                p["aliases"] = serde_json::json!(["mount_height"]);
+            }
+        }
+        let text = serde_json::to_string(&a["opo::rules"]).unwrap();
+        a["opo::rules"] =
+            serde_json::from_str(&text.replace("mount_height", "outlet_height")).unwrap();
+    };
+
+    // A rename with its alias passes `opo check`, including the evaluation of every case.
+    let d = copy(&src, "alias-ok");
+    edit(&d, rename);
+    let r = check_dir(&d, &opts);
+    assert!(r.errors.is_empty(), "{:?}", r.errors);
+
+    // The old name in a formula is an unknown name, as before.
+    let d = copy(&src, "alias-formula");
+    edit(&d, |a| {
+        rename(a);
+        a["opo::rules"]["checks"][0]["expr"] = "mount_height > 0".into();
+    });
+    let r = check_dir(&d, &opts);
+    assert!(
+        r.errors
+            .iter()
+            .any(|e| e.contains("unknown names [\"mount_height\"]")),
+        "{:?}",
+        r.errors
+    );
+
+    // An alias that is another setting's name, and one listed under two settings.
+    let d = copy(&src, "alias-clash");
+    edit(&d, |a| {
+        rename(a);
+        for p in a["opo::parameters"].as_array_mut().unwrap() {
+            if p["name"] == "outlet_height" {
+                p["aliases"] = serde_json::json!(["mount_height", "width"]);
+            }
+            if p["name"] == "depth" {
+                p["aliases"] = serde_json::json!(["mount_height"]);
+            }
+        }
+    });
+    let r = check_dir(&d, &opts);
+    let said = r.errors.join("\n");
+    assert!(said.contains("alias `width` of `outlet_height`"), "{said}");
+    assert!(
+        said.contains("alias `mount_height` is listed under two settings"),
+        "{said}"
+    );
+
+    // A retired name taken by a setting.
+    let d = copy(&src, "alias-retired");
+    edit(&d, |a| {
+        for p in a["opo::parameters"].as_array_mut().unwrap() {
+            if p["name"] == "depth" {
+                p["retired_names"] = serde_json::json!(["width"]);
+            }
+        }
+    });
+    let r = check_dir(&d, &opts);
+    assert!(
+        r.errors
+            .iter()
+            .any(|e| e.contains("retired name `width` of `depth`")),
+        "{:?}",
+        r.errors
+    );
+
+    // A variant saved with the old name is read as the new one: the number runs, and a value
+    // that cannot be a height fails exactly as it would under the current name.
+    let variant_run = |name: &str, value: serde_json::Value| {
+        let d = copy(&src, name);
+        edit(&d, rename);
+        let base: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(d.join("object.ifcx")).unwrap()).unwrap();
+        let type_path = base["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["attributes"].get("opo::object").is_some())
+            .unwrap()["path"]
+            .clone();
+        std::fs::write(
+            d.join("layers/variants.ifcx"),
+            serde_json::json!({
+                "header": {"id": "variants", "ifcxVersion": "ifcx_alpha", "dataVersion": "1.0.0",
+                    "author": "a", "timestamp": "2026-12-27T00:00:00Z"},
+                "imports": [],
+                "schemas": {},
+                "data": [{"path": "variant-old-name", "inherits": {"type": type_path},
+                    "attributes": {"bsi::ifc::prop::TypeName": "Old name",
+                        "opo::values": {"mount": "wall", "mount_height": value}}}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        check_dir(&d, &opts)
+    };
+    let r = variant_run("alias-variant-ok", serde_json::json!(1.5));
+    assert!(
+        r.errors.is_empty() && r.cases == 7,
+        "{} {:?}",
+        r.cases,
+        r.errors
+    );
+    let r = variant_run("alias-variant-bad", serde_json::json!("high"));
+    assert!(
+        r.errors.iter().any(|e| e.contains("Old name")),
+        "the old name was not read: {:?}",
+        r.errors
+    );
+}
