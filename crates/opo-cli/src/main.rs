@@ -2299,6 +2299,20 @@ fn beyond_pieces(body: &opo_recipe::exact::Body) -> Option<Vec<opo_recipe::conve
             return Some(p);
         }
     }
+    // A cutter that is curved (a corner cut) is left off, but the straight ones stay: a wall's
+    // top face or top line must still end the wall under the roof.
+    if let Body::Difference { from, minus } = body {
+        let kept: Vec<Body> = minus.iter().filter(|b| straight(b)).cloned().collect();
+        if straight(from) && kept.len() < minus.len() && !kept.is_empty() && kept.len() <= 60 {
+            let partial = Body::Difference {
+                from: from.clone(),
+                minus: kept,
+            };
+            if let Ok(p) = opo_recipe::solids::pieces(&partial) {
+                return Some(p);
+            }
+        }
+    }
     if let Some(p) = opo_recipe::convex::from_body(&body.faceted(48)) {
         return Some(p);
     }

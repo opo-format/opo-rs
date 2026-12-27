@@ -482,3 +482,41 @@ fn a_wall_behind_the_cut_has_no_lines_across_its_face() {
         "{diagonals} lines run across a wall face behind the cut"
     );
 }
+
+/// A wall seen beyond the cut ends at its top face even when a curved corner cut is among its
+/// solids (the corner cut is left off, the face is not).
+#[test]
+fn a_wall_beyond_the_cut_ends_at_its_top_face_with_a_corner_cut() {
+    let Some(build) = library_build() else {
+        return;
+    };
+    let file = std::env::temp_dir().join(format!("opo-wall-face-{}.json", std::process::id()));
+    let spec = json!({
+        "root": build,
+        "walls": [{"folder": "library/objects/wall-brick-cavity",
+                   "values": serde_json::from_str::<Value>(r#"{"is_external": true, "top_mode": "unconnected", "unconnected_height": 9.0, "top_face_on": true, "top_face_height": 7.3558, "top_face_slope_along": 0.0, "top_face_slope_across": -30.0, "solids": [{"op": "subtract", "solid": {"kind": "revolution", "outer": [{"degree": 1, "knots": [0.0, 0.0, 1.3856381593330918, 1.3856381593330918], "points": [[0.0, 3.0, 7.35575], [-1.19999, 3.00419, 6.66293]], "weights": [1.0, 1.0]}, {"degree": 1, "knots": [0.0, 0.0, 3.537069999999999, 3.537069999999999], "points": [[-1.19999, 3.00419, 6.66293], [-1.19999, 3.00419, 10.2]], "weights": [1.0, 1.0]}, {"degree": 1, "knots": [0.0, 0.0, 1.1999973150803296, 1.1999973150803296], "points": [[-1.19999, 3.00419, 10.2], [0.0, 3.0, 10.2]], "weights": [1.0, 1.0]}, {"degree": 1, "knots": [0.0, 0.0, 2.8442499999999997, 2.8442499999999997], "points": [[0.0, 3.0, 10.2], [0.0, 3.0, 7.35575]], "weights": [1.0, 1.0]}], "holes": [], "center": [0, 3, 0.0], "axis": [0.0, 0.0, 1.0], "angle": 45.4, "rise": 0.0}}, {"op": "subtract", "solid": {"kind": "revolution", "outer": [{"degree": 1, "knots": [0.0, 0.0, 1.3856368414559417, 1.3856368414559417], "points": [[0.0, 7.0, 7.35575], [-0.84556, 7.85148, 6.66293]], "weights": [1.0, 1.0]}, {"degree": 1, "knots": [0.0, 0.0, 3.537069999999999, 3.537069999999999], "points": [[-0.84556, 7.85148, 6.66293], [-0.84556, 7.85148, 10.2]], "weights": [1.0, 1.0]}, {"degree": 1, "knots": [0.0, 0.0, 1.1999957933259597, 1.1999957933259597], "points": [[-0.84556, 7.85148, 10.2], [0.0, 7.0, 10.2]], "weights": [1.0, 1.0]}, {"degree": 1, "knots": [0.0, 0.0, 2.8442499999999997, 2.8442499999999997], "points": [[0.0, 7.0, 10.2], [0.0, 7.0, 7.35575]], "weights": [1.0, 1.0]}], "holes": [], "center": [0, 7, 0.0], "axis": [0.0, 0.0, 1.0], "angle": 45.4, "rise": 0.0}}]}"#).unwrap(),
+                   "inputs": {"path": [[0.0, 3.0], [0.0, 7.0]]}}],
+    });
+    std::fs::write(&file, spec.to_string()).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_opo"))
+        .arg("section")
+        .arg(&file)
+        .args(["--axis", "y", "--at", "5"])
+        .output()
+        .unwrap();
+    std::fs::remove_file(&file).ok();
+    let svg = String::from_utf8_lossy(&out.stdout).to_string();
+    let view = svg.split("viewBox=\"").nth(1).unwrap_or("");
+    let height: f64 = view
+        .split('"')
+        .next()
+        .unwrap_or("")
+        .split_whitespace()
+        .nth(3)
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(f64::NAN);
+    assert!(
+        height < 9.0,
+        "the wall is drawn {height} m high, not to its top face (7.4 m)"
+    );
+}
