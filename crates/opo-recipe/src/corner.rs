@@ -34,7 +34,8 @@ pub struct Corner {
     pub face2: f64,
 }
 
-fn length(path: &[[f64; 2]]) -> f64 {
+/// The length of a path in plan.
+pub fn length(path: &[[f64; 2]]) -> f64 {
     path.windows(2)
         .map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]))
         .sum()

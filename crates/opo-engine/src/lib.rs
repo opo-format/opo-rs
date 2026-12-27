@@ -2964,6 +2964,17 @@ pub fn build_scene_with(input: &SceneInput<'_>) -> Result<Scene, Error> {
                             .into(),
                     ));
                 }
+                let def = p.object.object().definition();
+                if !def
+                    .host
+                    .as_ref()
+                    .is_some_and(|h| h.extra.contains_key("hosts2"))
+                {
+                    return Err(Error(format!(
+                        "`{}` cannot stand in two walls: it does not declare `hosts2`",
+                        def.object.id
+                    )));
+                }
                 let others: Vec<&Evaluated> = walls
                     .iter()
                     .enumerate()
@@ -3261,6 +3272,16 @@ pub fn build_scene_with(input: &SceneInput<'_>) -> Result<Scene, Error> {
             && corner.is_some()
             && let Some(v2) = p.object.void2()?
         {
+            if let Some((_, hi1)) = raw_void.as_ref().and_then(opo_recipe::chord::bounds) {
+                let len1 = opo_recipe::corner::length(&plans[p.wall].path);
+                if hi1[0] > len1 + 1e-6 {
+                    return Err(Error(format!(
+                        "a corner object reaches {:.3} m past the far end of wall {}",
+                        hi1[0] - len1,
+                        p.wall
+                    )));
+                }
+            }
             let placed2 = v2.mapped(&place);
             let placed2_world = placed2.clone();
             placed_void2 = Some(placed2.clone());
@@ -3302,6 +3323,18 @@ pub fn build_scene_with(input: &SceneInput<'_>) -> Result<Scene, Error> {
                     .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), v| {
                         (a.min(v), b.max(v))
                     });
+                // An opening that reaches past the far end of a wall is refused, not cut off.
+                let len2 = opo_recipe::corner::length(&plans[w2].path);
+                let past = if c.at2 < 1e-9 {
+                    along.1 - len2
+                } else {
+                    -along.0
+                };
+                if past > 1e-6 {
+                    return Err(Error(format!(
+                        "a corner object reaches {past:.3} m past the far end of wall {w2}"
+                    )));
+                }
                 section_voids[w2].push((
                     [along.0, along.1],
                     opo_recipe::wrap::SectionVoid {
