@@ -6,9 +6,16 @@ The rules for what is listed and when it may break are in [BREAKING-CHANGES.md](
 
 For a longer walk through a move, see [upgrading-the-engine.md](https://github.com/opo-format/opo/blob/main/docs/applications/upgrading-the-engine.md) in the standard.
 
-## Unreleased
+## 0.6.3
 
-Added only; nothing breaks a build.
+Added and fixed only; nothing breaks a build. Go from 0.6.0, 0.6.1 or 0.6.2 to this version by changing the version number.
+
+**Upgrade for this one: IFC walls under roofs (#477, opo-ifc).** In 0.6.2 and earlier, a wall whose outline had a needless vertex on a straight line (or two corners 3 micrometres apart) could be read by other programs as a wall 6 m high instead of its true height: IfcOpenShell's OpenCascade kernel failed the cut of the sloped top and returned the wall uncut. The file was valid and the engine's own volumes were right, but Rhino, Revit and other readers may show a taller wall than the one drawn. 0.6.3 writes the profile without those vertices (corners closer than 0.01 mm merge, a vertex within 0.01 mm of the line between its neighbours is dropped); the geometry does not change. If you write IFC for walls under pitched roofs, take this version and write the files again.
+
+**What an application will notice since 0.6.2:**
+
+- `falls_solid` (proposal 0064): a flat roof whose top falls to drain points or lines, as exact flat faces; the library's `roof-flat` 0.3.0 uses it through `fall_mode: drains` (#481).
+- One middle-floor stair plan, and a warning when an opening does not fit its wall (#475). `opo audit` no longer audits a size or option the object's own rules refuse (#483). The roof house is read with both IfcOpenShell kernels in CI (#479).
 
 - `Object::unknown_names(values, inputs)` (and `opo_recipe::unknown_names`): the values and inputs an application gives an object that it does not declare, as warnings that name the object, the wrong name and the closest declared one. An evaluation carries the same warnings in `Evaluated::warnings()`; before, a misspelt value (`top_shape` for `outline_mode`) was ignored without a word at the top level (a nested object already got the warning). `opo scene`, `section`, `render --in` and `exact` print them on standard error.
 
