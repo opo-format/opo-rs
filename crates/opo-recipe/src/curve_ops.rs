@@ -1162,11 +1162,25 @@ fn region_loops(v: &Value) -> Result<Option<Vec<RegionLoops>>, Error> {
     }
     let mut out = Vec::new();
     for g in flatten(v)? {
+        fn areas(p: Profile, plane: Plane, out: &mut Vec<RegionLoops>) -> bool {
+            match p {
+                Profile::Area { outer, holes } => {
+                    out.push((plane, outer, holes));
+                    true
+                }
+                // A union of areas is offset area by area; grown areas that touch become one.
+                Profile::Union { of } => of.into_iter().all(|q| areas(q, plane, out)),
+                _ => false,
+            }
+        }
         match g.exact {
-            Some(Exact::Profile {
-                plane,
-                profile: Profile::Area { outer, holes },
-            }) => out.push((plane, outer, holes)),
+            Some(Exact::Profile { plane, profile }) => {
+                if !areas(profile, plane, &mut out) {
+                    return Err(Error::Op(
+                        "offset: only a region made from curves (with holes) is offset".into(),
+                    ));
+                }
+            }
             _ => {
                 return Err(Error::Op(
                     "offset: only a region made from curves (with holes) is offset".into(),
@@ -1214,6 +1228,26 @@ pub(crate) fn offset(
     } else {
         list_value(out)
     })
+}
+
+/// The regions in `items` grown by `distance` (shrunk where it is negative), corners kept
+/// square (mitre joins), arcs kept as arcs. Where two grown regions touch they become one.
+/// An error that names the problem where an item is not a region made from curves.
+pub fn offset_regions(items: Vec<Geometry>, distance: f64) -> Result<Vec<Geometry>, Error> {
+    let joined = list_value(items);
+    let grown = offset(&joined, distance, opo_feel::offset::Join::Mitre)?;
+    let items = flatten(&grown)?;
+    let plane = match items.first().map(|g| &g.shape) {
+        Some(Shape::Region { plane, .. }) => *plane,
+        _ => return Ok(items),
+    };
+    // Regions that touch after growing are one region; a union of straight-edged regions
+    // is merged, one with arcs stays a union of areas.
+    flatten(&crate::ops::apply(
+        opo_model::Op::Union,
+        plane,
+        &[list_value(items)],
+    )?)
 }
 
 /// `bounds(shape)` of curve values, or of the outer boundaries of regions.

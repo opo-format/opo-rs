@@ -633,6 +633,17 @@ pub struct DrawingItem {
 }
 
 /// What the plan of the floor an object arrives at draws (proposal 0057), from
+/// Which floor an object's slab opening is for (proposal 0068), as [`Evaluated::slab_opening`]
+/// takes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Level {
+    /// The floor the object arrives at: the slab above it.
+    Upper,
+    /// The floor it leaves from, for what reaches below it (a pit).
+    Lower,
+}
+
 /// [`Evaluated::plan_above`]: the same four things as the plan of its own floor.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[non_exhaustive]
@@ -1006,6 +1017,61 @@ impl Evaluated<'_> {
             symbols: self.plan_symbols_in("plan_above", lod)?,
             texts: self.plan_texts_in("plan_above", lod)?,
         })
+    }
+
+    /// The opening this object needs in the slab of the floor above it (`Level::Upper`) or
+    /// of the floor below it (`Level::Lower`), as exact outlines in the object's own plan
+    /// coordinates (proposal 0068). The outline is the plan area of what the object puts
+    /// through that floor: the part of a stair above the headroom line, with its rails and
+    /// posts, and the well between flights. Corners are square and arcs stay arcs.
+    /// `clearance` grows every outline by that distance on all sides (metres, 0 for none);
+    /// outlines that touch after growing become one. Empty where the object has no such
+    /// opening (`host.slab_opening.upper` or `.lower` names no geometry). An error that names
+    /// the step where the geometry is not a region made from curves.
+    pub fn slab_opening(&self, level: Level, clearance: f64) -> Result<Vec<Profile>, Error> {
+        let key = match level {
+            Level::Upper => "upper",
+            Level::Lower => "lower",
+        };
+        let step = self
+            .object
+            .def
+            .host
+            .as_ref()
+            .and_then(|h| h.extra.get("slab_opening"))
+            .and_then(|s| s.get(key))
+            .and_then(Json::as_str);
+        let Some(step) = step else {
+            return Ok(Vec::new());
+        };
+        if !clearance.is_finite() || clearance < 0.0 {
+            return Err(Error(format!(
+                "slab_opening: the clearance must be 0 or more, not {clearance}"
+            )));
+        }
+        let mut items = self.ev.items(step).map_err(err)?;
+        if items
+            .iter()
+            .any(|g| !matches!(g.exact, Some(Exact::Profile { .. })))
+        {
+            return Err(Error(format!(
+                "slab_opening.{key}: step {step} is not a region made from curves"
+            )));
+        }
+        if clearance > 0.0 {
+            items = opo_recipe::offset_regions(items, clearance).map_err(err)?;
+        }
+        let flips = self.flips();
+        Ok(items
+            .into_iter()
+            .filter_map(|g| match g.exact {
+                Some(Exact::Profile { profile, .. }) => Some(match flips {
+                    [false, false] => profile,
+                    m => profile.mapped(&|p| opo_recipe::host::mirror_point(p, m)),
+                }),
+                _ => None,
+            })
+            .collect())
     }
 
     /// The opening this object cuts in its host, as one exact solid, or `None` if it cuts
