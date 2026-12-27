@@ -359,7 +359,7 @@ impl DepthMap {
         if lo[0] > hi[0] {
             return None;
         }
-        let px = ((hi[0] - lo[0]).max(hi[1] - lo[1]) / 1500.0).max(1e-4);
+        let px = ((hi[0] - lo[0]).max(hi[1] - lo[1]) / 3000.0).max(1e-4);
         let (w, h) = (
             ((hi[0] - lo[0]) / px).ceil() as usize + 3,
             ((hi[1] - lo[1]) / px).ceil() as usize + 3,
