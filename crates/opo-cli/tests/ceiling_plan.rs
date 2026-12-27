@@ -319,18 +319,9 @@ fn a_tile_grid_ceiling_with_a_light_a_diffuser_and_a_sprinkler_lies_over_the_flo
     }
     assert!(group_points(&ceiling, "ceiling-0").len() > 100);
     assert!(group_points(&floor, "ceiling-0").is_empty());
-    // The sides of the door's opening show on the ceiling sheet: two dashed lines across the
-    // wall (the door is in the south wall, so they are vertical), as far apart as the opening
-    // is wide, each as long as the wall is thick.
-    let head = group_points(&ceiling, "head-0");
-    assert_eq!(head.len(), 4, "{head:?}");
-    assert!((head[0][0] - head[1][0]).abs() < 1e-6 && (head[2][0] - head[3][0]).abs() < 1e-6);
-    assert!((head[0][1] - head[1][1]).abs() > 0.2, "across the wall");
-    assert!(
-        (head[0][0] - head[2][0]).abs() > 0.7,
-        "the width of the door"
-    );
-    assert!(ceiling.contains("<g class=\"head-0\">"));
+    // The wall above the door is whole at the ceiling's cut: no sides of the opening are drawn.
+    assert!(group_points(&ceiling, "head-0").is_empty());
+    assert!(!ceiling.contains("<g class=\"head-0\">"));
     assert!(group_points(&floor, "head-0").is_empty());
     // The ceiling fills the room, wall face to wall face.
     let trim = group_points(&ceiling, "ceiling-0");

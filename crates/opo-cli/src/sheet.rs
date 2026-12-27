@@ -38,6 +38,8 @@ pub(crate) struct Options {
     pub ceiling: bool,
     /// `--view above`: the plan of the floor above, seen from above (proposal 0057).
     pub above: bool,
+    /// `--view roof`: the roofs and what stands in them, seen from above.
+    pub roof: bool,
     /// `--cut-height M`: where the sheet is cut, above the storey.
     pub cut_height: Option<f64>,
     /// `--beams`: draw the beams above the ceiling, dashed.
@@ -49,6 +51,7 @@ pub(crate) struct Options {
 pub(crate) fn wants_sheet(spec: &Value, o: &Options) -> bool {
     o.ceiling
         || o.above
+        || o.roof
         || spec
             .get("elements")
             .and_then(Value::as_array)
@@ -225,8 +228,8 @@ fn footprint(body: &opo_recipe::exact::Body, from: Option<f64>) -> MultiPolygon<
     out
 }
 
-/// The two sides of an opening: a line across the wall at each end of its width, which the
-/// ceiling sheet draws dashed over the hatch of the wall above the opening.
+/// The two sides of an opening: a line across the wall at each end of its width (no sheet draws
+/// them now: the wall above an opening is whole at the ceiling's cut).
 fn jamb_lines(opening: &MultiPolygon<f64>) -> Vec<Vec<[f64; 2]>> {
     let pts: Vec<[f64; 2]> = opening
         .iter()
@@ -589,12 +592,16 @@ pub(crate) fn scene_sheet(spec: &Value, o: &Options) -> Result<String, String> {
             Some([x, y]) => [x.as_f64().unwrap_or(0.0), y.as_f64().unwrap_or(0.0)],
             _ => return Err("an object on the floor has `at` as [x, y]".into()),
         };
-        free_at.push((at, s.get("angle").and_then(Value::as_f64).unwrap_or(0.0)));
+        free_at.push((
+            at,
+            s.get("angle").and_then(Value::as_f64).unwrap_or(0.0),
+            s.get("plan").and_then(Value::as_str) == Some("above"),
+        ));
     }
-    let free_refs: Vec<(&Evaluated<'_>, [f64; 2], f64)> = free_objects
+    let free_refs: Vec<(&Evaluated<'_>, [f64; 2], f64, bool)> = free_objects
         .iter()
         .zip(&free_at)
-        .map(|(e, (at, angle))| (e, *at, *angle))
+        .map(|(e, (at, angle, above))| (e, *at, *angle, *above))
         .collect();
     let area_placements: Vec<_> = area_objects
         .iter()
@@ -652,7 +659,9 @@ struct Inputs<'a> {
     /// The objects placed in elements, with where each stands (`at`, `angle`).
     area_objects: &'a [(&'a Evaluated<'a>, [f64; 2], f64)],
     /// The objects standing on the floor, with where each stands (`at`, `angle`).
-    free_objects: &'a [(&'a Evaluated<'a>, [f64; 2], f64)],
+    /// The objects standing on the floor: where each stands and whether the plan shows it as
+    /// seen from the floor above, down the stair (`"plan": "above"`).
+    free_objects: &'a [(&'a Evaluated<'a>, [f64; 2], f64, bool)],
     lod: opo_model::Lod,
     cut: f64,
 }
@@ -662,12 +671,12 @@ struct Drawn<'a> {
     layers: Vec<SheetLayer<'a>>,
     /// What only the ceiling sheet draws: the ceiling's grid, the holes, the heads, the beams.
     ceiling: Vec<SheetLines>,
-    /// What the ceiling sheet draws over the walls: the sides of the openings.
-    over: Vec<SheetLines>,
     /// What the floor plan draws of the objects in walls: their swings and opening lines.
     wall_lines: Vec<SheetLines>,
     /// The objects placed in ceilings, as lines of their own class.
     objects: Vec<SheetLines>,
+    /// The texts of the objects on the floor (the numbers of the steps of a stair).
+    texts: Vec<opo_render::SheetText>,
     extent: Option<[[f64; 2]; 2]>,
 }
 
@@ -683,7 +692,43 @@ impl<'a> Drawn<'a> {
             lod,
             cut,
         } = *i;
+        if o.roof {
+            // The roof plan: the roofs and the objects in them seen from above, as lines: the
+            // eaves, ridges, hips and valleys, and the outline of a roof window, a chimney or a
+            // pipe. What is cut at a floor does not belong to it.
+            let n_in_walls = scene.objects.len() - hosts.len();
+            let mut meshes: Vec<opo_recipe::Solid> = Vec::new();
+            for e in scene.elements.iter().filter(|e| e.class == "IfcRoof") {
+                meshes.extend(opo_recipe::solids::drawing_mesh(&pieces(&e.body)));
+            }
+            for so in &scene.objects[n_in_walls..] {
+                for part in &so.parts {
+                    meshes.extend(opo_recipe::solids::drawing_mesh(&pieces(&part.body)));
+                }
+            }
+            let refs: Vec<&opo_recipe::Solid> = meshes.iter().collect();
+            let lines: Vec<Vec<[f64; 2]>> = opo_recipe::derive::visible_edges_below(&refs, 1e6)
+                .into_iter()
+                .map(|[a, b]| vec![a, b])
+                .collect();
+            let mut extent = None;
+            lines.iter().flatten().for_each(|p| extend(&mut extent, *p));
+            return Ok(Drawn {
+                layers: Vec::new(),
+                ceiling: vec![SheetLines {
+                    group: Some("roof".into()),
+                    class: LineClass::Projected,
+                    role: None,
+                    polylines: lines,
+                }],
+                wall_lines: Vec::new(),
+                objects: Vec::new(),
+                texts: Vec::new(),
+                extent,
+            });
+        }
         let mut layers = Vec::new();
+        let mut texts: Vec<opo_render::SheetText> = Vec::new();
         let mut ceiling = Vec::new();
         let mut objects = Vec::new();
         let mut extent = None;
@@ -722,10 +767,77 @@ impl<'a> Drawn<'a> {
                 }
             }
         }
+        // The edges of the openings in the floor the plan stands on, seen from above (the stair
+        // opening of a slab): the slab lies below the cut, so only its holes show.
+        let mut floor_edges: Vec<SheetLines> = Vec::new();
         // The other elements of the scene.
         for (ei, (e, ev)) in scene.elements.iter().zip(elements).enumerate() {
             match kind_of(&e.class) {
                 Kind::Ceiling => {
+                    if !o.ceiling && e.class == "IfcSlab" {
+                        let pcs = pieces(&e.body);
+                        let top = pcs
+                            .iter()
+                            .flat_map(|p| p.points())
+                            .map(|p| p[2])
+                            .fold(f64::NEG_INFINITY, f64::max);
+                        if top <= cut + 1e-6 && top >= -0.3 {
+                            // The walls hide the slab's edge where they stand on it: only
+                            // what lies outside them is drawn (a notch for a stair, a hole).
+                            let mut walls_shape = MultiPolygon(Vec::new());
+                            for l in layers.iter().filter(|l| l.element < walls.len()) {
+                                walls_shape = union_exact(&walls_shape, &l.shape);
+                            }
+                            let under_wall = |p: [f64; 2]| {
+                                !walls_shape.0.is_empty()
+                                    && geo::Contains::contains(
+                                        &walls_shape,
+                                        &geo::Point::new(p[0], p[1]),
+                                    )
+                            };
+                            let mut lines: Vec<Vec<[f64; 2]>> = Vec::new();
+                            for poly in &footprint(&e.body, None).0 {
+                                let rings =
+                                    std::iter::once(poly.exterior()).chain(poly.interiors());
+                                for ring in rings {
+                                    let pts: Vec<[f64; 2]> =
+                                        ring.coords().map(|c| [c.x, c.y]).collect();
+                                    for w in pts.windows(2) {
+                                        let len = (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]);
+                                        let n = ((len / 0.05).ceil() as usize).max(1);
+                                        let mut run: Vec<[f64; 2]> = Vec::new();
+                                        for k in 0..=n {
+                                            let t = k as f64 / n as f64;
+                                            let p = [
+                                                w[0][0] + (w[1][0] - w[0][0]) * t,
+                                                w[0][1] + (w[1][1] - w[0][1]) * t,
+                                            ];
+                                            if under_wall(p) {
+                                                if run.len() >= 2 {
+                                                    lines.push(vec![run[0], run[run.len() - 1]]);
+                                                }
+                                                run.clear();
+                                            } else {
+                                                run.push(p);
+                                            }
+                                        }
+                                        if run.len() >= 2 {
+                                            lines.push(vec![run[0], run[run.len() - 1]]);
+                                        }
+                                    }
+                                }
+                            }
+                            lines.iter().flatten().for_each(|p| extend(&mut extent, *p));
+                            if !lines.is_empty() {
+                                floor_edges.push(SheetLines {
+                                    group: Some(format!("floor-opening-{ei}")),
+                                    class: LineClass::Projected,
+                                    role: None,
+                                    polylines: lines,
+                                });
+                            }
+                        }
+                    }
                     let mut drawn: Vec<(LineClass, Vec<Vec<[f64; 2]>>)> = Vec::new();
                     let hole_union = holes
                         .iter()
@@ -951,8 +1063,8 @@ impl<'a> Drawn<'a> {
         // The sides of the openings of walls, which the ceiling sheet draws (the head of a door
         // or window below the cut), and on the floor plan the objects themselves: the plan
         // of each door or window, its swing, and the parts the plane cuts.
-        let mut over = Vec::new();
         let mut wall_lines = curtain_wall_lines;
+        wall_lines.extend(floor_edges);
         for (j, so) in scene.objects[..n_wall_objects].iter().enumerate() {
             // What the floor plan draws of the object: its cut parts, its areas and its
             // curves. Both sheets have one frame, so the ceiling sheet is as wide as these.
@@ -972,6 +1084,12 @@ impl<'a> Drawn<'a> {
                     });
                 }
             }
+            // An object wholly above the cut (an exit sign over a door) is seen above the plane:
+            // its lines are dashed, as for any overhead object.
+            let above_cut = !so.parts.is_empty()
+                && so.parts.iter().all(|p| {
+                    opo_recipe::chord::bounds(&p.body).is_some_and(|(lo, _)| lo[2] >= h + 1e-6)
+                });
             let mut drawn = Vec::new();
             for (k, s) in so.symbols.iter().enumerate() {
                 let area = s.area.as_ref().and_then(|a| a.to_polygons());
@@ -989,7 +1107,11 @@ impl<'a> Drawn<'a> {
                 }
                 drawn.push(SheetLines {
                     group: Some(format!("wall-object-{j}")),
-                    class: class_of(s.class.as_deref()),
+                    class: if above_cut {
+                        LineClass::Overhead
+                    } else {
+                        class_of(s.class.as_deref())
+                    },
                     role: s.role.clone(),
                     polylines: lines,
                 });
@@ -1012,12 +1134,9 @@ impl<'a> Drawn<'a> {
                 .unwrap_or_default();
             jambs.iter().flatten().for_each(|p| extend(&mut extent, *p));
             if o.ceiling {
-                over.push(SheetLines {
-                    group: Some(format!("head-{j}")),
-                    class: LineClass::Projected,
-                    role: Some("jamb".into()),
-                    polylines: jambs,
-                });
+                // The wall above a door or window is whole at the ceiling's cut: nothing of the
+                // opening shows, so its sides are not drawn.
+                let _ = jambs;
             } else {
                 layers.extend(mine);
                 wall_lines.extend(drawn);
@@ -1026,7 +1145,7 @@ impl<'a> Drawn<'a> {
         // Objects standing on the floor: what the plane cuts of them, hatched, and their plan
         // symbols, turned and moved to where they stand. Only the floor plan draws them.
         if !o.ceiling {
-            for (j, (ev, at, angle)) in free_objects.iter().enumerate() {
+            for (j, (ev, at, angle, above)) in free_objects.iter().enumerate() {
                 let (sin, cos) = angle.to_radians().sin_cos();
                 let flat = |q: [f64; 3]| {
                     [
@@ -1037,13 +1156,36 @@ impl<'a> Drawn<'a> {
                 };
                 let def = ev.object().definition();
                 let element = walls.len() + elements.len() + wall_objects.len() + j;
-                let h = ev.plan_cut_height(lod).unwrap_or(cut);
-                for (k, part) in ev
-                    .plan_cut(lod)
-                    .map_err(|e| e.to_string())?
-                    .iter()
-                    .enumerate()
-                {
+                // The plan of the floor the object stands on, or, for a stair that arrives at
+                // this floor, what is seen down the opening (proposal 0057).
+                let (cut_parts, h, symbols, projects, plan_texts) = if *above {
+                    let pa = ev.plan_above(lod).map_err(|e| e.to_string())?;
+                    (
+                        pa.cut,
+                        pa.cut_height.unwrap_or(cut),
+                        pa.symbols,
+                        ev.plan_above_projects(lod),
+                        pa.texts,
+                    )
+                } else {
+                    (
+                        ev.plan_cut(lod).map_err(|e| e.to_string())?,
+                        ev.plan_cut_height(lod).unwrap_or(cut),
+                        ev.plan_symbols(lod).map_err(|e| e.to_string())?,
+                        ev.plan_projects(lod),
+                        ev.plan_texts(lod).map_err(|e| e.to_string())?,
+                    )
+                };
+                for t in &plan_texts {
+                    let q = flat([t.at[0], t.at[1], 0.0]);
+                    extend(&mut extent, [q[0], q[1]]);
+                    texts.push(opo_render::SheetText {
+                        value: t.value.clone(),
+                        at: [q[0], q[1]],
+                        height_mm: t.height_mm,
+                    });
+                }
+                for (k, part) in cut_parts.iter().enumerate() {
                     let shape = cut_shape(pieces(&part.body.mapped(&flat)), h);
                     if !shape.0.is_empty() {
                         layers.push(SheetLayer {
@@ -1057,9 +1199,8 @@ impl<'a> Drawn<'a> {
                 }
                 // What lies below the cut, seen from above (the steps under the break line of a
                 // stair), as thin lines: the same edges the plan of the object itself draws.
-                if ev.plan_projects(lod) {
-                    let parts = ev.plan_cut(lod).map_err(|e| e.to_string())?;
-                    let meshes: Vec<opo_recipe::Solid> = parts
+                if projects {
+                    let meshes: Vec<opo_recipe::Solid> = cut_parts
                         .iter()
                         .filter_map(|part| {
                             opo_recipe::solids::drawing_mesh(&pieces(&part.body.mapped(&flat)))
@@ -1081,12 +1222,7 @@ impl<'a> Drawn<'a> {
                         });
                     }
                 }
-                for (k, s) in ev
-                    .plan_symbols(lod)
-                    .map_err(|e| e.to_string())?
-                    .iter()
-                    .enumerate()
-                {
+                for (k, s) in symbols.iter().enumerate() {
                     let curves: Vec<_> = s.curves.iter().map(|c| c.mapped(&flat)).collect();
                     let mut lines: Vec<Vec<[f64; 2]>> = curves.iter().map(polyline).collect();
                     if let Some(a) = s.area.as_ref().map(|a| a.mapped(&flat)) {
@@ -1121,9 +1257,9 @@ impl<'a> Drawn<'a> {
         Ok(Drawn {
             layers,
             ceiling,
-            over,
             wall_lines,
             objects,
+            texts,
             extent,
         })
     }
@@ -1134,7 +1270,6 @@ impl<'a> Drawn<'a> {
             // The walls hide the grid and the objects behind them, so those are drawn first.
             under.extend(self.ceiling);
             under.extend(self.objects);
-            lines.extend(self.over);
         } else {
             // A plan with nothing cut in it (a roof or a slab on its own) is the thing seen from
             // above, not an empty sheet.
@@ -1154,6 +1289,7 @@ impl<'a> Drawn<'a> {
                 layers: self.layers,
                 lines,
                 extent: self.extent,
+                texts: self.texts,
             },
             scale,
         )
