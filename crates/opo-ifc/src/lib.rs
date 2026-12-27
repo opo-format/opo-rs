@@ -3221,7 +3221,7 @@ impl Measured {
         }
         m.gross_side_area = Some(gross_side);
         // Along the middle surface the length of the wall is the area over the height.
-        let length_along = flat.then(|| gross_side / (top - bottom));
+        let length_along = flat.then_some(gross_side / (top - bottom));
         let voids = &section.voids;
         let niches = voids.iter().any(|(_, v)| v.across.is_some());
         // A void reaches the middle surface when it runs through the wall or passes it.
