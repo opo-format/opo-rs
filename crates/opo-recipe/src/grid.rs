@@ -1692,10 +1692,19 @@ impl Grid {
     /// Read the holes of the instance (proposal 0029): cut each to the surface, find the cells
     /// each one opens and cut those cells into pieces. A hole that is not valid is kept in
     /// `unused_holes` and changes nothing. Call after `apply_overrides`.
-    pub fn apply_holes(&mut self, input: &Value) {
+    pub fn apply_holes(&mut self, input: &Value) -> Result<(), Error> {
         let Value::List(list) = input else {
-            return;
+            return Ok(());
         };
+        for e in list {
+            if let Some(at) = self.arc_hole(e) {
+                return Err(op(format!(
+                    "the hole {} lies on an arc of the baseline (run {}): holes are not placed on an arc yet (proposal 0069); move it to a straight run",
+                    text(e, "id").unwrap_or_else(|| "without an id".into()),
+                    at + 1
+                )));
+            }
+        }
         let nruns = self.runs.len();
         let mut raws: Vec<Vec<geo::MultiPolygon<f64>>> = vec![Vec::new(); nruns];
         let mut clips: Vec<Vec<geo::MultiPolygon<f64>>> = vec![Vec::new(); nruns];
@@ -1719,7 +1728,7 @@ impl Grid {
             }
         }
         if found.is_empty() {
-            return;
+            return Ok(());
         }
         self.open = (0..nruns)
             .map(|r| Open {
@@ -1784,10 +1793,32 @@ impl Grid {
             c.pieces = Some(pieces);
         }
         self.holes = found.into_iter().map(|f| f.0).collect();
+        Ok(())
     }
 
     /// One hole of the input: its outline in the plane of its run, the same cut to the surface,
     /// its run and its id; `None` if it is not valid.
+    /// The run, if it is an arc, that the outline of a hole touches.
+    fn arc_hole(&self, e: &Value) -> Option<usize> {
+        let Some(Value::List(points)) = field(e, "outline") else {
+            return None;
+        };
+        let us: Vec<f64> = points
+            .iter()
+            .filter_map(|p| point(p).and_then(|q| q.first().copied()))
+            .collect();
+        let lo = us.iter().copied().fold(f64::MAX, f64::min);
+        let hi = us.iter().copied().fold(f64::MIN, f64::max);
+        let mut at = 0.0;
+        for (r, run) in self.runs.iter().enumerate() {
+            if run.arc.is_some() && hi.min(at + run.length) - lo.max(at) > holes::TOL {
+                return Some(r);
+            }
+            at += run.length;
+        }
+        None
+    }
+
     fn read_hole(
         &self,
         e: &Value,
@@ -2878,6 +2909,22 @@ mod tests {
     }
 
     #[test]
+    fn a_hole_on_an_arc_run_is_an_error_that_names_it() {
+        let u = r#"{pattern: [{size: 1.2, flexible: true}], distribution: "best_division"}"#;
+        let v = r#"{pattern: [{size: 3}], distribution: "count"}"#;
+        let mut g = Grid::build(&val(QUARTER), &val(u), &val(v)).unwrap();
+        let e = g
+            .apply_holes(&val(
+                "[{id: \"door\", outline: [[2, 0], [3, 0], [3, 2.1], [2, 2.1]]}]",
+            ))
+            .unwrap_err();
+        assert!(
+            e.to_string().contains("door") && e.to_string().contains("arc"),
+            "{e}"
+        );
+    }
+
+    #[test]
     fn a_line_inside_a_hole_is_left_out_without_a_head_rail() {
         let surface = val("{baseline: [[0, 0], [6, 0]], base: 0, top: 3}");
         let u = val(r#"{pattern: [{size: 6}], distribution: "count"}"#);
@@ -3307,7 +3354,7 @@ mod tests {
             &val(r#"{pattern: [{size: 0.9, cls: "spandrel"}, {size: 2.4, flexible: true, cls: "vision"}], distribution: "best_division"}"#),
         )
         .unwrap();
-        g.apply_holes(&val(holes));
+        g.apply_holes(&val(holes)).unwrap();
         g.finish("u_continuous", &BTreeMap::new()).unwrap();
         let v = g.value();
         (g, v)
@@ -3374,7 +3421,8 @@ mod tests {
         g.apply_overrides(&val(r#"[{cell: "c1.1", component: "door"}]"#));
         g.apply_holes(&val(
             "[{outline: [[1.5, 0.9], [3, 0.9], [3, 3.3], [1.5, 3.3]]}]",
-        ));
+        ))
+        .unwrap();
         g.finish("u_continuous", &BTreeMap::new()).unwrap();
         let v = g.value();
         let c = &list(&v, "cells")[5];
@@ -3467,7 +3515,7 @@ mod tests {
             &val(r#"{pattern: [{size: 1}], distribution: "count", within: [3]}"#),
         )
         .unwrap();
-        g.apply_holes(&val(holes));
+        g.apply_holes(&val(holes)).unwrap();
         g.finish("u_continuous", &BTreeMap::new()).unwrap();
         g.value()
     }
@@ -3535,7 +3583,8 @@ mod tests {
             &val(r#"{pattern: [{size: 1}], distribution: "count"}"#),
         )
         .unwrap();
-        g.apply_holes(&val("[{outline: [[1, 0], [2, 0], [2, 1], [1, 1]]}]"));
+        g.apply_holes(&val("[{outline: [[1, 0], [2, 0], [2, 1], [1, 1]]}]"))
+            .unwrap();
         g.finish("u_continuous", &BTreeMap::new()).unwrap();
         let v = g.value();
         assert!((num_of(&list(&v, "holes")[0], "area") - 1.0).abs() < 1e-9);
