@@ -618,6 +618,13 @@ pub fn close(body: &Body) -> Result<Closing, String> {
     let Some(pieces) = exact_pieces(body) else {
         return Ok(Closing::Stays(why_not(body)));
     };
+    close_pieces(pieces)
+}
+
+/// Hands convex pieces that together make one solid over as closed polyhedra, as [`close`]
+/// does for a body: the faces inside cancel, coplanar faces that touch become one face. Used by
+/// steps that build their solid from convex pieces themselves (`falls_solid`).
+pub(crate) fn close_pieces(pieces: Vec<Convex>) -> Result<Closing, String> {
     let pieces: Vec<Convex> = pieces.into_iter().filter(|p| p.volume() > 1e-12).collect();
     if pieces.is_empty() {
         return Ok(Closing::Empty);
