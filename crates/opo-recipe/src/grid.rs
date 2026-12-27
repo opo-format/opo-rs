@@ -1358,9 +1358,6 @@ impl Grid {
     }
 
     fn rule_supports(&self, r: usize, rule: &Value) -> Option<Vec<Support>> {
-        if self.runs.get(r)?.arc.is_some() {
-            return None;
-        }
         let direction: &'static str = match text(rule, "direction")?.as_str() {
             "upright" => "upright",
             "level" => "level",
@@ -1423,7 +1420,8 @@ impl Grid {
                 let scaled = scale_within(layout, self.level_scale);
                 let heights = lines_of(height, &scaled)?;
                 for (k, run) in self.runs.iter().enumerate() {
-                    if run.length <= 2.0 * inset + EPSILON {
+                    // A level member along an arc is not placed in this version.
+                    if run.length <= 2.0 * inset + EPSILON || run.arc.is_some() {
                         continue;
                     }
                     for &t in &heights {
