@@ -3044,6 +3044,69 @@ mod tests {
         assert!(at_end(-0.1).all(|p| (p[0] - 4.1).abs() < 1e-12));
     }
 
+    /// The end planes, length and volume of a sloped member with plumb ends, forwards and
+    /// reversed, and of a level mitred corner: nothing is longer at one end than the other.
+    #[test]
+    fn a_sloped_member_with_plumb_ends_is_cut_the_same_at_both_ends() {
+        let v = text("vertical");
+        for path in [
+            [[0.0, 0.0, 0.0], [4.0, 0.0, 2.0]],
+            [[4.0, 0.0, 2.0], [0.0, 0.0, 0.0]],
+        ] {
+            let s = cut_sweep(&path, [v.clone(), v.clone(), Value::Null, Value::Null]).unwrap();
+            let g = flatten(&s).unwrap();
+            let Some(Exact::Body { body }) = &g[0].exact else {
+                panic!("a cut end has an exact solid");
+            };
+            let mesh = g[0].solid().unwrap();
+            // Section 0.2 x 0.2 square to the path, 4.472 m long: the plumb cuts only slide.
+            let want = 0.04 * (16.0f64 + 4.0).sqrt();
+            assert!((body.volume() - want).abs() < 1e-9, "{}", body.volume());
+            assert!((mesh.volume() - want).abs() < 1e-9, "{}", mesh.volume());
+            let (mut lo, mut hi) = (f64::MAX, f64::MIN);
+            for p in &mesh.points {
+                lo = lo.min(p[0]);
+                hi = hi.max(p[0]);
+            }
+            // The ends lean alike at both ends of the member:
+            let (below, above) = (lo.abs(), (hi - 4.0).abs());
+            assert!((below - above).abs() < 1e-9, "start {lo}, end {hi}");
+        }
+        // A level corner of two pieces: they meet in a mitre, 0.2 m wide, 2 m each.
+        let sq = apply(
+            Op::Rectangle,
+            Plane::Profile,
+            &[pt(&[-0.1, -0.1]), pt(&[0.1, 0.1])],
+        )
+        .unwrap();
+        let path = V::List(
+            [[0.0; 3], [2.0, 0.0, 0.0], [2.0, 2.0, 0.0]]
+                .iter()
+                .map(|p| pt(p))
+                .collect(),
+        );
+        let s = apply(Op::Sweep, Plane::Xy, &[sq, path]).unwrap();
+        let g = flatten(&s).unwrap();
+        assert_eq!(g.len(), 2);
+        let ext = |k: usize, axis: usize| {
+            let pts = &g[k].solid().unwrap().points;
+            (
+                pts.iter().map(|p| p[axis]).fold(f64::MAX, f64::min),
+                pts.iter().map(|p| p[axis]).fold(f64::MIN, f64::max),
+            )
+        };
+        let (x0, x1) = ext(0, 0);
+        assert!(
+            (x0 - 0.0).abs() < 1e-9 && (x1 - 2.1).abs() < 1e-9,
+            "{x0} {x1}"
+        );
+        let (y0, y1) = ext(1, 1);
+        assert!(
+            (y0 - (-0.1)).abs() < 1e-9 && (y1 - 2.0).abs() < 1e-9,
+            "{y0} {y1}"
+        );
+    }
+
     #[test]
     fn a_hand_lofted_mitred_round_stretch_is_exact() {
         // A stretch of a round rail along x, 2 m long on its axis, mitred at its end by a

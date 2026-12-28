@@ -80,7 +80,16 @@ pub(crate) fn points(b: &Body, out: &mut Vec<[f64; 3]>) -> bool {
 /// The box around a body; `None` for a body with no known extent (a revolution).
 pub(crate) fn bounds(b: &Body) -> Option<Bounds> {
     let mut v = Vec::new();
-    if !points(b, &mut v) || v.is_empty() {
+    // A difference is the box round what is left: a member cut by planes (a mitred rail) is
+    // shorter than the body it is cut from.
+    if matches!(b, Body::Difference { .. })
+        && let Some(left) = pieces(b)
+        && !left.is_empty()
+    {
+        for c in &left {
+            v.extend(c.bounds());
+        }
+    } else if !points(b, &mut v) || v.is_empty() {
         return None;
     }
     let mut lo = [f64::MAX; 3];
@@ -3247,6 +3256,21 @@ mod tests {
             "pieces {by_pieces} exact {exact}"
         );
         assert!((measure(&a, &b).unwrap() - exact).abs() < 1e-9);
+    }
+
+    #[test]
+    fn the_box_of_a_cut_body_is_the_box_of_what_is_left() {
+        // A member 3 m long with its last metre cut away: it ends at 2, not at the 3 of the
+        // body it is cut from (a mitred rail is longer before its cut).
+        let cut = Body::Difference {
+            from: Box::new(Body::cuboid([0.0, 0.0, 0.0], [3.0, 0.1, 0.1])),
+            minus: vec![Body::cuboid([2.0, -1.0, -1.0], [4.0, 1.0, 1.0])],
+        };
+        let (lo, hi) = bounds(&cut).unwrap();
+        assert!(
+            (lo[0]).abs() < 1e-9 && (hi[0] - 2.0).abs() < 1e-9,
+            "{lo:?} {hi:?}"
+        );
     }
 
     #[test]
