@@ -24,7 +24,7 @@ Added and fixed only; nothing breaks a build. Go from any 0.6.x to this version 
 
 **What an application will notice since 0.6.5:**
 
-- **Drawings.** Elevations take `--ground` and have a finer hidden-line map (#540). `opo audit --drawings` reports missing or empty drawings (#543). No joint line in plan between slabs that make one floor (#528). Thin lines where parts or gaps are thinner than two heavy lines (#515). Plans leave out the steps of an arriving stair that lie under the floor slab (#546). Re-draw your sheets after upgrading.
+- **Drawings.** Elevations take `--ground` and have a finer hidden-line map (#540). `opo audit --drawings` reports missing or empty drawings (#543). No joint line in plan between slabs that make one floor (#528). Thin lines where parts or gaps are thinner than two heavy lines (#515). The steps of an arriving stair that lie under the floor slab are left out (#546). Re-draw your sheets after upgrading.
 - **IFC.** An instance gets its own IFC properties from the project (0070, #525). Objects hosted in two walls at a corner (0072, #530). Material density and colour carry `source` and `status` (0071, #523).
 - **Audit.** `opo audit --floor` cuts the slab openings and checks the headroom (#538). `opo audit --pairs` tests a pairwise set of option combinations (#531). A floating-part warning says how far the nearest groups are apart (#539). Scenes honour a refusal and the wall's curvature (0073, #529).
 - **Stairs, slabs, supports.** The first-floor slab takes the stair's own cut (0068, #545); applications resolve the slab cuts of a scene themselves (#535); scenes cut slabs by automatic, edited or no cut (0068, draft, #517). Supports keep clear of the next run at a corner (0030 section 3, #542).
