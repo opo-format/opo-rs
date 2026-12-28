@@ -275,6 +275,9 @@ pub struct Hosted<'a, 'b> {
     pub placement: Placement<'a, 'b>,
     /// Its name, description and tag.
     pub info: Info,
+    /// How far the leaves stand from where the model has them, across the wall, in metres
+    /// (positive towards the wall's left face, as the path runs): see [`Hosted::with_leaf_offset`].
+    pub leaf_offset: f64,
 }
 
 impl<'a, 'b> Hosted<'a, 'b> {
@@ -283,7 +286,19 @@ impl<'a, 'b> Hosted<'a, 'b> {
         Hosted {
             placement,
             info: Info::default(),
+            leaf_offset: 0.0,
         }
+    }
+
+    /// The same object with its leaves moved across the wall, in metres, apart from the frame
+    /// (opo-rs#550): every part named `Leaf…` or `Sash…` (a door's leaves, a window's sashes) is
+    /// moved by `offset` along the wall's thickness, positive towards the wall's left face as the
+    /// path runs. The frame, every other part and the opening in the wall stay where they are.
+    /// An application that places the leaves in the centre of the frame, at its exterior side or
+    /// flush with its face gives the distance from where the model has them.
+    pub fn with_leaf_offset(mut self, offset: f64) -> Hosted<'a, 'b> {
+        self.leaf_offset = offset;
+        self
     }
 
     /// The same object with a name, description and tag.
@@ -1028,10 +1043,28 @@ pub fn write_scene_with_areas(
                 continue;
             }
         }
-        let bodies: Vec<Body> = so.parts.iter().map(|part| part.body.clone()).collect();
+        // The leaves moved apart from the frame, when the application asked for it.
+        let parts: Vec<Part> = so
+            .parts
+            .iter()
+            .map(|part| {
+                let is_leaf = part.part.as_deref().is_some_and(|n| {
+                    let n = n.to_lowercase();
+                    n.starts_with("leaf") || n.starts_with("sash")
+                });
+                let mut part = part.clone();
+                if is_leaf && h.leaf_offset != 0.0 {
+                    part.body = part
+                        .body
+                        .mapped(&|q: [f64; 3]| [q[0], q[1] + h.leaf_offset, q[2]]);
+                }
+                part
+            })
+            .collect();
+        let bodies: Vec<Body> = parts.iter().map(|part| part.body.clone()).collect();
         let plan = symbol_items(&so.symbols);
         let shape = w.shape_with_plan(&body_ctx, &bodies, &plan)?;
-        w.aspects(&body_ctx, shape.as_deref(), &so.parts);
+        w.aspects(&body_ctx, shape.as_deref(), &parts);
         let pl = w.add(format!("IFCLOCALPLACEMENT({storey_pl},{wcs})"));
         let id = w.element(&path, p.object, info, i, &pl, shape.as_deref())?;
         w.psets(
@@ -1039,9 +1072,9 @@ pub fn write_scene_with_areas(
             p.object,
             info,
             &id,
-            &Measured::of_parts(p.object, &so.parts),
+            &Measured::of_parts(p.object, &parts),
         )?;
-        w.material(&path, p.object, &id, &so.parts)?;
+        w.material(&path, p.object, &id, &parts)?;
         if is_space(p.object) {
             spaces[s].push(id.clone());
         } else {
