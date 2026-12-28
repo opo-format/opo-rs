@@ -79,6 +79,17 @@ impl Run {
         }
     }
 
+    /// The point at `(s, t)` on the flat pane that spans the bay `s0..s1`: on an arc run the
+    /// pane is the chord between its two posts, and `s` (developed length) is laid on it in
+    /// proportion (proposal 0069 §5); on a straight run it is `at(s, t)`.
+    fn at_pane(&self, s0: f64, s1: f64, s: f64, t: f64) -> V3 {
+        if self.arc.is_none() || (s1 - s0).abs() < 1e-12 {
+            return self.at(s, t);
+        }
+        let (a, b) = (self.at(s0, t), self.at(s1, t));
+        add(a, mul(sub(b, a), (s - s0) / (s1 - s0)))
+    }
+
     /// The direction of u at `s` (the tangent on an arc).
     fn dir_at(&self, s: f64) -> V3 {
         match &self.arc {
@@ -2138,7 +2149,7 @@ impl Grid {
         for e in list {
             if let Some(at) = self.arc_hole(e) {
                 return Err(op(format!(
-                    "the hole {} lies on an arc of the baseline (run {}): holes are not placed on an arc yet (proposal 0069); move it to a straight run",
+                    "the hole {} lies on an arc of the baseline (run {}) and is not wholly inside one bay (proposal 0069): a hole on an arc must stay between two posts; move it or make it narrower",
                     text(e, "id").unwrap_or_else(|| "without an id".into()),
                     at + 1
                 )));
@@ -2214,7 +2225,15 @@ impl Grid {
                 None => &mut self.cells[k],
                 Some(si) => &mut self.subs[si].cells[k],
             };
-            c.open_area = open_area;
+            // On an arc the pane is the chord: developed areas shrink by chord / arc.
+            let squeeze = match &self.runs[r].arc {
+                Some(_) if s1 > s0 => {
+                    let run = &self.runs[r];
+                    norm(sub(run.at(s1, t0), run.at(s0, t0))) / (s1 - s0)
+                }
+                _ => 1.0,
+            };
+            c.open_area = open_area * squeeze;
             if pieces.is_empty() {
                 // Wholly open: the opening wins over any edit of the cell (proposal 0029 §3).
                 c.empty = true;
@@ -2250,12 +2269,24 @@ impl Grid {
         let hi = us.iter().copied().fold(f64::MIN, f64::max);
         let mut at = 0.0;
         for (r, run) in self.runs.iter().enumerate() {
-            if run.arc.is_some() && hi.min(at + run.length) - lo.max(at) > holes::TOL {
+            if run.arc.is_some()
+                && hi.min(at + run.length) - lo.max(at) > holes::TOL
+                && !self.in_one_bay(r, lo - at, hi - at)
+            {
                 return Some(r);
             }
             at += run.length;
         }
         None
+    }
+
+    /// Whether `lo..hi` (developed length from the start of run `r`) lies in one bay of it:
+    /// the pane of a flat bay is one piece of glass, so a hole inside it is cut as in a
+    /// straight run (proposal 0069 §5, second stage).
+    fn in_one_bay(&self, r: usize, lo: f64, hi: f64) -> bool {
+        self.columns
+            .iter()
+            .any(|c| c.run == r && lo >= c.s0 - holes::TOL && hi <= c.s1 + holes::TOL)
     }
 
     fn read_hole(
@@ -2295,7 +2326,9 @@ impl Grid {
         let [run] = touched.as_slice() else {
             return None;
         };
-        if self.runs[*run].arc.is_some() {
+        if self.runs[*run].arc.is_some()
+            && !self.in_one_bay(*run, lo - offset[*run], hi - offset[*run])
+        {
             return None;
         }
         let local: Vec<P2> = pts.iter().map(|q| [q[0] - offset[*run], q[1]]).collect();
@@ -2489,10 +2522,20 @@ impl Grid {
                         })
                         .collect();
                     let inner = poly::inset(&p.outline, &per_edge).unwrap_or(p.outline.clone());
-                    let area =
-                        poly::area(&p.outline) + p.voids.iter().map(|v| poly::area(v)).sum::<f64>();
+                    // On an arc the pane is the chord: developed lengths shrink by chord / arc.
+                    let squeeze = match &run.arc {
+                        Some(_) if s1 > s0 => norm(sub(run.at(s1, t0), run.at(s0, t0))) / (s1 - s0),
+                        _ => 1.0,
+                    };
+                    let area = squeeze
+                        * (poly::area(&p.outline)
+                            + p.voids.iter().map(|v| poly::area(v)).sum::<f64>());
                     let to3 = |q: &Vec<P2>| {
-                        Value::List(q.iter().map(|x| v3(run.at(x[0], x[1]))).collect())
+                        Value::List(
+                            q.iter()
+                                .map(|x| v3(run.at_pane(s0, s1, x[0], x[1])))
+                                .collect(),
+                        )
                     };
                     ctx(vec![
                         ("outline", to3(&p.outline)),
@@ -3495,10 +3538,11 @@ mod tests {
     }
 
     #[test]
-    fn a_hole_on_an_arc_run_is_an_error_that_names_it() {
+    fn a_hole_on_an_arc_run_that_crosses_a_post_is_an_error_that_names_it() {
         let u = r#"{pattern: [{size: 1.2, flexible: true}], distribution: "best_division"}"#;
         let v = r#"{pattern: [{size: 3}], distribution: "count"}"#;
         let mut g = Grid::build(&val(QUARTER), &val(u), &val(v)).unwrap();
+        // Bays are 1.1781 m long: 2 to 3 crosses the post at 2.356.
         let e = g
             .apply_holes(&val(
                 "[{id: \"door\", outline: [[2, 0], [3, 0], [3, 2.1], [2, 2.1]]}]",
@@ -3508,6 +3552,51 @@ mod tests {
             e.to_string().contains("door") && e.to_string().contains("arc"),
             "{e}"
         );
+    }
+
+    #[test]
+    fn a_hole_wholly_inside_one_bay_of_an_arc_cuts_the_flat_pane() {
+        let u = r#"{pattern: [{size: 1.2, flexible: true}], distribution: "best_division"}"#;
+        let v = r#"{pattern: [{size: 3}], distribution: "count"}"#;
+        let mut g = Grid::build(&val(QUARTER), &val(u), &val(v)).unwrap();
+        g.apply_holes(&val(
+            "[{id: \"door\", outline: [[2.6, 0], [3.2, 0], [3.2, 2.1], [2.6, 2.1]]}]",
+        ))
+        .unwrap();
+        g.finish("u_continuous", &BTreeMap::new()).unwrap();
+        assert!(g.unused_holes.is_empty());
+        let cut: Vec<&Cell> = g.cells.iter().filter(|c| c.open_area > 0.0).collect();
+        // One bay, three rows (1 m each): the hole opens the two lower ones and 0.1 m of the top.
+        assert_eq!(cut.len(), 3);
+        let c = cut[0];
+        let (r, s0, s1, t0, _) = g.cell_box(c);
+        let run = &g.runs[r];
+        let squeeze = norm(sub(run.at(s1, t0), run.at(s0, t0))) / (s1 - s0);
+        let total: f64 = cut.iter().map(|c| c.open_area).sum();
+        assert!((total - 0.6 * 2.1 * squeeze).abs() < 1e-9, "{total}");
+        // Every corner of the piece lies in the plane of the pane (on the chord, in plan).
+        let (a, b) = (run.at(s0, 0.0), run.at(s1, 0.0));
+        let v = g.cell_value(c);
+        let Some(Value::List(pieces)) = field(&v, "pieces") else {
+            panic!("pieces")
+        };
+        let mut seen = 0;
+        for p in pieces {
+            let Some(Value::List(out)) = field(p, "outline") else {
+                panic!("outline")
+            };
+            for q in out {
+                let q = point(q).unwrap();
+                let d = [q[0] - a[0], q[1] - a[1]];
+                let e = [b[0] - a[0], b[1] - a[1]];
+                let cross = (d[0] * e[1] - d[1] * e[0]) / (e[0].hypot(e[1]));
+                assert!(cross.abs() < 1e-9, "{q:?} is off the chord by {cross}");
+                seen += 1;
+            }
+        }
+        assert!(seen >= 4);
+        // The posts of the bay stand where they stood: the hole drives no line on an arc.
+        assert_eq!(g.columns.len(), 8);
     }
 
     #[test]

@@ -2351,10 +2351,14 @@ fn front_as_top(s: &opo_recipe::Solid) -> opo_recipe::Solid {
     }
 }
 
-fn edges_of(solids: &[opo_recipe::Solid]) -> Vec<[[f64; 2]; 2]> {
-    let turned: Vec<_> = solids.iter().map(front_as_top).collect();
-    let refs: Vec<&opo_recipe::Solid> = turned.iter().collect();
-    opo_recipe::derive::visible_edges_below(&refs, 1.0e6)
+/// The edges seen from the front, the solids in groups: the joints between groups are edges.
+fn edges_of_groups(groups: &[Vec<opo_recipe::Solid>]) -> Vec<[[f64; 2]; 2]> {
+    let turned: Vec<Vec<opo_recipe::Solid>> = groups
+        .iter()
+        .map(|g| g.iter().map(front_as_top).collect())
+        .collect();
+    let refs: Vec<Vec<&opo_recipe::Solid>> = turned.iter().map(|g| g.iter().collect()).collect();
+    opo_recipe::derive::visible_edges_below_groups(&refs, 1.0e6)
 }
 
 fn shape_segments(shape: &Shape, out: &mut Vec<[[f64; 2]; 2]>) {
@@ -2383,19 +2387,12 @@ pub fn elevation_lines(
 ) -> Result<ElevationLines, Error> {
     let rec = |e: opo_recipe::Error| Error::Recipe(e.to_string());
     let model_rep = representation(def, model_id)?;
-    let mut solids = Vec::new();
-    for item in items_of(model_rep) {
-        if item.role.as_deref() == Some("void") {
-            continue;
-        }
-        for g in ev.items(&item.geometry).map_err(rec)? {
-            if let Some(s) = g.solid() {
-                solids.push(s.clone());
-            }
-        }
-    }
+    let model_items: Vec<&opo_model::RepresentationItem> = items_of(model_rep)
+        .filter(|item| item.role.as_deref() != Some("void"))
+        .collect();
+    let groups = opo_recipe::derive::groups_of_items(def, ev, &model_items).map_err(rec)?;
     let mut out = ElevationLines {
-        model: edges_of(&solids),
+        model: edges_of_groups(&groups),
         ..ElevationLines::default()
     };
     let rep = representation(def, elevation_id)?;
@@ -2406,18 +2403,15 @@ pub fn elevation_lines(
         d.from = d
             .from
             .replace("{lod}", model_id.strip_prefix("model.").unwrap_or(model_id));
-        let kept: Vec<opo_recipe::Solid> = opo_recipe::derive::source_solids(
+        let groups = opo_recipe::derive::source_groups(
             def,
             ev,
             &d,
             Some(opo_model::DrawingView::SectionElevation),
             &table,
         )
-        .map_err(rec)?
-        .into_iter()
-        .map(|(s, _)| s)
-        .collect();
-        out.drawn = edges_of(&kept);
+        .map_err(rec)?;
+        out.drawn = edges_of_groups(&groups);
     }
     for item in items_of(rep) {
         let symbol = item.role.is_some() || item.class == Some(opo_model::LineClass::Annotation);
