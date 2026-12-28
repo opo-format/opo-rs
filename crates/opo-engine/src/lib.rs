@@ -2517,6 +2517,31 @@ fn bottom_line_gaps(
     strips(plan, &line.above(level, s0, s1), shape)
 }
 
+/// The stretch of a wall's path an opening covers, from its start to its end, for the notes
+/// about openings that reach past the top line, the top face or the bottom line. On a straight
+/// leg that is the opening's own extent along the path; in a wall along an arc it is the stretch
+/// between the two ends of its chord. `bounds` is the opening's box in the scene, `o` and `d`
+/// the origin and direction of its frame.
+fn opening_span(
+    chord: &Option<opo_recipe::chord::Chord>,
+    plan: &opo_recipe::joins::WallPlan,
+    at: f64,
+    (lo, hi): ([f64; 3], [f64; 3]),
+    o: [f64; 2],
+    d: [f64; 2],
+) -> Result<(f64, f64), Error> {
+    if let (Some(c), Some(curve)) = (chord, &plan.curve) {
+        let u = opo_recipe::chord::half_span(curve, at, c.width).map_err(err)?;
+        return Ok((at - u, at + u));
+    }
+    Ok([lo[0], hi[0]]
+        .iter()
+        .flat_map(|x| [lo[1], hi[1]].map(|y| at + (x - o[0]) * d[0] + (y - o[1]) * d[1]))
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), v| {
+            (a.min(v), b.max(v))
+        }))
+}
+
 /// The height of the top face above the wall's base at a point of the plan. The face is one
 /// plane, in the frame of the first leg of the path (proposal 0024).
 fn face_at_point(
@@ -3101,16 +3126,10 @@ pub fn build_scene_with(input: &SceneInput<'_>) -> Result<Scene, Error> {
         });
         // An opening that reaches past the top line is cut off there (proposal 0019).
         if let (Some(t), Some(void)) = (&top_lines[p.wall], &placed_void)
-            && chord.is_none()
             && corner.is_none()
             && let Some((lo, hi)) = opo_recipe::chord::bounds(void)
         {
-            let along = [lo[0], hi[0]]
-                .iter()
-                .flat_map(|x| [lo[1], hi[1]].map(|y| at + (x - o[0]) * d[0] + (y - o[1]) * d[1]))
-                .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), v| {
-                    (a.min(v), b.max(v))
-                });
+            let along = opening_span(&chord, &plans[p.wall], at, (lo, hi), o, d)?;
             let base = num(wall, "bottom")?;
             let line = base + t.min_between(along.0, along.1);
             if hi[2] > line + 1e-9 {
@@ -3123,17 +3142,11 @@ pub fn build_scene_with(input: &SceneInput<'_>) -> Result<Scene, Error> {
         // An opening that reaches past the face, or below the bottom line, is cut off there
         // (proposal 0024).
         if (faces[p.wall].is_some() || bottom_lines[p.wall].is_some())
-            && chord.is_none()
             && corner.is_none()
             && let Some(void) = &placed_void
             && let Some((lo, hi)) = opo_recipe::chord::bounds(void)
         {
-            let along = [lo[0], hi[0]]
-                .iter()
-                .flat_map(|x| [lo[1], hi[1]].map(|y| at + (x - o[0]) * d[0] + (y - o[1]) * d[1]))
-                .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), v| {
-                    (a.min(v), b.max(v))
-                });
+            let along = opening_span(&chord, &plans[p.wall], at, (lo, hi), o, d)?;
             let base = num(wall, "bottom")?;
             if let Some(f) = &faces[p.wall] {
                 let (left, right) = (

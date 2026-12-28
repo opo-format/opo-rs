@@ -703,3 +703,48 @@ fn an_opening_in_the_second_leg_is_cut_off_at_the_face() {
     assert!(notes(3.5).is_empty());
     assert!(notes(4.5).iter().any(|n| n.contains("top face")));
 }
+
+#[test]
+fn an_opening_in_a_wall_along_an_arc_is_cut_off_at_the_face() {
+    let (lib, _) = load();
+    let wall = lib
+        .load(&spec().join("conformance/fixtures/examples/walls/ifc-wall-default"))
+        .unwrap();
+    let opening = lib
+        .load(&spec().join("conformance/fixtures/library/templates/IfcOpeningElement"))
+        .unwrap();
+    let notes = |height: f64| {
+        let ctx = Context::default();
+        let mut v = object(&json!({"layers": [
+            {"material": "plaster", "thickness": 0.1, "function": "finish"},
+            {"material": "concrete_block", "thickness": 0.1, "function": "structure", "core": true},
+            {"material": "plaster", "thickness": 0.1, "function": "finish"}],
+            "top_mode": "unconnected", "unconnected_height": 8}));
+        v.extend(object(
+            &json!({"top_face_on": true, "top_face_height": 3, "top_face_slope_across": 0}),
+        ));
+        let i = object(&json!({"path": {"type": "path", "segments": [
+            {"arc": {"start": [4, 0], "end": [0, 4], "center": [0, 0], "ccw": true}}]}}));
+        let w = wall.evaluate_in(&lib, &v, &i, None, &ctx).unwrap();
+        let ev = opening
+            .evaluate_in(
+                &lib,
+                &object(&json!({"width": 1.0, "height": height, "sill_height": 0.0})),
+                &Map::new(),
+                Some(&w.provides().unwrap()),
+                &ctx,
+            )
+            .unwrap();
+        let placements = [Placement::new(&ev, 0, 3.0)];
+        let scene = build_scene(&[&w], &placements, Lod::Medium).unwrap();
+        scene.walls[0].notes.clone()
+    };
+    // The face is level at 3 m, as on a straight wall: the same note.
+    assert!(
+        !notes(2.9).iter().any(|n| n.contains("top face")),
+        "{:?}",
+        notes(2.9)
+    );
+    let n = notes(4.5);
+    assert!(n.iter().any(|n| n.contains("top face")), "{n:?}");
+}
