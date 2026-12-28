@@ -8,6 +8,8 @@ For a longer walk through a move, see [upgrading-the-engine.md](https://github.c
 
 ## Unreleased
 
+- `opo scene` plan: a stair that arrives at this floor (`"plan": "above"`) is not drawn where it lies under the floor slab, only where it is seen through the slab's openings; the edges of the openings are hidden where the flight going up covers them.
+
 - Elevations and sections: a body of up to 5000 convex pieces (a curved wall with five or more openings) is joined into one surface before its edges are drawn, where it was 400. Beyond that (the tool warns) its loose faces broke the rims of the holes and left a slanted seam line across them.
 
 - `opo section --ground Z`: an elevation or section leaves out the lines below the ground height Z (a stair pit under the floor). The depth map for hidden lines is twice as fine, so rims of round windows seen at an angle are less ragged.
