@@ -4027,6 +4027,20 @@ fn operation_name(class: &str) -> &'static str {
     }
 }
 
+/// The number in a part name that starts with `flight`, a space and digits, and then ends or goes
+/// on after a space, a colon, a dash or an underscore: `flight 2` and `flight 2 treads` are the
+/// flight 2, `flight 2b` and `flight` are not a numbered flight. The name is in lower case.
+fn flight_number(lower: &str) -> Option<&str> {
+    let rest = lower.strip_prefix("flight ")?;
+    let digits = rest.chars().take_while(char::is_ascii_digit).count();
+    let (n, after) = rest.split_at(digits);
+    let ends = after
+        .chars()
+        .next()
+        .is_none_or(|c| matches!(c, ' ' | ':' | '-' | '_'));
+    (digits > 0 && ends).then_some(n)
+}
+
 /// The predefined type of the `IfcStairFlight` of a stair, from the stair's predefined type:
 /// `STRAIGHT`, `SPIRAL`, `CURVED`, else `NOTDEFINED`.
 fn flight_type(ev: &Evaluated<'_>) -> &'static str {
@@ -4062,7 +4076,8 @@ struct Group {
 ///   other one an `IfcMember` (`MULLION`);
 /// - `IfcStair`: each part named `Landing…` is an `IfcSlab` (`LANDING`), parts named `…rail…`
 ///   make one `IfcRailing` (`HANDRAIL`), each part named `Flight 1`, `Flight 2`… is an
-///   `IfcStairFlight` of its own (parts with one name are one flight), the rest one more
+///   `IfcStairFlight` of its own (`Flight 2 Treads` too; parts with one number are one flight;
+///   landing parts with one name are one landing), the rest one more
 ///   `IfcStairFlight`, whose type follows the
 ///   stair's predefined type (`STRAIGHT`, `SPIRAL`, `CURVED`, else `NOTDEFINED`);
 /// - any other class: no parts below it.
@@ -4102,25 +4117,31 @@ fn decompose(ev: &Evaluated<'_>, parts: &[Part]) -> Vec<Group> {
             let flight = flight_type(ev);
             let (mut flights, mut rails) = (Vec::new(), Vec::new());
             let mut numbered: Vec<Group> = Vec::new();
+            // The landings seen: their lower-case names and their places in `groups`.
+            let mut landings: Vec<(String, usize)> = Vec::new();
             for (k, p) in parts.iter().enumerate() {
                 let name = named(p);
                 let lower = name.to_lowercase();
                 if lower.starts_with("landing") {
-                    let n = groups.iter().filter(|g| g.class == "IFCSLAB").count() + 1;
-                    groups.push(Group {
-                        class: "IFCSLAB",
-                        predefined: "LANDING",
-                        name: format!("Landing {n}"),
-                        parts: vec![k],
-                    });
+                    // Parts with one name are one landing (a block and its tread board).
+                    match landings.iter_mut().find(|(n, _)| *n == lower) {
+                        Some((_, g)) => groups[*g].parts.push(k),
+                        None => {
+                            let n = groups.iter().filter(|g| g.class == "IFCSLAB").count() + 1;
+                            landings.push((lower.clone(), groups.len()));
+                            groups.push(Group {
+                                class: "IFCSLAB",
+                                predefined: "LANDING",
+                                name: format!("Landing {n}"),
+                                parts: vec![k],
+                            });
+                        }
+                    }
                 } else if lower.contains("rail") {
                     rails.push(k);
-                } else if let Some(n) = lower
-                    .strip_prefix("flight ")
-                    .filter(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
-                {
-                    // A part named `Flight 2` is a flight of its own; parts with the same
-                    // name are the same flight.
+                } else if let Some(n) = flight_number(&lower) {
+                    // A part named `Flight 2` (or `Flight 2 Treads`…) belongs to the flight of
+                    // that number; parts with the same number are the same flight.
                     let name = format!("Flight {n}");
                     match numbered.iter_mut().find(|g| g.name == name) {
                         Some(g) => g.parts.push(k),

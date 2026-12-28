@@ -127,3 +127,47 @@ fn parts_named_flight_1_and_flight_2_are_two_flights() {
     assert_eq!(count(&f, "IFCSLAB"), 1);
     assert_eq!(count(&f, "IFCRAILING"), 1);
 }
+
+#[test]
+fn flight_parts_with_a_suffix_and_landing_parts_with_one_name_are_grouped() {
+    let lib = Library::new(&fixtures());
+    let path = fixtures().join("library/templates/IfcStair/object.ifcx");
+    let text = std::fs::read_to_string(path).unwrap();
+    let items = "\"items\": [\n              {\n                \"geometry\": \"body\",\n                \"material\": \"material\"\n              }\n            ]";
+    let at = text.find("\"id\": \"model.high\"").unwrap();
+    let from = at + text[at..].find(items).unwrap();
+    // Flight 1 in two solids, flight 2 in two, a landing in two, and `Flight 3b`, which is
+    // no numbered flight.
+    let names = [
+        "Flight 1",
+        "Flight 1 Treads",
+        "Flight 2 Risers",
+        "Flight 2: Stringers",
+        "Landing",
+        "Landing",
+        "Flight 3b",
+    ];
+    let parts = names
+        .map(|p| {
+            format!("{{\"geometry\": \"body\", \"material\": \"material\", \"part\": \"{p}\"}}")
+        })
+        .join(",");
+    let edited = format!(
+        "{}\"items\": [{parts}]{}",
+        &text[..from],
+        &text[from + items.len()..]
+    );
+    let stair = lib.load_bytes("stair", edited.as_bytes()).unwrap();
+    let ev = stair
+        .evaluate_in(&lib, &Map::new(), &Map::new(), None, &Context::default())
+        .unwrap();
+    let free = [Free::new(&ev, [0.0, 0.0])];
+    let f = opo_ifc::write_all(&[], &[], &free, &opo_ifc::Options::default()).unwrap();
+    // Flights 1 and 2, and a third flight for the part that has no number; one landing.
+    assert_eq!(count(&f, "IFCSTAIRFLIGHT"), 3);
+    assert_eq!(
+        count(&f, "IFCSLAB"),
+        1,
+        "the two landing parts are one landing"
+    );
+}
