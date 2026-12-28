@@ -876,6 +876,7 @@ impl Op {
                     "hole_lines",
                     "inset",
                     "supports",
+                    "arc_panels",
                 ],
             ),
             Op::Reported => (&["object", "name"], &["values", "inputs"]),

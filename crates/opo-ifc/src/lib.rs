@@ -4028,7 +4028,9 @@ struct Group {
 /// - `IfcCurtainWall`: each part named `Panel…` is an `IfcPlate` (`CURTAIN_PANEL`), every
 ///   other one an `IfcMember` (`MULLION`);
 /// - `IfcStair`: each part named `Landing…` is an `IfcSlab` (`LANDING`), parts named `…rail…`
-///   make one `IfcRailing` (`HANDRAIL`), the rest one `IfcStairFlight`, whose type follows the
+///   make one `IfcRailing` (`HANDRAIL`), each part named `Flight 1`, `Flight 2`… is an
+///   `IfcStairFlight` of its own (parts with one name are one flight), the rest one more
+///   `IfcStairFlight`, whose type follows the
 ///   stair's predefined type (`STRAIGHT`, `SPIRAL`, `CURVED`, else `NOTDEFINED`);
 /// - any other class: no parts below it.
 ///
@@ -4066,6 +4068,7 @@ fn decompose(ev: &Evaluated<'_>, parts: &[Part]) -> Vec<Group> {
         "IFCSTAIR" => {
             let flight = flight_type(ev);
             let (mut flights, mut rails) = (Vec::new(), Vec::new());
+            let mut numbered: Vec<Group> = Vec::new();
             for (k, p) in parts.iter().enumerate() {
                 let name = named(p);
                 let lower = name.to_lowercase();
@@ -4079,17 +4082,45 @@ fn decompose(ev: &Evaluated<'_>, parts: &[Part]) -> Vec<Group> {
                     });
                 } else if lower.contains("rail") {
                     rails.push(k);
+                } else if let Some(n) = lower
+                    .strip_prefix("flight ")
+                    .filter(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+                {
+                    // A part named `Flight 2` is a flight of its own; parts with the same
+                    // name are the same flight.
+                    let name = format!("Flight {n}");
+                    match numbered.iter_mut().find(|g| g.name == name) {
+                        Some(g) => g.parts.push(k),
+                        None => numbered.push(Group {
+                            class: "IFCSTAIRFLIGHT",
+                            predefined: flight,
+                            name,
+                            parts: vec![k],
+                        }),
+                    }
                 } else {
                     flights.push(k);
                 }
             }
+            // Numbered flights come first, in the order of their numbers, then any other
+            // solids of the stair as one more flight.
+            numbered.sort_by_key(|g| {
+                g.name
+                    .trim_start_matches("Flight ")
+                    .parse::<u32>()
+                    .unwrap_or(0)
+            });
+            let first = numbered.len();
+            for (at, g) in numbered.into_iter().enumerate() {
+                groups.insert(at, g);
+            }
             if !flights.is_empty() {
                 groups.insert(
-                    0,
+                    first,
                     Group {
                         class: "IFCSTAIRFLIGHT",
                         predefined: flight,
-                        name: "Flight 1".into(),
+                        name: format!("Flight {}", first + 1),
                         parts: flights,
                     },
                 );
