@@ -87,3 +87,102 @@ fn a_wall_along_an_arc_is_cut_by_its_top_face() {
         "{volume} against {expected}"
     );
 }
+
+#[test]
+fn a_window_in_a_wall_along_an_arc_under_a_top_face_takes_its_part_out_of_the_layers() {
+    let Some(root) = library_build() else { return };
+    let wall = |objects: Value| {
+        json!({
+            "root": root, "walls": [{
+                "folder": "library/objects/wall-block",
+                "values": {"top_mode": "unconnected", "unconnected_height": 3.6,
+                    "top_face_on": true, "top_face_height": 3.2, "top_face_slope_along": 0.0,
+                    "top_face_slope_across": 5.0},
+                "inputs": {"path": {"type": "path", "segments": [
+                    {"arc": {"start": [0, 0], "end": [6, 0], "center": [3, -1], "ccw": false}}]}}
+            }],
+            "objects": objects, "elements": []
+        })
+    };
+    let run = |spec: Value, name: &str| -> Value {
+        let dir = std::env::temp_dir().join(format!("opo-arc-face-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (file, out) = (dir.join("spec.json"), dir.join("out.json"));
+        std::fs::write(&file, spec.to_string()).unwrap();
+        let r = opo()
+            .arg("exact")
+            .arg(&file)
+            .arg("-o")
+            .arg(&out)
+            .output()
+            .unwrap();
+        assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+        serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap()
+    };
+    let total = |doc: &Value| -> f64 {
+        doc["walls"][0]["cut"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["volume"].as_f64().unwrap())
+            .sum()
+    };
+    let plain = run(wall(json!([])), "plain");
+    let with = run(
+        wall(json!([{"folder": "library/objects/window-casement", "wall": 0, "at": 3.0}])),
+        "window",
+    );
+    // The face is 2.8 m high or more over the window, which stands wholly under it. It takes
+    // about its opening out of the wall (0.2 m³ or more), and the wall says that the volume is
+    // measured on chords.
+    assert!(total(&with) > 1.0 && total(&plain) - total(&with) > 0.2);
+    assert!(
+        with["walls"][0]["notes"].to_string().contains("512 chords"),
+        "{}",
+        with["walls"][0]["notes"]
+    );
+}
+
+/// A section through a window in a wall along an arc under a sloping top shows the cut wall above
+/// and below the window, with its hatch, as one through a level top does.
+#[test]
+fn a_section_through_a_window_in_a_sloping_curved_wall_shows_the_wall_above_and_below() {
+    let Some(root) = library_build() else { return };
+    let spec = |face: bool| {
+        json!({
+            "root": root, "walls": [{
+                "folder": "library/objects/wall-block",
+                "values": {"top_mode": "unconnected", "unconnected_height": 3.6,
+                    "top_face_on": face, "top_face_height": 3.2, "top_face_slope_along": 0.0,
+                    "top_face_slope_across": 5.0},
+                "inputs": {"path": {"type": "path", "segments": [
+                    {"arc": {"start": [0, 0], "end": [6, 0], "center": [3, -1], "ccw": false}}]}}
+            }],
+            "objects": [{"folder": "library/objects/window-casement", "wall": 0, "at": 3.0}],
+            "elements": []
+        })
+    };
+    // The hatch lines of the cut wall: the number of hatched areas that lie above the window
+    // (the wall's head) and below it (its sill wall) is what the section must show.
+    let hatched = |face: bool, name: &str| -> usize {
+        let dir = std::env::temp_dir().join(format!("opo-arc-sec-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (file, out) = (dir.join("spec.json"), dir.join("out.svg"));
+        std::fs::write(&file, spec(face).to_string()).unwrap();
+        let r = opo()
+            .args(["section"])
+            .arg(&file)
+            .args(["--axis", "x", "--at", "1.57", "-o"])
+            .arg(&out)
+            .output()
+            .unwrap();
+        assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+        let svg = std::fs::read_to_string(&out).unwrap();
+        // Each cut area of the wall is a filled path with the wall's hatch pattern.
+        svg.matches("url(#").count()
+    };
+    let level = hatched(false, "level");
+    let sloping = hatched(true, "sloping");
+    assert!(level >= 2, "a level top shows {level} hatched areas");
+    assert!(sloping >= 2, "a sloping top shows {sloping} hatched areas");
+}

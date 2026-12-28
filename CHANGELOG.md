@@ -8,6 +8,7 @@ For a longer walk through a move, see [upgrading-the-engine.md](https://github.c
 
 ## Unreleased
 
+- Walls along an arc: the layers are cut by the same solids as the wall. A section through a window (or any opening that does not reach the whole height) shows the wall above and below it, as for a straight wall; before, the layers lost the whole strip of the opening, so the wall above and below the window was missing from sections and layer volumes. The same holds under a top face. EXISTING DRAWINGS CHANGE: sections of curved walls with windows. A layer with a partial-height opening is measured on the arc drawn as 512 chords (about 4 parts per million short) and the wall says so; other layers are exact.
 - `opo_ifc::Member` and `Free::with_members` (opo-rs#548): a stair made of several pieces is written as one `IfcStair`. Give the stair object its flights (`Member::Flight`: another evaluated object at a place, turned and raised) and its flat landings (`Member::Landing`: plain solids, no evaluated object needed); the writer makes one `IfcStairFlight` for each flight and one `IfcSlab` (`LANDING`) for each landing, all aggregated (`IfcRelAggregates`) to the one stair, and the rails of the flights join one handrail. Without members nothing changes.
 - `opo scene` plan: a stair that arrives at this floor (`"plan": "above"`) is not drawn where it lies under the floor slab, only where it is seen through the slab's openings; the edges of the openings are hidden where the flight going up covers them.
 
