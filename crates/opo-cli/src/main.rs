@@ -1746,7 +1746,16 @@ fn scene_section(args: &[String]) -> Result<bool, String> {
     }
     let meshes: Vec<opo_recipe::Solid> = every_body
         .iter()
-        .filter_map(|b| opo_recipe::solids::drawing_mesh(&beyond_pieces(b)?))
+        .filter_map(|b| {
+            let pieces = beyond_pieces(b)?;
+            if pieces.len() > 5000 {
+                eprintln!(
+                    "warning: a body of {} convex pieces is drawn from loose faces: its lines beyond the cut may show gaps or seams",
+                    pieces.len()
+                );
+            }
+            opo_recipe::solids::drawing_mesh(&pieces)
+        })
         .collect();
     let turned: Vec<opo_recipe::Solid> = meshes
         .iter()

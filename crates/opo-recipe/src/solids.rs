@@ -648,8 +648,8 @@ fn drawing_mesh_with_seams(pieces: &[Convex]) -> Option<Solid> {
         if let Ok(Some(solid)) = joined {
             return Some(solid);
         }
-    } else if pieces.len() <= 400 {
-        // More pieces (a wall with many openings) are joined too, on a thread that is given two
+    } else if pieces.len() <= 5000 {
+        // More pieces (a wall with many openings, up to 5000) are joined too, on a thread that is given two
         // seconds: if the geometry library hangs on them (a spiral stair) they are drawn as
         // separate faces, as before (a build without optimisation is given longer).
         let own = pieces.to_vec();
