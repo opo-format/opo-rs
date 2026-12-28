@@ -12,6 +12,7 @@ For a longer walk through a move, see [upgrading-the-engine.md](https://github.c
 
 - Elevations and sections: a body of up to 5000 convex pieces (a curved wall with five or more openings) is joined into one surface before its edges are drawn, where it was 400. Beyond that (the tool warns) its loose faces broke the rims of the holes and left a slanted seam line across them.
 
+- A wall along an arc can have a top face (proposal 0024): one plane in plan, in the frame of the start of the path (the exact tangent there), cuts the wall as it cuts a straight one. The solid, its volume and each layer's volume and section follow the plane. Before, the wall kept its flat top and said so. The exact cut of a curved wall by such a plane is a closed form (an upright section pushed along the slope is read as a plane by the surface cut).
 - `opo section --ground Z`: an elevation or section leaves out the lines below the ground height Z (a stair pit under the floor). The depth map for hidden lines is twice as fine, so rims of round windows seen at an angle are less ragged.
 
 ## 0.6.5
