@@ -14,6 +14,28 @@ For a longer walk through a move, see [upgrading-the-engine.md](https://github.c
 
 - `opo section --ground Z`: an elevation or section leaves out the lines below the ground height Z (a stair pit under the floor). The depth map for hidden lines is twice as fine, so rims of round windows seen at an angle are less ragged.
 
+## 0.6.6
+
+Added and fixed only; nothing breaks a build. Go from any 0.6.x to this version by changing the version number.
+
+**Quantities of flat roofs with falls and openings change (#544).** A roof layer with falls (`falls_solid`) that an opening cut was measured as a plain difference, so a thin layer (the membrane) lost volume it never had, and the net volume of a drained roof came out about 5 m3 too small. Such a layer is now cut into convex pieces and measured exactly, and the net volume keeps the parapet and the upstand. Net volumes in IFC for these roofs become correct: re-export them and expect different numbers, in the right direction. Roofs without falls or openings do not change.
+
+**New host values `top_max` and `top_min` (#532, proposal 0075, additive).** A hosted object can read the highest and lowest height of its host's top surface under its own footprint. A host with no falls gives `top` for both. New engine API: `Object::reads_top_range`, `Object::evaluate_over`, `Evaluated::footprint_at`, `Evaluated::top_range_over`. An object whose footprint depends on these values is refused.
+
+**What an application will notice since 0.6.5:**
+
+- **Drawings.** Elevations take `--ground` and have a finer hidden-line map (#540). `opo audit --drawings` reports missing or empty drawings (#543). No joint line in plan between slabs that make one floor (#528). Thin lines where parts or gaps are thinner than two heavy lines (#515). Plans leave out the steps of an arriving stair that lie under the floor slab (#546). Re-draw your sheets after upgrading.
+- **IFC.** An instance gets its own IFC properties from the project (0070, #525). Objects hosted in two walls at a corner (0072, #530). Material density and colour carry `source` and `status` (0071, #523).
+- **Audit.** `opo audit --floor` cuts the slab openings and checks the headroom (#538). `opo audit --pairs` tests a pairwise set of option combinations (#531). A floating-part warning says how far the nearest groups are apart (#539). Scenes honour a refusal and the wall's curvature (0073, #529).
+- **Stairs, slabs, supports.** The first-floor slab takes the stair's own cut (0068, #545); applications resolve the slab cuts of a scene themselves (#535); scenes cut slabs by automatic, edited or no cut (0068, draft, #517). Supports keep clear of the next run at a corner (0030 section 3, #542).
+- **Engine and check.** `host.radius`, `face_front_radius`, `face_back_radius` (proposal 0073, #524). Old names of a setting keep working (proposal 0074, #527). An instance leaves out the nested object's void (0067, draft, #472). Corner objects refuse a missing `hosts2` and an opening past the far end (#536). `opo check` refuses default ratings and statuses and says when an instance replaces a value (0070, #533).
+
+**Fixes.**
+
+- Holes that share an edge do not cross because of rounding, so the hole check no longer rejects curved landings (#551).
+- Whole rims of holes in curved walls with many openings (#541).
+- The 0070 header-note test names the quote as STEP writes it (#537).
+
 ## 0.6.5
 
 Added and fixed only; nothing breaks a build. Go from any 0.6.x to this version by changing the version number.
