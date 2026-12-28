@@ -2326,6 +2326,115 @@ pub fn hosted_view_svg(
     }
 }
 
+/// The lines of an elevation, to compare what the object draws with what its 3D shows (an
+/// audit, not a drawing).
+#[derive(Debug, Clone, Default)]
+pub struct ElevationLines {
+    /// The visible edges of every solid of the 3D representation seen from the front, with the
+    /// hidden ones removed, as segments in (x, z).
+    pub model: Vec<[[f64; 2]; 2]>,
+    /// What the elevation draws: the visible edges of the solids its derivation keeps (the
+    /// level-of-detail table hides some categories) and the lines and outlines of its own
+    /// items, without the symbols below.
+    pub drawn: Vec<[[f64; 2]; 2]>,
+    /// The items that are symbols (the swing of a door, opening lines, annotations): they have
+    /// no part to match.
+    pub symbols: Vec<[[f64; 2]; 2]>,
+}
+
+/// Turn a solid so that seen from the front (from -y, x to the right, z up) it is seen from
+/// above, the view `visible_edges_below` takes.
+fn front_as_top(s: &opo_recipe::Solid) -> opo_recipe::Solid {
+    opo_recipe::Solid {
+        points: s.points.iter().map(|p| [p[0], p[2], -p[1]]).collect(),
+        faces: s.faces.clone(),
+    }
+}
+
+fn edges_of(solids: &[opo_recipe::Solid]) -> Vec<[[f64; 2]; 2]> {
+    let turned: Vec<_> = solids.iter().map(front_as_top).collect();
+    let refs: Vec<&opo_recipe::Solid> = turned.iter().collect();
+    opo_recipe::derive::visible_edges_below(&refs, 1.0e6)
+}
+
+fn shape_segments(shape: &Shape, out: &mut Vec<[[f64; 2]; 2]>) {
+    match shape {
+        Shape::Region { shape, .. } => {
+            for poly in shape {
+                for ring in std::iter::once(poly.exterior()).chain(poly.interiors()) {
+                    let pts: Vec<[f64; 2]> = ring.coords().map(|c| [c.x, c.y]).collect();
+                    out.extend(pts.windows(2).map(|w| [w[0], w[1]]));
+                }
+            }
+        }
+        Shape::Curve { points, .. } => out.extend(points.windows(2).map(|w| [w[0], w[1]])),
+        _ => {}
+    }
+}
+
+/// The lines of the elevation `elevation_id` of an object and of its 3D `model_id`, both seen
+/// from the front (see [`ElevationLines`]). An elevation that is derived from the 3D draws the
+/// edges of the solids the level-of-detail table keeps for it; its own items add to them.
+pub fn elevation_lines(
+    def: &TypeDefinition,
+    ev: &Evaluation,
+    model_id: &str,
+    elevation_id: &str,
+) -> Result<ElevationLines, Error> {
+    let rec = |e: opo_recipe::Error| Error::Recipe(e.to_string());
+    let model_rep = representation(def, model_id)?;
+    let mut solids = Vec::new();
+    for item in items_of(model_rep) {
+        if item.role.as_deref() == Some("void") {
+            continue;
+        }
+        for g in ev.items(&item.geometry).map_err(rec)? {
+            if let Some(s) = g.solid() {
+                solids.push(s.clone());
+            }
+        }
+    }
+    let mut out = ElevationLines {
+        model: edges_of(&solids),
+        ..ElevationLines::default()
+    };
+    let rep = representation(def, elevation_id)?;
+    if let Some(d) = &rep.derive {
+        let table = opo_model::LodTable::default();
+        // An elevation for every level names its source as `model.{lod}`.
+        let mut d = d.clone();
+        d.from = d
+            .from
+            .replace("{lod}", model_id.strip_prefix("model.").unwrap_or(model_id));
+        let kept: Vec<opo_recipe::Solid> = opo_recipe::derive::source_solids(
+            def,
+            ev,
+            &d,
+            Some(opo_model::DrawingView::SectionElevation),
+            &table,
+        )
+        .map_err(rec)?
+        .into_iter()
+        .map(|(s, _)| s)
+        .collect();
+        out.drawn = edges_of(&kept);
+    }
+    for item in items_of(rep) {
+        let symbol = item.role.is_some() || item.class == Some(opo_model::LineClass::Annotation);
+        for g in ev.items(&item.geometry).map_err(rec)? {
+            shape_segments(
+                &g.shape,
+                if symbol {
+                    &mut out.symbols
+                } else {
+                    &mut out.drawn
+                },
+            );
+        }
+    }
+    Ok(out)
+}
+
 /// Opacity of glass in the 3D views.
 const GLASS_ALPHA: f64 = 0.35;
 
