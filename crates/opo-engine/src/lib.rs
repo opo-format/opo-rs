@@ -3671,6 +3671,7 @@ pub fn build_scene_with(input: &SceneInput<'_>) -> Result<Scene, Error> {
             *a = p;
         }
     }
+    let joined_arc: Vec<bool> = arc_joins.iter().map(|a| a.is_some()).collect();
     for (i, (w, areas)) in scene_walls.iter_mut().zip(layer_areas).enumerate() {
         if let Some(curve) = &plans[i].curve {
             let plan = &plans[i];
@@ -3768,32 +3769,50 @@ pub fn build_scene_with(input: &SceneInput<'_>) -> Result<Scene, Error> {
             })
             .collect();
     }
-    // A wall along an arc under a top face (proposal 0024): each layer is cut by the face as the
-    // wall is, so that sections and the volume of each layer follow it.
+    // A wall along an arc that is cut (by a top face, proposal 0024, or by openings that do not go
+    // through its whole height): each layer is the wall's layer cut by the same solids as the
+    // wall, so that sections show the wall above and below a window and under a sloping top, and
+    // each layer has its volume.
     for (i, sw) in scene_walls.iter_mut().enumerate() {
-        let (Some(face), true, true) = (&faces[i], plans[i].curve.is_some(), sw.cut.is_empty())
-        else {
+        if plans[i].curve.is_none() || joined_arc[i] || !sw.cut.is_empty() {
+            continue;
+        }
+        let Body::Difference { minus, .. } = &sw.body else {
             continue;
         };
+        if minus.is_empty() {
+            continue;
+        }
+        let minus = minus.clone();
         let (Some(bottom), Some(top)) = (
             walls[i].value("bottom").ok().and_then(|v| v.as_f64()),
             walls[i].value("top").ok().and_then(|v| v.as_f64()),
         ) else {
             continue;
         };
+        let mut approximate = false;
+        let mut made = Vec::new();
         for (k, (profile, material)) in sw.layers.iter().enumerate() {
-            let Some(layer) = profile.extruded(opo_recipe::Plane::Xy, bottom, top) else {
-                continue;
+            let Ok(whole) = exact_layer(walls[i], k) else {
+                made.clear();
+                break;
             };
-            let Some(cutter) = arc_face_cutter(&plans[i], face, bottom, top - bottom) else {
-                continue;
+            let Some(layer) = whole.extruded(opo_recipe::Plane::Xy, bottom, top) else {
+                made.clear();
+                break;
             };
-            let body = Body::Difference {
-                from: Box::new(layer),
-                minus: vec![cutter],
+            let body = minus.iter().cloned().fold(layer, cut_from);
+            // The exact volume, where the engine has one. A layer with an opening that does not
+            // go through the whole height has none yet under a face: it is measured on the arc
+            // drawn as 512 chords (within about 4 parts in a million), and the wall says so.
+            let volume = match opo_recipe::solids::strict_volume(&body) {
+                Ok(v) => v,
+                Err(_) => {
+                    approximate = true;
+                    opo_recipe::solids::strict_volume(&body.faceted(512)).unwrap_or(0.0)
+                }
             };
-            let volume = opo_recipe::solids::strict_volume(&body).unwrap_or(0.0);
-            sw.cut.push(CutPart {
+            made.push(CutPart {
                 material: material.clone(),
                 body,
                 volume,
@@ -3801,6 +3820,13 @@ pub fn build_scene_with(input: &SceneInput<'_>) -> Result<Scene, Error> {
                 trimmed: None,
                 layer: k,
             });
+        }
+        sw.cut = made;
+        if approximate {
+            sw.notes.push(
+                "the volume of a layer of a wall along an arc with an opening that does not go through the whole height under a top face, or with a window, is measured on the arc drawn as 512 chords, not exactly"
+                    .into(),
+            );
         }
     }
     // Added and subtracted solids (proposal 0047), worked out on the wall as it is after its
