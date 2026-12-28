@@ -6,6 +6,10 @@ The rules for what is listed and when it may break are in [BREAKING-CHANGES.md](
 
 For a longer walk through a move, see [upgrading-the-engine.md](https://github.com/opo-format/opo/blob/main/docs/applications/upgrading-the-engine.md) in the standard.
 
+## Unreleased
+
+- IFC: part names for stairs. A part named `Flight 2 Treads`, `Flight 2: Risers`… belongs to flight 2 (the number is what groups); landing parts with one name are one landing, not one for each part. Objects whose parts are named `Flight 1`, `Flight 2`, `Landing`, as before, export as before.
+
 ## 0.6.6
 
 Added and fixed only; nothing breaks a build. Go from any 0.6.x to this version by changing the version number.
