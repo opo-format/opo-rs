@@ -94,6 +94,49 @@ def with_openings(e, plain, settings):
         return None
 
 
+def element_items(e, plain, settings, skipped):
+    """The closed pieces of one element as (element, top, piece, part name)."""
+    try:
+        s = ifcopenshell.geom.create_shape(settings, e)
+    except RuntimeError:
+        return []  # no body
+    m = with_openings(e, plain, settings)
+    named = None
+    if m is None:
+        named = part_meshes(e, settings)
+        m = mesh_of(s)
+        if named and e.HasOpenings:
+            named = cut_parts(e, named, settings)
+    # An element can be several closed pieces (a door's leaf and frame, a window's panes).
+    # Parts the IFC names are compared by name, so a board can be told from a frame.
+    items = []
+    for name, mesh in named or [(None, m)]:
+        for piece in mesh.split(only_watertight=False):
+            if piece.is_volume:
+                items.append((e, top(e), piece, name))
+            elif piece.is_watertight and piece.volume < 0:
+                continue  # a closed void inside a hollow solid (a cistern's cavity), not a solid
+            else:
+                skipped.append(f"{e.is_a()} {e.Name}")
+    return items
+
+
+def shared(ia, ib):
+    """The volume the pieces of two elements share, counted over every pair of their pieces."""
+    total = 0.0
+    for a, ta, ma, na in ia:
+        for b, tb, mb, nb in ib:
+            if ta == tb:
+                continue
+            lo = np.maximum(ma.bounds[0], mb.bounds[0])
+            hi = np.minimum(ma.bounds[1], mb.bounds[1])
+            if (hi - lo).min() <= 1e-6:
+                continue
+            both = trimesh.boolean.intersection([ma, mb], engine="manifold")
+            total += 0.0 if both is None or len(both.faces) == 0 else abs(both.volume)
+    return total
+
+
 def main(path, fine=False):
     f = ifcopenshell.open(path)
     settings = ifcopenshell.geom.settings()
@@ -112,27 +155,7 @@ def main(path, fine=False):
     for e in f.by_type("IfcElement"):
         if e.is_a("IfcOpeningElement") or not e.Representation:
             continue
-        try:
-            s = ifcopenshell.geom.create_shape(settings, e)
-        except RuntimeError:
-            continue  # no body
-        m = with_openings(e, plain, settings)
-        named = None
-        if m is None:
-            named = part_meshes(e, settings)
-            m = mesh_of(s)
-            if named and e.HasOpenings:
-                named = cut_parts(e, named, settings)
-        # An element can be several closed pieces (a door's leaf and frame, a window's panes).
-        # Parts the IFC names are compared by name, so a board can be told from a frame.
-        for name, mesh in named or [(None, m)]:
-            for piece in mesh.split(only_watertight=False):
-                if piece.is_volume:
-                    items.append((e, top(e), piece, name))
-                elif piece.is_watertight and piece.volume < 0:
-                    continue  # a closed void inside a hollow solid (a cistern's cavity), not a solid
-                else:
-                    skipped.append(f"{e.is_a()} {e.Name}")
+        items.extend(element_items(e, plain, settings, skipped))
     problems = []
     found = {}
     for i, (a, ta, ma, na) in enumerate(items):
@@ -147,8 +170,29 @@ def main(path, fine=False):
             vol = 0.0 if both is None or len(both.faces) == 0 else abs(both.volume)
             if vol > LIMIT:
                 found.setdefault((a.id(), b.id()), [a, b, 0.0])[2] += vol
+    if not fine:
+        # A curved face meshed twice (the wall's, a board scribed to it) differs by the meshing
+        # tolerance over the whole face, and a big board adds up to a few cm3 over the limit.
+        # A pair over the limit is measured again, alone, with a finer mesh.
+        fine_settings = ifcopenshell.geom.settings()
+        fine_settings.set("use-world-coords", True)
+        fine_plain = ifcopenshell.geom.settings()
+        fine_plain.set("use-world-coords", True)
+        fine_plain.set("disable-opening-subtractions", True)
+        for st in (fine_settings, fine_plain):
+            st.set("mesher-linear-deflection", 1e-4)
+            st.set("mesher-angular-deflection", 0.01)
+        again = {}
+
+        def fine_items(e):
+            if e.id() not in again:
+                again[e.id()] = element_items(e, fine_plain, fine_settings, [])
+            return again[e.id()]
+
+        for pair in found.values():
+            pair[2] = shared(fine_items(pair[0]), fine_items(pair[1]))
     for a, b, vol in found.values():
-        if vol > 0:
+        if vol > LIMIT:
             problems.append(f"{a.is_a()} {a.Name} and {b.is_a()} {b.Name} share {vol * 1e6:.0f} cm3")
     for s in sorted(set(skipped)):
         print(f"not a closed solid, not compared: {s}")
