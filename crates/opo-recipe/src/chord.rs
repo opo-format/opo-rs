@@ -442,9 +442,41 @@ pub fn scribe(
         1.0
     };
     let front = if toward < 0.0 { yh } else { yl };
+    // Where the wall's face stands against the board (a convex face rises towards it, to its
+    // highest point between the board's ends; a concave one rises at the ends): the board's
+    // front must stand clear of it by the board's thickness, or the board sinks into the wall
+    // there and the ring cuts it away (a head of arched casing on the face that bulges).
+    let out = -toward;
+    let lift = {
+        let c = (
+            (centre[0] - chord.middle[0]) * d[0] + (centre[1] - chord.middle[1]) * d[1],
+            (centre[0] - chord.middle[0]) * n[0] + (centre[1] - chord.middle[1]) * n[1],
+        );
+        let (xm, ym) = ((lo[0] + hi[0]) / 2.0, (yl + yh) / 2.0);
+        let rb = if (xm - c.0).hypot(ym - c.1) > (r1 + r2) / 2.0 {
+            r2
+        } else {
+            r1
+        };
+        let side = if ym >= c.1 { 1.0 } else { -1.0 };
+        let highest = (0..=32)
+            .map(|i| {
+                let x = lo[0] + (hi[0] - lo[0]) * f64::from(i) / 32.0;
+                let face = c.1 + side * (rb * rb - (x - c.0) * (x - c.0)).max(0.0).sqrt();
+                out * face
+            })
+            .fold(f64::NEG_INFINITY, f64::max);
+        (highest + t - out * front).max(0.0)
+    };
+    let shifted = board.transformed(&[
+        [1.0, 0.0, 0.0, out * lift * n[0]],
+        [0.0, 1.0, 0.0, out * lift * n[1]],
+        [0.0, 0.0, 1.0, 0.0],
+    ]);
+    let front = front + out * lift;
     // How far the wall's face falls away from the chord plane at the board's far end.
     let ext = (xmax * xmax / (2.0 * r1.min(r2))).min(0.4 * (r2 - r1)) + 0.01;
-    let k = (t + ext) / t;
+    let k = (t + ext + lift) / t;
     // y' = front + k (y - front), in world coordinates.
     let g = k - 1.0;
     let off = rel_dot(chord, n) + front;
@@ -453,7 +485,7 @@ pub fn scribe(
         [g * n[1] * n[0], 1.0 + g * n[1] * n[1], 0.0, -g * n[1] * off],
         [0.0, 0.0, 1.0, 0.0],
     ];
-    let stretched = board.transformed(&m);
+    let stretched = shifted.transformed(&m);
     let ring = Body::Revolution {
         outer: Loop::polygon(&[
             [centre[0] + r1, centre[1], z0],
@@ -890,6 +922,46 @@ mod tests {
         assert!(v > board.volume(), "{v} {}", board.volume());
         // It fills the gap to the wall (about 8 cm at the jamb), but is cut by the wall.
         assert!(v < 7.0 * board.volume(), "{v}");
+    }
+
+    #[test]
+    fn a_board_across_the_highest_point_of_a_convex_face_is_not_cut_away() {
+        use crate::exact::Loop;
+        // A casing head 1 m long and 0.02 m thick across the middle of the opening, on each face
+        // of the wall: the face that bulges towards the board rises 0.03 m above the chord
+        // plane in the middle, so the flat board would sink into the wall there and be cut away.
+        let c = chord(&quarter(5.0, true), 3.9, 1.8).unwrap();
+        let (d, n) = (c.direction, [-c.direction[1], c.direction[0]]);
+        let at = |x: f64, y: f64, z: f64| {
+            [
+                c.middle[0] + d[0] * x + n[0] * y,
+                c.middle[1] + d[1] * x + n[1] * y,
+                z,
+            ]
+        };
+        for y0 in [c.sagitta - 0.115, c.sagitta + 0.115] {
+            let (ya, yb) = if y0 < c.sagitta {
+                (y0 - 0.02, y0)
+            } else {
+                (y0, y0 + 0.02)
+            };
+            let board = Body::Extrusion {
+                outer: Loop::polygon(&[
+                    at(-0.5, ya, 0.0),
+                    at(0.5, ya, 0.0),
+                    at(0.5, yb, 0.0),
+                    at(-0.5, yb, 0.0),
+                ]),
+                holes: Vec::new(),
+                direction: [0.0, 0.0, 0.07],
+            };
+            let out = scribe(&board, &c, [0.0, 0.0], (4.885, 5.115), (-0.1, 2.3))
+                .expect("the board is scribed, not given up");
+            let v = out.volume();
+            // Nothing like all of it is cut away (the middle was, before): the board stands
+            // clear of the face by at least its own thickness over the whole of its length.
+            assert!(v > 0.9 * board.volume(), "{v} {}", board.volume());
+        }
     }
 
     #[test]
