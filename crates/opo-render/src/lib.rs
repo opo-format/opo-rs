@@ -3170,7 +3170,7 @@ mod arc_path_tests {
         let pts: Vec<[f64; 2]> = (0..=8)
             .map(|k| {
                 let x = k as f64 * 0.3;
-                [x, -0.6366 * x + if k % 2 == 0 { 1e-9 } else { -1e-9 }]
+                [x, -0.6 * x + if k % 2 == 0 { 1e-9 } else { -1e-9 }]
             })
             .chain([[2.4, 3.0], [0.0, 3.0]])
             .collect();
