@@ -32,7 +32,7 @@ Usage:
              [--side front|back] [--scale N] [--values JSON] [--inputs JSON] [-o FILE.svg]
              [--in HOST_FOLDER [--at X] [--host-values JSON] [--host-inputs JSON]]
   opo scene SPEC.json [--view plan|ceiling|above|roof] [--cut-height M] [--beams] [-o FILE.svg]
-  opo section SPEC.json [--axis x|y] [--at N | --side north|south|east|west|DEGREES] [-o FILE.svg]
+  opo section SPEC.json [--axis x|y] [--at N | --side north|south|east|west|DEGREES] [--ground Z] [-o FILE.svg]
   opo exact SPEC.json [-o FILE.json|FILE.ifc] [--schema ifc4x3|ifc4]
   opo ifc-objects BUILT_ROOT -o OUT_DIR [--schema ifc4x3|ifc4] [--lod low|medium|high] [--variants] [--free] [ID...]
   opo fingerprint BUILT_ROOT [-o FILE.json] [OBJECT...]
@@ -1057,11 +1057,19 @@ fn scene_section(args: &[String]) -> Result<bool, String> {
     let (mut spec, mut out) = (None::<PathBuf>, None::<PathBuf>);
     let (mut axis, mut at, mut scale) = ('x', 0.0f64, 50.0f64);
     let mut side: Option<[f64; 2]> = None;
+    let mut ground: Option<f64> = None;
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         let mut next = |what: &str| it.next().cloned().ok_or(format!("{arg} needs {what}"));
         match arg.as_str() {
             "-o" => out = Some(next("a file")?.into()),
+            "--ground" => {
+                ground = Some(
+                    next("a height in metres")?
+                        .parse()
+                        .map_err(|_| "--ground needs a number".to_owned())?,
+                )
+            }
             "--axis" => {
                 axis = match next("x or y")?.as_str() {
                     "x" => 'x',
@@ -1774,6 +1782,27 @@ fn scene_section(args: &[String]) -> Result<bool, String> {
             at
         },
     );
+    // The ground: what lies below it (a pit, a foundation) is not drawn.
+    let beyond: Vec<[[f64; 2]; 2]> = match ground {
+        None => beyond,
+        Some(g) => beyond
+            .into_iter()
+            .filter_map(|[a, b]| {
+                let (mut a, mut b) = (a, b);
+                if a[1] < g && b[1] < g {
+                    return None;
+                }
+                if a[1] < g || b[1] < g {
+                    if a[1] < g {
+                        std::mem::swap(&mut a, &mut b);
+                    }
+                    let t = (g - a[1]) / (b[1] - a[1]);
+                    b = [a[0] + t * (b[0] - a[0]), g];
+                }
+                Some([a, b])
+            })
+            .collect(),
+    };
     let svg = opo_render::regions_section_svg_beyond(
         &regions,
         &beyond,

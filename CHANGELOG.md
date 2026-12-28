@@ -6,6 +6,10 @@ The rules for what is listed and when it may break are in [BREAKING-CHANGES.md](
 
 For a longer walk through a move, see [upgrading-the-engine.md](https://github.com/opo-format/opo/blob/main/docs/applications/upgrading-the-engine.md) in the standard.
 
+## Unreleased
+
+- `opo section --ground Z`: an elevation or section leaves out the lines below the ground height Z (a stair pit under the floor). The depth map for hidden lines is twice as fine, so rims of round windows seen at an angle are less ragged.
+
 ## 0.6.5
 
 Added and fixed only; nothing breaks a build. Go from any 0.6.x to this version by changing the version number.
