@@ -1980,6 +1980,159 @@ fn solid_boxes(parts: &[Part]) -> Vec<(String, Bounds)> {
         .collect()
 }
 
+/// The solid parts a derived elevation or section shows at `lod`, with the categories it hides
+/// and those it leaves to an overlay symbol (proposal 0005): `(shown, hidden, symbol)`, the last
+/// two as category names with the part that is left out.
+type DrawnParts = (Vec<Part>, Vec<(String, Part)>, Vec<(String, Part)>);
+
+/// Split the solids of the 3D model at `lod` by what the level-of-detail table does with their
+/// category in sections and elevations.
+fn elevation_split(def: &opo_model::TypeDefinition, lod: Lod, parts: Vec<Part>) -> DrawnParts {
+    use opo_model::{DrawingView, LodTable, Visibility};
+    let table = LodTable::default();
+    let id = match lod {
+        Lod::Low => "elevation.low",
+        Lod::Medium => "elevation.medium",
+        _ => "elevation.high",
+    };
+    let exceptions = [id, "elevation"]
+        .into_iter()
+        .filter_map(|i| def.representation(i))
+        .find_map(|r| r.derive.as_ref().and_then(|d| d.lod_exceptions.clone()));
+    let (mut shown, mut hidden, mut symbol) = (Vec::new(), Vec::new(), Vec::new());
+    for p in parts.into_iter().filter(|p| p.kind() == "solid") {
+        match table.resolve(
+            p.category,
+            DrawingView::SectionElevation,
+            lod,
+            exceptions.as_ref(),
+        ) {
+            Visibility::Show => shown.push(p),
+            Visibility::Hide => hidden.push((format!("{:?}", p.category), p)),
+            _ => symbol.push((format!("{:?}", p.category), p)),
+        }
+    }
+    (shown, hidden, symbol)
+}
+
+/// Sorted part names with their x-z boxes in millimetres.
+type XzSignature = Vec<(String, [i64; 4])>;
+
+/// The x-z box (x, z min and max) of some solids, rounded to a millimetre.
+fn xz_signature(parts: &[Part]) -> XzSignature {
+    let mm = |v: f64| (v * 1000.0).round() as i64;
+    let mut out: Vec<(String, [i64; 4])> = parts
+        .iter()
+        .filter_map(|p| {
+            let (lo, hi) = bounds(&p.body)?;
+            Some((name(p), [mm(lo[0]), mm(lo[2]), mm(hi[0]), mm(hi[2])]))
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// Whether the object has an elevation drawing for `lod`: an `elevation` of every level, or
+/// one for that level.
+fn has_drawing(def: &opo_model::TypeDefinition, context: opo_model::Context, lod: Lod) -> bool {
+    def.representations
+        .iter()
+        .any(|r| r.context == context && (r.lod == lod || r.lod == Lod::All))
+}
+
+/// What is wrong with the drawings of one object at one level of detail (a report, not a
+/// failure): a plan, elevation or section the object does not have, an empty plan, an
+/// elevation that is empty or smaller than the 3D because a category is hidden or left to a
+/// symbol that the object does not draw. Warnings only.
+fn check_drawings(
+    def: &opo_model::TypeDefinition,
+    ev: &opo_engine::Evaluated,
+    parts: &[Part],
+    lod: Lod,
+    base: &Value,
+) -> Vec<(bool, Value)> {
+    use opo_model::Context;
+    let mut out = Vec::new();
+    let mut add = |kind: &str, f: Value| {
+        let mut g = base.clone();
+        g["kind"] = json!(kind);
+        if let (Some(m), Some(n)) = (g.as_object_mut(), f.as_object()) {
+            m.extend(n.clone());
+        }
+        out.push((false, g));
+    };
+    for (context, label) in [
+        (Context::Plan, "plan"),
+        (Context::Elevation, "elevation"),
+        (Context::Section, "section"),
+    ] {
+        // Said once per object, for the default options.
+        if !has_drawing(def, context, lod) && base["variant"] == "default" {
+            add("drawing-missing", json!({ "drawing": label }));
+        }
+    }
+    if has_drawing(def, Context::Plan, lod) && plan_box(ev, lod).is_none() {
+        add("drawing-empty", json!({ "drawing": "plan" }));
+    }
+    if !has_drawing(def, Context::Elevation, lod) && !has_drawing(def, Context::Section, lod) {
+        return out;
+    }
+    let all = solid_box(parts);
+    let (shown, hidden, symbol) = elevation_split(def, lod, parts.to_vec());
+    let drawn = solid_box(&shown);
+    // Overlay symbols of the elevation: the items that carry a category.
+    let overlay_cats: Vec<String> = def
+        .representations
+        .iter()
+        .filter(|r| r.context == Context::Elevation || r.context == Context::Section)
+        .flat_map(|r| r.overlay.iter().flatten())
+        .filter_map(|i| i.category.map(|c| format!("{c:?}")))
+        .collect();
+    if all.is_some() && drawn.is_none() && !symbol.iter().any(|(c, _)| overlay_cats.contains(c)) {
+        add("drawing-empty", json!({ "drawing": "elevation" }));
+    }
+    let missing: Vec<&str> = symbol
+        .iter()
+        .map(|(c, _)| c.as_str())
+        .filter(|c| !overlay_cats.iter().any(|o| o == c))
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if !missing.is_empty() {
+        add(
+            "elevation-symbol-missing",
+            json!({ "categories": missing, "note": "left to a symbol the object does not draw" }),
+        );
+    }
+    if let (Some((alo, ahi)), Some((dlo, dhi))) = (all, drawn) {
+        let diff = [0, 2]
+            .into_iter()
+            .map(|k| (dlo[k] - alo[k]).abs().max((ahi[k] - dhi[k]).abs()))
+            .fold(0.0, f64::max);
+        if diff > LOD_BOX && !hidden.is_empty() {
+            let mut cats: Vec<String> = hidden.iter().map(|(c, _)| c.clone()).collect();
+            cats.sort();
+            cats.dedup();
+            add(
+                "elevation-smaller-than-3d",
+                json!({ "difference_m": diff, "hidden_categories": cats }),
+            );
+        }
+    }
+    out
+}
+
+/// What an elevation shows of the object, and what the 3D shows, at the high level of detail,
+/// as sorted part boxes in x and z (a change in depth alone does not show in an elevation).
+fn drawing_signature(
+    def: &opo_model::TypeDefinition,
+    ev: &opo_engine::Evaluated,
+) -> Option<(XzSignature, XzSignature)> {
+    let parts = ev.model(Lod::High).ok()?;
+    let (shown, _, _) = elevation_split(def, Lod::High, parts.clone());
+    Some((xz_signature(&parts), xz_signature(&shown)))
+}
+
 /// The levels of detail of one object must stand in the same place and have the same outer
 /// size: each side of the box round the solids may differ by 5 mm between two levels. A level
 /// that differs is a warning naming the two levels, the side and the difference.
@@ -2290,6 +2443,8 @@ pub struct Checks {
     pub lods: bool,
     /// Audit a pairwise set of option combinations instead of each option alone.
     pub pairs: bool,
+    /// Report empty or missing drawings and settings an elevation does not show.
+    pub drawings: bool,
 }
 
 /// Audit the built objects under `root/library/objects` (all, or those named).
@@ -2310,6 +2465,7 @@ pub fn run(
         ports,
         lods,
         pairs,
+        drawings,
     } = checks;
     let use_known = known.is_some();
     let known = match known {
@@ -2354,6 +2510,7 @@ pub fn run(
             .load(&built.join(id))
             .map_err(|e| format!("{id}: {e}"))?;
         let (mut refused, mut audited_variants) = (0_usize, 0_usize);
+        let mut default_sig = None;
         for (variant, values) in if sizes {
             size_variants(&obj)
         } else if pairs {
@@ -2404,6 +2561,11 @@ pub fn run(
                                 .into_iter()
                                 .for_each(&mut report);
                         }
+                        if drawings {
+                            check_drawings(obj.definition(), &ev, &parts, lod, &b)
+                                .into_iter()
+                                .for_each(&mut report);
+                        }
                         check_unions(&parts, &b).into_iter().for_each(&mut report);
                         check_parts(&parts, &b).into_iter().for_each(&mut report)
                     }
@@ -2418,6 +2580,19 @@ pub fn run(
                 check_lod_boxes(&lod_boxes, &base)
                     .into_iter()
                     .for_each(&mut report);
+            }
+            if drawings && let Some(sig) = drawing_signature(obj.definition(), &ev) {
+                match &default_sig {
+                    None => default_sig = Some(sig),
+                    Some(d) if d.0 != sig.0 && d.1 == sig.1 => {
+                        let mut f = base.clone();
+                        f["kind"] = json!("setting-not-in-elevation");
+                        f["note"] =
+                            json!("the 3D changes in width or height, the elevation does not");
+                        report((false, f));
+                    }
+                    _ => {}
+                }
             }
         }
         // An object whose rules refuse every variant would look clean: say so.
@@ -2944,5 +3119,15 @@ mod tests {
         };
         let b = xy_box(profile_points(&cut).into_iter()).unwrap();
         assert!((b[2] - 0.5).abs() < 1e-9, "box {b:?}");
+    }
+
+    /// The x-z signature ignores depth: moving a part in y does not change it, moving it in x does.
+    #[test]
+    fn the_elevation_signature_ignores_depth() {
+        let at = |x: f64, y: f64| {
+            vec![Part::new(Body::cuboid([x, y, 0.0], [x + 1.0, y + 1.0, 1.0])).with_part("P")]
+        };
+        assert_eq!(xz_signature(&at(0.0, 0.0)), xz_signature(&at(0.0, 2.0)));
+        assert_ne!(xz_signature(&at(0.0, 0.0)), xz_signature(&at(0.5, 0.0)));
     }
 }
