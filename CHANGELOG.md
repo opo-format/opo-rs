@@ -9,6 +9,7 @@ For a longer walk through a move, see [upgrading-the-engine.md](https://github.c
 ## Unreleased
 
 - `opo scene --view above` (opo-rs#567): the objects of the floor above are now evaluated with the spec's `context` (storey height and elevation), as in the other views. Before, they took the default 3 m storey, so a stair or ramp that takes its rise from the storey was drawn too long or too short in the upper plan when the storey was not 3 m. **The plans of upper floors change for buildings with other storey heights**; at 3 m nothing changes.
+- `opo_ifc::Hosted::with_leaf_offset(metres)` (opo-rs#550): the IFC writer moves the parts named `Leaf…` or `Sash…` of a door or window across the wall, apart from the frame, the opening and every other part (positive towards the wall's left face as the path runs). Use it to write leaves in the centre, at the exterior side or flush with the frame's face when the model has them elsewhere. Handles and other hardware are not moved; give them their own offset in the model. Default 0: nothing changes.
 
 ## 0.6.6
 
