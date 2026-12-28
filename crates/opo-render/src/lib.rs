@@ -415,7 +415,9 @@ fn arc_run(pts: &[[f64; 2]], from: usize) -> Option<(usize, f64, u8)> {
     let cx = (sq(a) * (b[1] - c[1]) + sq(b) * (c[1] - a[1]) + sq(c) * (a[1] - b[1])) / d;
     let cy = (sq(a) * (c[0] - b[0]) + sq(b) * (a[0] - c[0]) + sq(c) * (b[0] - a[0])) / d;
     let r = (a[0] - cx).hypot(a[1] - cy);
-    if !r.is_finite() || r < 1e-6 {
+    // Points on a straight line, give or take rounding, lie on a circle of enormous radius: they
+    // stay a line.
+    if !r.is_finite() || !(1e-6..=1e3).contains(&r) {
         return None;
     }
     let angle = |p: [f64; 2]| (p[1] - cy).atan2(p[0] - cx);
@@ -1485,12 +1487,15 @@ pub fn section_svg(
     }
     let p = pen(Some(LineClass::Cut), None);
     let mut clip = 9000usize;
-    let mut cuts: Vec<(Option<&String>, opo_recipe::MultiPolygon<f64>)> = Vec::new();
+    // The cut of each material's solids, united in one pass so that pieces of one material that
+    // touch (a body split into flights and a landing) leave no line along their joints.
+    let mut groups: Vec<(Option<&String>, Vec<opo_recipe::MultiPolygon<f64>>)> = Vec::new();
+    let mut extras: Vec<(Option<&String>, opo_recipe::MultiPolygon<f64>)> = Vec::new();
     for (at, (s, key)) in turned.iter().enumerate() {
         let key = key.as_ref();
         if at >= main_count {
             if let Some(shape) = left[at].take() {
-                cuts.push((key, shape));
+                extras.push((key, shape));
             }
             continue;
         }
@@ -1499,11 +1504,23 @@ pub fn section_svg(
             continue;
         }
         let mass = material_look(def, key.map(String::as_str)).1;
-        match cuts.iter_mut().find(|(k, _)| parts && mass && *k == key) {
-            Some((_, whole)) => *whole = opo_recipe::cuts::union_welded([&*whole, &shape]),
-            None => cuts.push((key, shape)),
+        match groups.iter_mut().find(|(k, _)| parts && mass && *k == key) {
+            Some((_, all)) => all.push(shape),
+            None => groups.push((key, vec![shape])),
         }
     }
+    let mut cuts: Vec<(Option<&String>, opo_recipe::MultiPolygon<f64>)> = groups
+        .into_iter()
+        .map(|(key, mut all)| {
+            let whole = if all.len() == 1 {
+                all.remove(0)
+            } else {
+                opo_recipe::cuts::union_welded(all.iter())
+            };
+            (key, whole)
+        })
+        .collect();
+    cuts.extend(extras);
     for (key, shape) in &cuts {
         let (hatch, mass) = material_look(def, key.map(String::as_str));
         region_fill(
@@ -2102,6 +2119,9 @@ fn view_triangles(
     up: V3,
 ) -> Result<(Vec<Tri>, Bounds), Error> {
     let mut parts = Vec::new();
+    // Solids of one item category and one concrete material are cast in one piece (a flight and
+    // its landing): they share an outline id, so no joint line is drawn where they meet.
+    let mut cast: Vec<(String, usize)> = Vec::new();
     for item in items_of(rep) {
         // A void cuts the host; it is not drawn.
         if item.role.as_deref() == Some("void") {
@@ -2112,10 +2132,34 @@ fn view_triangles(
             .map_err(|e| Error::Recipe(e.to_string()))?
         {
             let Some(s) = g.solid() else { continue };
+            let material = match resolve_material(item, &ev.env, &g).ok().flatten() {
+                Some(Value::String(k)) if !k.is_empty() => Some(k),
+                _ => None,
+            };
+            let concrete = material.as_ref().is_some_and(|m| {
+                def.materials
+                    .iter()
+                    .flatten()
+                    .any(|(k, mat)| k == m && mat.category == opo_model::MaterialCategory::Concrete)
+            });
+            let group = match (concrete, material) {
+                (true, Some(m)) if item.role.as_deref() != Some("layer_solid") => {
+                    let key = format!("{m}:{:?}", item.category);
+                    match cast.iter().find(|(k, _)| *k == key) {
+                        Some((_, n)) => *n,
+                        None => {
+                            cast.push((key, parts.len()));
+                            parts.len()
+                        }
+                    }
+                }
+                _ => parts.len(),
+            };
             parts.push((
                 s.clone(),
                 solid_colour(def, item, ev, &g),
                 solid_is_glass(def, item, ev, &g),
+                group,
             ));
         }
     }
@@ -2124,7 +2168,7 @@ fn view_triangles(
 
 /// Every visible triangle of a list of solids (with colour and glass flag) seen along `-eye`.
 fn triangles(
-    parts: &[(opo_recipe::Solid, String, bool)],
+    parts: &[(opo_recipe::Solid, String, bool, usize)],
     eye: V3,
     right: V3,
     up: V3,
@@ -2141,7 +2185,7 @@ fn triangles(
     let dot = |a: V3, b: V3| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
     let mut tris: Vec<Tri> = Vec::new();
     let mut bounds = Bounds::new();
-    for (solid_no, (s, colour, glass)) in parts.iter().enumerate() {
+    for (s, colour, glass, solid_no) in parts {
         let base = hex(colour);
         for f in &s.faces {
             let [a, b, c] = f.map(|i| s.points[i]);
@@ -2165,7 +2209,7 @@ fn triangles(
                 screen: proj,
                 depth: [a, b, c].map(|p| dot(p, eye)),
                 rgb,
-                solid: solid_no as u32 + 1,
+                solid: *solid_no as u32 + 1,
                 alpha: if *glass { GLASS_ALPHA } else { 1.0 },
             });
         }
@@ -2252,7 +2296,8 @@ pub fn hosted_view_svg(
         HostedView::Model | HostedView::Elevation => {
             let list: Vec<_> = parts
                 .iter()
-                .map(|p| (p.solid.clone(), colour(p), glass(p)))
+                .enumerate()
+                .map(|(n, p)| (p.solid.clone(), colour(p), glass(p), n))
                 .collect();
             let (eye, right, up) = if view == HostedView::Model {
                 let (elev, azim) = (24f64.to_radians(), (-58f64 + side.turn()).to_radians());
@@ -3066,6 +3111,21 @@ mod tests {
 #[cfg(test)]
 mod arc_path_tests {
     use super::ring_path;
+
+    /// Points on a straight line, give or take rounding, are not an arc of enormous radius: the
+    /// outline of a body made of touching pieces stays lines.
+    #[test]
+    fn points_on_a_straight_line_are_not_written_as_an_arc() {
+        let pts: Vec<[f64; 2]> = (0..=8)
+            .map(|k| {
+                let x = k as f64 * 0.3;
+                [x, -0.6366 * x + if k % 2 == 0 { 1e-9 } else { -1e-9 }]
+            })
+            .chain([[2.4, 3.0], [0.0, 3.0]])
+            .collect();
+        let d = ring_path(pts.iter().copied(), 1.0);
+        assert!(!d.contains('A'), "{d}");
+    }
 
     /// A ring made of a quarter circle of radius 2.5 about (1, 1), sampled finely, and a chord
     /// back, is written as one arc and one line: same radius, same start and end.
