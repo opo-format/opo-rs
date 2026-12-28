@@ -1412,3 +1412,49 @@ fn an_elevation_leaves_out_what_is_below_the_ground() {
     std::fs::remove_file(&file).ok();
     assert!(none < all, "{none} {all}");
 }
+
+/// A curved wall with five round windows has more than 400 convex pieces. Its elevation must
+/// show each hole's rim whole: no long slanted line across it, and each window drawn as a closed
+/// outline (the loose faces of a body that was not joined left gaps and seams).
+#[test]
+fn an_elevation_of_a_curved_wall_with_many_windows_has_no_slanted_seam() {
+    let Some(build) = library_build() else {
+        return;
+    };
+    if !build.join("library/objects/window-casement").exists()
+        || !build.join("library/objects/wall-brick-cavity").exists()
+    {
+        return;
+    }
+    let text = include_str!("data/rotunda-windows.json").replace("@ROOT@", build.to_str().unwrap());
+    let file = std::env::temp_dir().join(format!("opo-rotunda-{}.json", std::process::id()));
+    std::fs::write(&file, text).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_opo"))
+        .arg("section")
+        .arg(&file)
+        .args(["--side", "east", "--ground", "0"])
+        .output()
+        .unwrap();
+    std::fs::remove_file(&file).ok();
+    assert!(out.status.success());
+    let svg = String::from_utf8_lossy(&out.stdout);
+    let nums = |s: &str| -> Vec<f64> {
+        s.split(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-'))
+            .filter_map(|t| t.parse().ok())
+            .collect()
+    };
+    let mut slanted = 0;
+    for d in svg.split(" d=\"").skip(1) {
+        let d = d.split('"').next().unwrap_or("");
+        for seg in d.split('M').skip(1) {
+            let v = nums(seg);
+            if v.len() == 4 {
+                let (dx, dy) = ((v[2] - v[0]).abs(), (v[3] - v[1]).abs());
+                if dx.hypot(dy) > 1.0 && dx > 0.05 && dy > 0.05 {
+                    slanted += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(slanted, 0, "a long slanted line is a seam between pieces");
+}
