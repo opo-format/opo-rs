@@ -415,7 +415,9 @@ fn arc_run(pts: &[[f64; 2]], from: usize) -> Option<(usize, f64, u8)> {
     let cx = (sq(a) * (b[1] - c[1]) + sq(b) * (c[1] - a[1]) + sq(c) * (a[1] - b[1])) / d;
     let cy = (sq(a) * (c[0] - b[0]) + sq(b) * (a[0] - c[0]) + sq(c) * (b[0] - a[0])) / d;
     let r = (a[0] - cx).hypot(a[1] - cy);
-    if !r.is_finite() || r < 1e-6 {
+    // Points on a straight line, give or take rounding, lie on a circle of enormous radius: they
+    // stay a line.
+    if !r.is_finite() || !(1e-6..=1e3).contains(&r) {
         return None;
     }
     let angle = |p: [f64; 2]| (p[1] - cy).atan2(p[0] - cx);
@@ -1485,12 +1487,15 @@ pub fn section_svg(
     }
     let p = pen(Some(LineClass::Cut), None);
     let mut clip = 9000usize;
-    let mut cuts: Vec<(Option<&String>, opo_recipe::MultiPolygon<f64>)> = Vec::new();
+    // The cut of each material's solids, united in one pass so that pieces of one material that
+    // touch (a body split into flights and a landing) leave no line along their joints.
+    let mut groups: Vec<(Option<&String>, Vec<opo_recipe::MultiPolygon<f64>>)> = Vec::new();
+    let mut extras: Vec<(Option<&String>, opo_recipe::MultiPolygon<f64>)> = Vec::new();
     for (at, (s, key)) in turned.iter().enumerate() {
         let key = key.as_ref();
         if at >= main_count {
             if let Some(shape) = left[at].take() {
-                cuts.push((key, shape));
+                extras.push((key, shape));
             }
             continue;
         }
@@ -1499,11 +1504,31 @@ pub fn section_svg(
             continue;
         }
         let mass = material_look(def, key.map(String::as_str)).1;
-        match cuts.iter_mut().find(|(k, _)| parts && mass && *k == key) {
-            Some((_, whole)) => *whole = opo_recipe::cuts::union_welded([&*whole, &shape]),
-            None => cuts.push((key, shape)),
+        match groups.iter_mut().find(|(k, _)| parts && mass && *k == key) {
+            Some((_, all)) => all.push(shape),
+            None => groups.push((key, vec![shape])),
         }
     }
+    let mut cuts: Vec<(Option<&String>, opo_recipe::MultiPolygon<f64>)> = groups
+        .into_iter()
+        .map(|(key, mut all)| {
+            // Pieces of cast concrete that meet along a curve leave a gap of a few millimetres
+            // that nobody built: it is not drawn.
+            let cast = key.is_some_and(|k| {
+                def.materials
+                    .iter()
+                    .flatten()
+                    .any(|(m, mat)| m == k && mat.category == opo_model::MaterialCategory::Concrete)
+            });
+            let whole = if all.len() == 1 {
+                all.remove(0)
+            } else {
+                opo_recipe::cuts::union_welded_with(all.iter(), if cast { 4e-3 } else { 1e-3 })
+            };
+            (key, whole)
+        })
+        .collect();
+    cuts.extend(extras);
     for (key, shape) in &cuts {
         let (hatch, mass) = material_look(def, key.map(String::as_str));
         region_fill(
@@ -2102,6 +2127,9 @@ fn view_triangles(
     up: V3,
 ) -> Result<(Vec<Tri>, Bounds), Error> {
     let mut parts = Vec::new();
+    // Solids of one item category and one concrete material are cast in one piece (a flight and
+    // its landing): they share an outline id, so no joint line is drawn where they meet.
+    let mut cast: Vec<(String, usize)> = Vec::new();
     for item in items_of(rep) {
         // A void cuts the host; it is not drawn.
         if item.role.as_deref() == Some("void") {
@@ -2112,10 +2140,34 @@ fn view_triangles(
             .map_err(|e| Error::Recipe(e.to_string()))?
         {
             let Some(s) = g.solid() else { continue };
+            let material = match resolve_material(item, &ev.env, &g).ok().flatten() {
+                Some(Value::String(k)) if !k.is_empty() => Some(k),
+                _ => None,
+            };
+            let concrete = material.as_ref().is_some_and(|m| {
+                def.materials
+                    .iter()
+                    .flatten()
+                    .any(|(k, mat)| k == m && mat.category == opo_model::MaterialCategory::Concrete)
+            });
+            let group = match (concrete, material) {
+                (true, Some(m)) if item.role.as_deref() != Some("layer_solid") => {
+                    let key = format!("{m}:{:?}", item.category);
+                    match cast.iter().find(|(k, _)| *k == key) {
+                        Some((_, n)) => *n,
+                        None => {
+                            cast.push((key, parts.len()));
+                            parts.len()
+                        }
+                    }
+                }
+                _ => parts.len(),
+            };
             parts.push((
                 s.clone(),
                 solid_colour(def, item, ev, &g),
                 solid_is_glass(def, item, ev, &g),
+                group,
             ));
         }
     }
@@ -2124,7 +2176,7 @@ fn view_triangles(
 
 /// Every visible triangle of a list of solids (with colour and glass flag) seen along `-eye`.
 fn triangles(
-    parts: &[(opo_recipe::Solid, String, bool)],
+    parts: &[(opo_recipe::Solid, String, bool, usize)],
     eye: V3,
     right: V3,
     up: V3,
@@ -2141,7 +2193,7 @@ fn triangles(
     let dot = |a: V3, b: V3| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
     let mut tris: Vec<Tri> = Vec::new();
     let mut bounds = Bounds::new();
-    for (solid_no, (s, colour, glass)) in parts.iter().enumerate() {
+    for (solid_no, (s, colour, glass, group)) in parts.iter().enumerate() {
         let base = hex(colour);
         for f in &s.faces {
             let [a, b, c] = f.map(|i| s.points[i]);
@@ -2166,6 +2218,7 @@ fn triangles(
                 depth: [a, b, c].map(|p| dot(p, eye)),
                 rgb,
                 solid: solid_no as u32 + 1,
+                group: *group as u32 + 1,
                 alpha: if *glass { GLASS_ALPHA } else { 1.0 },
             });
         }
@@ -2252,7 +2305,8 @@ pub fn hosted_view_svg(
         HostedView::Model | HostedView::Elevation => {
             let list: Vec<_> = parts
                 .iter()
-                .map(|p| (p.solid.clone(), colour(p), glass(p)))
+                .enumerate()
+                .map(|(n, p)| (p.solid.clone(), colour(p), glass(p), n))
                 .collect();
             let (eye, right, up) = if view == HostedView::Model {
                 let (elev, azim) = (24f64.to_radians(), (-58f64 + side.turn()).to_radians());
@@ -2706,6 +2760,8 @@ struct Tri {
     depth: [f64; 3],
     rgb: [u8; 3],
     solid: u32,
+    /// The group of solids that are one cast piece: no outline where two of them meet flush.
+    group: u32,
     /// 1 for opaque parts; less for glass, drawn over the opaque parts.
     alpha: f64,
 }
@@ -2725,6 +2781,7 @@ fn raster_image(tris: &[Tri], b: &Bounds) -> String {
     );
     let mut depth = vec![f64::NEG_INFINITY; w * h];
     let mut id = vec![0u32; w * h];
+    let mut grp = vec![0u32; w * h];
     // Colour and coverage per pixel, so glass can be blended over what is behind it.
     let mut col = vec![[0f64; 3]; w * h];
     let mut cover = vec![0f64; w * h];
@@ -2791,6 +2848,7 @@ fn raster_image(tris: &[Tri], b: &Bounds) -> String {
             if z > depth[k] + 1e-7 {
                 depth[k] = z;
                 id[k] = t.solid;
+                grp[k] = t.group;
                 col[k] = c;
                 cover[k] = 1.0;
             }
@@ -2820,10 +2878,20 @@ fn raster_image(tris: &[Tri], b: &Bounds) -> String {
         });
     }
     // Outline where one part meets another or the background.
+    // Two solids of one cast piece meeting flush (their faces in one plane) have no outline; one
+    // that steps back from the other (a wall from its footing) does.
+    const FLUSH: f64 = 2e-3;
+    let differs = |k: usize, n: usize| {
+        if glass_id[n] != glass_id[k] {
+            return true;
+        }
+        if id[n] == id[k] {
+            return false;
+        }
+        !(grp[k] != 0 && grp[k] == grp[n] && (depth[k] - depth[n]).abs() < FLUSH)
+    };
     let edge = |k: usize, x: usize| {
-        let (me, g) = (id[k], glass_id[k]);
-        (x + 1 < w && (id[k + 1] != me || glass_id[k + 1] != g))
-            || (k + w < w * h && (id[k + w] != me || glass_id[k + w] != g))
+        (x + 1 < w && differs(k, k + 1)) || (k + w < w * h && differs(k, k + w))
     };
     let (ow, oh) = (w.div_ceil(ss), h.div_ceil(ss));
     let mut out = vec![0u8; ow * oh * 4];
@@ -2971,6 +3039,7 @@ mod tests {
             depth: [depth; 3],
             rgb,
             solid,
+            group: solid,
             alpha: 1.0,
         };
         let mut b = Bounds::new();
@@ -2985,6 +3054,40 @@ mod tests {
         assert_eq!(buf[corner + 3], 0, "empty outside the triangle");
     }
 
+    /// Two solids of one cast piece have no outline where their faces lie in one plane, and have
+    /// one where one steps back from the other (a wall from its footing).
+    #[test]
+    fn cast_pieces_have_an_outline_only_where_one_steps_back() {
+        let tri = |screen: [[f64; 2]; 3], depth: f64, solid: u32| Tri {
+            screen,
+            depth: [depth; 3],
+            rgb: [255, 0, 0],
+            solid,
+            group: 7,
+            alpha: 1.0,
+        };
+        let mut b = Bounds::new();
+        b.add([0.0, 0.0]);
+        b.add([1.0, 1.0]);
+        let seam = |back: f64| {
+            let svg = raster_image(
+                &[
+                    tri([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]], 1.0, 1),
+                    tri([[1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], 1.0 - back, 2),
+                ],
+                &b,
+            );
+            let (buf, w, h) = decode(&svg);
+            // Along the diagonal where the two meet: the darkest pixel.
+            (0..w.min(h) / 2)
+                .map(|i| buf[((h / 4 + i) * w + (w * 3 / 4 - i)) * 4])
+                .min()
+                .unwrap()
+        };
+        assert_eq!(seam(0.0), 255, "flush: no outline");
+        assert!(seam(0.1) < 100, "stepped back: outline");
+    }
+
     #[test]
     fn glass_lets_what_is_behind_show_through() {
         let tri = |depth: f64, rgb: [u8; 3], solid: u32, alpha: f64| Tri {
@@ -2992,6 +3095,7 @@ mod tests {
             depth: [depth; 3],
             rgb,
             solid,
+            group: solid,
             alpha,
         };
         let mut b = Bounds::new();
@@ -3066,6 +3170,21 @@ mod tests {
 #[cfg(test)]
 mod arc_path_tests {
     use super::ring_path;
+
+    /// Points on a straight line, give or take rounding, are not an arc of enormous radius: the
+    /// outline of a body made of touching pieces stays lines.
+    #[test]
+    fn points_on_a_straight_line_are_not_written_as_an_arc() {
+        let pts: Vec<[f64; 2]> = (0..=8)
+            .map(|k| {
+                let x = k as f64 * 0.3;
+                [x, -0.6 * x + if k % 2 == 0 { 1e-9 } else { -1e-9 }]
+            })
+            .chain([[2.4, 3.0], [0.0, 3.0]])
+            .collect();
+        let d = ring_path(pts.iter().copied(), 1.0);
+        assert!(!d.contains('A'), "{d}");
+    }
 
     /// A ring made of a quarter circle of radius 2.5 about (1, 1), sampled finely, and a chord
     /// back, is written as one arc and one line: same radius, same start and end.

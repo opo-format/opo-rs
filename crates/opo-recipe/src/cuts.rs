@@ -458,11 +458,24 @@ pub fn merge_by_layer<M: PartialEq + Clone>(
 pub fn union_welded<'a>(
     shapes: impl IntoIterator<Item = &'a MultiPolygon<f64>>,
 ) -> MultiPolygon<f64> {
+    union_welded_with(shapes, SLIVER)
+}
+
+/// [`union_welded`] leaving out the holes thinner than `sliver` (their mean width, in metres):
+/// pieces of one cast material that meet along a curve are cut into chords differently, which
+/// leaves a gap of a few millimetres that nobody built.
+pub fn union_welded_with<'a>(
+    shapes: impl IntoIterator<Item = &'a MultiPolygon<f64>>,
+    sliver: f64,
+) -> MultiPolygon<f64> {
     let polys: Vec<Polygon<f64>> = shapes
         .into_iter()
         .flat_map(|m| m.0.iter().cloned())
         .collect();
-    drop_slivers(geo::unary_union(weld(&polys, WELD).iter()))
+    drop_slivers(
+        geo::unary_union(snap_to_edges(weld(&polys, WELD), WELD).iter()),
+        sliver,
+    )
 }
 
 /// Holes this thin (twice their area over their length round: the mean width, in metres) are
@@ -471,7 +484,7 @@ pub fn union_welded<'a>(
 const SLIVER: f64 = 1e-3;
 
 /// The area without the holes in it that are thinner than [`SLIVER`].
-fn drop_slivers(m: MultiPolygon<f64>) -> MultiPolygon<f64> {
+fn drop_slivers(m: MultiPolygon<f64>, sliver: f64) -> MultiPolygon<f64> {
     use geo::{Euclidean, Length};
     MultiPolygon(
         m.0.into_iter()
@@ -482,7 +495,7 @@ fn drop_slivers(m: MultiPolygon<f64>) -> MultiPolygon<f64> {
                     .filter(|h| {
                         let area = Polygon::new(h.clone(), Vec::new()).unsigned_area();
                         let round = Euclidean.length(h);
-                        round < 1e-12 || 2.0 * area / round >= SLIVER
+                        round < 1e-12 || 2.0 * area / round >= sliver
                     })
                     .collect();
                 Polygon::new(outer, holes)
@@ -557,6 +570,69 @@ fn weld(polys: &[Polygon<f64>], eps: f64) -> Vec<Polygon<f64>> {
         }
     }
     out
+}
+
+/// The polygons with each corner that lies within `eps` of an edge of another polygon (not at its
+/// ends) added to that edge as a corner, so that pieces that touch along a line, one corner of
+/// which is a hair off the other's edge, are united there and leave no line along their joint.
+/// Left as they are when there are too many corners for the pairwise search to be quick.
+fn snap_to_edges(polys: Vec<Polygon<f64>>, eps: f64) -> Vec<Polygon<f64>> {
+    const MAX_CORNERS: usize = 4000;
+    let corners: Vec<(usize, (f64, f64))> = polys
+        .iter()
+        .enumerate()
+        .flat_map(|(i, p)| {
+            std::iter::once(p.exterior())
+                .chain(p.interiors())
+                .flat_map(move |r| r.coords().map(move |c| (i, (c.x, c.y))))
+        })
+        .collect();
+    if polys.len() < 2 || corners.len() > MAX_CORNERS {
+        return polys;
+    }
+    let fix = |own: usize, r: &geo::LineString<f64>| -> geo::LineString<f64> {
+        let mut out: Vec<(f64, f64)> = Vec::with_capacity(r.0.len());
+        for w in r.0.windows(2) {
+            let (a, b) = ((w[0].x, w[0].y), (w[1].x, w[1].y));
+            out.push(a);
+            let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+            let len2 = dx * dx + dy * dy;
+            if len2 < 1e-18 {
+                continue;
+            }
+            let mut on: Vec<(f64, (f64, f64))> = Vec::new();
+            for (o, v) in &corners {
+                if *o == own {
+                    continue;
+                }
+                let t = ((v.0 - a.0) * dx + (v.1 - a.1) * dy) / len2;
+                // Strictly inside the edge, by more than the weld distance from its ends.
+                let len = len2.sqrt();
+                if t * len <= eps || (1.0 - t) * len <= eps {
+                    continue;
+                }
+                let off = ((v.0 - a.0) * -dy + (v.1 - a.1) * dx) / len;
+                if off.abs() <= eps {
+                    on.push((t, *v));
+                }
+            }
+            on.sort_by(|x, y| x.0.total_cmp(&y.0));
+            on.dedup_by(|x, y| (x.1.0 - y.1.0).hypot(x.1.1 - y.1.1) <= eps);
+            out.extend(on.into_iter().map(|(_, v)| v));
+        }
+        if let Some(l) = r.0.last() {
+            out.push((l.x, l.y));
+        }
+        geo::LineString::from(out)
+    };
+    polys
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let holes = p.interiors().iter().map(|h| fix(i, h)).collect();
+            Polygon::new(fix(i, p.exterior()), holes)
+        })
+        .collect()
 }
 
 /// Whether two regions share part of an edge, or overlap (touching at a point does not count).
@@ -775,6 +851,59 @@ fn cut_solids(lb: &Layer, beaters: &[(usize, usize, &Layer)]) -> CutLayer {
 
 #[cfg(test)]
 mod tests {
+    /// A gap of a few millimetres between pieces of cast concrete is left out where asked, and
+    /// drawn where it is not.
+    #[test]
+    fn a_thin_gap_is_left_out_only_above_the_given_width() {
+        let ring = |w: f64| {
+            let hole = geo::LineString::from(vec![
+                (0.4, 0.4),
+                (0.6, 0.4),
+                (0.6, 0.4 + w),
+                (0.4, 0.4 + w),
+                (0.4, 0.4),
+            ]);
+            MultiPolygon(vec![Polygon::new(
+                geo::LineString::from(vec![
+                    (0.0, 0.0),
+                    (1.0, 0.0),
+                    (1.0, 1.0),
+                    (0.0, 1.0),
+                    (0.0, 0.0),
+                ]),
+                vec![hole],
+            )])
+        };
+        let gap = ring(0.0035);
+        let holes = |m: &MultiPolygon<f64>| m.0.iter().map(|p| p.interiors().len()).sum::<usize>();
+        assert_eq!(holes(&drop_slivers(gap.clone(), 2e-3)), 1);
+        assert_eq!(holes(&drop_slivers(gap.clone(), 5e-3)), 0);
+        let room = ring(0.05);
+        assert_eq!(holes(&drop_slivers(room, 4e-3)), 1);
+    }
+
+    /// A piece whose corner lies a hair off the edge of another piece it touches (a body cut in
+    /// parts along a slope) is united with it: one polygon, no line along the joint.
+    #[test]
+    fn pieces_touching_with_a_corner_a_hair_off_the_edge_are_one_region() {
+        // A triangle on the sloping edge of a block, its hypotenuse 1e-7 m inside the block's.
+        let block = MultiPolygon(vec![Polygon::new(
+            geo::LineString::from(vec![(0.0, 0.0), (4.0, 0.0), (4.0, 2.0), (0.0, 0.0)]),
+            vec![],
+        )]);
+        let tri = MultiPolygon(vec![Polygon::new(
+            geo::LineString::from(vec![
+                (1.0, 0.5 + 1e-7),
+                (3.0, 1.5 + 1e-7),
+                (1.0, 1.5),
+                (1.0, 0.5 + 1e-7),
+            ]),
+            vec![],
+        )]);
+        let whole = union_welded([&block, &tri]);
+        assert_eq!(whole.0.len(), 1, "{whole:?}");
+    }
+
     use super::*;
     use geo::{LineString, Polygon};
 
