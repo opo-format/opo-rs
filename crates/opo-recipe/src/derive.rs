@@ -491,7 +491,18 @@ fn clip_tri(t: [V3; 3], h: f64) -> Vec<[V3; 3]> {
 
 /// The edge pieces at or below height `h` that are seen from above, as 2D lines in plan.
 pub fn visible_edges_below(solids: &[&Solid], h: f64) -> Vec<[[f64; 2]; 2]> {
+    visible_edges_below_groups(&[solids.to_vec()], h)
+}
+
+/// Like [`visible_edges_below`], with the solids in groups. The solids of one group are one
+/// surface: an edge where two of them meet in a continuous surface is not an edge. Solids of
+/// different groups hide each other as before, but where they meet their joint is an edge, also
+/// when their faces are flush (a sash against a mullion). A joint that two groups both draw is
+/// drawn once.
+pub fn visible_edges_below_groups(groups: &[Vec<&Solid>], h: f64) -> Vec<[[f64; 2]; 2]> {
     let h = h + NUDGE;
+    let solids: Vec<&Solid> = groups.iter().flatten().copied().collect();
+    let solids = solids.as_slice();
     let mut tris = Vec::new();
     for s in solids {
         for f in &s.faces {
@@ -534,21 +545,24 @@ pub fn visible_edges_below(solids: &[&Solid], h: f64) -> Vec<[[f64; 2]; 2]> {
     // All the solids as one mesh, so an edge where two bodies meet in a continuous surface (the
     // underside of the steps of a stair, each a body of its own) is not an edge: the faces of the
     // two bodies at the seam cancel, as the faces of one body do.
-    let merged = {
-        let mut points = Vec::new();
-        let mut faces = Vec::new();
-        for s in solids {
-            let base = points.len();
-            points.extend(s.points.iter().copied());
-            faces.extend(
-                s.faces
-                    .iter()
-                    .map(|f| [f[0] + base, f[1] + base, f[2] + base]),
-            );
-        }
-        Solid { points, faces }
-    };
-    for s in std::iter::once(&merged) {
+    let merged: Vec<Solid> = groups
+        .iter()
+        .map(|group| {
+            let mut points = Vec::new();
+            let mut faces = Vec::new();
+            for s in group {
+                let base = points.len();
+                points.extend(s.points.iter().copied());
+                faces.extend(
+                    s.faces
+                        .iter()
+                        .map(|f| [f[0] + base, f[1] + base, f[2] + base]),
+                );
+            }
+            Solid { points, faces }
+        })
+        .collect();
+    for s in &merged {
         let edges = feature_edges(s, 20.0)
             .into_iter()
             .chain(silhouette_edges(s, 20.0));
@@ -600,6 +614,65 @@ pub fn visible_edges_below(solids: &[&Solid], h: f64) -> Vec<[[f64; 2]; 2]> {
         }
     }
     out.retain(|[p, q]| (p[0] - q[0]).abs() + (p[1] - q[1]).abs() > 1e-6);
+    if groups.len() > 1 {
+        out = merge_collinear(out, tol);
+    }
+    out
+}
+
+/// Lines on one straight line that overlap or touch become one line, so a joint that two groups
+/// both draw is drawn once.
+fn merge_collinear(lines: Vec<[[f64; 2]; 2]>, tol: f64) -> Vec<[[f64; 2]; 2]> {
+    use std::collections::BTreeMap;
+    /// A piece of a line: its parameter range along the line and the end points there.
+    type Piece = (f64, f64, [f64; 2], [f64; 2]);
+    let step = tol.max(1e-6);
+    // The lines with the same direction (an angle in [0, pi), in steps of tol / 10) and the same
+    // distance from the origin (in steps of tol).
+    let mut buckets: BTreeMap<(i64, i64), Vec<Piece>> = BTreeMap::new();
+    for [a, b] in lines {
+        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+        let len = dx.hypot(dy);
+        let (mut ux, mut uy) = (dx / len, dy / len);
+        if uy < -1e-12 || (uy.abs() <= 1e-12 && ux < 0.0) {
+            ux = -ux;
+            uy = -uy;
+        }
+        let dist = -a[0] * uy + a[1] * ux;
+        let (ta, tb) = (a[0] * ux + a[1] * uy, b[0] * ux + b[1] * uy);
+        let piece = if ta <= tb {
+            (ta, tb, a, b)
+        } else {
+            (tb, ta, b, a)
+        };
+        let key = (
+            (uy.atan2(ux) / (step / 10.0)).round() as i64,
+            (dist / step).round() as i64,
+        );
+        buckets.entry(key).or_default().push(piece);
+    }
+    let mut out = Vec::new();
+    for (_, mut pieces) in buckets {
+        pieces.sort_by(|p, q| p.0.total_cmp(&q.0));
+        let mut cur: Option<Piece> = None;
+        for piece in pieces {
+            cur = match cur {
+                Some((lo, hi, from, to)) if piece.0 <= hi + step => Some(if piece.1 > hi {
+                    (lo, piece.1, from, piece.3)
+                } else {
+                    (lo, hi, from, to)
+                }),
+                Some((_, _, from, to)) => {
+                    out.push([from, to]);
+                    Some(piece)
+                }
+                None => Some(piece),
+            };
+        }
+        if let Some((_, _, from, to)) = cur {
+            out.push([from, to]);
+        }
+    }
     out
 }
 
@@ -762,6 +835,62 @@ pub fn source_solids(
     Ok(out)
 }
 
+/// The solids a derived elevation is made from, in groups that are one surface each (see
+/// [`visible_edges_below_groups`]): the solids of one item are a group; so are the layer solids
+/// of a wall, a slab or a roof (one body whose layers are hatched), and so are the items of one
+/// category and one material that is concrete (cast in one piece: a flight and its landing, a
+/// footing under its wall). Everything else is a group of its own, so the joints between parts of
+/// an object (a frame and a sash, a door and its carcass) are lines.
+pub fn source_groups(
+    def: &TypeDefinition,
+    ev: &Evaluation,
+    d: &Derive,
+    view: Option<DrawingView>,
+    table: &LodTable,
+) -> Result<Vec<Vec<Solid>>, Error> {
+    groups_of_items(def, ev, &source_items(def, d, view, table)?)
+}
+
+/// The solids of some representation items in groups (see [`source_groups`]).
+pub fn groups_of_items(
+    def: &TypeDefinition,
+    ev: &Evaluation,
+    items: &[&RepresentationItem],
+) -> Result<Vec<Vec<Solid>>, Error> {
+    let mut keys: Vec<String> = Vec::new();
+    let mut groups: Vec<Vec<Solid>> = Vec::new();
+    for (n, item) in items.iter().copied().enumerate() {
+        for g in ev.items(&item.geometry)? {
+            let Some(s) = g.solid() else { continue };
+            let material = match resolve_material(item, &ev.env, &g)? {
+                Some(Value::String(k)) if !k.is_empty() => Some(k),
+                _ => None,
+            };
+            let cast = material.as_ref().is_some_and(|m| {
+                def.materials
+                    .iter()
+                    .flatten()
+                    .any(|(k, mat)| k == m && mat.category == opo_model::MaterialCategory::Concrete)
+            });
+            let key = if item.role.as_deref() == Some("layer_solid") {
+                "layers".to_string()
+            } else if cast {
+                format!("cast:{}:{:?}", material.unwrap_or_default(), item.category)
+            } else {
+                format!("item:{n}")
+            };
+            match keys.iter().position(|k| *k == key) {
+                Some(i) => groups[i].push(s.clone()),
+                None => {
+                    keys.push(key);
+                    groups.push(vec![s.clone()]);
+                }
+            }
+        }
+    }
+    Ok(groups)
+}
+
 /// Whether an overlay item of a derived representation is drawn: an item with a category is
 /// the symbol for that category, drawn only where the table says `symbol` (proposal 0005);
 /// an item without one is always drawn.
@@ -911,6 +1040,21 @@ mod tests {
                 .iter()
                 .any(|l| l.iter().all(|p| (p[0] - 2.0).abs() < 1e-6))
         );
+    }
+
+    #[test]
+    fn two_groups_that_meet_in_one_surface_have_their_joint_drawn_once() {
+        // The same two blocks as two parts (a sash against a mullion): the joint is an edge, and
+        // the two groups that both draw it give one line.
+        let (a, b) = (slab(0.0, 1.0), slab(1.0, 2.0));
+        let lines = visible_edges_below_groups(&[vec![&a], vec![&b]], 10.0);
+        let seam = |l: &[[f64; 2]; 2]| (l[0][0] - 1.0).abs() < 1e-6 && (l[1][0] - 1.0).abs() < 1e-6;
+        assert_eq!(lines.iter().filter(|l| seam(l)).count(), 1, "{lines:?}");
+        // As one group they are one surface again.
+        let one = visible_edges_below_groups(&[vec![&a, &b]], 10.0);
+        assert!(!one.iter().any(seam), "{one:?}");
+        // The outline is the same either way.
+        assert!(lines.iter().any(|l| l.iter().all(|p| p[0].abs() < 1e-6)));
     }
 
     #[test]
