@@ -30,6 +30,7 @@ Added and fixed only; nothing breaks a build. Go from any 0.6.x to this version 
 - **Curve fitting (#557, additive).** New helpers `opo_engine::fit_arcs`, `fit_nurbs` and `Fit` fit a free curve with lines and arcs within a tolerance you give.
 - **Audit (#556).** The audit allows for chord height where two curved parts share a curved face.
 - **Curtain walls on arcs (#553, proposal 0069 stage 2).** The `grid` has an argument `arc_panels` (`"flat"`, the default, or `"curved"`): with `curved` the cells and level members on an arc are arcs and the posts stand square to the tangent. Without it nothing changes.
+- **Derived elevations (#566).** Joints between different parts show in derived elevations.
 - **Audit (#562).** `opo audit --lines` compares each elevation's drawn lines with the 3D's visible edges.
 - **Engine and check.** `host.radius`, `face_front_radius`, `face_back_radius` (proposal 0073, #524). Old names of a setting keep working (proposal 0074, #527). An instance leaves out the nested object's void (0067, draft, #472). Corner objects refuse a missing `hosts2` and an opening past the far end (#536). `opo check` refuses default ratings and statuses and says when an instance replaces a value (0070, #533).
 
