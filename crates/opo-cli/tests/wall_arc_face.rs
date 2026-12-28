@@ -186,3 +186,38 @@ fn a_section_through_a_window_in_a_sloping_curved_wall_shows_the_wall_above_and_
     assert!(level >= 2, "a level top shows {level} hatched areas");
     assert!(sloping >= 2, "a sloping top shows {sloping} hatched areas");
 }
+
+/// A section through a door in a wall along an arc keeps the cut wall above the door head, with
+/// its layers hatched (opo-rs#572); before, the layers lost the whole column of the door.
+#[test]
+fn a_section_through_a_door_in_a_curved_wall_keeps_the_wall_above_the_head() {
+    let Some(root) = library_build() else { return };
+    let dir = std::env::temp_dir().join(format!("opo-arc-door-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (file, out) = (dir.join("spec.json"), dir.join("out.svg"));
+    let spec = json!({
+        "root": root, "walls": [{
+            "folder": "library/objects/wall-brick-cavity",
+            "values": {"top_mode": "unconnected", "unconnected_height": 2.6},
+            "inputs": {"path": {"type": "path", "segments": [
+                {"arc": {"start": [0, 0], "end": [6, 0], "center": [3, -1], "ccw": false}}]}}
+        }],
+        "objects": [{"folder": "library/objects/door-single-swing", "wall": 0, "at": 3.0}],
+        "elements": []
+    });
+    std::fs::write(&file, spec.to_string()).unwrap();
+    let r = opo()
+        .args(["section"])
+        .arg(&file)
+        .args(["--axis", "x", "--at", "2.0", "-o"])
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    let svg = std::fs::read_to_string(&out).unwrap();
+    // Three layers of the wall above the head, hatched (one hatched area before the fix).
+    assert!(
+        svg.matches("url(#").count() >= 3,
+        "the wall above the door lost its hatch"
+    );
+}
