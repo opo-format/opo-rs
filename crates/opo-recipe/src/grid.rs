@@ -3670,7 +3670,8 @@ mod tests {
         // the level members over the hole's sides; the other bays stay arcs.
         let u = r#"{pattern: [{size: 1.2, flexible: true}], distribution: "best_division"}"#;
         let v = r#"{pattern: [{size: 3}], distribution: "count"}"#;
-        let mut g = Grid::build_arcs(&val(QUARTER), &val(u), &val(v), None, None, true).unwrap();
+        let mut g =
+            Grid::build_arcs(&val(QUARTER), &val(u), &val(v), None, None, true, 0.0).unwrap();
         g.apply_holes(&val(
             "[{id: \"door\", outline: [[2.6, 0], [3.2, 0], [3.2, 2.1], [2.6, 2.1]]}]",
         ))
