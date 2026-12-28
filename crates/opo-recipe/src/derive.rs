@@ -1058,6 +1058,20 @@ mod tests {
     }
 
     #[test]
+    fn no_line_of_a_grouped_view_lies_outside_the_outline_of_the_solids() {
+        // Parts of different length, one sticking out at the end: every line stays inside the
+        // box of the solids (x and y of the view).
+        let (a, b, c) = (slab(0.0, 2.0), slab(2.0, 3.0), slab(-0.5, 0.0));
+        let lines = visible_edges_below_groups(&[vec![&a], vec![&b], vec![&c]], 10.0);
+        assert!(!lines.is_empty());
+        for l in &lines {
+            for p in l {
+                assert!(p[0] >= -0.5 - 1e-9 && p[0] <= 3.0 + 1e-9, "{l:?}");
+            }
+        }
+    }
+
+    #[test]
     fn a_cut_through_a_cube_is_its_square() {
         let c = cube(0.0, 0.0, 2.0);
         assert!((section(&c, 1.0).unsigned_area() - 4.0).abs() < 1e-9);
