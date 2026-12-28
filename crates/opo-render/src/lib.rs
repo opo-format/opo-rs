@@ -1408,8 +1408,8 @@ pub fn section_svg(
         Vec::new()
     };
     let mut solids: Vec<(opo_recipe::Solid, Option<String>)> = Vec::new();
-    let mut read = |list: &[RepresentationItem],
-                    solids: &mut Vec<(opo_recipe::Solid, Option<String>)>|
+    let read = |list: &[RepresentationItem],
+                solids: &mut Vec<(opo_recipe::Solid, Option<String>)>|
      -> Result<(), Error> {
         for item in list {
             for g in ev.items(&item.geometry).map_err(rec)? {
