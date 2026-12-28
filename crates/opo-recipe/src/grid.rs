@@ -4176,7 +4176,7 @@ mod tests {
                 let mut it = l
                     .iter()
                     .filter(|x| field(x, "run").and_then(num) == Some(run));
-                let x = if last { it.last() } else { it.next() }.unwrap();
+                let x = if last { it.next_back() } else { it.next() }.unwrap();
                 let path = field(x, "path").unwrap();
                 let p0 = match path {
                     Value::List(p) => point(&p[0]).unwrap(),
