@@ -1512,10 +1512,18 @@ pub fn section_svg(
     let mut cuts: Vec<(Option<&String>, opo_recipe::MultiPolygon<f64>)> = groups
         .into_iter()
         .map(|(key, mut all)| {
+            // Pieces of cast concrete that meet along a curve leave a gap of a few millimetres
+            // that nobody built: it is not drawn.
+            let cast = key.is_some_and(|k| {
+                def.materials
+                    .iter()
+                    .flatten()
+                    .any(|(m, mat)| m == k && mat.category == opo_model::MaterialCategory::Concrete)
+            });
             let whole = if all.len() == 1 {
                 all.remove(0)
             } else {
-                opo_recipe::cuts::union_welded(all.iter())
+                opo_recipe::cuts::union_welded_with(all.iter(), if cast { 4e-3 } else { 1e-3 })
             };
             (key, whole)
         })

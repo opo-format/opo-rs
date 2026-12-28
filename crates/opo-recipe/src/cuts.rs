@@ -458,13 +458,24 @@ pub fn merge_by_layer<M: PartialEq + Clone>(
 pub fn union_welded<'a>(
     shapes: impl IntoIterator<Item = &'a MultiPolygon<f64>>,
 ) -> MultiPolygon<f64> {
+    union_welded_with(shapes, SLIVER)
+}
+
+/// [`union_welded`] leaving out the holes thinner than `sliver` (their mean width, in metres):
+/// pieces of one cast material that meet along a curve are cut into chords differently, which
+/// leaves a gap of a few millimetres that nobody built.
+pub fn union_welded_with<'a>(
+    shapes: impl IntoIterator<Item = &'a MultiPolygon<f64>>,
+    sliver: f64,
+) -> MultiPolygon<f64> {
     let polys: Vec<Polygon<f64>> = shapes
         .into_iter()
         .flat_map(|m| m.0.iter().cloned())
         .collect();
-    drop_slivers(geo::unary_union(
-        snap_to_edges(weld(&polys, WELD), WELD).iter(),
-    ))
+    drop_slivers(
+        geo::unary_union(snap_to_edges(weld(&polys, WELD), WELD).iter()),
+        sliver,
+    )
 }
 
 /// Holes this thin (twice their area over their length round: the mean width, in metres) are
@@ -473,7 +484,7 @@ pub fn union_welded<'a>(
 const SLIVER: f64 = 1e-3;
 
 /// The area without the holes in it that are thinner than [`SLIVER`].
-fn drop_slivers(m: MultiPolygon<f64>) -> MultiPolygon<f64> {
+fn drop_slivers(m: MultiPolygon<f64>, sliver: f64) -> MultiPolygon<f64> {
     use geo::{Euclidean, Length};
     MultiPolygon(
         m.0.into_iter()
@@ -484,7 +495,7 @@ fn drop_slivers(m: MultiPolygon<f64>) -> MultiPolygon<f64> {
                     .filter(|h| {
                         let area = Polygon::new(h.clone(), Vec::new()).unsigned_area();
                         let round = Euclidean.length(h);
-                        round < 1e-12 || 2.0 * area / round >= SLIVER
+                        round < 1e-12 || 2.0 * area / round >= sliver
                     })
                     .collect();
                 Polygon::new(outer, holes)
@@ -840,6 +851,37 @@ fn cut_solids(lb: &Layer, beaters: &[(usize, usize, &Layer)]) -> CutLayer {
 
 #[cfg(test)]
 mod tests {
+    /// A gap of a few millimetres between pieces of cast concrete is left out where asked, and
+    /// drawn where it is not.
+    #[test]
+    fn a_thin_gap_is_left_out_only_above_the_given_width() {
+        let ring = |w: f64| {
+            let hole = geo::LineString::from(vec![
+                (0.4, 0.4),
+                (0.6, 0.4),
+                (0.6, 0.4 + w),
+                (0.4, 0.4 + w),
+                (0.4, 0.4),
+            ]);
+            MultiPolygon(vec![Polygon::new(
+                geo::LineString::from(vec![
+                    (0.0, 0.0),
+                    (1.0, 0.0),
+                    (1.0, 1.0),
+                    (0.0, 1.0),
+                    (0.0, 0.0),
+                ]),
+                vec![hole],
+            )])
+        };
+        let gap = ring(0.0025);
+        let holes = |m: &MultiPolygon<f64>| m.0.iter().map(|p| p.interiors().len()).sum::<usize>();
+        assert_eq!(holes(&union_welded_with([&gap], 1e-3)), 1);
+        assert_eq!(holes(&union_welded_with([&gap], 4e-3)), 0);
+        let room = ring(0.05);
+        assert_eq!(holes(&union_welded_with([&room], 4e-3)), 1);
+    }
+
     /// A piece whose corner lies a hair off the edge of another piece it touches (a body cut in
     /// parts along a slope) is united with it: one polygon, no line along the joint.
     #[test]
