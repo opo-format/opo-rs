@@ -1137,6 +1137,19 @@ pub fn write_scene_with_areas(
                     measured.net_footprint_area = None;
                     measured.overrides.push(("NetVolume", f64::NAN));
                 }
+                // The body of the scene element is its layers: a roof or slab with more
+                // parts (a parapet, an upstand) has a gross volume that they add to. What the
+                // openings took from the layers is taken from the gross volume.
+                let layers_whole: f64 = f
+                    .object
+                    .layer_parts(options.lod)?
+                    .iter()
+                    .map(|p| p.body.volume())
+                    .sum();
+                let net = match (net, measured.gross_volume) {
+                    (Some(n), Some(g)) if layers_whole > 0.0 => Some(g - (layers_whole - n)),
+                    (n, _) => n,
+                };
                 if let Some(net) = net
                     && (measured.gross_volume.unwrap_or(net) - net).abs() > 1e-12
                 {
