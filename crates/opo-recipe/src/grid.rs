@@ -4128,4 +4128,64 @@ mod tests {
         .unwrap();
         assert!((start[1] - 0.2).abs() < 1e-9, "{start:?}");
     }
+
+    /// A box of `w` by `d` metres (depth along `axis`) round the point `c`, as four corners.
+    fn plan_box(c: [f64; 2], axis: [f64; 2], w: f64, d: f64) -> [[f64; 2]; 4] {
+        let side = [-axis[1], axis[0]];
+        let at = |a: f64, b: f64| {
+            [
+                c[0] + axis[0] * a * d / 2.0 + side[0] * b * w / 2.0,
+                c[1] + axis[1] * a * d / 2.0 + side[1] * b * w / 2.0,
+            ]
+        };
+        [at(-1.0, -1.0), at(1.0, -1.0), at(1.0, 1.0), at(-1.0, 1.0)]
+    }
+
+    fn boxes_apart(a: &[[f64; 2]; 4], b: &[[f64; 2]; 4]) -> bool {
+        // Separating axis test on the edge normals of both boxes.
+        [a, b].iter().any(|bx| {
+            (0..2).any(|k| {
+                let e = [bx[k + 1][0] - bx[k][0], bx[k + 1][1] - bx[k][1]];
+                let n = [-e[1], e[0]];
+                let range = |q: &[[f64; 2]; 4]| {
+                    q.iter()
+                        .map(|p| p[0] * n[0] + p[1] * n[1])
+                        .fold((f64::MAX, f64::MIN), |(lo, hi), x| (lo.min(x), hi.max(x)))
+                };
+                let (ra, rb) = (range(a), range(b));
+                ra.1 < rb.0 - 1e-9 || rb.1 < ra.0 - 1e-9
+            })
+        })
+    }
+
+    #[test]
+    fn moved_supports_of_both_runs_at_a_corner_do_not_meet_when_the_clearance_covers_their_size() {
+        // Supports 0.05 wide and 0.15 deep, 0.3 behind their run; the clearance is that
+        // distance plus the diagonal of the box, as a caller should give it.
+        let (w, d, a) = (0.05f64, 0.15f64, 0.3f64);
+        let c = a + w.hypot(d);
+        let rule = format!(
+            r#"direction: "upright", layout: {{pattern: [{{size: 1.5}}], distribution: "max_spacing"}}, ends: true, offset_across: {a}, corner_clearance: {c}"#
+        );
+        for deg in [60.0, 90.0, 120.0] {
+            let v = corner_supports(deg, 3.0, &rule);
+            let Some(Value::List(l)) = field(&v, "supports") else {
+                panic!()
+            };
+            let boxed = |run: f64, last: bool| {
+                let mut it = l
+                    .iter()
+                    .filter(|x| field(x, "run").and_then(num) == Some(run));
+                let x = if last { it.last() } else { it.next() }.unwrap();
+                let path = field(x, "path").unwrap();
+                let p0 = match path {
+                    Value::List(p) => point(&p[0]).unwrap(),
+                    _ => panic!(),
+                };
+                let axis = point(field(x, "depth_axis").unwrap()).unwrap();
+                plan_box([p0[0], p0[1]], [axis[0], axis[1]], w, d)
+            };
+            assert!(boxes_apart(&boxed(0.0, true), &boxed(1.0, false)), "{deg}");
+        }
+    }
 }
