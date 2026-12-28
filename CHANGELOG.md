@@ -6,16 +6,6 @@ The rules for what is listed and when it may break are in [BREAKING-CHANGES.md](
 
 For a longer walk through a move, see [upgrading-the-engine.md](https://github.com/opo-format/opo/blob/main/docs/applications/upgrading-the-engine.md) in the standard.
 
-## Unreleased
-
-- `opo_ifc::Member` and `Free::with_members` (opo-rs#548): a stair made of several pieces is written as one `IfcStair`. Give the stair object its flights (`Member::Flight`: another evaluated object at a place, turned and raised) and its flat landings (`Member::Landing`: plain solids, no evaluated object needed); the writer makes one `IfcStairFlight` for each flight and one `IfcSlab` (`LANDING`) for each landing, all aggregated (`IfcRelAggregates`) to the one stair, and the rails of the flights join one handrail. Without members nothing changes.
-- `opo scene` plan: a stair that arrives at this floor (`"plan": "above"`) is not drawn where it lies under the floor slab, only where it is seen through the slab's openings; the edges of the openings are hidden where the flight going up covers them.
-
-- Elevations and sections: a body of up to 5000 convex pieces (a curved wall with five or more openings) is joined into one surface before its edges are drawn, where it was 400. Beyond that (the tool warns) its loose faces broke the rims of the holes and left a slanted seam line across them.
-
-- A wall along an arc can have a top face (proposal 0024): one plane in plan, in the frame of the start of the path (the exact tangent there), cuts the wall as it cuts a straight one. The solid, its volume and each layer's volume and section follow the plane. Before, the wall kept its flat top and said so. The exact cut of a curved wall by such a plane is a closed form (an upright section pushed along the slope is read as a plane by the surface cut).
-- `opo section --ground Z`: an elevation or section leaves out the lines below the ground height Z (a stair pit under the floor). The depth map for hidden lines is twice as fine, so rims of round windows seen at an angle are less ragged.
-
 ## 0.6.6
 
 Added and fixed only; nothing breaks a build. Go from any 0.6.x to this version by changing the version number.
@@ -30,6 +20,8 @@ Added and fixed only; nothing breaks a build. Go from any 0.6.x to this version 
 - **IFC.** An instance gets its own IFC properties from the project (0070, #525). Objects hosted in two walls at a corner (0072, #530). Material density and colour carry `source` and `status` (0071, #523).
 - **Audit.** `opo audit --floor` cuts the slab openings and checks the headroom (#538). `opo audit --pairs` tests a pairwise set of option combinations (#531). A floating-part warning says how far the nearest groups are apart (#539). Scenes honour a refusal and the wall's curvature (0073, #529).
 - **Stairs, slabs, supports.** The first-floor slab takes the stair's own cut (0068, #545); applications resolve the slab cuts of a scene themselves (#535); scenes cut slabs by automatic, edited or no cut (0068, draft, #517). Supports keep clear of the next run at a corner (0030 section 3, #542).
+- **Curved walls (#552).** A wall along an arc can have a top face (proposal 0024): one plane in plan cuts it as it cuts a straight wall, so a curved wall can be cut by a sloping top. Solid, volume and each layer's volume and section follow the plane. Before, the wall kept its flat top and said so.
+- **Stairs in IFC (#548, #554).** `opo_ifc::Member` and `Free::with_members`: a stair given as several pieces (flights and flat landings) is written as one `IfcStair`. Without members nothing changes.
 - **Engine and check.** `host.radius`, `face_front_radius`, `face_back_radius` (proposal 0073, #524). Old names of a setting keep working (proposal 0074, #527). An instance leaves out the nested object's void (0067, draft, #472). Corner objects refuse a missing `hosts2` and an opening past the far end (#536). `opo check` refuses default ratings and statuses and says when an instance replaces a value (0070, #533).
 
 **Fixes.**
