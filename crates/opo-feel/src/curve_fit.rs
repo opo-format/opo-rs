@@ -369,8 +369,7 @@ mod tests {
                     }
                     Piece::Arc(a) => {
                         let th = if end { a.sweep } else { 0.0 };
-                        let d = add(scale(a.e1, -th.sin()), scale(a.e2, th.cos()));
-                        d
+                        add(scale(a.e1, -th.sin()), scale(a.e2, th.cos()))
                     }
                     Piece::Spline(_) => unreachable!(),
                 };
