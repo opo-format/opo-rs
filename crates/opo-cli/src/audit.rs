@@ -2252,6 +2252,86 @@ fn check_lines(
     Ok(())
 }
 
+/// Compare what the section of an object cuts with what its 3D cuts at the same plane, across
+/// x and across y at a quarter, the middle and three quarters of the way, at each level of
+/// detail (a report: warnings). `section-lacks-3d-cut` where the 3D cuts 1 cm2 or more that the
+/// section leaves out (the level-of-detail table hides a category in sections, or the section
+/// is derived from a simpler model), `section-cut-without-3d` where the section cuts more than
+/// the 3D. An object with no section of its own is counted once as `section-from-3d`.
+fn check_sections(
+    built: &Path,
+    id: &str,
+    obj: &opo_engine::Object,
+    report: &mut impl FnMut((bool, Value)),
+) -> Result<(), String> {
+    let root = built
+        .parent()
+        .and_then(Path::parent)
+        .ok_or("no build root")?
+        .to_path_buf();
+    let resolver = opo_check::DirResolver {
+        prefix: "opo-format.org/".into(),
+        root,
+    };
+    let def = opo_check::load_type(&built.join(id))?;
+    for (variant, values) in variants(obj) {
+        for lod in ["low", "medium", "high"] {
+            let base = json!({ "id": id, "variant": variant, "lod": lod });
+            let section = [format!("section.{lod}"), "section".to_string()]
+                .into_iter()
+                .find(|e| def.representation(e).is_some());
+            let Some(section) = section else {
+                if variant == "default" && lod == "low" {
+                    let mut f = base.clone();
+                    f["kind"] = json!("section-from-3d");
+                    report((false, f));
+                }
+                continue;
+            };
+            let input = opo_recipe::Input::new().with_values(values.clone());
+            let Ok(ev) = opo_recipe::run(&def, &input, &resolver) else {
+                continue;
+            };
+            for axis in ['x', 'y'] {
+                for fraction in [0.25, 0.5, 0.75] {
+                    let cut = match opo_render::section_cut(
+                        &def,
+                        &ev,
+                        &format!("model.{lod}"),
+                        &section,
+                        axis,
+                        fraction,
+                    ) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            let mut f = base.clone();
+                            f["kind"] = json!("section-cut-error");
+                            f["message"] = json!(e.to_string());
+                            report((true, f));
+                            continue;
+                        }
+                    };
+                    for (kind, m2) in [
+                        ("section-lacks-3d-cut", cut.missing_m2),
+                        ("section-cut-without-3d", cut.extra_m2),
+                    ] {
+                        if m2 >= 1e-4 {
+                            let mut f = base.clone();
+                            f["kind"] = json!(kind);
+                            f["axis"] = json!(axis.to_string());
+                            f["fraction"] = json!(fraction);
+                            f["area_m2"] = json!(m2);
+                            f["model_m2"] = json!(cut.model_m2);
+                            report((false, f));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Whether the object has an elevation drawing for `lod`: an `elevation` of every level, or
 /// one for that level.
 fn has_drawing(def: &opo_model::TypeDefinition, context: opo_model::Context, lod: Lod) -> bool {
@@ -2667,6 +2747,8 @@ pub struct Checks {
     pub drawings: bool,
     /// Compare the lines of each elevation with the edges of the 3D.
     pub lines: bool,
+    /// Compare the cut of each section with the 3D's cut.
+    pub sections: bool,
 }
 
 /// Audit the built objects under `root/library/objects` (all, or those named).
@@ -2689,6 +2771,7 @@ pub fn run(
         pairs,
         drawings,
         lines,
+        sections,
     } = checks;
     let use_known = known.is_some();
     let known = match known {
@@ -2734,6 +2817,12 @@ pub fn run(
             .map_err(|e| format!("{id}: {e}"))?;
         let (mut refused, mut audited_variants) = (0_usize, 0_usize);
         let mut default_sig = None;
+        if sections && let Err(e) = check_sections(&built, id, &obj, &mut report) {
+            report((
+                true,
+                json!({ "kind": "section-cut-error", "id": id, "message": e }),
+            ));
+        }
         if lines && let Err(e) = check_lines(&built, id, &obj, &mut report) {
             report((
                 true,
