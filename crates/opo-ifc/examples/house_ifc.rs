@@ -47,10 +47,86 @@ fn ring(v: &Value) -> Vec<[f64; 2]> {
         .unwrap_or_default()
 }
 
+/// A slab that names the objects that open it (`opened_by`: places in `free`, from 0) gets
+/// the stair's own cut (proposal 0068): the engine's `resolve_slab_cuts` runs on a small scene
+/// of the slab and its openers, and the holes it finds are written into the slab's `holes`.
+fn cut_slabs(house: &mut Value, build: &std::path::Path) {
+    let free = house["free"].as_array().cloned().unwrap_or_default();
+    let storeys = house["storeys"].as_array().cloned().unwrap_or_default();
+    for (i, slab) in free.iter().enumerate() {
+        let Some(openers) = slab.get("opened_by").and_then(Value::as_array) else {
+            continue;
+        };
+        let level = |e: &Value| {
+            e.get("level")
+                .and_then(Value::as_f64)
+                .unwrap_or_else(|| storeys[index(e, "storey")]["elevation"].as_f64().unwrap())
+        };
+        let mut objects = Vec::new();
+        let mut opened_by = Vec::new();
+        for (n, o) in openers.iter().filter_map(Value::as_u64).enumerate() {
+            let e = &free[o as usize];
+            let mut object = serde_json::json!({
+                "folder": e["folder"], "values": e.get("values").cloned().unwrap_or_default(),
+                "at": e["at"], "angle": e.get("rotation").cloned().unwrap_or(0.0.into()),
+                "elevation": 0.0,
+                "slab_cut": {"upper": {"mode": "auto"}},
+            });
+            if let Some(extra) = e.get("slab_cut") {
+                object["slab_cut"] = extra.clone();
+            }
+            objects.push(object);
+            opened_by.push(serde_json::json!({"object": n, "level": "upper"}));
+        }
+        let mut scene = serde_json::json!({
+            "root": build,
+            "elements": [{"folder": slab["folder"], "inputs": slab["inputs"], "opened_by": opened_by}],
+            "objects": objects,
+            "context": {"level_elevation": level(&free[openers[0].as_u64().unwrap() as usize]), "level_height": 3.0},
+        });
+        let cuts = opo_engine::resolve_slab_cuts(&mut scene).unwrap_or_else(|e| panic!("{e}"));
+        for w in &cuts.warnings {
+            eprintln!("warning: {w}");
+        }
+        let holes = scene["elements"][0]["inputs"]["holes"].clone();
+        house["free"][i]["inputs"]["holes"] = holes.clone();
+        // The same holes as plain rings (straight edges), for the rooms and for the pictures.
+        let rings: Vec<Value> = holes
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|h| {
+                let mut pts = vec![h["start"].clone()];
+                for seg in h["segments"].as_array().into_iter().flatten() {
+                    pts.push(seg["line"]["to"].clone());
+                }
+                pts.pop();
+                Value::Array(pts)
+            })
+            .collect();
+        if let Some(first) = rings.first() {
+            house["free"][i]["opening"] = first.clone();
+        }
+        // A room that names the slab (`opening_of`) leaves out the same holes.
+        for room in house["rooms"].as_array_mut().into_iter().flatten() {
+            if room.get("opening_of").and_then(Value::as_u64) != Some(i as u64) {
+                continue;
+            }
+            let rings = rings.clone();
+            room["holes"] = Value::Array(rings);
+        }
+    }
+}
+
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let build = PathBuf::from(&a[0]);
-    let house: Value = serde_json::from_str(&std::fs::read_to_string(&a[1]).unwrap()).unwrap();
+    let mut house: Value = serde_json::from_str(&std::fs::read_to_string(&a[1]).unwrap()).unwrap();
+    cut_slabs(&mut house, &build);
+    // OPO_RESOLVED_HOUSE=FILE writes the house with its slab cuts worked out, for the pictures.
+    if let Some(path) = std::env::var_os("OPO_RESOLVED_HOUSE") {
+        std::fs::write(path, serde_json::to_string_pretty(&house).unwrap()).unwrap();
+    }
     let lib = Library::new(&build);
     // Each object type is read once, however many times the building uses it.
     let loaded = std::cell::RefCell::new(std::collections::HashMap::<String, Object>::new());

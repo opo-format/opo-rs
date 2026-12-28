@@ -16,11 +16,15 @@ use std::path::Path;
 use opo_model::{Lod, PartCategory, TypeDefinition};
 pub use opo_recipe::cuts;
 mod areas;
+mod host_top;
 mod roof_frame;
+pub mod slab_cut;
 pub use roof_frame::{RoofFace, RoofFrame, roof_frame};
+pub use slab_cut::{ElementCut, SlabCuts, resolve_slab_cuts};
 mod elements;
 mod shaped;
 pub use elements::{CutPart, SceneElement, merge_by_layer, merge_by_material};
+pub use opo_feel::curve_fit::{Fit, fit_arcs, fit_nurbs};
 pub use opo_recipe::FlatSolids;
 pub use opo_recipe::Renamed;
 pub use opo_recipe::aliases::ReadValues;
@@ -1461,12 +1465,28 @@ impl Evaluated<'_> {
     /// The opening this object cuts in its host, as one exact solid, or `None` if it cuts
     /// none.
     pub fn void(&self) -> Result<Option<Body>, Error> {
+        self.void_of("void")
+    }
+
+    /// The opening this object cuts in its second wall (proposal 0072), written in the
+    /// object's own frame, or `None` if it has none.
+    pub fn void2(&self) -> Result<Option<Body>, Error> {
+        self.void_of("void2")
+    }
+
+    fn void_of(&self, key: &str) -> Result<Option<Body>, Error> {
         let step = self
             .object
             .def
             .host
             .as_ref()
-            .and_then(|h| h.void.as_ref())
+            .and_then(|h| {
+                if key == "void" {
+                    h.void.as_ref()
+                } else {
+                    h.extra.get(key)
+                }
+            })
             .and_then(|v| v.get("geometry"))
             .and_then(Json::as_str);
         let Some(step) = step else { return Ok(None) };
@@ -1687,6 +1707,40 @@ impl Evaluated<'_> {
     }
 }
 
+/// What an object hosted in two walls at a corner is evaluated with (proposal 0072).
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct CornerHosts {
+    /// The corner of the two walls, in plan.
+    pub corner: opo_recipe::corner::Corner,
+    /// The host map to pass to [`Object::evaluate`]: wall 1's values seen from the side the
+    /// object faces, measured from the zero point (the facing face is at `y = 0`), with
+    /// `host2` (the same for wall 2) and `corner` (`angle` in degrees, below 180 an outside
+    /// corner) inside it.
+    pub host: Map<String, Json>,
+}
+
+/// The values for an object hosted in `wall1` and `wall2`, which meet at a corner. `others`
+/// are the other walls of the scene (a third wall at the corner is refused). Refused, with a
+/// message, as [`opo_recipe::corner::find`] says.
+pub fn corner_hosts(
+    wall1: &Evaluated,
+    wall2: &Evaluated,
+    others: &[&Evaluated],
+) -> Result<CornerHosts, Error> {
+    let plan = |w: &Evaluated| opo_recipe::joins::WallPlan::from_evaluation(&w.ev).map_err(err);
+    let (p1, p2) = (plan(wall1)?, plan(wall2)?);
+    let others: Vec<opo_recipe::joins::WallPlan> =
+        others.iter().map(|w| plan(w)).collect::<Result<_, _>>()?;
+    let refs: Vec<&opo_recipe::joins::WallPlan> = others.iter().collect();
+    let h1 = wall1.provides()?;
+    let facing_back = h1.get("exterior").and_then(Json::as_str) == Some("back");
+    let corner = opo_recipe::corner::find(&p1, &p2, facing_back, &refs).map_err(err)?;
+    let h2 = wall2.provides()?;
+    let host = opo_recipe::corner::hosts(&h1, &h2, &corner, facing_back);
+    Ok(CornerHosts { corner, host })
+}
+
 /// A wall of a scene after joining, with the openings of its hosted objects cut out.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[non_exhaustive]
@@ -1884,6 +1938,9 @@ pub struct SceneObject {
     pub plan_cut: Vec<Part>,
     /// The opening it cuts in its wall, placed (already cut from the wall's body).
     pub void: Option<Body>,
+    /// The opening it cuts in its second wall, placed (already cut from that wall's body), for
+    /// an object hosted in two walls (proposal 0072).
+    pub void2: Option<Body>,
     /// What could not be done for it (a window across the ridge, for example).
     pub warnings: Vec<String>,
 }
@@ -2018,6 +2075,10 @@ pub struct Placement<'a, 'b> {
     /// The straight width of the opening in a wall along an arc (its chord; proposal 0013
     /// §4). `None`: the width of the object's void along x. Straight walls ignore it.
     pub width: Option<f64>,
+    /// A second wall that meets the first at a corner (proposal 0072): the object is hosted in
+    /// both, always at the corner (`at` is not used), and cuts the second wall with its
+    /// `void2`. See [`corner_hosts`].
+    pub wall2: Option<usize>,
 }
 
 impl<'a, 'b> Placement<'a, 'b> {
@@ -2031,7 +2092,15 @@ impl<'a, 'b> Placement<'a, 'b> {
             height: 0.0,
             offset: 0.0,
             width: None,
+            wall2: None,
         }
+    }
+
+    /// Host the object in a second wall that meets the first at a corner (proposal 0072).
+    #[must_use]
+    pub fn with_second_wall(mut self, wall2: usize) -> Self {
+        self.wall2 = Some(wall2);
+        self
     }
 
     /// Height of the object's z = 0 above the wall's bottom.
@@ -2298,6 +2367,44 @@ fn bent_body(
     })
 }
 
+/// The cutter of the top face of a wall along an arc: a prism that covers the polyline of its
+/// path, widened by the wall's thickness (see `face_cutter`).
+fn arc_face_cutter(
+    plan: &opo_recipe::joins::WallPlan,
+    face: &opo_recipe::top_line::Face,
+    base: f64,
+    reach: f64,
+) -> Option<Body> {
+    let wide = plan.thickness + plan.left.abs() + 0.1;
+    let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+    for p in &plan.path {
+        lo = [lo[0].min(p[0] - wide), lo[1].min(p[1] - wide)];
+        hi = [hi[0].max(p[0] + wide), hi[1].max(p[1] + wide)];
+    }
+    let rect = opo_recipe::MultiPolygon(vec![opo_recipe::Polygon::new(
+        opo_recipe::LineString::from(vec![
+            (lo[0], lo[1]),
+            (hi[0], lo[1]),
+            (hi[0], hi[1]),
+            (lo[0], hi[1]),
+        ]),
+        vec![],
+    )]);
+    face_cutter(plan, face, &rect, base, reach)
+}
+
+/// The frame of a wall's top face (proposal 0024): the start of its path and the unit direction
+/// of the path there. A path with arcs has its exact tangent, not that of its polyline.
+fn face_frame(plan: &opo_recipe::joins::WallPlan) -> ([f64; 2], [f64; 2]) {
+    match &plan.curve {
+        Some(c) => {
+            let (p, t) = (c.point_at(0.0), c.tangent_at(0.0));
+            ([p[0], p[1]], [t[0], t[1]])
+        }
+        None => (plan.path[0], opo_recipe::joins::point_at(&plan.path, 0.0).1),
+    }
+}
+
 /// The solid above the top face of a wall (proposal 0024), to be cut from the wall: a prism that
 /// covers the wall's plan shape, its underside the plane, its top higher than the wall can be.
 /// `base` is the wall's base, `reach` the height above it of the highest point the wall can
@@ -2309,8 +2416,7 @@ fn face_cutter(
     base: f64,
     reach: f64,
 ) -> Option<Body> {
-    let p0 = plan.path[0];
-    let u = opo_recipe::joins::point_at(&plan.path, 0.0).1;
+    let (p0, u) = face_frame(plan);
     let n = [-u[1], u[0]];
     let mut b = [
         f64::INFINITY,
@@ -2411,11 +2517,39 @@ fn bottom_line_gaps(
     strips(plan, &line.above(level, s0, s1), shape)
 }
 
+/// The stretch of a wall's path an opening covers, from its start to its end, for the notes
+/// about openings that reach past the top line, the top face or the bottom line. On a straight
+/// leg that is the opening's own extent along the path; in a wall along an arc it is the stretch
+/// between the two ends of its chord. `bounds` is the opening's box in the scene, `o` and `d`
+/// the origin and direction of its frame.
+fn opening_span(
+    chord: &Option<opo_recipe::chord::Chord>,
+    plan: &opo_recipe::joins::WallPlan,
+    at: f64,
+    (lo, hi): ([f64; 3], [f64; 3]),
+    o: [f64; 2],
+    d: [f64; 2],
+) -> Result<(f64, f64), Error> {
+    if let (Some(c), Some(curve)) = (chord, &plan.curve) {
+        let u = opo_recipe::chord::half_span(curve, at, c.width).map_err(err)?;
+        return Ok((at - u, at + u));
+    }
+    Ok([lo[0], hi[0]]
+        .iter()
+        .flat_map(|x| [lo[1], hi[1]].map(|y| at + (x - o[0]) * d[0] + (y - o[1]) * d[1]))
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), v| {
+            (a.min(v), b.max(v))
+        }))
+}
+
 /// The height of the top face above the wall's base at a point of the plan. The face is one
 /// plane, in the frame of the first leg of the path (proposal 0024).
-fn face_at_point(path: &[[f64; 2]], face: &opo_recipe::top_line::Face, at: [f64; 2]) -> f64 {
-    let p0 = path[0];
-    let u = opo_recipe::joins::point_at(path, 0.0).1;
+fn face_at_point(
+    plan: &opo_recipe::joins::WallPlan,
+    face: &opo_recipe::top_line::Face,
+    at: [f64; 2],
+) -> f64 {
+    let (p0, u) = face_frame(plan);
     let (dx, dy) = (at[0] - p0[0], at[1] - p0[1]);
     face.at(dx * u[0] + dy * u[1], -dx * u[1] + dy * u[0])
 }
@@ -2427,8 +2561,7 @@ fn face_gaps(
     face: &opo_recipe::top_line::Face,
     level: f64,
 ) -> opo_recipe::MultiPolygon<f64> {
-    let p0 = plan.path[0];
-    let u = opo_recipe::joins::point_at(&plan.path, 0.0).1;
+    let (p0, u) = face_frame(plan);
     let n = [-u[1], u[0]];
     let big = 1e4;
     let corners = [(-big, -big), (big, -big), (big, big), (-big, big)];
@@ -2727,6 +2860,19 @@ pub fn build_scene_with(input: &SceneInput<'_>) -> Result<Scene, Error> {
             let body = outline
                 .extruded(opo_recipe::Plane::Xy, bottom, top)
                 .ok_or_else(|| Error("a wall could not be extruded".into()))?;
+            // A top face (proposal 0024) cuts the wall along an arc as it cuts any wall: one
+            // plane, in the frame of the start of the path. The cutter covers the polyline of the
+            // path, widened by the wall's thickness.
+            let body = match &faces[wi] {
+                Some(f) => match arc_face_cutter(&plans[wi], f, bottom, top - bottom) {
+                    Some(cutter) => Body::Difference {
+                        from: Box::new(body),
+                        minus: vec![cutter],
+                    },
+                    None => body,
+                },
+                None => body,
+            };
             scene_walls.push(SceneWall {
                 body,
                 layers: Vec::new(),
@@ -2885,7 +3031,45 @@ pub fn build_scene_with(input: &SceneInput<'_>) -> Result<Scene, Error> {
             ))
         })?;
         let host = wall.provides()?;
-        let at = p.distance(wall)?;
+        // An object in two walls stands at their corner (proposal 0072).
+        let corner = match p.wall2 {
+            Some(w2) => {
+                let wall2 = walls.get(w2).ok_or_else(|| {
+                    Error(format!(
+                        "an object names wall {w2}, which is not in the scene"
+                    ))
+                })?;
+                if w2 == p.wall {
+                    return Err(Error(
+                        "a corner object needs two different walls: wall and wall2 are the same"
+                            .into(),
+                    ));
+                }
+                let def = p.object.object().definition();
+                if !def
+                    .host
+                    .as_ref()
+                    .is_some_and(|h| h.extra.contains_key("hosts2"))
+                {
+                    return Err(Error(format!(
+                        "`{}` cannot stand in two walls: it does not declare `hosts2`",
+                        def.object.id
+                    )));
+                }
+                let others: Vec<&Evaluated> = walls
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| *i != p.wall && *i != w2)
+                    .map(|(_, w)| *w)
+                    .collect();
+                Some(corner_hosts(wall, wall2, &others)?.corner)
+            }
+            None => None,
+        };
+        let at = match &corner {
+            Some(c) => c.at,
+            None => p.distance(wall)?,
+        };
         let (wall_front, wall_back) = (
             plans[p.wall].left,
             plans[p.wall].left - plans[p.wall].thickness,
@@ -2916,10 +3100,16 @@ pub fn build_scene_with(input: &SceneInput<'_>) -> Result<Scene, Error> {
             Some(c) => opo_recipe::chord::on_chord_plane(&host, c),
             None => host,
         };
-        let seat = p.object.seat(&host) + p.offset;
-        let (o, d) = match &chord {
-            Some(c) => (c.middle, c.direction),
-            None => opo_recipe::joins::point_at(&plans[p.wall].path, at),
+        // At a corner the object's origin is the zero point, on the facing face: no seat.
+        let seat = if corner.is_some() {
+            p.offset
+        } else {
+            p.object.seat(&host) + p.offset
+        };
+        let (o, d) = match (&corner, &chord) {
+            (Some(c), _) => (c.origin, c.x),
+            (None, Some(c)) => (c.middle, c.direction),
+            (None, None) => opo_recipe::joins::point_at(&plans[p.wall].path, at),
         };
         let place = move |q: [f64; 3]| {
             let y = q[1] + seat;
@@ -2936,15 +3126,10 @@ pub fn build_scene_with(input: &SceneInput<'_>) -> Result<Scene, Error> {
         });
         // An opening that reaches past the top line is cut off there (proposal 0019).
         if let (Some(t), Some(void)) = (&top_lines[p.wall], &placed_void)
-            && chord.is_none()
+            && corner.is_none()
             && let Some((lo, hi)) = opo_recipe::chord::bounds(void)
         {
-            let along = [lo[0], hi[0]]
-                .iter()
-                .flat_map(|x| [lo[1], hi[1]].map(|y| at + (x - o[0]) * d[0] + (y - o[1]) * d[1]))
-                .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), v| {
-                    (a.min(v), b.max(v))
-                });
+            let along = opening_span(&chord, &plans[p.wall], at, (lo, hi), o, d)?;
             let base = num(wall, "bottom")?;
             let line = base + t.min_between(along.0, along.1);
             if hi[2] > line + 1e-9 {
@@ -2957,16 +3142,11 @@ pub fn build_scene_with(input: &SceneInput<'_>) -> Result<Scene, Error> {
         // An opening that reaches past the face, or below the bottom line, is cut off there
         // (proposal 0024).
         if (faces[p.wall].is_some() || bottom_lines[p.wall].is_some())
-            && chord.is_none()
+            && corner.is_none()
             && let Some(void) = &placed_void
             && let Some((lo, hi)) = opo_recipe::chord::bounds(void)
         {
-            let along = [lo[0], hi[0]]
-                .iter()
-                .flat_map(|x| [lo[1], hi[1]].map(|y| at + (x - o[0]) * d[0] + (y - o[1]) * d[1]))
-                .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), v| {
-                    (a.min(v), b.max(v))
-                });
+            let along = opening_span(&chord, &plans[p.wall], at, (lo, hi), o, d)?;
             let base = num(wall, "bottom")?;
             if let Some(f) = &faces[p.wall] {
                 let (left, right) = (
@@ -2979,7 +3159,7 @@ pub fn build_scene_with(input: &SceneInput<'_>) -> Result<Scene, Error> {
                         let (pt, dir) = opo_recipe::joins::point_at(&plans[p.wall].path, *s);
                         [left, right].map(|n| {
                             let at = [pt[0] - dir[1] * n, pt[1] + dir[0] * n];
-                            base + face_at_point(&plans[p.wall].path, f, at)
+                            base + face_at_point(&plans[p.wall], f, at)
                         })
                     })
                     .fold(f64::INFINITY, f64::min);
@@ -3002,7 +3182,7 @@ pub fn build_scene_with(input: &SceneInput<'_>) -> Result<Scene, Error> {
         }
         // An opening that does not fit in its wall: above the top of a flat wall, below its
         // bottom, or past an end of its path. It is cut as given; the note says so.
-        if let (Some(void), None) = (&placed_void, &chord)
+        if let (Some(void), None, None) = (&placed_void, &chord, &corner)
             && let Some((lo, hi)) = opo_recipe::chord::bounds(void)
         {
             let plan = &plans[p.wall];
@@ -3149,7 +3329,107 @@ pub fn build_scene_with(input: &SceneInput<'_>) -> Result<Scene, Error> {
                     }
                     None => {}
                 }
-                opening = Some((p.wall, foot, o, d));
+                if corner.is_none() {
+                    opening = Some((p.wall, foot, o, d));
+                }
+            }
+        }
+        let mut placed_void2: Option<Body> = None;
+        // The second wall of a corner object is cut by `void2`, written in the object's own
+        // frame and placed like the first void (proposal 0072).
+        if let Some(w2) = p.wall2
+            && corner.is_some()
+            && let Some(v2) = p.object.void2()?
+        {
+            if let Some((_, hi1)) = raw_void.as_ref().and_then(opo_recipe::chord::bounds) {
+                let len1 = opo_recipe::corner::length(&plans[p.wall].path);
+                if hi1[0] > len1 + 1e-6 {
+                    return Err(Error(format!(
+                        "a corner object reaches {:.3} m past the far end of wall {}",
+                        hi1[0] - len1,
+                        p.wall
+                    )));
+                }
+            }
+            let placed2 = v2.mapped(&place);
+            let placed2_world = placed2.clone();
+            placed_void2 = Some(placed2.clone());
+            let wall2_cut = &mut scene_walls[w2];
+            wall2_cut.body = cut_from(
+                std::mem::replace(&mut wall2_cut.body, Body::Union { of: Vec::new() }),
+                placed2,
+            );
+            let h = opo_recipe::derive::cut_height(&walls[w2].ev) - lift;
+            let foot2 = opo_recipe::host::void2_footprint(
+                &p.object.object.def,
+                &p.object.ev,
+                o,
+                d,
+                seat,
+                h,
+            )
+            .map_err(err)?;
+            for (area, _) in &mut layer_areas[w2] {
+                *area = opo_recipe::joins::difference_exact(area, &foot2);
+            }
+            // A vertical section across the second wall sees the opening (proposal 0072):
+            // along its path from the corner, through it.
+            if let Some(c) = &corner
+                && let Some((lo, hi)) = opo_recipe::chord::bounds(&placed2_world)
+            {
+                let travel = if c.at2 < 1e-9 {
+                    c.x2
+                } else {
+                    [-c.x2[0], -c.x2[1]]
+                };
+                let along = [lo[0], hi[0]]
+                    .iter()
+                    .flat_map(|x| {
+                        [lo[1], hi[1]].map(|y| {
+                            c.at2 + (x - c.meeting[0]) * travel[0] + (y - c.meeting[1]) * travel[1]
+                        })
+                    })
+                    .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), v| {
+                        (a.min(v), b.max(v))
+                    });
+                // An opening that reaches past the far end of a wall is refused, not cut off.
+                let len2 = opo_recipe::corner::length(&plans[w2].path);
+                let past = if c.at2 < 1e-9 {
+                    along.1 - len2
+                } else {
+                    -along.0
+                };
+                if past > 1e-6 {
+                    return Err(Error(format!(
+                        "a corner object reaches {past:.3} m past the far end of wall {w2}"
+                    )));
+                }
+                section_voids[w2].push((
+                    [along.0, along.1],
+                    opo_recipe::wrap::SectionVoid {
+                        z: [lo[2], hi[2]],
+                        frame: None,
+                        across: None,
+                        outline: opo_recipe::wrap::void_outline(
+                            &placed2_world,
+                            c.meeting,
+                            travel,
+                            c.at2,
+                        ),
+                        notch: false,
+                    },
+                ));
+            }
+            if let Some((lo, hi)) = opo_recipe::chord::bounds(&v2) {
+                push_void(
+                    &mut void_boxes,
+                    &mut through,
+                    w2,
+                    &foot2,
+                    (o, d),
+                    lo[2] + lift,
+                    hi[2] + lift,
+                );
             }
         }
         let mut parts: Vec<Part> = p
@@ -3273,7 +3553,11 @@ pub fn build_scene_with(input: &SceneInput<'_>) -> Result<Scene, Error> {
                     along,
                     opo_recipe::wrap::SectionVoid {
                         z: [lo[2] + lift, hi[2] + lift],
-                        frame: if is_main { frame } else { None },
+                        frame: if is_main && corner.is_none() {
+                            frame
+                        } else {
+                            None
+                        },
                         across: (!through).then_some(across),
                         outline: opo_recipe::wrap::void_outline(&solid.mapped(&place), o, d, at),
                         notch: !is_main,
@@ -3310,6 +3594,7 @@ pub fn build_scene_with(input: &SceneInput<'_>) -> Result<Scene, Error> {
             symbols,
             plan_cut,
             void: placed_void,
+            void2: placed_void2,
             warnings: Vec::new(),
         });
     }
@@ -3399,6 +3684,7 @@ pub fn build_scene_with(input: &SceneInput<'_>) -> Result<Scene, Error> {
             *a = p;
         }
     }
+    let joined_arc: Vec<bool> = arc_joins.iter().map(|a| a.is_some()).collect();
     for (i, (w, areas)) in scene_walls.iter_mut().zip(layer_areas).enumerate() {
         if let Some(curve) = &plans[i].curve {
             let plan = &plans[i];
@@ -3495,6 +3781,66 @@ pub fn build_scene_with(input: &SceneInput<'_>) -> Result<Scene, Error> {
                 (area, m)
             })
             .collect();
+    }
+    // A wall along an arc that is cut (by a top face, proposal 0024, or by openings that do not go
+    // through its whole height): each layer is the wall's layer cut by the same solids as the
+    // wall, so that sections show the wall above and below a window and under a sloping top, and
+    // each layer has its volume.
+    for (i, sw) in scene_walls.iter_mut().enumerate() {
+        if plans[i].curve.is_none() || joined_arc[i] || !sw.cut.is_empty() {
+            continue;
+        }
+        let Body::Difference { minus, .. } = &sw.body else {
+            continue;
+        };
+        if minus.is_empty() {
+            continue;
+        }
+        let minus = minus.clone();
+        let (Some(bottom), Some(top)) = (
+            walls[i].value("bottom").ok().and_then(|v| v.as_f64()),
+            walls[i].value("top").ok().and_then(|v| v.as_f64()),
+        ) else {
+            continue;
+        };
+        let mut approximate = false;
+        let mut made = Vec::new();
+        for (k, (profile, material)) in sw.layers.iter().enumerate() {
+            let Ok(whole) = exact_layer(walls[i], k) else {
+                made.clear();
+                break;
+            };
+            let Some(layer) = whole.extruded(opo_recipe::Plane::Xy, bottom, top) else {
+                made.clear();
+                break;
+            };
+            let body = minus.iter().cloned().fold(layer, cut_from);
+            // The exact volume, where the engine has one. A layer with an opening that does not
+            // go through the whole height has none yet under a face: it is measured on the arc
+            // drawn as 512 chords (within about 4 parts in a million), and the wall says so.
+            let volume = match opo_recipe::solids::strict_volume(&body) {
+                Ok(v) => v,
+                Err(_) => {
+                    approximate = true;
+                    opo_recipe::solids::strict_volume(&body.faceted(512)).unwrap_or(0.0)
+                }
+            };
+            made.push(CutPart {
+                material: material.clone(),
+                body,
+                volume,
+                footprint: profile.clone(),
+                trimmed: None,
+                layer: k,
+            });
+        }
+        sw.cut = made;
+        if approximate {
+            sw.notes.push(
+                "the volume of a layer of a wall along an arc with an opening that does not go through the whole height under a top face, or with a window, is measured on the arc drawn as 512 chords, not exactly"
+                    .into(),
+            );
+        }
     }
     // Added and subtracted solids (proposal 0047), worked out on the wall as it is after its
     // joins and openings. A solid that is added joins the core layer before the cuts between

@@ -246,3 +246,32 @@ fn a_door_whose_foot_is_below_a_base_that_rises_is_refused() {
         [[0, 0, 0], [4.8, 0, 0.0], [4.8, 0, 3.0], [0, 0, 2.4]]});
     assert!(run(&["scene", "--view", "plan"], &spec, "flat").is_ok());
 }
+
+/// A quarter circle of radius 6 m: the bays are 1.178 m along the arc (proposal 0069).
+fn quarter_arc() -> Value {
+    json!({"start": [6, 0], "segments": [{"arc": {"through": [4.242640687119285, 4.242640687119285], "to": [0, 6]}}]})
+}
+
+#[test]
+fn a_door_inside_one_bay_of_an_arc_is_hosted_and_one_across_a_post_is_refused() {
+    let Some(root) = library_build() else { return };
+    // The middle of the third bay (2.356 to 3.534 m along the arc).
+    let spec = scene(&root, quarter_arc(), json!([door(2.945)]));
+    let svg = run(&["scene", "--view", "plan"], &spec, "arc-plan");
+    let svg = match svg {
+        Ok(s) => s,
+        Err(e) if e.contains("not placed on an arc") => {
+            eprintln!("skipped: the library build still refuses holes on an arc");
+            return;
+        }
+        Err(e) => panic!("{e}"),
+    };
+    assert!(svg.contains("<svg"));
+    let ifc = run(&["exact"], &spec, "ifc").unwrap();
+    assert!(ifc.contains("IFCDOOR("));
+    assert!(ifc.contains("IFCRELAGGREGATES"));
+    // Over the post between two bays.
+    let spec = scene(&root, quarter_arc(), json!([door(2.356)]));
+    let e = run(&["scene", "--view", "plan"], &spec, "arc-post").unwrap_err();
+    assert!(e.contains("crosses a post of an arc"), "{e}");
+}

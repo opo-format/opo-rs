@@ -6,6 +6,45 @@ The rules for what is listed and when it may break are in [BREAKING-CHANGES.md](
 
 For a longer walk through a move, see [upgrading-the-engine.md](https://github.com/opo-format/opo/blob/main/docs/applications/upgrading-the-engine.md) in the standard.
 
+## Unreleased
+
+- IFC: part names for stairs. A part named `Flight 2 Treads`, `Flight 2: Risers`… belongs to flight 2 (the number is what groups); landing parts with one name are one landing, not one for each part. Objects whose parts are named `Flight 1`, `Flight 2`, `Landing`, as before, export as before.
+- `opo_ifc::Hosted::with_leaf_offset(metres)` (opo-rs#550): the IFC writer moves the parts named `Leaf…` or `Sash…` of a door or window across the wall, apart from the frame, the opening and every other part (positive towards the wall's left face as the path runs). Use it to write leaves in the centre, at the exterior side or flush with the frame's face when the model has them elsewhere. Handles and other hardware are not moved; give them their own offset in the model. Default 0: nothing changes.
+
+## 0.6.6
+
+- Walls along an arc (closes #572): the layers are cut by the same solids as the wall. A section through a window (or any opening that does not reach the whole height) shows the wall above and below it, as for a straight wall; before, the layers lost the whole strip of the opening, so the wall above and below the window was missing from sections and layer volumes. The same holds under a top face. EXISTING DRAWINGS CHANGE: sections of curved walls with windows or doors, and the layer volumes of those walls go up, because the strip above and below each opening was left out until now. Example: a wall on an arc (radius 3.16 m, 2.5 rad, 0.216 m thick, 3.6 m high, level top) with one casement window (1.2 m wide, 0.9 m to 2.25 m high): the layers summed to 5.19 m³ before and 5.79 m³ now (6.14 m³ without the window, less 0.36 m³ for the opening). A layer with a partial-height opening is measured on the arc drawn as 512 chords (about 4 parts per million short) and the wall says so; other layers are exact.
+**Curtain walls on arcs, curved glass (proposal 0069, stage 2).** The `grid` has an argument `arc_panels` (`"flat"`, the default, or `"curved"`): with `curved` the cells and the level members on an arc are arcs and the posts stand square to the tangent. Without it the grid is as before.
+- IFC: a stair object whose model parts are named `Flight 1`, `Flight 2`… is written with one `IfcStairFlight` for each number (parts named `Landing…` stay landings, `…rail…` the handrail). Parts without such a name stay one flight, as before.
+- `opo_ifc::Member` and `Free::with_members` (opo-rs#548): a stair made of several pieces is written as one `IfcStair`. Give the stair object its flights (`Member::Flight`: another evaluated object at a place, turned and raised) and its flat landings (`Member::Landing`: plain solids, no evaluated object needed); the writer makes one `IfcStairFlight` for each flight and one `IfcSlab` (`LANDING`) for each landing, all aggregated (`IfcRelAggregates`) to the one stair, and the rails of the flights join one handrail. Without members nothing changes.
+- `opo scene` plan: a stair that arrives at this floor (`"plan": "above"`) is not drawn where it lies under the floor slab, only where it is seen through the slab's openings; the edges of the openings are hidden where the flight going up covers them.
+Added and fixed only; nothing breaks a build. Go from any 0.6.x to this version by changing the version number.
+
+**Quantities of flat roofs with falls and openings change (#544).** A roof layer with falls (`falls_solid`) that an opening cut was measured as a plain difference, so a thin layer (the membrane) lost volume it never had, and the net volume of a drained roof came out about 5 m3 too small. Such a layer is now cut into convex pieces and measured exactly, and the net volume keeps the parapet and the upstand. Net volumes in IFC for these roofs become correct: re-export them and expect different numbers, in the right direction. Roofs without falls or openings do not change.
+
+**New host values `top_max` and `top_min` (#532, proposal 0075, additive).** A hosted object can read the highest and lowest height of its host's top surface under its own footprint. A host with no falls gives `top` for both. New engine API: `Object::reads_top_range`, `Object::evaluate_over`, `Evaluated::footprint_at`, `Evaluated::top_range_over`. An object whose footprint depends on these values is refused.
+
+**What an application will notice since 0.6.5:**
+
+- **Drawings.** Elevations take `--ground` and have a finer hidden-line map (#540). `opo audit --drawings` reports missing or empty drawings (#543). No joint line in plan between slabs that make one floor (#528). Thin lines where parts or gaps are thinner than two heavy lines (#515). The steps of an arriving stair that lie under the floor slab are left out (#546). Re-draw your sheets after upgrading.
+- **IFC.** An instance gets its own IFC properties from the project (0070, #525). Objects hosted in two walls at a corner (0072, #530). Material density and colour carry `source` and `status` (0071, #523).
+- **Audit.** `opo audit --floor` cuts the slab openings and checks the headroom (#538). `opo audit --pairs` tests a pairwise set of option combinations (#531). A floating-part warning says how far the nearest groups are apart (#539). Scenes honour a refusal and the wall's curvature (0073, #529).
+- **Stairs, slabs, supports.** The first-floor slab takes the stair's own cut (0068, #545); applications resolve the slab cuts of a scene themselves (#535); scenes cut slabs by automatic, edited or no cut (0068, draft, #517). Supports keep clear of the next run at a corner (0030 section 3, #542).
+- **Curved walls (#552).** A wall along an arc can have a top face (proposal 0024): one plane in plan cuts it as it cuts a straight wall, so a curved wall can be cut by a sloping top. Solid, volume and each layer's volume and section follow the plane. Before, the wall kept its flat top and said so. **Known fault:** the layers of a curved wall with a sloping top and a window get volume 0; the fix follows in 0.6.7. Such walls were refused before, so nothing existing gets worse.
+- **Stairs in IFC (#548, #554).** `opo_ifc::Member` and `Free::with_members`: a stair given as several pieces (flights and flat landings) is written as one `IfcStair`. Without members nothing changes.
+- **Stairs in IFC (#558).** A stair object whose model parts are named `Flight 1`, `Flight 2`… is written with one `IfcStairFlight` for each number.
+- **Curve fitting (#557, additive).** New helpers `opo_engine::fit_arcs`, `fit_nurbs` and `Fit` fit a free curve with lines and arcs within a tolerance you give.
+- **Audit (#556).** The audit allows for chord height where two curved parts share a curved face.
+- **Curtain walls on arcs (#553, proposal 0069 stage 2).** The `grid` has an argument `arc_panels` (`"flat"`, the default, or `"curved"`): with `curved` the cells and level members on an arc are arcs and the posts stand square to the tangent. Without it nothing changes.
+- **Audit (#562).** `opo audit --lines` compares each elevation's drawn lines with the 3D's visible edges.
+- **Engine and check.** `host.radius`, `face_front_radius`, `face_back_radius` (proposal 0073, #524). Old names of a setting keep working (proposal 0074, #527). An instance leaves out the nested object's void (0067, draft, #472). Corner objects refuse a missing `hosts2` and an opening past the far end (#536). `opo check` refuses default ratings and statuses and says when an instance replaces a value (0070, #533).
+
+**Fixes.**
+
+- Holes that share an edge do not cross because of rounding, so the hole check no longer rejects curved landings (#551).
+- Whole rims of holes in curved walls with many openings (#541).
+- The 0070 header-note test names the quote as STEP writes it (#537).
+
 ## 0.6.5
 
 Added and fixed only; nothing breaks a build. Go from any 0.6.x to this version by changing the version number.
@@ -20,6 +59,8 @@ Added and fixed only; nothing breaks a build. Go from any 0.6.x to this version 
 
 
 **Curtain walls on arcs (proposal 0069, first part).** The `baseline` of a `grid` surface may be a curve of lines and arcs (each arc at most 180 degrees). The layout runs along the arc length; every cell on an arc is a flat pane between its two posts and reports `chord`, `sagitta`, `bay_angle` and `arc_length`; posts stand radially (a post at a smooth junction takes the bisector of the line and the first chord, one quarter of a bay turn); a smooth junction gets no corner post; holes and supports are not placed on an arc run. A baseline of points is unchanged.
+
+- `opo scene` plan: slabs that make one floor (same top, same layers in the same order and thickness, an edge in common) have no line along the joint. A step, a gap or different layers keep it (library#1011).
 
 **Sections: the parapet of a flat roof (#521).** The named parts of an element that are not its layers (the parapet and the upstand of a flat roof) are cut in a section and hatched by their own material. Drawing only.
 

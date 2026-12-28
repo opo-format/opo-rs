@@ -275,6 +275,9 @@ pub struct Hosted<'a, 'b> {
     pub placement: Placement<'a, 'b>,
     /// Its name, description and tag.
     pub info: Info,
+    /// How far the leaves stand from where the model has them, across the wall, in metres
+    /// (positive towards the wall's left face, as the path runs): see [`Hosted::with_leaf_offset`].
+    pub leaf_offset: f64,
 }
 
 impl<'a, 'b> Hosted<'a, 'b> {
@@ -283,7 +286,19 @@ impl<'a, 'b> Hosted<'a, 'b> {
         Hosted {
             placement,
             info: Info::default(),
+            leaf_offset: 0.0,
         }
+    }
+
+    /// The same object with its leaves moved across the wall, in metres, apart from the frame
+    /// (opo-rs#550): every part named `Leaf…` or `Sash…` (a door's leaves, a window's sashes) is
+    /// moved by `offset` along the wall's thickness, positive towards the wall's left face as the
+    /// path runs. The frame, every other part and the opening in the wall stay where they are.
+    /// An application that places the leaves in the centre of the frame, at its exterior side or
+    /// flush with its face gives the distance from where the model has them.
+    pub fn with_leaf_offset(mut self, offset: f64) -> Hosted<'a, 'b> {
+        self.leaf_offset = offset;
+        self
     }
 
     /// The same object with a name, description and tag.
@@ -463,6 +478,34 @@ impl Options {
     }
 }
 
+/// A piece of a stair that is made of several: what a [`Free`] stair is given with
+/// [`Free::with_members`] so that the writer makes one `IfcStair` of them (`IfcRelAggregates`),
+/// not one stair for each piece. Places are in the stair's own frame: relative to its origin.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub enum Member<'a, 'b> {
+    /// A flight: an evaluated object (a straight flight, a flat stretch) at a place. Its
+    /// solids become one `IfcStairFlight`; parts named `…rail…` join the stair's handrail and
+    /// parts named `Landing…` become landings.
+    Flight {
+        /// The evaluated object.
+        object: &'b Evaluated<'a>,
+        /// Where its origin stands, in metres.
+        at: [f64; 2],
+        /// Turn about the vertical, in degrees, counter-clockwise.
+        rotation: f64,
+        /// Height of its z = 0, in metres.
+        height: f64,
+    },
+    /// A flat landing, or any other plain solid of the stair: an `IfcSlab` (`LANDING`).
+    Landing {
+        /// The solids, in the stair's frame.
+        solids: Vec<Body>,
+        /// Its name; `Landing n` when empty.
+        name: Option<String>,
+    },
+}
+
 /// An object that stands on its own, not in a wall: a slab, column, beam, stair, railing,
 /// curtain wall… Its model is placed on the storey at a point, turned about the vertical.
 #[derive(Debug, Clone)]
@@ -486,6 +529,9 @@ pub struct Free<'a, 'b> {
     /// determinant below zero: the solids keep facing outwards). `None`: the object is only
     /// turned about the vertical.
     pub transform: Option<[[f64; 4]; 3]>,
+    /// More pieces of the same stair ([`Member`]s): with any, the object is written as one
+    /// `IfcStair` whose flights and landings are these pieces and its own parts.
+    pub members: Vec<Member<'a, 'b>>,
 }
 
 impl<'a, 'b> Free<'a, 'b> {
@@ -499,7 +545,16 @@ impl<'a, 'b> Free<'a, 'b> {
             storey: 0,
             info: Info::default(),
             transform: None,
+            members: Vec::new(),
         }
+    }
+
+    /// The same stair with more pieces: flights (other evaluated objects at their places) and
+    /// flat landings (plain solids), written as flights and landings of this one `IfcStair`
+    /// with `IfcRelAggregates`. The object itself keeps its own parts, named as for a decomposition.
+    pub fn with_members(mut self, members: Vec<Member<'a, 'b>>) -> Free<'a, 'b> {
+        self.members = members;
+        self
     }
 
     /// The same object turned about the vertical, in degrees, counter-clockwise.
@@ -988,10 +1043,28 @@ pub fn write_scene_with_areas(
                 continue;
             }
         }
-        let bodies: Vec<Body> = so.parts.iter().map(|part| part.body.clone()).collect();
+        // The leaves moved apart from the frame, when the application asked for it.
+        let parts: Vec<Part> = so
+            .parts
+            .iter()
+            .map(|part| {
+                let is_leaf = part.part.as_deref().is_some_and(|n| {
+                    let n = n.to_lowercase();
+                    n.starts_with("leaf") || n.starts_with("sash")
+                });
+                let mut part = part.clone();
+                if is_leaf && h.leaf_offset != 0.0 {
+                    part.body = part
+                        .body
+                        .mapped(&|q: [f64; 3]| [q[0], q[1] + h.leaf_offset, q[2]]);
+                }
+                part
+            })
+            .collect();
+        let bodies: Vec<Body> = parts.iter().map(|part| part.body.clone()).collect();
         let plan = symbol_items(&so.symbols);
         let shape = w.shape_with_plan(&body_ctx, &bodies, &plan)?;
-        w.aspects(&body_ctx, shape.as_deref(), &so.parts);
+        w.aspects(&body_ctx, shape.as_deref(), &parts);
         let pl = w.add(format!("IFCLOCALPLACEMENT({storey_pl},{wcs})"));
         let id = w.element(&path, p.object, info, i, &pl, shape.as_deref())?;
         w.psets(
@@ -999,9 +1072,9 @@ pub fn write_scene_with_areas(
             p.object,
             info,
             &id,
-            &Measured::of_parts(p.object, &so.parts),
+            &Measured::of_parts(p.object, &parts),
         )?;
-        w.material(&path, p.object, &id, &so.parts)?;
+        w.material(&path, p.object, &id, &parts)?;
         if is_space(p.object) {
             spaces[s].push(id.clone());
         } else {
@@ -1019,6 +1092,22 @@ pub fn write_scene_with_areas(
                 void,
                 &opening_pl,
                 true,
+            )?;
+        }
+        // An object in two walls is one element: the second wall gets an opening of its own
+        // that nothing fills (proposal 0072).
+        if let (Some(w2), Some(void2)) = (p.wall2, &so.void2) {
+            let (wall2_id, _) = wall_ids[w2].clone();
+            let opening_pl = w.add(format!("IFCLOCALPLACEMENT({storey_pl},{wcs})"));
+            write_openings(
+                &mut w,
+                &body_ctx,
+                &format!("{path}/wall2"),
+                &wall2_id,
+                &id,
+                void2,
+                &opening_pl,
+                false,
             )?;
         }
     }
@@ -1066,7 +1155,8 @@ pub fn write_scene_with_areas(
                 q[2] + f.height,
             ]
         };
-        let parts = f.object.model(options.lod)?;
+        let mut parts = f.object.model(options.lod)?;
+        let own = parts.len();
         let bodies: Vec<Body> = parts.iter().map(|part| part.body.mapped(&place)).collect();
         let symbols: Vec<DrawingItem> = f
             .object
@@ -1080,7 +1170,10 @@ pub fn write_scene_with_areas(
             .collect();
         // An object that names a decomposition has its parts below it: the element keeps the
         // plan, its parts the solids.
-        let groups = decompose(f.object, &parts);
+        let mut groups = decompose(f.object, &parts);
+        if !f.members.is_empty() {
+            add_members(f, options, &mut parts, own, &mut groups)?;
+        }
         // Without plan symbols the plan shows the solids' outlines as the `FootPrint`.
         let mut plan = symbol_items(&symbols);
         if plan.is_empty() {
@@ -1121,6 +1214,19 @@ pub fn write_scene_with_areas(
                     measured.net_footprint_area = None;
                     measured.overrides.push(("NetVolume", f64::NAN));
                 }
+                // The body of the scene element is its layers: a roof or slab with more
+                // parts (a parapet, an upstand) has a gross volume that they add to. What the
+                // openings took from the layers is taken from the gross volume.
+                let layers_whole: f64 = f
+                    .object
+                    .layer_parts(options.lod)?
+                    .iter()
+                    .map(|p| p.body.volume())
+                    .sum();
+                let net = match (net, measured.gross_volume) {
+                    (Some(n), Some(g)) if layers_whole > 0.0 => Some(g - (layers_whole - n)),
+                    (n, _) => n,
+                };
                 if let Some(net) = net
                     && (measured.gross_volume.unwrap_or(net) - net).abs() > 1e-12
                 {
@@ -3188,8 +3294,18 @@ impl Writer {
         }
         let mut own: BTreeMap<String, Vec<(String, instance::Written)>> = BTreeMap::new();
         for (set, name, written) in resolved.set {
-            if let Some(props) = sets.get_mut(&set) {
-                props.remove(&name);
+            if let Some(props) = sets.get_mut(&set)
+                && let Some(typed_in) = props.remove(&name)
+                && let instance::Value::Single(v) = &written.value
+                && *v != typed_in
+            {
+                // The instance wins; say so, naming both (proposal 0070).
+                let note = format!(
+                    "{path}: ifc_properties {set}.{name} is {v}, the object's own value {typed_in} is not written"
+                );
+                if !self.notes.contains(&note) {
+                    self.notes.push(note);
+                }
             }
             self.thermal |= written.thermal;
             own.entry(set).or_default().push((name, written));
@@ -3911,6 +4027,37 @@ fn operation_name(class: &str) -> &'static str {
     }
 }
 
+/// The number in a part name that starts with `flight`, a space and digits, and then ends or goes
+/// on after a space, a colon, a dash or an underscore: `flight 2` and `flight 2 treads` are the
+/// flight 2, `flight 2b` and `flight` are not a numbered flight. The name is in lower case.
+fn flight_number(lower: &str) -> Option<&str> {
+    let rest = lower.strip_prefix("flight ")?;
+    let digits = rest.chars().take_while(char::is_ascii_digit).count();
+    let (n, after) = rest.split_at(digits);
+    let ends = after
+        .chars()
+        .next()
+        .is_none_or(|c| matches!(c, ' ' | ':' | '-' | '_'));
+    (digits > 0 && ends).then_some(n)
+}
+
+/// The predefined type of the `IfcStairFlight` of a stair, from the stair's predefined type:
+/// `STRAIGHT`, `SPIRAL`, `CURVED`, else `NOTDEFINED`.
+fn flight_type(ev: &Evaluated<'_>) -> &'static str {
+    ev.object()
+        .definition()
+        .ifc
+        .predefined_type
+        .as_ref()
+        .and_then(|e| enum_value(ev, e))
+        .map_or("NOTDEFINED", |p| match p.trim_matches('.') {
+            "STRAIGHT_RUN_STAIR" => "STRAIGHT",
+            "SPIRAL_STAIR" => "SPIRAL",
+            "CURVED_RUN_STAIR" => "CURVED",
+            _ => "NOTDEFINED",
+        })
+}
+
 /// Some of an element's parts that make one element below it.
 struct Group {
     /// The IFC class, in capitals.
@@ -3928,7 +4075,10 @@ struct Group {
 /// - `IfcCurtainWall`: each part named `Panel…` is an `IfcPlate` (`CURTAIN_PANEL`), every
 ///   other one an `IfcMember` (`MULLION`);
 /// - `IfcStair`: each part named `Landing…` is an `IfcSlab` (`LANDING`), parts named `…rail…`
-///   make one `IfcRailing` (`HANDRAIL`), the rest one `IfcStairFlight`, whose type follows the
+///   make one `IfcRailing` (`HANDRAIL`), each part named `Flight 1`, `Flight 2`… is an
+///   `IfcStairFlight` of its own (`Flight 2 Treads` too; parts with one number are one flight;
+///   landing parts with one name are one landing), the rest one more
+///   `IfcStairFlight`, whose type follows the
 ///   stair's predefined type (`STRAIGHT`, `SPIRAL`, `CURVED`, else `NOTDEFINED`);
 /// - any other class: no parts below it.
 ///
@@ -3964,42 +4114,67 @@ fn decompose(ev: &Evaluated<'_>, parts: &[Part]) -> Vec<Group> {
             }
         }
         "IFCSTAIR" => {
-            let flight = def
-                .ifc
-                .predefined_type
-                .as_ref()
-                .and_then(|e| enum_value(ev, e))
-                .map_or("NOTDEFINED", |p| match p.trim_matches('.') {
-                    "STRAIGHT_RUN_STAIR" => "STRAIGHT",
-                    "SPIRAL_STAIR" => "SPIRAL",
-                    "CURVED_RUN_STAIR" => "CURVED",
-                    _ => "NOTDEFINED",
-                });
+            let flight = flight_type(ev);
             let (mut flights, mut rails) = (Vec::new(), Vec::new());
+            let mut numbered: Vec<Group> = Vec::new();
+            // The landings seen: their lower-case names and their places in `groups`.
+            let mut landings: Vec<(String, usize)> = Vec::new();
             for (k, p) in parts.iter().enumerate() {
                 let name = named(p);
                 let lower = name.to_lowercase();
                 if lower.starts_with("landing") {
-                    let n = groups.iter().filter(|g| g.class == "IFCSLAB").count() + 1;
-                    groups.push(Group {
-                        class: "IFCSLAB",
-                        predefined: "LANDING",
-                        name: format!("Landing {n}"),
-                        parts: vec![k],
-                    });
+                    // Parts with one name are one landing (a block and its tread board).
+                    match landings.iter_mut().find(|(n, _)| *n == lower) {
+                        Some((_, g)) => groups[*g].parts.push(k),
+                        None => {
+                            let n = groups.iter().filter(|g| g.class == "IFCSLAB").count() + 1;
+                            landings.push((lower.clone(), groups.len()));
+                            groups.push(Group {
+                                class: "IFCSLAB",
+                                predefined: "LANDING",
+                                name: format!("Landing {n}"),
+                                parts: vec![k],
+                            });
+                        }
+                    }
                 } else if lower.contains("rail") {
                     rails.push(k);
+                } else if let Some(n) = flight_number(&lower) {
+                    // A part named `Flight 2` (or `Flight 2 Treads`…) belongs to the flight of
+                    // that number; parts with the same number are the same flight.
+                    let name = format!("Flight {n}");
+                    match numbered.iter_mut().find(|g| g.name == name) {
+                        Some(g) => g.parts.push(k),
+                        None => numbered.push(Group {
+                            class: "IFCSTAIRFLIGHT",
+                            predefined: flight,
+                            name,
+                            parts: vec![k],
+                        }),
+                    }
                 } else {
                     flights.push(k);
                 }
             }
+            // Numbered flights come first, in the order of their numbers, then any other
+            // solids of the stair as one more flight.
+            numbered.sort_by_key(|g| {
+                g.name
+                    .trim_start_matches("Flight ")
+                    .parse::<u32>()
+                    .unwrap_or(0)
+            });
+            let first = numbered.len();
+            for (at, g) in numbered.into_iter().enumerate() {
+                groups.insert(at, g);
+            }
             if !flights.is_empty() {
                 groups.insert(
-                    0,
+                    first,
                     Group {
                         class: "IFCSTAIRFLIGHT",
                         predefined: flight,
-                        name: "Flight 1".into(),
+                        name: format!("Flight {}", first + 1),
                         parts: flights,
                     },
                 );
@@ -4016,6 +4191,109 @@ fn decompose(ev: &Evaluated<'_>, parts: &[Part]) -> Vec<Group> {
         _ => {}
     }
     groups
+}
+
+/// The pieces of a stair given with [`Free::with_members`], added to its parts (in the stair's
+/// frame) and to its groups: one `IfcStairFlight` for each flight, one `IfcSlab` (`LANDING`) for
+/// each landing, the rails of every flight in the one handrail.
+fn add_members<'a>(
+    f: &Free<'a, '_>,
+    options: &Options,
+    parts: &mut Vec<Part>,
+    own: usize,
+    groups: &mut Vec<Group>,
+) -> Result<(), Error> {
+    // The stair's own parts left as they are: when it names no decomposition they are its
+    // first flight.
+    if groups.is_empty() && own > 0 {
+        let (rails, flights): (Vec<usize>, Vec<usize>) = (0..own).partition(|k| {
+            parts[*k]
+                .part
+                .as_deref()
+                .is_some_and(|n| n.to_lowercase().contains("rail"))
+        });
+        groups.push(Group {
+            class: "IFCSTAIRFLIGHT",
+            predefined: flight_type(f.object),
+            name: "Flight 1".into(),
+            parts: flights,
+        });
+        if !rails.is_empty() {
+            groups.push(Group {
+                class: "IFCRAILING",
+                predefined: "HANDRAIL",
+                name: "Handrail".into(),
+                parts: rails,
+            });
+        }
+    }
+    let count = |groups: &[Group], class: &str| groups.iter().filter(|g| g.class == class).count();
+    for m in &f.members {
+        match m {
+            Member::Flight {
+                object,
+                at,
+                rotation,
+                height,
+            } => {
+                let (sin, cos) = rotation.to_radians().sin_cos();
+                let place = |q: [f64; 3]| {
+                    [
+                        at[0] + q[0] * cos - q[1] * sin,
+                        at[1] + q[0] * sin + q[1] * cos,
+                        q[2] + height,
+                    ]
+                };
+                let (mut flights, mut rails) = (Vec::new(), Vec::new());
+                for mut p in object.model(options.lod)? {
+                    p.body = p.body.mapped(&place);
+                    let name = p.part.clone().unwrap_or_default().to_lowercase();
+                    let k = parts.len();
+                    parts.push(p);
+                    if name.contains("rail") {
+                        rails.push(k);
+                    } else {
+                        flights.push(k);
+                    }
+                }
+                if !flights.is_empty() {
+                    let n = count(groups, "IFCSTAIRFLIGHT") + 1;
+                    groups.push(Group {
+                        class: "IFCSTAIRFLIGHT",
+                        predefined: flight_type(object),
+                        name: format!("Flight {n}"),
+                        parts: flights,
+                    });
+                }
+                if !rails.is_empty() {
+                    match groups.iter_mut().find(|g| g.class == "IFCRAILING") {
+                        Some(g) => g.parts.extend(rails),
+                        None => groups.push(Group {
+                            class: "IFCRAILING",
+                            predefined: "HANDRAIL",
+                            name: "Handrail".into(),
+                            parts: rails,
+                        }),
+                    }
+                }
+            }
+            Member::Landing { solids, name } => {
+                let mut ks = Vec::new();
+                for b in solids {
+                    ks.push(parts.len());
+                    parts.push(Part::new(b.clone()).with_part("Landing"));
+                }
+                let n = count(groups, "IFCSLAB") + 1;
+                groups.push(Group {
+                    class: "IFCSLAB",
+                    predefined: "LANDING",
+                    name: name.clone().unwrap_or_else(|| format!("Landing {n}")),
+                    parts: ks,
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Something drawn in a plan.

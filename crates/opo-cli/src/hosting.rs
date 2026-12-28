@@ -127,12 +127,21 @@ pub fn resolve(j: &mut Value) -> Result<(), String> {
             .and_then(|s| s.get("base"))
             .and_then(Value::as_f64)
             .unwrap_or(0.0);
+        // A baseline of lines and arcs (proposal 0069): the runs as the grid made them.
+        let mut curve: Option<Vec<CurveRun>> = None;
         let pts: Vec<[f64; 2]> = if let Some(f) = face {
             let (start, end, flat, z0) =
                 face_run(f).map_err(|e| format!("{name}: curtain wall {k}: {e}"))?;
             face_poly = Some(flat);
             base_z = z0;
             vec![start, end]
+        } else if surface
+            .and_then(|s| s.get("baseline"))
+            .is_some_and(Value::is_object)
+        {
+            curve =
+                Some(curve_runs(&host_ev).map_err(|e| format!("{name}: curtain wall {k}: {e}"))?);
+            Vec::new()
         } else {
             let base = surface
                 .and_then(|s| s.get("baseline"))
@@ -144,40 +153,71 @@ pub fn resolve(j: &mut Value) -> Result<(), String> {
                 .filter_map(|p| Some([p.get(0)?.as_f64()?, p.get(1)?.as_f64()?]))
                 .collect()
         };
-        let (lo, hi) = outline
-            .iter()
-            .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), q| {
-                (a.min(q[0]), b.max(q[0]))
-            });
+        let mut outline = outline;
+        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        for q in &outline {
+            lo = lo.min(q[0]);
+            hi = hi.max(q[0]);
+        }
         const TOL: f64 = 1e-3;
-        let (mut start, mut found) = (0.0, None);
-        let runs = pts.len().saturating_sub(1);
-        for (i, w) in pts.windows(2).enumerate() {
-            let len = ((w[1][0] - w[0][0]).powi(2) + (w[1][1] - w[0][1]).powi(2)).sqrt();
-            if lo >= start - TOL && hi <= start + len + TOL {
-                found = Some((
-                    w[0],
-                    [(w[1][0] - w[0][0]) / len, (w[1][1] - w[0][1]) / len],
-                    start,
-                ));
-                // A corner post stands at each end of the run that is not the wall's own end.
-                // Its size is not known here: the mullion depth stands for it (a corner post
-                // is at least as deep). The hole is not moved; the object is only reported.
-                let post = host_ev
-                    .value("max(md, mw)")
-                    .ok()
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(0.1);
-                for (gap, interior) in [(lo - start, i > 0), (start + len - hi, i + 1 < runs)] {
-                    if interior && gap < post {
-                        eprintln!(
-                            "warning: {name}: its opening comes within {gap:.3} m of a corner post of curtain wall {k} (the post is about {post:.3} m): the frame may run into the post. Move the object along the wall."
-                        );
-                    }
+        // On an arc the pane is the chord between two posts, and the hole's `u` is the developed
+        // length: spread the opening by arc / chord about the object's place, so that it is as
+        // wide on the pane as the object is (proposal 0069 §5, second stage).
+        let mut k_scale = 1.0;
+        let mut found = None;
+        let mut start = 0.0;
+        if let Some(runs) = &curve {
+            let mut in_arc = false;
+            for r in runs {
+                if lo >= r.start - TOL && hi <= r.start + r.len + TOL {
+                    found = Some((r.p0, r.dir, r.start));
+                    k_scale = r.k;
+                    break;
                 }
-                break;
+                in_arc |= r.k != 1.0 && hi > r.start + TOL && lo < r.start + r.len - TOL;
             }
-            start += len;
+            if found.is_none() && in_arc {
+                return Err(format!(
+                    "{name}: its opening ({lo:.3} to {hi:.3} m along the baseline) crosses a post of an arc of curtain wall {k}: on an arc a door or window must lie wholly inside one bay (proposal 0069). Move it along the wall or use a smaller bay"
+                ));
+            }
+            if k_scale != 1.0 {
+                for q in &mut outline {
+                    q[0] = u + (q[0] - u) / k_scale;
+                }
+                lo = u + (lo - u) / k_scale;
+                hi = u + (hi - u) / k_scale;
+            }
+        } else {
+            let runs = pts.len().saturating_sub(1);
+            for (i, w) in pts.windows(2).enumerate() {
+                let len = ((w[1][0] - w[0][0]).powi(2) + (w[1][1] - w[0][1]).powi(2)).sqrt();
+                if lo >= start - TOL && hi <= start + len + TOL {
+                    found = Some((
+                        w[0],
+                        [(w[1][0] - w[0][0]) / len, (w[1][1] - w[0][1]) / len],
+                        start,
+                    ));
+                    // A corner post stands at each end of the run that is not the wall's own
+                    // end. Its size is not known here: the mullion depth stands for it (a
+                    // corner post is at least as deep). The hole is not moved; the object is
+                    // only reported.
+                    let post = host_ev
+                        .value("max(md, mw)")
+                        .ok()
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(0.1);
+                    for (gap, interior) in [(lo - start, i > 0), (start + len - hi, i + 1 < runs)] {
+                        if interior && gap < post {
+                            eprintln!(
+                                "warning: {name}: its opening comes within {gap:.3} m of a corner post of curtain wall {k} (the post is about {post:.3} m): the frame may run into the post. Move the object along the wall."
+                            );
+                        }
+                    }
+                    break;
+                }
+                start += len;
+            }
         }
         let Some((p0, dir, s0)) = found else {
             return Err(format!(
@@ -212,7 +252,10 @@ pub fn resolve(j: &mut Value) -> Result<(), String> {
                 ));
             }
         }
-        let at = [p0[0] + dir[0] * (u - s0), p0[1] + dir[1] * (u - s0)];
+        let at = [
+            p0[0] + dir[0] * (u - s0) * k_scale,
+            p0[1] + dir[1] * (u - s0) * k_scale,
+        ];
         let angle = dir[1].atan2(dir[0]).to_degrees();
         // Two hosted objects may not overlap.
         for (other, other_name, other_outline) in &seen {
@@ -277,6 +320,78 @@ pub fn resolve(j: &mut Value) -> Result<(), String> {
         say(folder, &ev);
     }
     Ok(())
+}
+
+/// One run of a baseline of lines and arcs as the grid laid it out (proposal 0069): where it
+/// starts along the baseline (developed), its developed length, its first point in plan, its
+/// direction in plan and `k`, the scale of the pane on it (chord over arc length: 1 on a straight
+/// run). A bay of an arc is a run of its own: its flat pane.
+struct CurveRun {
+    start: f64,
+    len: f64,
+    p0: [f64; 2],
+    dir: [f64; 2],
+    k: f64,
+}
+
+/// The runs of the host's grid, from the cells of its first row.
+fn curve_runs(host: &opo_engine::Evaluated<'_>) -> Result<Vec<CurveRun>, String> {
+    let cells = host
+        .value("g.cells")
+        .map_err(|_| "its grid has no cells to place the object in".to_string())?;
+    // Per cell of the first row: column, first and second corner in plan, arc length, chord.
+    type Bay = (usize, [f64; 2], [f64; 2], f64, f64);
+    let mut row0: Vec<Bay> = Vec::new();
+    for c in cells.as_array().ok_or("its cells are not a list")? {
+        if c.get("row").and_then(Value::as_f64) != Some(0.0) {
+            continue;
+        }
+        let xy = |i: usize| -> Option<[f64; 2]> {
+            let p = c.get("outline")?.get(i)?;
+            Some([p.get(0)?.as_f64()?, p.get(1)?.as_f64()?])
+        };
+        let (Some(a), Some(b)) = (xy(0), xy(1)) else {
+            continue;
+        };
+        let col = c.get("column").and_then(Value::as_f64).unwrap_or(0.0) as usize;
+        let arc = c.get("arc_length").and_then(Value::as_f64).unwrap_or(0.0);
+        let chord = c.get("chord").and_then(Value::as_f64).unwrap_or(0.0);
+        row0.push((col, a, b, arc, chord));
+    }
+    row0.sort_by_key(|r| r.0);
+    let mut out: Vec<CurveRun> = Vec::new();
+    let mut start = 0.0;
+    for (_, a, b, arc, chord) in row0 {
+        let d = [b[0] - a[0], b[1] - a[1]];
+        let l = d[0].hypot(d[1]);
+        if l < 1e-9 || arc < 1e-9 {
+            start += arc;
+            continue;
+        }
+        let dir = [d[0] / l, d[1] / l];
+        let straight = chord == 0.0;
+        // A straight bay that continues the straight run before it joins it.
+        if straight {
+            if let Some(last) = out.last_mut().filter(|r| {
+                r.k == 1.0
+                    && (r.dir[0] * dir[0] + r.dir[1] * dir[1]) > 1.0 - 1e-9
+                    && (r.start + r.len - start).abs() < 1e-6
+            }) {
+                last.len += arc;
+                start += arc;
+                continue;
+            }
+        }
+        out.push(CurveRun {
+            start,
+            len: arc,
+            p0: a,
+            dir,
+            k: if straight { 1.0 } else { l / arc },
+        });
+        start += arc;
+    }
+    Ok(out)
 }
 
 /// Whether two outlines share area (by their polygons).
@@ -446,4 +561,36 @@ fn warn_unknown_names(j: &Value) {
             }
         }
     }
+}
+
+/// The host values for an object in a wall (proposal 0004) and, when it names a second wall
+/// with `wall2` (proposal 0072), for an object at the corner of the two: the values come from
+/// [`opo_engine::corner_hosts`] and the second wall's number is returned.
+pub fn wall_host(
+    walls: &[opo_engine::Evaluated],
+    o: &Value,
+    wall: usize,
+) -> Result<(serde_json::Map<String, Value>, Option<usize>), String> {
+    let first = walls
+        .get(wall)
+        .ok_or_else(|| format!("an object names wall {wall}, which is not in the scene"))?;
+    let Some(wall2) = o.get("wall2").and_then(Value::as_u64).map(|w| w as usize) else {
+        return Ok((first.provides().map_err(|e| e.to_string())?, None));
+    };
+    let second = walls
+        .get(wall2)
+        .ok_or_else(|| format!("an object names wall {wall2}, which is not in the scene"))?;
+    if wall2 == wall {
+        return Err(
+            "a corner object needs two different walls: wall and wall2 are the same".into(),
+        );
+    }
+    let others: Vec<&opo_engine::Evaluated> = walls
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != wall && *i != wall2)
+        .map(|(_, w)| w)
+        .collect();
+    let ch = opo_engine::corner_hosts(first, second, &others).map_err(|e| e.to_string())?;
+    Ok((ch.host, Some(wall2)))
 }

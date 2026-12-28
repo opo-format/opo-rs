@@ -716,6 +716,9 @@ pub struct PlacedObject<'a> {
     pub wall: usize,
     /// Distance of its insertion point along the wall's path.
     pub at: f64,
+    /// A second wall that meets the first at a corner (proposal 0072): the object stands at
+    /// the corner and cuts that wall with its `void2`.
+    pub wall2: Option<usize>,
 }
 
 /// A stair (or any object with a `plan_above`) placed on a floor for [`floor_plan_above_svg`].
@@ -885,7 +888,21 @@ impl<'a> PlacedObject<'a> {
         wall: usize,
         at: f64,
     ) -> PlacedObject<'a> {
-        PlacedObject { def, ev, wall, at }
+        PlacedObject {
+            def,
+            ev,
+            wall,
+            at,
+            wall2: None,
+        }
+    }
+
+    /// The same object hosted in a second wall that meets the first at a corner (proposal
+    /// 0072).
+    #[must_use]
+    pub fn with_second_wall(mut self, wall2: usize) -> PlacedObject<'a> {
+        self.wall2 = Some(wall2);
+        self
     }
 }
 
@@ -934,9 +951,40 @@ pub fn scene_plan_svg(
         let host = opo_recipe::host::provides(wdef, wev).map_err(rec)?;
         let mut seat = opo_recipe::host::flipped_seat_y(o.def, o.ev, &host);
         let (mut origin, mut dir) = opo_recipe::joins::point_at(&plans[o.wall].path, o.at);
+        // An object in two walls stands at their corner (proposal 0072).
+        let corner = match o.wall2 {
+            Some(w2) => {
+                let (_, wev2) = walls.get(w2).ok_or_else(|| {
+                    Error::Recipe(format!(
+                        "an object names wall {w2}, which is not in the scene"
+                    ))
+                })?;
+                let _ = wev2;
+                let others: Vec<&opo_recipe::joins::WallPlan> = plans
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| *i != o.wall && *i != w2)
+                    .map(|(_, p)| p)
+                    .collect();
+                let facing_back = host.get("exterior").and_then(|v| v.as_str()) == Some("back");
+                Some(
+                    opo_recipe::corner::find(&plans[o.wall], &plans[w2], facing_back, &others)
+                        .map_err(rec)?,
+                )
+            }
+            None => None,
+        };
+        if let Some(c) = &corner {
+            (origin, dir, seat) = (c.origin, c.x, 0.0);
+        }
         let h = opo_recipe::derive::cut_height(wev);
         let mut void =
             opo_recipe::host::void_footprint(o.def, o.ev, origin, dir, seat, h).map_err(rec)?;
+        if corner.is_some() {
+            let foot2 = opo_recipe::host::void2_footprint(o.def, o.ev, origin, dir, seat, h)
+                .map_err(rec)?;
+            void = opo_recipe::joins::union_exact(&void, &foot2);
+        }
         // In a wall along an arc the opening is a chord with parallel sides, run on across the
         // wall until it passes right through (proposal 0013 §4), as the engine builds it: cut
         // along the tangent it would leave slivers of the wall's faces beside the jambs.
@@ -2276,6 +2324,294 @@ pub fn hosted_view_svg(
             Ok(svg_document(bounds, &all, true))
         }
     }
+}
+
+/// The lines of an elevation, to compare what the object draws with what its 3D shows (an
+/// audit, not a drawing).
+#[derive(Debug, Clone, Default)]
+pub struct ElevationLines {
+    /// The visible edges of every solid of the 3D representation seen from the front, with the
+    /// hidden ones removed, as segments in (x, z).
+    pub model: Vec<[[f64; 2]; 2]>,
+    /// What the elevation draws: the visible edges of the solids its derivation keeps (the
+    /// level-of-detail table hides some categories) and the lines and outlines of its own
+    /// items, without the symbols below.
+    pub drawn: Vec<[[f64; 2]; 2]>,
+    /// The items that are symbols (the swing of a door, opening lines, annotations): they have
+    /// no part to match.
+    pub symbols: Vec<[[f64; 2]; 2]>,
+}
+
+/// Turn a solid so that seen from the front (from -y, x to the right, z up) it is seen from
+/// above, the view `visible_edges_below` takes.
+fn front_as_top(s: &opo_recipe::Solid) -> opo_recipe::Solid {
+    opo_recipe::Solid {
+        points: s.points.iter().map(|p| [p[0], p[2], -p[1]]).collect(),
+        faces: s.faces.clone(),
+    }
+}
+
+/// The edges seen from the front, the solids in groups: the joints between groups are edges.
+fn edges_of_groups(groups: &[Vec<opo_recipe::Solid>]) -> Vec<[[f64; 2]; 2]> {
+    let turned: Vec<Vec<opo_recipe::Solid>> = groups
+        .iter()
+        .map(|g| g.iter().map(front_as_top).collect())
+        .collect();
+    let refs: Vec<Vec<&opo_recipe::Solid>> = turned.iter().map(|g| g.iter().collect()).collect();
+    opo_recipe::derive::visible_edges_below_groups(&refs, 1.0e6)
+}
+
+fn shape_segments(shape: &Shape, out: &mut Vec<[[f64; 2]; 2]>) {
+    match shape {
+        Shape::Region { shape, .. } => {
+            for poly in shape {
+                for ring in std::iter::once(poly.exterior()).chain(poly.interiors()) {
+                    let pts: Vec<[f64; 2]> = ring.coords().map(|c| [c.x, c.y]).collect();
+                    out.extend(pts.windows(2).map(|w| [w[0], w[1]]));
+                }
+            }
+        }
+        Shape::Curve { points, .. } => out.extend(points.windows(2).map(|w| [w[0], w[1]])),
+        _ => {}
+    }
+}
+
+/// The lines of the elevation `elevation_id` of an object and of its 3D `model_id`, both seen
+/// from the front (see [`ElevationLines`]). An elevation that is derived from the 3D draws the
+/// edges of the solids the level-of-detail table keeps for it; its own items add to them.
+pub fn elevation_lines(
+    def: &TypeDefinition,
+    ev: &Evaluation,
+    model_id: &str,
+    elevation_id: &str,
+) -> Result<ElevationLines, Error> {
+    let rec = |e: opo_recipe::Error| Error::Recipe(e.to_string());
+    let model_rep = representation(def, model_id)?;
+    let model_items: Vec<&opo_model::RepresentationItem> = items_of(model_rep)
+        .filter(|item| item.role.as_deref() != Some("void"))
+        .collect();
+    let groups = opo_recipe::derive::groups_of_items(def, ev, &model_items).map_err(rec)?;
+    let mut out = ElevationLines {
+        model: edges_of_groups(&groups),
+        ..ElevationLines::default()
+    };
+    let rep = representation(def, elevation_id)?;
+    if let Some(d) = &rep.derive {
+        let table = opo_model::LodTable::default();
+        // An elevation for every level names its source as `model.{lod}`.
+        let mut d = d.clone();
+        d.from = d
+            .from
+            .replace("{lod}", model_id.strip_prefix("model.").unwrap_or(model_id));
+        let groups = opo_recipe::derive::source_groups(
+            def,
+            ev,
+            &d,
+            Some(opo_model::DrawingView::SectionElevation),
+            &table,
+        )
+        .map_err(rec)?;
+        out.drawn = edges_of_groups(&groups);
+    }
+    for item in items_of(rep) {
+        let symbol = item.role.is_some() || item.class == Some(opo_model::LineClass::Annotation);
+        for g in ev.items(&item.geometry).map_err(rec)? {
+            shape_segments(
+                &g.shape,
+                if symbol {
+                    &mut out.symbols
+                } else {
+                    &mut out.drawn
+                },
+            );
+        }
+    }
+    Ok(out)
+}
+
+/// What the section of an object cuts, against what its 3D cuts at the same plane (an audit,
+/// not a drawing), in square metres.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct SectionCut {
+    /// The area of the cut of every solid of the 3D representation.
+    pub model_m2: f64,
+    /// The area of the cut of the solids the derived section keeps (the level-of-detail table
+    /// hides or draws as a symbol some categories in sections).
+    pub drawn_m2: f64,
+    /// The area the 3D cuts that the section does not.
+    pub missing_m2: f64,
+    /// The area the section cuts that the 3D does not.
+    pub extra_m2: f64,
+}
+
+/// Cut the 3D `model_id` and the solids the derived section `section_id` keeps at one plane
+/// (`axis` `x`: across x; `y`: across y) at `fraction` of the way across the 3D's box (0.5 is
+/// the middle) and compare the two cuts.
+pub fn section_cut(
+    def: &TypeDefinition,
+    ev: &Evaluation,
+    model_id: &str,
+    section_id: &str,
+    axis: char,
+    fraction: f64,
+) -> Result<SectionCut, Error> {
+    use opo_recipe::{Area, BooleanOps};
+    let rec = |e: opo_recipe::Error| Error::Recipe(e.to_string());
+    let turn = |s: &opo_recipe::Solid| -> opo_recipe::Solid {
+        if axis == 'x' {
+            opo_recipe::host::for_x_section(s)
+        } else {
+            front_as_top(s)
+        }
+    };
+    let model_rep = representation(def, model_id)?;
+    let mut solids = Vec::new();
+    for item in items_of(model_rep) {
+        if item.role.as_deref() == Some("void") {
+            continue;
+        }
+        for g in ev.items(&item.geometry).map_err(rec)? {
+            if let Some(s) = g.solid() {
+                solids.push(s.clone());
+            }
+        }
+    }
+    let k = usize::from(axis != 'x');
+    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    for p in solids.iter().flat_map(|s| &s.points) {
+        lo = lo.min(p[k]);
+        hi = hi.max(p[k]);
+    }
+    let at = lo + (hi - lo) * fraction;
+    let cut_of = |solids: &[opo_recipe::Solid]| {
+        let mut all = opo_recipe::MultiPolygon::<f64>(Vec::new());
+        for s in solids {
+            all = all.union(&opo_recipe::derive::section(&turn(s), -at));
+        }
+        all
+    };
+    let rep = representation(def, section_id)?;
+    let Some(d) = &rep.derive else {
+        return Ok(SectionCut::default());
+    };
+    let mut d = d.clone();
+    d.from = d
+        .from
+        .replace("{lod}", model_id.strip_prefix("model.").unwrap_or(model_id));
+    let table = opo_model::LodTable::default();
+    let kept: Vec<opo_recipe::Solid> = opo_recipe::derive::source_solids(
+        def,
+        ev,
+        &d,
+        Some(opo_model::DrawingView::SectionElevation),
+        &table,
+    )
+    .map_err(rec)?
+    .into_iter()
+    .map(|(s, _)| s)
+    .collect();
+    let (full, drawn) = (cut_of(&solids), cut_of(&kept));
+    Ok(SectionCut {
+        model_m2: full.unsigned_area(),
+        drawn_m2: drawn.unsigned_area(),
+        missing_m2: full.difference(&drawn).unsigned_area(),
+        extra_m2: drawn.difference(&full).unsigned_area(),
+    })
+}
+
+/// What the plan of an object cuts, against what its 3D cuts at the plan's cut height (an
+/// audit, not a drawing), in square metres.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct PlanCut {
+    /// The cut height used (m).
+    pub height: f64,
+    /// Whether the plan is derived from the 3D (its cut parts are solids); else it is drawn
+    /// and only its `cut` areas count.
+    pub derived: bool,
+    /// The area of the cut of every solid of the 3D representation.
+    pub model_m2: f64,
+    /// The area the plan cuts: the solids the level-of-detail table keeps for plans, cut, and
+    /// the areas of the plan's own items of line class `cut` (symbols apart).
+    pub drawn_m2: f64,
+    /// The area the 3D cuts that the plan does not.
+    pub missing_m2: f64,
+    /// The area the plan cuts that the 3D does not.
+    pub extra_m2: f64,
+}
+
+/// Cut the 3D `model_id` at the cut height of the plan `plan_id` and compare it with what the
+/// plan draws as cut.
+pub fn plan_cut_compare(
+    def: &TypeDefinition,
+    ev: &Evaluation,
+    model_id: &str,
+    plan_id: &str,
+) -> Result<PlanCut, Error> {
+    use opo_recipe::{Area, BooleanOps};
+    let rec = |e: opo_recipe::Error| Error::Recipe(e.to_string());
+    let model_rep = representation(def, model_id)?;
+    let mut solids = Vec::new();
+    for item in items_of(model_rep) {
+        if item.role.as_deref() == Some("void") {
+            continue;
+        }
+        for g in ev.items(&item.geometry).map_err(rec)? {
+            if let Some(s) = g.solid() {
+                solids.push(s.clone());
+            }
+        }
+    }
+    let rep = representation(def, plan_id)?;
+    let height = match &rep.derive {
+        Some(d) => opo_recipe::derive::plan_cut_height(ev, d),
+        None => opo_recipe::derive::cut_height(ev),
+    };
+    let cut_of = |solids: &[opo_recipe::Solid]| {
+        let mut all = opo_recipe::MultiPolygon::<f64>(Vec::new());
+        for s in solids {
+            all = all.union(&opo_recipe::derive::section(s, height));
+        }
+        all
+    };
+    let mut drawn = opo_recipe::MultiPolygon::<f64>(Vec::new());
+    if let Some(d) = &rep.derive {
+        let mut d = d.clone();
+        d.from = d
+            .from
+            .replace("{lod}", model_id.strip_prefix("model.").unwrap_or(model_id));
+        let table = opo_model::LodTable::default();
+        let kept: Vec<opo_recipe::Solid> = opo_recipe::derive::source_solids(
+            def,
+            ev,
+            &d,
+            Some(opo_model::DrawingView::Plan),
+            &table,
+        )
+        .map_err(rec)?
+        .into_iter()
+        .map(|(s, _)| s)
+        .collect();
+        drawn = cut_of(&kept);
+    }
+    for item in items_of(rep) {
+        if item.class != Some(opo_model::LineClass::Cut) || item.role.is_some() {
+            continue;
+        }
+        for g in ev.items(&item.geometry).map_err(rec)? {
+            if let Shape::Region { shape, .. } = &g.shape {
+                drawn = drawn.union(shape);
+            }
+        }
+    }
+    let full = cut_of(&solids);
+    Ok(PlanCut {
+        height,
+        derived: rep.derive.is_some(),
+        model_m2: full.unsigned_area(),
+        drawn_m2: drawn.unsigned_area(),
+        missing_m2: full.difference(&drawn).unsigned_area(),
+        extra_m2: drawn.difference(&full).unsigned_area(),
+    })
 }
 
 /// Opacity of glass in the 3D views.

@@ -99,7 +99,36 @@ fn surface_of(cutter: &Body) -> Option<(Surface, bool)> {
             }
             let l = dot(n, n).sqrt();
             if l < 1e-12 || (n[2] / l).abs() < 1e-6 {
-                return None;
+                // An upright section pushed along a sloping direction (the cutter of a wall's top
+                // face): the plane runs through its lower edge and the direction. The section is
+                // a rectangle: its two lowest corners are that edge and the other two lie above.
+                let mut by_height = p.clone();
+                by_height
+                    .sort_by(|a, b| a[2].partial_cmp(&b[2]).unwrap_or(std::cmp::Ordering::Equal));
+                let edge = sub(by_height[1], by_height[0]);
+                let mut n = cross(edge, *direction);
+                let l = dot(n, n).sqrt();
+                if p.len() != 4
+                    || l < 1e-12
+                    || (n[2] / l).abs() < 1e-6
+                    || by_height[2][2] - by_height[1][2] < 1e-6
+                    || (by_height[1][2] - by_height[0][2]).abs() > 1e-9 && dot(edge, edge) < 1e-18
+                {
+                    return None;
+                }
+                n = [n[0] / l, n[1] / l, n[2] / l];
+                let up = n[2].signum();
+                let n = [n[0] * up, n[1] * up, n[2] * up];
+                // The upper corners must be above the plane: the cutter lies above it.
+                if dot(n, sub(by_height[2], by_height[0])) < 1e-6
+                    || dot(n, sub(by_height[3], by_height[0])) < 1e-6
+                {
+                    return None;
+                }
+                let gx = -n[0] / n[2];
+                let gy = -n[1] / n[2];
+                let h0 = by_height[0][2] - gx * by_height[0][0] - gy * by_height[0][1];
+                return Some((Surface::Plane { h0, gx, gy }, true));
             }
             let up = n[2].signum();
             let n = [n[0] / l * up, n[1] / l * up, n[2] / l * up];
@@ -586,5 +615,28 @@ mod tests {
         assert!((v - 4.0 * 1.5).abs() < 1e-9, "{v}");
         let m = mesh(&from, &[]).unwrap();
         assert!(m.points.len() >= 8);
+    }
+
+    /// The cutter of a wall's top face: an upright section pushed along a sloping direction.
+    #[test]
+    fn an_upright_section_pushed_up_a_slope_cuts_along_its_plane() {
+        let from = Body::Extrusion {
+            outer: square(2.0),
+            holes: Vec::new(),
+            direction: [0.0, 0.0, 9.0],
+        };
+        let cutter = Body::Extrusion {
+            outer: Loop::polygon(&[
+                [-10.0, -10.0, 0.0],
+                [10.0, -10.0, 0.0],
+                [10.0, -10.0, 20.0],
+                [-10.0, -10.0, 20.0],
+            ]),
+            holes: Vec::new(),
+            direction: [0.0, 30.0, 15.0],
+        };
+        // The plane is z = 0.5 (y + 10); the square's centroid is at y = 1: height 5.5.
+        let v = volume(&from, &[cutter]).unwrap();
+        assert!((v - 4.0 * 5.5).abs() < 1e-9, "{v}");
     }
 }

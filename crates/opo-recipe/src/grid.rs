@@ -79,6 +79,17 @@ impl Run {
         }
     }
 
+    /// The point at `(s, t)` on the flat pane that spans the bay `s0..s1`: on an arc run the
+    /// pane is the chord between its two posts, and `s` (developed length) is laid on it in
+    /// proportion (proposal 0069 §5); on a straight run it is `at(s, t)`.
+    fn at_pane(&self, s0: f64, s1: f64, s: f64, t: f64) -> V3 {
+        if self.arc.is_none() || (s1 - s0).abs() < 1e-12 {
+            return self.at(s, t);
+        }
+        let (a, b) = (self.at(s0, t), self.at(s1, t));
+        add(a, mul(sub(b, a), (s - s0) / (s1 - s0)))
+    }
+
     /// The direction of u at `s` (the tangent on an arc).
     fn dir_at(&self, s: f64) -> V3 {
         match &self.arc {
@@ -88,6 +99,26 @@ impl Run {
                 [-a.sign * ang.sin(), a.sign * ang.cos(), 0.0]
             }
         }
+    }
+
+    /// The front normal at `s` (from the tangent on an arc).
+    fn normal_at(&self, s: f64) -> V3 {
+        if self.arc.is_none() {
+            return self.normal;
+        }
+        unit(cross(self.dir_at(s), self.up))
+    }
+
+    /// The arc between `s0` and `s1`: centre, radius, the plan angle of the start and the signed
+    /// sweep, in degrees.
+    fn arc_between(&self, s0: f64, s1: f64) -> Option<([f64; 2], f64, f64, f64)> {
+        let a = self.arc.as_ref()?;
+        Some((
+            [a.cx, a.cy],
+            a.radius,
+            (a.a0 + a.sign * s0 / a.radius).to_degrees(),
+            a.sign * (s1 - s0) / a.radius * 180.0 / std::f64::consts::PI,
+        ))
     }
 
     /// The front normal of the chord from `s0` to `s1` (the run's normal on a straight run).
@@ -213,6 +244,8 @@ pub struct Cell {
 /// A grid before it becomes a FEEL value.
 #[derive(Debug, Clone)]
 pub struct Grid {
+    /// Panes on an arc are curved (proposal 0069 §3), not flat.
+    curved: bool,
     runs: Vec<Run>,
     ulines: Vec<ULine>,
     vlines: Vec<VLine>,
@@ -230,6 +263,9 @@ pub struct Grid {
     supports: Vec<Support>,
     /// Rules of `supports` that are invalid.
     unused_supports: Vec<Value>,
+    /// Supports left out because they would stand in the frame of the next run at a corner
+    /// (proposal 0030 §3, `corner_clearance`).
+    support_clashes: Vec<Value>,
     /// A height becomes this many metres of slope on the surface.
     level_scale: f64,
     /// A hole's v becomes this many metres on the surface: the same as `level_scale` on a
@@ -1030,19 +1066,22 @@ impl Grid {
         hole_lines: Option<&Value>,
         inset: Option<&Value>,
     ) -> Result<Grid, Error> {
-        Grid::build_full(surface, u, v, hole_lines, inset, 0.0)
+        Grid::build_arcs(surface, u, v, hole_lines, inset, false, 0.0)
     }
 
-    /// Like [`Grid::build_with`], with `smooth_angle` (degrees): a join at which at least one
-    /// side is an arc is smooth, and takes an ordinary post turned to the middle of the angle,
-    /// when the two panes that meet there differ in direction by no more than it (proposal
-    /// 0069). 0 leaves only joins whose tangents agree (within 0.1 degrees) smooth.
-    pub fn build_full(
+    /// Like [`Grid::build_with`]; with `curved` the cells and the level members on an arc are
+    /// arcs and the posts stand square to the tangent (proposal 0069). `smooth_angle`
+    /// (degrees): a join at which at least one side is an arc is smooth, and takes an ordinary
+    /// post turned to the middle of the angle, when the two panes that meet there differ in
+    /// direction by no more than it. 0 leaves only joins whose tangents agree (within 0.1
+    /// degrees) smooth.
+    pub fn build_arcs(
         surface: &Value,
         u: &Value,
         v: &Value,
         hole_lines: Option<&Value>,
         inset: Option<&Value>,
+        curved: bool,
         smooth_angle: f64,
     ) -> Result<Grid, Error> {
         let Surface {
@@ -1150,11 +1189,16 @@ impl Grid {
                 let normal = if end_of_run && r < last {
                     // The bisector of the last chord of this run and the first of the next
                     // (the normals themselves on a straight run).
-                    let before = bays
-                        .last()
-                        .map_or(run.normal, |b| run.chord_normal(b.0, b.1));
+                    let before = if curved {
+                        run.normal_at(run.length)
+                    } else {
+                        bays.last()
+                            .map_or(run.normal, |b| run.chord_normal(b.0, b.1))
+                    };
                     let nx = &runs[r + 1];
-                    let first = if nx.arc.is_some() {
+                    let first = if curved {
+                        nx.normal_at(0.0)
+                    } else if nx.arc.is_some() {
                         let (n0, _) = read_layout(&opo_feel::layout(nx.length, u))
                             .map(|(l, _)| (l.get(1).map_or(nx.length, |x| x.0), ()))?;
                         nx.chord_normal(0.0, n0)
@@ -1162,6 +1206,8 @@ impl Grid {
                         nx.normal
                     };
                     unit(add(before, first))
+                } else if curved && run.arc.is_some() {
+                    run.normal_at(*at)
                 } else if let Some(b) = bays
                     .iter()
                     .find(|b| (b.1 - at).abs() < 1e-9)
@@ -1222,6 +1268,7 @@ impl Grid {
             .map(|(t0, t1, cls)| Row { t0, t1, cls })
             .collect();
         let mut g = Grid {
+            curved,
             runs,
             ulines,
             vlines,
@@ -1234,6 +1281,7 @@ impl Grid {
             poly: None,
             supports: Vec::new(),
             unused_supports: Vec::new(),
+            support_clashes: Vec::new(),
             level_scale,
             hole_scale,
             cell_edits: Vec::new(),
@@ -1305,8 +1353,14 @@ impl Grid {
                     cls: cls.into(),
                     start: [0.0; 3],
                     end: [0.0; 3],
-                    normal: self.runs[self.columns[c].run]
-                        .chord_normal(self.columns[c].s0, self.columns[c].s1),
+                    normal: {
+                        let (col, run) = (&self.columns[c], &self.runs[self.columns[c].run]);
+                        if self.curved {
+                            run.normal_at((col.s0 + col.s1) / 2.0)
+                        } else {
+                            run.chord_normal(col.s0, col.s1)
+                        }
+                    },
                     trim_start: 0.0,
                     trim_end: 0.0,
                     start_cut_normal: [0.0; 3],
@@ -1404,7 +1458,17 @@ impl Grid {
     pub fn segment_value(&self, sg: &Segment) -> Value {
         // Only an inner segment of a sub-grid has a `parent` (proposal 0031).
         let parent = sg.parent.as_deref().map(|p| ("parent", s(p)));
-        let mut v = ctx(vec![
+        // A level member over one bay of an arc, when the panes are curved (proposal 0069).
+        let arc =
+            (self.curved && sg.direction == "u" && sg.parent.is_none() && self.poly.is_none())
+                .then(|| {
+                    let col = self.columns.get(sg.bay)?;
+                    self.runs[col.run]
+                        .arc_between(col.s0, col.s1)
+                        .map(|a| (a, col.s1 - col.s0))
+                })
+                .flatten();
+        let mut fields = vec![
             ("id", s(&sg.id)),
             ("direction", s(sg.direction)),
             ("line_cls", s(&sg.line_cls)),
@@ -1412,7 +1476,10 @@ impl Grid {
             ("start", v3(sg.start)),
             ("end", v3(sg.end)),
             ("path", Value::List(vec![v3(sg.start), v3(sg.end)])),
-            ("length", Value::Number(norm(sub(sg.end, sg.start)))),
+            (
+                "length",
+                Value::Number(arc.map_or_else(|| norm(sub(sg.end, sg.start)), |(_, l)| l)),
+            ),
             ("normal", v3(sg.normal)),
             ("trim_start", Value::Number(sg.trim_start)),
             ("trim_end", Value::Number(sg.trim_end)),
@@ -1425,7 +1492,29 @@ impl Grid {
             ("component", sg.component.clone()),
             ("values", sg.values.clone()),
             ("runs", self.runs_value(sg)),
-        ]);
+        ];
+        if self.curved {
+            // Only a grid built with curved panes (proposal 0069) has these fields.
+            fields.extend(vec![
+                ("curved", Value::Bool(arc.is_some())),
+                (
+                    "arc",
+                    match arc {
+                        Some(((c, r, a0, sw), _)) => ctx(vec![
+                            (
+                                "centre",
+                                Value::List(vec![Value::Number(c[0]), Value::Number(c[1])]),
+                            ),
+                            ("radius", Value::Number(r)),
+                            ("start_angle", Value::Number(a0)),
+                            ("sweep", Value::Number(sw)),
+                        ]),
+                        None => Value::Null,
+                    },
+                ),
+            ]);
+        }
+        let mut v = ctx(fields);
         if let (Some(p), Value::Context(m)) = (parent, &mut v) {
             m.insert(p.0.into(), p.1);
         }
@@ -1485,7 +1574,11 @@ impl Grid {
         } else {
             0.0
         };
-        let (width, x_axis, cell_normal) = if on_arc {
+        let curved = on_arc && self.curved;
+        let (width, x_axis, cell_normal) = if curved {
+            let mid = (s0 + s1) / 2.0;
+            (s1 - s0, run.dir_at(mid), run.normal_at(mid))
+        } else if on_arc {
             (
                 chord,
                 unit(sub(outline[1], outline[0])),
@@ -1514,7 +1607,7 @@ impl Grid {
             .clone()
             .unwrap_or((outline.clone(), vec![0.0; outline.len()]));
         let ids = self.cell_segments(c);
-        ctx(vec![
+        let mut fields = vec![
             ("id", s(&c.id)),
             ("column", Value::Number(c.column as f64)),
             ("row", Value::Number(c.row as f64)),
@@ -1557,7 +1650,29 @@ impl Grid {
             ("parts", Value::List(c.parts.iter().map(|p| s(p)).collect())),
             ("parent", c.parent.as_deref().map_or(Value::Null, s)),
             ("values", c.values.clone()),
-        ])
+        ];
+        if self.curved {
+            // Only a grid built with curved panes (proposal 0069) has these fields.
+            fields.extend(vec![
+                ("curved", Value::Bool(curved)),
+                (
+                    "arc",
+                    match (curved, run.arc_between(s0, s1)) {
+                        (true, Some((c, r, a0, sw))) => ctx(vec![
+                            (
+                                "centre",
+                                Value::List(vec![Value::Number(c[0]), Value::Number(c[1])]),
+                            ),
+                            ("radius", Value::Number(r)),
+                            ("start_angle", Value::Number(a0)),
+                            ("sweep", Value::Number(sw)),
+                        ]),
+                        _ => Value::Null,
+                    },
+                ),
+            ]);
+        }
+        ctx(fields)
     }
 
     /// Ids of the segments round a cell: bottom, right, top, left.
@@ -1601,13 +1716,16 @@ impl Grid {
         };
         for (r, rule) in rules.iter().enumerate() {
             match self.rule_supports(r, rule) {
-                Some(made) => self.supports.extend(made),
+                Some((made, clashes)) => {
+                    self.supports.extend(made);
+                    self.support_clashes.extend(clashes);
+                }
                 None => self.unused_supports.push(rule.clone()),
             }
         }
     }
 
-    fn rule_supports(&self, r: usize, rule: &Value) -> Option<Vec<Support>> {
+    fn rule_supports(&self, r: usize, rule: &Value) -> Option<(Vec<Support>, Vec<Value>)> {
         let direction: &'static str = match text(rule, "direction")?.as_str() {
             "upright" => "upright",
             "level" => "level",
@@ -1623,6 +1741,11 @@ impl Grid {
         let across = number("offset_across", 0.0)?;
         // A level member stops this far short of each end of its run (not used by upright members).
         let inset = number("inset", 0.0)?;
+        // At a corner a member keeps this far behind the plane of the next run (0 = off).
+        let clear = number("corner_clearance", 0.0)?;
+        if clear < 0.0 {
+            return None;
+        }
         // `ends`: false, true (both), or "start" / "end" (only the line at that end).
         let (ends_start, ends_end) = match field(rule, "ends") {
             None => (false, false),
@@ -1654,14 +1777,70 @@ impl Grid {
         };
         // The members: (run, position along its layout, start, end).
         let mut at_run: Vec<(usize, f64, V3, V3)> = Vec::new();
+        let mut clashes: Vec<Value> = Vec::new();
         let height = self.vlines.last().map_or(0.0, |l| l.t);
+        let clash = |run: usize, at: f64, end: &str| {
+            ctx(vec![
+                ("rule", Value::Number(r as f64)),
+                ("run", Value::Number(run as f64)),
+                ("at", Value::Number(at)),
+                ("end", s(end)),
+            ])
+        };
         match direction {
             "upright" => {
                 for (k, run) in self.runs.iter().enumerate() {
-                    for p in lines_of(run.length, layout)? {
-                        if p < -EPSILON || p > run.length + EPSILON {
+                    let mut ps: Vec<f64> = lines_of(run.length, layout)?
+                        .into_iter()
+                        .filter(|p| *p >= -EPSILON && *p <= run.length + EPSILON)
+                        .collect();
+                    ps.sort_by(f64::total_cmp);
+                    let (lo, hi) = self.corner_limits(k, across, clear);
+                    // Members that would stand in the frame of the next run: the first one
+                    // moves to the limit when that is free, the others are left out.
+                    let mut kept: Vec<f64> = Vec::new();
+                    let mut moved = false;
+                    for (i, &p) in ps.iter().enumerate() {
+                        let near = lo.is_some_and(|l| p < l - EPSILON);
+                        let far = hi.is_some_and(|h| p > h + EPSILON);
+                        if !near && !far {
+                            kept.push(p);
                             continue;
                         }
+                        let first_near =
+                            near && !ps[..i].iter().any(|q| lo.is_some_and(|l| *q < l - EPSILON));
+                        let last_far = far
+                            && !ps[i + 1..]
+                                .iter()
+                                .any(|q| hi.is_some_and(|h| *q > h + EPSILON));
+                        let target = if first_near {
+                            lo
+                        } else if last_far {
+                            hi
+                        } else {
+                            None
+                        };
+                        let free = target.is_some_and(|t| {
+                            t >= lo.unwrap_or(-1.0) - EPSILON
+                                && t <= hi.unwrap_or(run.length + 1.0) + EPSILON
+                                && t >= -EPSILON
+                                && t <= run.length + EPSILON
+                                && !ps.iter().any(|q| {
+                                    (*q - t).abs() < EPSILON
+                                        || (near && *q > p + EPSILON && *q < t)
+                                        || (far && *q < p - EPSILON && *q > t)
+                                })
+                        });
+                        let end = if near { "start" } else { "end" };
+                        match (free, target) {
+                            (true, Some(t)) if !moved || !near => kept.push(t),
+                            _ => clashes.push(clash(k, p, end)),
+                        }
+                        moved |= free && near;
+                    }
+                    kept.sort_by(f64::total_cmp);
+                    kept.dedup_by(|a, b| (*a - *b).abs() < EPSILON);
+                    for p in kept {
                         at_run.push((k, p, run.at(p, 0.0), run.at(p, height)));
                     }
                 }
@@ -1674,11 +1853,18 @@ impl Grid {
                     if run.length <= 2.0 * inset + EPSILON || run.arc.is_some() {
                         continue;
                     }
+                    let (lo, hi) = self.corner_limits(k, across, clear);
+                    let from = inset.max(lo.unwrap_or(0.0));
+                    let to = (run.length - inset).min(hi.unwrap_or(run.length));
                     for &t in &heights {
                         if t < -EPSILON || t > height + EPSILON {
                             continue;
                         }
-                        at_run.push((k, t, run.at(inset, t), run.at(run.length - inset, t)));
+                        if to - from <= EPSILON {
+                            clashes.push(clash(k, t, if lo.is_some() { "start" } else { "end" }));
+                            continue;
+                        }
+                        at_run.push((k, t, run.at(from, t), run.at(to, t)));
                     }
                 }
             }
@@ -1712,7 +1898,46 @@ impl Grid {
                 values: Value::Null,
             });
         }
-        Some(made)
+        Some((made, clashes))
+    }
+
+    /// Where a member of run `k` at `across` behind the run's plane must stop at its two
+    /// corners so that its centre line keeps `clear` behind the plane of the next run
+    /// (`corner_clearance`): the smallest and the largest position along the run, `None` where
+    /// nothing is in the way. A corner of a straight run with another straight run only; a
+    /// join with an arc is not covered. Only the side where the member is behind the other
+    /// run's plane (the inside of the bend) counts, so the outside of a corner never moves.
+    fn corner_limits(&self, k: usize, across: f64, clear: f64) -> (Option<f64>, Option<f64>) {
+        let run = &self.runs[k];
+        if clear <= 0.0 || run.arc.is_some() {
+            return (None, None);
+        }
+        let back = mul(run.normal, -across);
+        let limit = |other: &Run, corner: V3, sign: f64, from_end: bool| -> Option<f64> {
+            if other.arc.is_some() {
+                return None;
+            }
+            // How fast the distance behind the other plane grows moving away from the corner.
+            let slope = dot(mul(other.normal, -1.0), mul(run.dir, sign));
+            if slope <= 1e-9 {
+                return None;
+            }
+            let at_corner = dot(mul(other.normal, -1.0), back);
+            let reach = (clear - at_corner) / slope;
+            let _ = corner;
+            (reach > EPSILON).then_some(if from_end { run.length - reach } else { reach })
+        };
+        let lo = if k > 0 {
+            limit(&self.runs[k - 1], run.origin, 1.0, false)
+        } else {
+            None
+        };
+        let hi = if k + 1 < self.runs.len() {
+            limit(&self.runs[k + 1], run.at(run.length, 0.0), -1.0, true)
+        } else {
+            None
+        };
+        (lo, hi)
     }
 
     /// The parts of a support that are not open (proposal 0030 §3, resolved by the
@@ -1949,7 +2174,7 @@ impl Grid {
         for e in list {
             if let Some(at) = self.arc_hole(e) {
                 return Err(op(format!(
-                    "the hole {} lies on an arc of the baseline (run {}): holes are not placed on an arc yet (proposal 0069); move it to a straight run",
+                    "the hole {} lies on an arc of the baseline (run {}) and is not wholly inside one bay (proposal 0069): a hole on an arc must stay between two posts; move it or make it narrower",
                     text(e, "id").unwrap_or_else(|| "without an id".into()),
                     at + 1
                 )));
@@ -2025,7 +2250,15 @@ impl Grid {
                 None => &mut self.cells[k],
                 Some(si) => &mut self.subs[si].cells[k],
             };
-            c.open_area = open_area;
+            // On an arc the pane is the chord: developed areas shrink by chord / arc.
+            let squeeze = match &self.runs[r].arc {
+                Some(_) if s1 > s0 => {
+                    let run = &self.runs[r];
+                    norm(sub(run.at(s1, t0), run.at(s0, t0))) / (s1 - s0)
+                }
+                _ => 1.0,
+            };
+            c.open_area = open_area * squeeze;
             if pieces.is_empty() {
                 // Wholly open: the opening wins over any edit of the cell (proposal 0029 §3).
                 c.empty = true;
@@ -2061,12 +2294,24 @@ impl Grid {
         let hi = us.iter().copied().fold(f64::MIN, f64::max);
         let mut at = 0.0;
         for (r, run) in self.runs.iter().enumerate() {
-            if run.arc.is_some() && hi.min(at + run.length) - lo.max(at) > holes::TOL {
+            if run.arc.is_some()
+                && hi.min(at + run.length) - lo.max(at) > holes::TOL
+                && !self.in_one_bay(r, lo - at, hi - at)
+            {
                 return Some(r);
             }
             at += run.length;
         }
         None
+    }
+
+    /// Whether `lo..hi` (developed length from the start of run `r`) lies in one bay of it:
+    /// the pane of a flat bay is one piece of glass, so a hole inside it is cut as in a
+    /// straight run (proposal 0069 §5, second stage).
+    fn in_one_bay(&self, r: usize, lo: f64, hi: f64) -> bool {
+        self.columns
+            .iter()
+            .any(|c| c.run == r && lo >= c.s0 - holes::TOL && hi <= c.s1 + holes::TOL)
     }
 
     fn read_hole(
@@ -2106,7 +2351,9 @@ impl Grid {
         let [run] = touched.as_slice() else {
             return None;
         };
-        if self.runs[*run].arc.is_some() {
+        if self.runs[*run].arc.is_some()
+            && !self.in_one_bay(*run, lo - offset[*run], hi - offset[*run])
+        {
             return None;
         }
         let local: Vec<P2> = pts.iter().map(|q| [q[0] - offset[*run], q[1]]).collect();
@@ -2300,10 +2547,20 @@ impl Grid {
                         })
                         .collect();
                     let inner = poly::inset(&p.outline, &per_edge).unwrap_or(p.outline.clone());
-                    let area =
-                        poly::area(&p.outline) + p.voids.iter().map(|v| poly::area(v)).sum::<f64>();
+                    // On an arc the pane is the chord: developed lengths shrink by chord / arc.
+                    let squeeze = match &run.arc {
+                        Some(_) if s1 > s0 => norm(sub(run.at(s1, t0), run.at(s0, t0))) / (s1 - s0),
+                        _ => 1.0,
+                    };
+                    let area = squeeze
+                        * (poly::area(&p.outline)
+                            + p.voids.iter().map(|v| poly::area(v)).sum::<f64>());
                     let to3 = |q: &Vec<P2>| {
-                        Value::List(q.iter().map(|x| v3(run.at(x[0], x[1]))).collect())
+                        Value::List(
+                            q.iter()
+                                .map(|x| v3(run.at_pane(s0, s1, x[0], x[1])))
+                                .collect(),
+                        )
                     };
                     ctx(vec![
                         ("outline", to3(&p.outline)),
@@ -3072,6 +3329,7 @@ impl Grid {
                 ),
             ),
             ("unused_supports", Value::List(self.unused_supports.clone())),
+            ("support_clashes", Value::List(self.support_clashes.clone())),
             (
                 "inset_clashes",
                 Value::List(
@@ -3285,12 +3543,13 @@ mod tests {
     fn join_class(delta: f64, smooth_angle: f64) -> String {
         let u = val(r#"{pattern: [{size: 1.2, flexible: true}], distribution: "best_division"}"#);
         let v = val(r#"{pattern: [{size: 3}], distribution: "count"}"#);
-        let g = Grid::build_full(
+        let g = Grid::build_arcs(
             &val(&line_then_arc(delta)),
             &u,
             &v,
             None,
             None,
+            false,
             smooth_angle,
         )
         .unwrap();
@@ -3340,10 +3599,51 @@ mod tests {
     }
 
     #[test]
-    fn a_hole_on_an_arc_run_is_an_error_that_names_it() {
+    fn curved_panes_on_an_arc_are_arcs_with_the_exact_area() {
+        let u = r#"{pattern: [{size: 1.2, flexible: true}], distribution: "best_division"}"#;
+        let v = r#"{pattern: [{size: 3}], distribution: "count"}"#;
+        let mut g =
+            Grid::build_arcs(&val(QUARTER), &val(u), &val(v), None, None, true, 0.0).unwrap();
+        g.finish("u_continuous", &BTreeMap::new()).unwrap();
+        let value = g.value();
+        let cells = match field(&value, "cells") {
+            Some(Value::List(l)) => l.clone(),
+            _ => panic!(),
+        };
+        let bay = 6.0 * std::f64::consts::FRAC_PI_2 / 8.0;
+        for c in &cells {
+            assert_eq!(field(c, "curved"), Some(&Value::Bool(true)));
+            let arc = field(c, "arc").unwrap();
+            assert!((num(field(arc, "radius").unwrap()).unwrap() - 6.0).abs() < 1e-9);
+            assert!(
+                (num(field(arc, "sweep").unwrap()).unwrap() - 11.25).abs() < 1e-9,
+                "{arc:?}"
+            );
+            let area = num(field(c, "area").unwrap()).unwrap();
+            let height = num(field(c, "height").unwrap()).unwrap();
+            assert!((area - bay * height).abs() < 1e-9, "{area}");
+        }
+        // A level member over a bay is the arc of that bay.
+        let segs = match field(&value, "segments") {
+            Some(Value::List(l)) => l.clone(),
+            _ => panic!(),
+        };
+        let h = segs
+            .iter()
+            .find(|x| text(x, "id").as_deref() == Some("h1.2"))
+            .unwrap();
+        assert_eq!(field(h, "curved"), Some(&Value::Bool(true)));
+        assert!((num(field(h, "length").unwrap()).unwrap() - bay).abs() < 1e-9);
+        let a0 = num(field(field(h, "arc").unwrap(), "start_angle").unwrap()).unwrap();
+        assert!((a0 - 22.5).abs() < 1e-9, "{a0}");
+    }
+
+    #[test]
+    fn a_hole_on_an_arc_run_that_crosses_a_post_is_an_error_that_names_it() {
         let u = r#"{pattern: [{size: 1.2, flexible: true}], distribution: "best_division"}"#;
         let v = r#"{pattern: [{size: 3}], distribution: "count"}"#;
         let mut g = Grid::build(&val(QUARTER), &val(u), &val(v)).unwrap();
+        // Bays are 1.1781 m long: 2 to 3 crosses the post at 2.356.
         let e = g
             .apply_holes(&val(
                 "[{id: \"door\", outline: [[2, 0], [3, 0], [3, 2.1], [2, 2.1]]}]",
@@ -3353,6 +3653,51 @@ mod tests {
             e.to_string().contains("door") && e.to_string().contains("arc"),
             "{e}"
         );
+    }
+
+    #[test]
+    fn a_hole_wholly_inside_one_bay_of_an_arc_cuts_the_flat_pane() {
+        let u = r#"{pattern: [{size: 1.2, flexible: true}], distribution: "best_division"}"#;
+        let v = r#"{pattern: [{size: 3}], distribution: "count"}"#;
+        let mut g = Grid::build(&val(QUARTER), &val(u), &val(v)).unwrap();
+        g.apply_holes(&val(
+            "[{id: \"door\", outline: [[2.6, 0], [3.2, 0], [3.2, 2.1], [2.6, 2.1]]}]",
+        ))
+        .unwrap();
+        g.finish("u_continuous", &BTreeMap::new()).unwrap();
+        assert!(g.unused_holes.is_empty());
+        let cut: Vec<&Cell> = g.cells.iter().filter(|c| c.open_area > 0.0).collect();
+        // One bay, three rows (1 m each): the hole opens the two lower ones and 0.1 m of the top.
+        assert_eq!(cut.len(), 3);
+        let c = cut[0];
+        let (r, s0, s1, t0, _) = g.cell_box(c);
+        let run = &g.runs[r];
+        let squeeze = norm(sub(run.at(s1, t0), run.at(s0, t0))) / (s1 - s0);
+        let total: f64 = cut.iter().map(|c| c.open_area).sum();
+        assert!((total - 0.6 * 2.1 * squeeze).abs() < 1e-9, "{total}");
+        // Every corner of the piece lies in the plane of the pane (on the chord, in plan).
+        let (a, b) = (run.at(s0, 0.0), run.at(s1, 0.0));
+        let v = g.cell_value(c);
+        let Some(Value::List(pieces)) = field(&v, "pieces") else {
+            panic!("pieces")
+        };
+        let mut seen = 0;
+        for p in pieces {
+            let Some(Value::List(out)) = field(p, "outline") else {
+                panic!("outline")
+            };
+            for q in out {
+                let q = point(q).unwrap();
+                let d = [q[0] - a[0], q[1] - a[1]];
+                let e = [b[0] - a[0], b[1] - a[1]];
+                let cross = (d[0] * e[1] - d[1] * e[0]) / (e[0].hypot(e[1]));
+                assert!(cross.abs() < 1e-9, "{q:?} is off the chord by {cross}");
+                seen += 1;
+            }
+        }
+        assert!(seen >= 4);
+        // The posts of the bay stand where they stood: the hole drives no line on an arc.
+        assert_eq!(g.columns.len(), 8);
     }
 
     #[test]
@@ -4019,5 +4364,202 @@ mod tests {
         g.finish("u_continuous", &BTreeMap::new()).unwrap();
         let v = g.value();
         assert!((num_of(&list(&v, "holes")[0], "area") - 1.0).abs() < 1e-9);
+    }
+
+    /// A bend of `deg` degrees (left is positive) after a run of 6 m, then a run of `len` m,
+    /// with upright supports 0.3 m behind, on both ends, every 1.5 m, and a clearance of 0.2 m.
+    fn corner_supports(deg: f64, len: f64, rule: &str) -> Value {
+        let (sin, cos) = deg.to_radians().sin_cos();
+        let surface = format!(
+            "{{baseline: [[0, 0], [6, 0], [{}, {}]], base: 0, top: 2}}",
+            6.0 + len * cos,
+            len * sin
+        );
+        let u = val(r#"{pattern: [{size: 6}], distribution: "count"}"#);
+        let v = val(r#"{pattern: [{size: 2}], distribution: "count"}"#);
+        let mut g = Grid::build(&val(&surface), &u, &v).unwrap();
+        g.finish("u_continuous", &BTreeMap::new()).unwrap();
+        g.apply_supports(&val(&format!("[{{{rule}}}]")));
+        g.value()
+    }
+
+    const UP: &str = r#"direction: "upright", layout: {pattern: [{size: 1.5}], distribution: "max_spacing"}, ends: true, offset_across: 0.3, corner_clearance: 0.2"#;
+
+    fn support_at(v: &Value, run: usize) -> Vec<f64> {
+        match field(v, "supports") {
+            Some(Value::List(l)) => l
+                .iter()
+                .filter(|x| field(x, "run").and_then(num) == Some(run as f64))
+                .map(|x| field(x, "at").and_then(num).unwrap())
+                .collect(),
+            _ => panic!(),
+        }
+    }
+
+    #[test]
+    fn an_end_support_at_a_corner_keeps_clear_of_the_next_run_at_any_angle() {
+        // reach = (clearance - across * cos(bend)) / sin(bend) on the inside of the bend.
+        for (deg, reach) in [(60.0, 0.0577350269), (90.0, 0.2), (120.0, 0.4041451884)] {
+            let v = corner_supports(deg, 3.0, UP);
+            let on_first = support_at(&v, 0);
+            assert!(
+                (on_first.last().unwrap() - (6.0 - reach)).abs() < 1e-6,
+                "{deg}: {on_first:?}"
+            );
+            let on_second = support_at(&v, 1);
+            // The second run starts at the same corner: its first support moves the same way
+            // (the same distance at a right angle, by its own plane at other angles).
+            assert!(on_second[0] > 0.0, "{deg}: {on_second:?}");
+            assert!(on_first[..on_first.len() - 1] == [0.0, 1.5, 3.0, 4.5]);
+        }
+    }
+
+    #[test]
+    fn nothing_moves_on_the_outside_of_a_corner_or_without_a_clearance() {
+        let v = corner_supports(-90.0, 3.0, UP);
+        assert_eq!(support_at(&v, 0), vec![0.0, 1.5, 3.0, 4.5, 6.0]);
+        assert_eq!(support_at(&v, 1), vec![0.0, 1.5, 3.0]);
+        let off = UP.replace(", corner_clearance: 0.2", "");
+        let v = corner_supports(90.0, 3.0, &off);
+        assert_eq!(support_at(&v, 0), vec![0.0, 1.5, 3.0, 4.5, 6.0]);
+    }
+
+    #[test]
+    fn a_support_that_cannot_move_is_left_out_and_reported() {
+        // A run of 0.1 m: both its end supports would have to move past each other.
+        let v = corner_supports(90.0, 0.1, UP);
+        let clashes = match field(&v, "support_clashes") {
+            Some(Value::List(l)) => l.clone(),
+            _ => panic!(),
+        };
+        assert!(!clashes.is_empty());
+        assert!(support_at(&v, 1).is_empty(), "{:?}", support_at(&v, 1));
+        assert_eq!(support_at(&v, 0).len(), 5, "the other run is not touched");
+    }
+
+    #[test]
+    fn a_level_support_stops_short_of_the_next_run_at_a_corner() {
+        let rule = r#"direction: "level", layout: {pattern: [{size: 1}], distribution: "max_spacing"}, offset_across: 0.3, corner_clearance: 0.2"#;
+        let v = corner_supports(90.0, 3.0, rule);
+        let Some(Value::List(l)) = field(&v, "supports") else {
+            panic!()
+        };
+        let first = l
+            .iter()
+            .find(|x| field(x, "run").and_then(num) == Some(0.0))
+            .unwrap();
+        let path = field(first, "path").unwrap();
+        let end = point(&match path {
+            Value::List(p) => p[1].clone(),
+            _ => panic!(),
+        })
+        .unwrap();
+        assert!((end[0] - 5.8).abs() < 1e-9, "{end:?}");
+        let second = l
+            .iter()
+            .find(|x| field(x, "run").and_then(num) == Some(1.0))
+            .unwrap();
+        let path = field(second, "path").unwrap();
+        let start = point(&match path {
+            Value::List(p) => p[0].clone(),
+            _ => panic!(),
+        })
+        .unwrap();
+        assert!((start[1] - 0.2).abs() < 1e-9, "{start:?}");
+    }
+
+    /// A box of `w` by `d` metres (depth along `axis`) round the point `c`, as four corners.
+    fn plan_box(c: [f64; 2], axis: [f64; 2], w: f64, d: f64) -> [[f64; 2]; 4] {
+        let side = [-axis[1], axis[0]];
+        let at = |a: f64, b: f64| {
+            [
+                c[0] + axis[0] * a * d / 2.0 + side[0] * b * w / 2.0,
+                c[1] + axis[1] * a * d / 2.0 + side[1] * b * w / 2.0,
+            ]
+        };
+        [at(-1.0, -1.0), at(1.0, -1.0), at(1.0, 1.0), at(-1.0, 1.0)]
+    }
+
+    fn boxes_apart(a: &[[f64; 2]; 4], b: &[[f64; 2]; 4]) -> bool {
+        // Separating axis test on the edge normals of both boxes.
+        [a, b].iter().any(|bx| {
+            (0..2).any(|k| {
+                let e = [bx[k + 1][0] - bx[k][0], bx[k + 1][1] - bx[k][1]];
+                let n = [-e[1], e[0]];
+                let range = |q: &[[f64; 2]; 4]| {
+                    q.iter()
+                        .map(|p| p[0] * n[0] + p[1] * n[1])
+                        .fold((f64::MAX, f64::MIN), |(lo, hi), x| (lo.min(x), hi.max(x)))
+                };
+                let (ra, rb) = (range(a), range(b));
+                ra.1 < rb.0 - 1e-9 || rb.1 < ra.0 - 1e-9
+            })
+        })
+    }
+
+    #[test]
+    fn moved_supports_of_both_runs_at_a_corner_do_not_meet_when_the_clearance_covers_their_size() {
+        // Supports 0.05 wide and 0.15 deep, their front face 0.3 behind their run (the box
+        // stands behind that line); the clearance is that distance plus twice the reach of the
+        // box from its front-face line, as a caller should give it.
+        let (w, d, a) = (0.05f64, 0.15f64, 0.3f64);
+        let c = a + 2.0 * d.hypot(w / 2.0);
+        let rule = format!(
+            r#"direction: "upright", layout: {{pattern: [{{size: 1.5}}], distribution: "max_spacing"}}, ends: true, offset_across: {a}, corner_clearance: {c}"#
+        );
+        for deg in [60.0, 90.0, 120.0] {
+            let v = corner_supports(deg, 3.0, &rule);
+            let Some(Value::List(l)) = field(&v, "supports") else {
+                panic!()
+            };
+            let boxed = |run: f64, last: bool| {
+                let mut it = l
+                    .iter()
+                    .filter(|x| field(x, "run").and_then(num) == Some(run));
+                let x = if last { it.next_back() } else { it.next() }.unwrap();
+                let path = field(x, "path").unwrap();
+                let p0 = match path {
+                    Value::List(p) => point(&p[0]).unwrap(),
+                    _ => panic!(),
+                };
+                let axis = point(field(x, "depth_axis").unwrap()).unwrap();
+                plan_box(
+                    [p0[0] - axis[0] * d / 2.0, p0[1] - axis[1] * d / 2.0],
+                    [axis[0], axis[1]],
+                    w,
+                    d,
+                )
+            };
+            assert!(boxes_apart(&boxed(0.0, true), &boxed(1.0, false)), "{deg}");
+        }
+    }
+
+    #[test]
+    fn the_cells_of_a_grid_of_its_own_on_an_arc_are_curved_panes_too() {
+        let u = r#"{pattern: [{size: 1.2, flexible: true}], distribution: "best_division"}"#;
+        let v = r#"{pattern: [{size: 3}], distribution: "count"}"#;
+        let mut g =
+            Grid::build_arcs(&val(QUARTER), &val(u), &val(v), None, None, true, 0.0).unwrap();
+        g.apply_overrides(&val(
+            r#"[{cell: "c1.0", grid: {u: {pattern: [{size: 0.5}], distribution: "max_spacing"}, v: {pattern: [{size: 3}], distribution: "count"}}}]"#,
+        ));
+        g.finish("u_continuous", &BTreeMap::new()).unwrap();
+        let value = g.value();
+        assert_eq!(
+            field(&value, "unused_overrides"),
+            Some(&Value::List(vec![]))
+        );
+        let Some(Value::List(cells)) = field(&value, "cells") else {
+            panic!()
+        };
+        let inner: Vec<_> = cells
+            .iter()
+            .filter(|c| field(c, "parent") != Some(&Value::Null))
+            .collect();
+        assert!(inner.len() > 1);
+        for c in inner {
+            assert_eq!(field(c, "curved"), Some(&Value::Bool(true)));
+            assert!(field(c, "arc").is_some_and(|a| *a != Value::Null));
+        }
     }
 }

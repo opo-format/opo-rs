@@ -1343,3 +1343,209 @@ fn the_parapet_of_a_flat_roof_is_in_the_section() {
         size(false)
     );
 }
+
+/// Two slabs of one floor (library#1011): no line along the joint in plan when they have the
+/// same top and layers; a step of 2 cm, a gap, or an opening across the joint keeps it.
+#[test]
+fn slabs_that_make_one_floor_have_no_joint_line_in_plan() {
+    let Some(build) = library_build() else {
+        return;
+    };
+    if !build.join("library/objects/slab-floor-buildup").exists() {
+        return;
+    }
+    let lines = |second: serde_json::Value, offset: f64| {
+        let spec = json!({"root": build, "walls": [], "objects": [],
+            "elements": [
+                {"folder": "library/objects/slab-floor-buildup", "values": {},
+                 "inputs": {"boundary": [[0, 0], [4, 0], [4, 3], [0, 3]]}},
+                {"folder": "library/objects/slab-floor-buildup",
+                 "values": {"elevation_offset": offset}, "inputs": second}]});
+        let file = std::env::temp_dir().join(format!(
+            "opo-slabs-{}-{}.json",
+            std::process::id(),
+            (offset * 1000.0) as i64 + second.to_string().len() as i64
+        ));
+        std::fs::write(&file, spec.to_string()).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_opo"))
+            .arg("scene")
+            .arg(&file)
+            .args(["--view", "ceiling"])
+            .output()
+            .unwrap();
+        std::fs::remove_file(&file).ok();
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stdout)
+            .matches("<polyline")
+            .count()
+    };
+    let touching = json!({"boundary": [[4, 0], [8, 0], [8, 3], [4, 3]]});
+    let apart = json!({"boundary": [[4.5, 0], [8, 0], [8, 3], [4.5, 3]]});
+    assert_eq!(lines(touching.clone(), 0.0), 6, "one floor: no joint line");
+    assert_eq!(lines(touching, 0.02), 8, "a 2 cm step keeps the line");
+    assert_eq!(lines(apart, 0.0), 8, "a gap keeps both edges");
+}
+
+#[test]
+fn an_elevation_leaves_out_what_is_below_the_ground() {
+    let Some(build) = library_build() else {
+        return;
+    };
+    if !build.join("library/objects/roof-flat").exists() {
+        return;
+    }
+    let spec = json!({"root": build, "walls": [], "objects": [],
+        "elements": [{"folder": "library/objects/roof-flat", "values": {}, "inputs": {}}]});
+    let file = std::env::temp_dir().join(format!("opo-ground-{}.json", std::process::id()));
+    std::fs::write(&file, spec.to_string()).unwrap();
+    let size = |ground: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_opo"))
+            .arg("section")
+            .arg(&file)
+            .args(["--side", "south", "--ground", ground])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        out.stdout.len()
+    };
+    let (all, none) = (size("-1000"), size("1000"));
+    std::fs::remove_file(&file).ok();
+    assert!(none < all, "{none} {all}");
+}
+
+/// A curved wall with five round windows has more than 400 convex pieces. Its elevation must
+/// show each hole's rim whole: no long slanted line across it, and each window drawn as a closed
+/// outline (the loose faces of a body that was not joined left gaps and seams).
+#[test]
+fn an_elevation_of_a_curved_wall_with_many_windows_has_no_slanted_seam() {
+    let Some(build) = library_build() else {
+        return;
+    };
+    if !build.join("library/objects/window-casement").exists()
+        || !build.join("library/objects/wall-brick-cavity").exists()
+    {
+        return;
+    }
+    let text = include_str!("data/rotunda-windows.json").replace("@ROOT@", build.to_str().unwrap());
+    let file = std::env::temp_dir().join(format!("opo-rotunda-{}.json", std::process::id()));
+    std::fs::write(&file, text).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_opo"))
+        .arg("section")
+        .arg(&file)
+        .args(["--side", "east", "--ground", "0"])
+        .output()
+        .unwrap();
+    std::fs::remove_file(&file).ok();
+    assert!(out.status.success());
+    let svg = String::from_utf8_lossy(&out.stdout);
+    let nums = |s: &str| -> Vec<f64> {
+        s.split(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-'))
+            .filter_map(|t| t.parse().ok())
+            .collect()
+    };
+    let mut slanted = 0;
+    for d in svg.split(" d=\"").skip(1) {
+        let d = d.split('"').next().unwrap_or("");
+        for seg in d.split('M').skip(1) {
+            let v = nums(seg);
+            if v.len() == 4 {
+                let (dx, dy) = ((v[2] - v[0]).abs(), (v[3] - v[1]).abs());
+                if dx.hypot(dy) > 1.0 && dx > 0.05 && dy > 0.05 {
+                    slanted += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(slanted, 0, "a long slanted line is a seam between pieces");
+}
+
+/// A stair that arrives at the top floor: the steps that lie under the floor slab (outside its
+/// opening) are not drawn on that floor's plan; those seen through the opening are.
+#[test]
+fn the_steps_of_an_arriving_stair_under_the_slab_are_left_out_of_the_plan() {
+    let Some(build) = library_build() else {
+        return;
+    };
+    for o in [
+        "stair-u-shaped",
+        "transport-lift",
+        "railing-guard",
+        "wall-block",
+    ] {
+        if !build.join("library/objects").join(o).exists() {
+            return;
+        }
+    }
+    let text =
+        include_str!("data/stair-under-slab.json").replace("@ROOT@", build.to_str().unwrap());
+    let file = std::env::temp_dir().join(format!("opo-stair-slab-{}.json", std::process::id()));
+    std::fs::write(&file, text).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_opo"))
+        .arg("scene")
+        .arg(&file)
+        .output()
+        .unwrap();
+    std::fs::remove_file(&file).ok();
+    assert!(out.status.success());
+    let svg = String::from_utf8_lossy(&out.stdout);
+    let has = |n: &str| svg.contains(&format!(">{n}</text>"));
+    assert!(
+        has("5") && has("8"),
+        "the steps seen through the opening stay"
+    );
+    assert!(!has("1") && !has("4"), "steps 1 to 4 lie under the slab");
+}
+
+/// The plan of the floor above (`--view above`) draws a stair with the rise of the storey it is
+/// in, as the scene and the section do: a stair in a 4 m storey is longer than in a 2 m one.
+#[test]
+fn the_floor_above_draws_a_stair_at_the_rise_of_its_storey() {
+    let Some(build) = library_build() else {
+        return;
+    };
+    if !build
+        .join("library/objects/stair-straight/object.ifcx")
+        .exists()
+    {
+        return;
+    }
+    let width = |height: f64| -> f64 {
+        let file = std::env::temp_dir().join(format!(
+            "opo-above-rise-{height}-{}.json",
+            std::process::id()
+        ));
+        let spec = json!({
+            "root": build, "floor_z": height,
+            "context": {"level_elevation": 0.0, "level_height": height},
+            "objects": [{"folder": "library/objects/stair-straight", "at": [0.0, 0.0], "angle": 0.0}],
+        });
+        std::fs::write(&file, spec.to_string()).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_opo"))
+            .arg("scene")
+            .arg(&file)
+            .args(["--view", "above"])
+            .output()
+            .unwrap();
+        std::fs::remove_file(&file).ok();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let svg = String::from_utf8(out.stdout).unwrap();
+        let vb = svg
+            .split("viewBox=\"")
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap();
+        vb.split_whitespace().nth(2).unwrap().parse().unwrap()
+    };
+    let low = width(2.0);
+    let high = width(4.0);
+    assert!(
+        high > low * 1.5,
+        "the stair is as long in a 4 m storey ({high} m) as in a 2 m one ({low} m): the plan of the floor above ignores the storey height"
+    );
+}

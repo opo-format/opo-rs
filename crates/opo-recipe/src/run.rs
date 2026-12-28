@@ -571,6 +571,17 @@ fn environment(
     let mut ctx = serde_json::json!({
         "host": host, "level": {"elevation": 0.0, "height": 3.0}, "view": {"cut_height": 1.2}, "rules": {}, "flip": flip
     });
+    // An object that can be hosted in two walls (proposal 0072) sees defaults for the second
+    // wall and the corner when it is evaluated alone: a square outside corner, a second wall
+    // like the first.
+    if def
+        .host
+        .as_ref()
+        .is_some_and(|h| h.extra.contains_key("hosts2"))
+    {
+        ctx["host2"] = ctx["host"].clone();
+        ctx["corner"] = serde_json::json!({"angle": 90.0});
+    }
     for (k, v) in context {
         match (ctx.get_mut(k), v) {
             (Some(Json::Object(base)), Json::Object(add)) => {
@@ -929,12 +940,28 @@ impl Runner<'_> {
             },
             None => 0.0,
         };
-        let mut g = crate::grid::Grid::build_full(
+        // How the panes follow an arc: flat (the default) or curved (proposal 0069).
+        let curved = match arg("arc_panels") {
+            Some(a) => match senv.eval(a, &at("arc_panels"))? {
+                Value::String(m) if m == "curved" => true,
+                Value::String(m) if m == "flat" => false,
+                Value::Null => false,
+                other => {
+                    return Err(Error::Op(format!(
+                        "{}: arc_panels is \"flat\" or \"curved\", not {other:?}",
+                        at("")
+                    )));
+                }
+            },
+            None => false,
+        };
+        let mut g = crate::grid::Grid::build_arcs(
             &surface,
             &u,
             &v,
             hole_lines.as_ref(),
             inset.as_ref(),
+            curved,
             smooth_angle,
         )
         .map_err(|e| Error::Op(format!("{}: {e}", at(""))))?;

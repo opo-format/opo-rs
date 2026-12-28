@@ -417,6 +417,24 @@ fn floor_above(spec: &Value) -> Result<String, String> {
             .cloned()
             .unwrap_or_default()
     };
+    // The storey the objects stand in, as for every other view: a ramp or a stair takes its
+    // rise from `level.height`, so it must be the same here as in the scene and the section.
+    let context: Context = match spec.get("context") {
+        Some(c) => serde_json::from_value(c.clone()).map_err(|e| format!("context: {e}"))?,
+        None => Context::default(),
+    };
+    let level_context = |c: &Context| {
+        let mut m = serde_json::Map::new();
+        m.insert(
+            "level".into(),
+            serde_json::json!({ "elevation": c.level_elevation, "height": c.level_height }),
+        );
+        m.insert(
+            "view".into(),
+            serde_json::json!({ "cut_height": c.cut_height }),
+        );
+        m
+    };
     let load = |o: &Value| -> Result<_, String> {
         let folder = o
             .get("folder")
@@ -425,7 +443,8 @@ fn floor_above(spec: &Value) -> Result<String, String> {
         let def = load_type(&root.join(folder))?;
         let input = opo_recipe::Input::new()
             .with_values(obj(o.get("values")))
-            .with_inputs(obj(o.get("inputs")));
+            .with_inputs(obj(o.get("inputs")))
+            .with_context(level_context(&context));
         let ev = opo_recipe::run(&def, &input, &resolver).map_err(|e| e.to_string())?;
         Ok((def, ev))
     };
@@ -549,11 +568,7 @@ pub(crate) fn scene_sheet(spec: &Value, o: &Options) -> Result<String, String> {
             .get("wall")
             .and_then(Value::as_u64)
             .ok_or("each object needs a wall")? as usize;
-        let host = walls
-            .get(wall)
-            .ok_or_else(|| format!("an object names wall {wall}, which is not in the scene"))?
-            .provides()
-            .map_err(|e| e.to_string())?;
+        let (host, wall2) = crate::hosting::wall_host(&walls, s, wall)?;
         wall_objects.push(
             t.evaluate_in(
                 &lib,
@@ -576,16 +591,20 @@ pub(crate) fn scene_sheet(spec: &Value, o: &Options) -> Result<String, String> {
             ),
             Some(other) => return Err(format!("`from` is start, end or vertex, not `{other}`")),
         };
-        wall_at.push((wall, f("at"), f("height"), f("offset"), from));
+        wall_at.push((wall, f("at"), f("height"), f("offset"), from, wall2));
     }
     let placements: Vec<_> = wall_objects
         .iter()
         .zip(&wall_at)
-        .map(|(e, (wall, at, height, offset, from))| {
-            Placement::new(e, *wall, *at)
+        .map(|(e, (wall, at, height, offset, from, wall2))| {
+            let p = Placement::new(e, *wall, *at)
                 .with_from(*from)
                 .with_height(*height)
-                .with_offset(*offset)
+                .with_offset(*offset);
+            match wall2 {
+                Some(w2) => p.with_second_wall(*w2),
+                None => p,
+            }
         })
         .collect();
     // Objects placed in slabs and coverings (proposal 0048).
@@ -606,17 +625,11 @@ pub(crate) fn scene_sheet(spec: &Value, o: &Options) -> Result<String, String> {
         if let Some(f) = &frame {
             host.extend(f.provides());
         }
+        let framed = frame.is_some();
         area_frames.push(frame);
-        area_objects.push(
-            t.evaluate_in(
-                &lib,
-                &obj(s.get("values")),
-                &obj(s.get("inputs")),
-                Some(&host),
-                &context,
-            )
-            .map_err(|e| e.to_string())?,
-        );
+        area_objects.push(evaluate_in_element(
+            &lib, t, s, roof, &host, framed, &context,
+        )?);
         let at = match (
             s.get("at").and_then(Value::as_array).map(Vec::as_slice),
             &area_frames[area_frames.len() - 1],
@@ -797,6 +810,64 @@ impl<'a> Drawn<'a> {
         let mut layers = Vec::new();
         let mut texts: Vec<opo_render::SheetText> = Vec::new();
         let mut ceiling = Vec::new();
+        // Slabs that make one floor have the same top, the same layers in the same order and
+        // thicknesses, and an edge in common: the line along that joint is not drawn
+        // (library#1011). For each slab: the outlines of the slabs it joins.
+        let joined_with: Vec<Vec<MultiPolygon<f64>>> = {
+            let zs_of = |body: &opo_recipe::exact::Body| -> Vec<f64> {
+                pieces(body)
+                    .iter()
+                    .flat_map(|p| p.points().collect::<Vec<_>>())
+                    .map(|p| p[2])
+                    .collect()
+            };
+            let slabs: Vec<Option<(String, MultiPolygon<f64>)>> = scene
+                .elements
+                .iter()
+                .map(|e| {
+                    if e.class != "IfcSlab" || e.layers.is_empty() {
+                        return None;
+                    }
+                    let mut all = MultiPolygon(Vec::new());
+                    for l in &e.layers {
+                        all = union_exact(&all, &l.footprint.to_polygons()?);
+                    }
+                    let top = e
+                        .layers
+                        .iter()
+                        .flat_map(|l| zs_of(&l.body))
+                        .fold(f64::NEG_INFINITY, f64::max);
+                    let layers: Vec<String> = e
+                        .layers
+                        .iter()
+                        .map(|l| {
+                            let zs = zs_of(&l.body);
+                            let lo = zs.iter().copied().fold(f64::INFINITY, f64::min);
+                            let hi = zs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                            format!(
+                                "{}:{:.4}:{:.4}",
+                                l.material.as_deref().unwrap_or(""),
+                                hi - lo,
+                                lo
+                            )
+                        })
+                        .collect();
+                    Some((format!("{top:.4}|{}", layers.join(",")), all))
+                })
+                .collect();
+            (0..slabs.len())
+                .map(|i| {
+                    let Some((k, _)) = &slabs[i] else {
+                        return Vec::new();
+                    };
+                    (0..slabs.len())
+                        .filter(|j| *j != i)
+                        .filter_map(|j| slabs[j].as_ref().filter(|(kj, _)| kj == k))
+                        .map(|(_, shape)| shape.clone())
+                        .collect()
+                })
+                .collect()
+        };
         let mut objects = Vec::new();
         let mut extent = None;
         // Walls, cut at the height of the sheet with their layer hatches.
@@ -837,6 +908,10 @@ impl<'a> Drawn<'a> {
         // The edges of the openings in the floor the plan stands on, seen from above (the stair
         // opening of a slab): the slab lies below the cut, so only its holes show.
         let mut floor_edges: Vec<SheetLines> = Vec::new();
+        // What the floor the plan stands on covers (the slab minus its openings): a stair arriving
+        // from below is hidden under it, and seen only through the openings.
+        let mut floor_solid = MultiPolygon::<f64>(Vec::new());
+        let mut floor_holes = MultiPolygon::<f64>(Vec::new());
         // The other elements of the scene.
         for (ei, (e, ev)) in scene.elements.iter().zip(elements).enumerate() {
             match kind_of(&e.class) {
@@ -849,6 +924,15 @@ impl<'a> Drawn<'a> {
                             .map(|p| p[2])
                             .fold(f64::NEG_INFINITY, f64::max);
                         if top <= cut + 1e-6 && top >= -0.3 {
+                            let fp = footprint(&e.body, None);
+                            for poly in &fp.0 {
+                                for r in poly.interiors() {
+                                    let pts: Vec<[f64; 2]> =
+                                        r.coords().map(|c| [c.x, c.y]).collect();
+                                    floor_holes = union_exact(&floor_holes, &polygon(&pts));
+                                }
+                            }
+                            floor_solid = union_exact(&floor_solid, &fp);
                             // The walls hide the slab's edge where they stand on it: only
                             // what lies outside them is drawn (a notch for a stair, a hole).
                             let mut walls_shape = MultiPolygon(Vec::new());
@@ -953,6 +1037,46 @@ impl<'a> Drawn<'a> {
                             }
                         }
                         drawn.push((LineClass::Projected, rings(&all)));
+                    }
+                    if let Some(others) = joined_with.get(ei).filter(|o| !o.is_empty()) {
+                        // Drop the pieces of line that lie along an edge of a slab that makes
+                        // one floor with this one.
+                        let on_edge = |p: [f64; 2]| {
+                            others.iter().any(|o| {
+                                o.iter().any(|poly| {
+                                    std::iter::once(poly.exterior())
+                                        .chain(poly.interiors())
+                                        .any(|r| {
+                                            r.lines().any(|l| {
+                                                let (ax, ay) = (l.start.x, l.start.y);
+                                                let (dx, dy) = (l.end.x - ax, l.end.y - ay);
+                                                let len2 = dx * dx + dy * dy;
+                                                if len2 == 0.0 {
+                                                    return false;
+                                                }
+                                                let t = (((p[0] - ax) * dx + (p[1] - ay) * dy)
+                                                    / len2)
+                                                    .clamp(0.0, 1.0);
+                                                (p[0] - ax - t * dx).hypot(p[1] - ay - t * dy)
+                                                    < 1e-6
+                                            })
+                                        })
+                                })
+                            })
+                        };
+                        for (_, lines) in drawn.iter_mut() {
+                            let mut kept: Vec<Vec<[f64; 2]>> = Vec::new();
+                            for l in lines.iter() {
+                                for w in l.windows(2) {
+                                    let mid =
+                                        [(w[0][0] + w[1][0]) / 2.0, (w[0][1] + w[1][1]) / 2.0];
+                                    if !(on_edge(w[0]) && on_edge(w[1]) && on_edge(mid)) {
+                                        kept.push(vec![w[0], w[1]]);
+                                    }
+                                }
+                            }
+                            *lines = kept;
+                        }
                     }
                     for (class, polylines) in drawn {
                         for l in &polylines {
@@ -1253,6 +1377,17 @@ impl<'a> Drawn<'a> {
                 } else {
                     covers_of[j].as_ref().map(|c| (c, true))
                 };
+                // The edges of the floor's openings are hidden where the flight going up from
+                // this floor covers them.
+                if !*above && let Some(c) = covers_of[j].as_ref() {
+                    for sl in wall_lines.iter_mut().filter(|l| {
+                        l.group
+                            .as_deref()
+                            .is_some_and(|g| g.starts_with("floor-opening-"))
+                    }) {
+                        sl.polylines = clip_lines(c, std::mem::take(&mut sl.polylines), false);
+                    }
+                }
                 let (sin, cos) = angle.to_radians().sin_cos();
                 let flat = |q: [f64; 3]| {
                     [
@@ -1283,9 +1418,20 @@ impl<'a> Drawn<'a> {
                         ev.plan_texts(lod).map_err(|e| e.to_string())?,
                     )
                 };
+                // Hidden under the floor slab, but only where the slab has an opening the stair is
+                // seen through: a slab with no opening there is left alone.
+                let under_floor: Option<&MultiPolygon<f64>> =
+                    (*above && !floor_holes.0.is_empty() && {
+                        use geo::Intersects;
+                        floor_holes.intersects(&cover_of(&cut_parts, &flat, h))
+                    })
+                    .then_some(&floor_solid);
                 for t in &plan_texts {
                     let q = flat([t.at[0], t.at[1], 0.0]);
                     if only.is_some_and(|(c, inside)| covers(c, [q[0], q[1]]) != inside) {
+                        continue;
+                    }
+                    if under_floor.is_some_and(|f| covers(f, [q[0], q[1]])) {
                         continue;
                     }
                     extend(&mut extent, [q[0], q[1]]);
@@ -1299,6 +1445,9 @@ impl<'a> Drawn<'a> {
                     let mut shape = cut_shape(pieces(&part.body.mapped(&flat)), h);
                     if let Some((c, false)) = only {
                         shape = difference_exact(&shape, c);
+                    }
+                    if let Some(f) = under_floor {
+                        shape = difference_exact(&shape, f);
                     }
                     if !shape.0.is_empty() {
                         layers.push(SheetLayer {
@@ -1327,6 +1476,9 @@ impl<'a> Drawn<'a> {
                             .collect();
                     if let Some((c, inside)) = only {
                         lines = clip_lines(c, lines, inside);
+                    }
+                    if let Some(f) = under_floor {
+                        lines = clip_lines(f, lines, false);
                     }
                     lines.iter().flatten().for_each(|p| extend(&mut extent, *p));
                     if !lines.is_empty() {
@@ -1357,6 +1509,9 @@ impl<'a> Drawn<'a> {
                     }
                     if let Some((c, inside)) = only {
                         lines = clip_lines(c, lines, inside);
+                    }
+                    if let Some(f) = under_floor {
+                        lines = clip_lines(f, lines, false);
                     }
                     lines.iter().flatten().for_each(|p| extend(&mut extent, *p));
                     wall_lines.push(SheetLines {
@@ -1413,6 +1568,35 @@ impl<'a> Drawn<'a> {
             scale,
         )
     }
+}
+
+/// Evaluate the object of a scene entry placed in an element (a slab, a covering or a roof):
+/// with the values the element gives it and, when it reads `host.top_max` or `host.top_min`
+/// and stands where `at` puts it (not in a face of a pitched roof), those two measured under
+/// its footprint (proposal 0075).
+pub(crate) fn evaluate_in_element<'a>(
+    lib: &opo_engine::Library,
+    object: &'a opo_engine::Object,
+    spec: &Value,
+    roof: &Evaluated<'_>,
+    host: &serde_json::Map<String, Value>,
+    framed: bool,
+    context: &Context,
+) -> Result<Evaluated<'a>, String> {
+    let (values, inputs) = (obj(spec.get("values")), obj(spec.get("inputs")));
+    if framed {
+        return object
+            .evaluate_in(lib, &values, &inputs, Some(host), context)
+            .map_err(|e| e.to_string());
+    }
+    let at = match spec.get("at").and_then(Value::as_array).map(Vec::as_slice) {
+        Some([x, y]) => [x.as_f64().unwrap_or(0.0), y.as_f64().unwrap_or(0.0)],
+        _ => [0.0, 0.0],
+    };
+    let angle = spec.get("angle").and_then(Value::as_f64).unwrap_or(0.0);
+    object
+        .evaluate_over(lib, &values, &inputs, roof, host, at, angle, context)
+        .map_err(|e| e.to_string())
 }
 
 /// The frame of an object in a face of a pitched roof (proposal 0061), from the keys `face`

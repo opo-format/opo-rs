@@ -1,7 +1,7 @@
 # Run `just check` before every pull request.
 
 # Format, lint, test and run the conformance suite.
-check: fmt-check clippy test conformance package
+check: fmt-check clippy test conformance package changelog-check
 
 # Check formatting.
 fmt-check:
@@ -53,3 +53,11 @@ pin-spec commit:
     git -C opo-spec fetch origin
     git -C opo-spec checkout {{commit}}
     @echo "Now run 'just check' and commit opo-spec."
+
+# Check the shape of the changelog fragments (changelog.d/*.md).
+changelog-check:
+    python3 -I ci/changelog.py check
+
+# Release time: write the fragments into CHANGELOG.md as the section of VERSION (X.Y.Z).
+changelog VERSION:
+    python3 -I ci/changelog.py gather {{VERSION}}
