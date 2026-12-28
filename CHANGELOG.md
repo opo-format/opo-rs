@@ -6,6 +6,10 @@ The rules for what is listed and when it may break are in [BREAKING-CHANGES.md](
 
 For a longer walk through a move, see [upgrading-the-engine.md](https://github.com/opo-format/opo/blob/main/docs/applications/upgrading-the-engine.md) in the standard.
 
+## Unreleased
+
+- `opo_ifc::Hosted::with_leaf_offset(metres)` (opo-rs#550): the IFC writer moves the parts named `Leaf…` or `Sash…` of a door or window across the wall, apart from the frame, the opening and every other part (positive towards the wall's left face as the path runs). Use it to write leaves in the centre, at the exterior side or flush with the frame's face when the model has them elsewhere. Handles and other hardware are not moved; give them their own offset in the model. Default 0: nothing changes.
+
 ## 0.6.6
 
 Added and fixed only; nothing breaks a build. Go from any 0.6.x to this version by changing the version number.
