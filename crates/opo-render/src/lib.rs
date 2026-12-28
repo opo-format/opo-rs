@@ -2185,7 +2185,7 @@ fn triangles(
     let dot = |a: V3, b: V3| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
     let mut tris: Vec<Tri> = Vec::new();
     let mut bounds = Bounds::new();
-    for (s, colour, glass, solid_no) in parts {
+    for (solid_no, (s, colour, glass, group)) in parts.iter().enumerate() {
         let base = hex(colour);
         for f in &s.faces {
             let [a, b, c] = f.map(|i| s.points[i]);
@@ -2209,7 +2209,8 @@ fn triangles(
                 screen: proj,
                 depth: [a, b, c].map(|p| dot(p, eye)),
                 rgb,
-                solid: *solid_no as u32 + 1,
+                solid: solid_no as u32 + 1,
+                group: *group as u32 + 1,
                 alpha: if *glass { GLASS_ALPHA } else { 1.0 },
             });
         }
@@ -2751,6 +2752,8 @@ struct Tri {
     depth: [f64; 3],
     rgb: [u8; 3],
     solid: u32,
+    /// The group of solids that are one cast piece: no outline where two of them meet flush.
+    group: u32,
     /// 1 for opaque parts; less for glass, drawn over the opaque parts.
     alpha: f64,
 }
@@ -2770,6 +2773,7 @@ fn raster_image(tris: &[Tri], b: &Bounds) -> String {
     );
     let mut depth = vec![f64::NEG_INFINITY; w * h];
     let mut id = vec![0u32; w * h];
+    let mut grp = vec![0u32; w * h];
     // Colour and coverage per pixel, so glass can be blended over what is behind it.
     let mut col = vec![[0f64; 3]; w * h];
     let mut cover = vec![0f64; w * h];
@@ -2836,6 +2840,7 @@ fn raster_image(tris: &[Tri], b: &Bounds) -> String {
             if z > depth[k] + 1e-7 {
                 depth[k] = z;
                 id[k] = t.solid;
+                grp[k] = t.group;
                 col[k] = c;
                 cover[k] = 1.0;
             }
@@ -2865,10 +2870,20 @@ fn raster_image(tris: &[Tri], b: &Bounds) -> String {
         });
     }
     // Outline where one part meets another or the background.
+    // Two solids of one cast piece meeting flush (their faces in one plane) have no outline; one
+    // that steps back from the other (a wall from its footing) does.
+    const FLUSH: f64 = 2e-3;
+    let differs = |k: usize, n: usize| {
+        if glass_id[n] != glass_id[k] {
+            return true;
+        }
+        if id[n] == id[k] {
+            return false;
+        }
+        !(grp[k] != 0 && grp[k] == grp[n] && (depth[k] - depth[n]).abs() < FLUSH)
+    };
     let edge = |k: usize, x: usize| {
-        let (me, g) = (id[k], glass_id[k]);
-        (x + 1 < w && (id[k + 1] != me || glass_id[k + 1] != g))
-            || (k + w < w * h && (id[k + w] != me || glass_id[k + w] != g))
+        (x + 1 < w && differs(k, k + 1)) || (k + w < w * h && differs(k, k + w))
     };
     let (ow, oh) = (w.div_ceil(ss), h.div_ceil(ss));
     let mut out = vec![0u8; ow * oh * 4];
@@ -3016,6 +3031,7 @@ mod tests {
             depth: [depth; 3],
             rgb,
             solid,
+            group: solid,
             alpha: 1.0,
         };
         let mut b = Bounds::new();
@@ -3030,6 +3046,40 @@ mod tests {
         assert_eq!(buf[corner + 3], 0, "empty outside the triangle");
     }
 
+    /// Two solids of one cast piece have no outline where their faces lie in one plane, and have
+    /// one where one steps back from the other (a wall from its footing).
+    #[test]
+    fn cast_pieces_have_an_outline_only_where_one_steps_back() {
+        let tri = |screen: [[f64; 2]; 3], depth: f64, solid: u32| Tri {
+            screen,
+            depth: [depth; 3],
+            rgb: [255, 0, 0],
+            solid,
+            group: 7,
+            alpha: 1.0,
+        };
+        let mut b = Bounds::new();
+        b.add([0.0, 0.0]);
+        b.add([1.0, 1.0]);
+        let seam = |back: f64| {
+            let svg = raster_image(
+                &[
+                    tri([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]], 1.0, 1),
+                    tri([[1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], 1.0 - back, 2),
+                ],
+                &b,
+            );
+            let (buf, w, h) = decode(&svg);
+            // Along the diagonal where the two meet: the darkest pixel.
+            (0..w.min(h) / 2)
+                .map(|i| buf[((h / 4 + i) * w + (w * 3 / 4 - i)) * 4])
+                .min()
+                .unwrap()
+        };
+        assert_eq!(seam(0.0), 255, "flush: no outline");
+        assert!(seam(0.1) < 100, "stepped back: outline");
+    }
+
     #[test]
     fn glass_lets_what_is_behind_show_through() {
         let tri = |depth: f64, rgb: [u8; 3], solid: u32, alpha: f64| Tri {
@@ -3037,6 +3087,7 @@ mod tests {
             depth: [depth; 3],
             rgb,
             solid,
+            group: solid,
             alpha,
         };
         let mut b = Bounds::new();
