@@ -8,7 +8,6 @@ For a longer walk through a move, see [upgrading-the-engine.md](https://github.c
 
 ## Unreleased
 
-- Walls along an arc (closes #559): an opening that reaches past the top face, the top line or the bottom line now gets the same note as on a straight wall ("an opening between … reaches … m, past the top face (… m at its lowest there): it is cut off at the face"); the face height is read at the two ends of the opening's chord. Only the note is new; the geometry is as before. New `opo_recipe::chord::half_span(curve, at, width)`, the `u` the chord is built from.
 - `opo_ifc::Hosted::with_leaf_offset(metres)` (opo-rs#550): the IFC writer moves the parts named `Leaf…` or `Sash…` of a door or window across the wall, apart from the frame, the opening and every other part (positive towards the wall's left face as the path runs). Use it to write leaves in the centre, at the exterior side or flush with the frame's face when the model has them elsewhere. Handles and other hardware are not moved; give them their own offset in the model. Default 0: nothing changes.
 
 ## 0.6.6
