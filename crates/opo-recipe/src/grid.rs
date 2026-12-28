@@ -4160,10 +4160,11 @@ mod tests {
 
     #[test]
     fn moved_supports_of_both_runs_at_a_corner_do_not_meet_when_the_clearance_covers_their_size() {
-        // Supports 0.05 wide and 0.15 deep, 0.3 behind their run; the clearance is that
-        // distance plus the diagonal of the box, as a caller should give it.
+        // Supports 0.05 wide and 0.15 deep, their front face 0.3 behind their run (the box
+        // stands behind that line); the clearance is that distance plus twice the reach of the
+        // box from its front-face line, as a caller should give it.
         let (w, d, a) = (0.05f64, 0.15f64, 0.3f64);
-        let c = a + w.hypot(d);
+        let c = a + 2.0 * d.hypot(w / 2.0);
         let rule = format!(
             r#"direction: "upright", layout: {{pattern: [{{size: 1.5}}], distribution: "max_spacing"}}, ends: true, offset_across: {a}, corner_clearance: {c}"#
         );
@@ -4183,7 +4184,12 @@ mod tests {
                     _ => panic!(),
                 };
                 let axis = point(field(x, "depth_axis").unwrap()).unwrap();
-                plan_box([p0[0], p0[1]], [axis[0], axis[1]], w, d)
+                plan_box(
+                    [p0[0] - axis[0] * d / 2.0, p0[1] - axis[1] * d / 2.0],
+                    [axis[0], axis[1]],
+                    w,
+                    d,
+                )
             };
             assert!(boxes_apart(&boxed(0.0, true), &boxed(1.0, false)), "{deg}");
         }
