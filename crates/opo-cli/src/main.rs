@@ -37,7 +37,7 @@ Usage:
   opo ifc-objects BUILT_ROOT -o OUT_DIR [--schema ifc4x3|ifc4] [--lod low|medium|high] [--variants] [--free] [ID...]
   opo fingerprint BUILT_ROOT [-o FILE.json] [OBJECT...]
   opo changes BEFORE.json AFTER.json [-o FILE.md]
-  opo audit [--plans] [--sizes] [--pairs] [--drawings] [--lines] [--sections] [--scenes] [--known FILE] BUILT_ROOT [OBJECT...]
+  opo audit [--plans] [--sizes] [--pairs] [--drawings] [--lines] [--sections] [--plan-cuts] [--scenes] [--known FILE] BUILT_ROOT [OBJECT...]
   opo audit --floor SPEC.json
 
 Commands:
@@ -2519,7 +2519,7 @@ fn coverage(args: &[String]) -> Result<bool, String> {
     Ok(cov.unknown.is_empty())
 }
 
-/// `opo audit [--plans] [--sizes] [--pairs] [--drawings] [--lines] [--sections] [--scenes] [--known FILE] BUILT_ROOT [OBJECT...]`: see [`audit::run`].
+/// `opo audit [--plans] [--sizes] [--pairs] [--drawings] [--lines] [--sections] [--plan-cuts] [--scenes] [--known FILE] BUILT_ROOT [OBJECT...]`: see [`audit::run`].
 /// `opo fingerprint BUILT_ROOT [-o FILE.json] [OBJECT...]`.
 fn fingerprint(args: &[String]) -> Result<bool, String> {
     let (mut out, mut rest) = (None::<PathBuf>, Vec::new());
@@ -2581,6 +2581,7 @@ fn audit(args: &[String]) -> Result<bool, String> {
     let drawings = args.iter().any(|a| a == "--drawings");
     let lines = args.iter().any(|a| a == "--lines");
     let sections = args.iter().any(|a| a == "--sections");
+    let plan_cuts = args.iter().any(|a| a == "--plan-cuts");
     let scenes = args.iter().any(|a| a == "--scenes");
     let args: Vec<String> = args
         .iter()
@@ -2593,6 +2594,7 @@ fn audit(args: &[String]) -> Result<bool, String> {
                 && *a != "--drawings"
                 && *a != "--lines"
                 && *a != "--sections"
+                && *a != "--plan-cuts"
                 && *a != "--scenes"
         })
         .cloned()
@@ -2628,6 +2630,7 @@ fn audit(args: &[String]) -> Result<bool, String> {
             drawings,
             lines,
             sections,
+            plan_cuts,
         },
         scenes,
         known_path.as_deref().map(Path::new),

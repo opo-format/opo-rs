@@ -2525,6 +2525,101 @@ pub fn section_cut(
     })
 }
 
+/// What the plan of an object cuts, against what its 3D cuts at the plan's cut height (an
+/// audit, not a drawing), in square metres.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct PlanCut {
+    /// The cut height used (m).
+    pub height: f64,
+    /// Whether the plan is derived from the 3D (its cut parts are solids); else it is drawn
+    /// and only its `cut` areas count.
+    pub derived: bool,
+    /// The area of the cut of every solid of the 3D representation.
+    pub model_m2: f64,
+    /// The area the plan cuts: the solids the level-of-detail table keeps for plans, cut, and
+    /// the areas of the plan's own items of line class `cut` (symbols apart).
+    pub drawn_m2: f64,
+    /// The area the 3D cuts that the plan does not.
+    pub missing_m2: f64,
+    /// The area the plan cuts that the 3D does not.
+    pub extra_m2: f64,
+}
+
+/// Cut the 3D `model_id` at the cut height of the plan `plan_id` and compare it with what the
+/// plan draws as cut.
+pub fn plan_cut_compare(
+    def: &TypeDefinition,
+    ev: &Evaluation,
+    model_id: &str,
+    plan_id: &str,
+) -> Result<PlanCut, Error> {
+    use opo_recipe::{Area, BooleanOps};
+    let rec = |e: opo_recipe::Error| Error::Recipe(e.to_string());
+    let model_rep = representation(def, model_id)?;
+    let mut solids = Vec::new();
+    for item in items_of(model_rep) {
+        if item.role.as_deref() == Some("void") {
+            continue;
+        }
+        for g in ev.items(&item.geometry).map_err(rec)? {
+            if let Some(s) = g.solid() {
+                solids.push(s.clone());
+            }
+        }
+    }
+    let rep = representation(def, plan_id)?;
+    let height = match &rep.derive {
+        Some(d) => opo_recipe::derive::plan_cut_height(ev, d),
+        None => opo_recipe::derive::cut_height(ev),
+    };
+    let cut_of = |solids: &[opo_recipe::Solid]| {
+        let mut all = opo_recipe::MultiPolygon::<f64>(Vec::new());
+        for s in solids {
+            all = all.union(&opo_recipe::derive::section(s, height));
+        }
+        all
+    };
+    let mut drawn = opo_recipe::MultiPolygon::<f64>(Vec::new());
+    if let Some(d) = &rep.derive {
+        let mut d = d.clone();
+        d.from = d
+            .from
+            .replace("{lod}", model_id.strip_prefix("model.").unwrap_or(model_id));
+        let table = opo_model::LodTable::default();
+        let kept: Vec<opo_recipe::Solid> = opo_recipe::derive::source_solids(
+            def,
+            ev,
+            &d,
+            Some(opo_model::DrawingView::Plan),
+            &table,
+        )
+        .map_err(rec)?
+        .into_iter()
+        .map(|(s, _)| s)
+        .collect();
+        drawn = cut_of(&kept);
+    }
+    for item in items_of(rep) {
+        if item.class != Some(opo_model::LineClass::Cut) || item.role.is_some() {
+            continue;
+        }
+        for g in ev.items(&item.geometry).map_err(rec)? {
+            if let Shape::Region { shape, .. } = &g.shape {
+                drawn = drawn.union(shape);
+            }
+        }
+    }
+    let full = cut_of(&solids);
+    Ok(PlanCut {
+        height,
+        derived: rep.derive.is_some(),
+        model_m2: full.unsigned_area(),
+        drawn_m2: drawn.unsigned_area(),
+        missing_m2: full.difference(&drawn).unsigned_area(),
+        extra_m2: drawn.difference(&full).unsigned_area(),
+    })
+}
+
 /// Opacity of glass in the 3D views.
 const GLASS_ALPHA: f64 = 0.35;
 
