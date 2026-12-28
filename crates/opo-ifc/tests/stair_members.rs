@@ -84,3 +84,46 @@ fn without_members_nothing_changes() {
     assert_eq!(count(&f, "IFCSLAB"), 0);
     assert_eq!(count(&f, "IFCRELAGGREGATES"), 4);
 }
+
+#[test]
+fn parts_named_flight_1_and_flight_2_are_two_flights() {
+    let lib = Library::new(&fixtures());
+    let path = fixtures().join("library/templates/IfcStair/object.ifcx");
+    let text = std::fs::read_to_string(path).unwrap();
+    // The template's one solid, named as two flights, a landing and a handrail.
+    let items = "\"items\": [\n              {\n                \"geometry\": \"body\",\n                \"material\": \"material\"\n              }\n            ]";
+    let at = text.find("\"id\": \"model.high\"").unwrap();
+    let from = at + text[at..].find(items).unwrap();
+    let four = ["Flight 2", "Flight 1", "Landing", "Handrail"]
+        .map(|p| {
+            format!("{{\"geometry\": \"body\", \"material\": \"material\", \"part\": \"{p}\"}}")
+        })
+        .join(",");
+    let edited = format!(
+        "{}\"items\": [{four}]{}",
+        &text[..from],
+        &text[from + items.len()..]
+    );
+    let stair = lib.load_bytes("stair", edited.as_bytes()).unwrap();
+    let ev = stair
+        .evaluate_in(&lib, &Map::new(), &Map::new(), None, &Context::default())
+        .unwrap();
+    let free = [Free::new(&ev, [0.0, 0.0])];
+    let f = opo_ifc::write_all(&[], &[], &free, &opo_ifc::Options::default()).unwrap();
+    assert_eq!(count(&f, "IFCSTAIR"), 1);
+    assert_eq!(
+        count(&f, "IFCSTAIRFLIGHT"),
+        2,
+        "one flight for each numbered part"
+    );
+    let names: Vec<&str> = ["'Flight 1'", "'Flight 2'"]
+        .into_iter()
+        .filter(|n| {
+            f.lines()
+                .any(|l| l.contains("=IFCSTAIRFLIGHT(") && l.contains(n))
+        })
+        .collect();
+    assert_eq!(names.len(), 2, "named by their numbers, not by their order");
+    assert_eq!(count(&f, "IFCSLAB"), 1);
+    assert_eq!(count(&f, "IFCRAILING"), 1);
+}
