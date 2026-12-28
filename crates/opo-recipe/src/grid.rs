@@ -4343,4 +4343,32 @@ mod tests {
             assert!(boxes_apart(&boxed(0.0, true), &boxed(1.0, false)), "{deg}");
         }
     }
+
+    #[test]
+    fn the_cells_of_a_grid_of_its_own_on_an_arc_are_curved_panes_too() {
+        let u = r#"{pattern: [{size: 1.2, flexible: true}], distribution: "best_division"}"#;
+        let v = r#"{pattern: [{size: 3}], distribution: "count"}"#;
+        let mut g = Grid::build_arcs(&val(QUARTER), &val(u), &val(v), None, None, true).unwrap();
+        g.apply_overrides(&val(
+            r#"[{cell: "c1.0", grid: {u: {pattern: [{size: 0.5}], distribution: "max_spacing"}, v: {pattern: [{size: 3}], distribution: "count"}}}]"#,
+        ));
+        g.finish("u_continuous", &BTreeMap::new()).unwrap();
+        let value = g.value();
+        assert_eq!(
+            field(&value, "unused_overrides"),
+            Some(&Value::List(vec![]))
+        );
+        let Some(Value::List(cells)) = field(&value, "cells") else {
+            panic!()
+        };
+        let inner: Vec<_> = cells
+            .iter()
+            .filter(|c| field(c, "parent") != Some(&Value::Null))
+            .collect();
+        assert!(inner.len() > 1);
+        for c in inner {
+            assert_eq!(field(c, "curved"), Some(&Value::Bool(true)));
+            assert!(field(c, "arc").is_some_and(|a| *a != Value::Null));
+        }
+    }
 }
