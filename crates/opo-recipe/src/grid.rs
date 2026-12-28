@@ -1549,7 +1549,8 @@ impl Grid {
         } else {
             0.0
         };
-        let curved = on_arc && self.curved;
+        // A pane cut by a hole is cut flat, over the chord: a curved sheet has no openings.
+        let curved = on_arc && self.curved && c.open_area <= 0.0;
         let (width, x_axis, cell_normal) = if curved {
             let mid = (s0 + s1) / 2.0;
             (s1 - s0, run.dir_at(mid), run.normal_at(mid))
@@ -2417,7 +2418,8 @@ impl Grid {
                     let start = if f <= 0.0 { sg.start } else { at(f) };
                     let end = if t >= 1.0 { sg.end } else { at(t) };
                     let d = unit(sub(sg.end, sg.start));
-                    ctx(vec![
+                    let cut = f > 0.0 || t < 1.0;
+                    let mut fields = vec![
                         ("start", v3(start)),
                         ("end", v3(end)),
                         ("path", Value::List(vec![v3(start), v3(end)])),
@@ -2444,7 +2446,14 @@ impl Grid {
                             "end_cut_normal",
                             v3(if t >= 1.0 { sg.end_cut_normal } else { d }),
                         ),
-                    ])
+                    ];
+                    // A level member cut by a hole is a straight piece over the chord, not an
+                    // arc (a curved member over a whole bay only).
+                    if cut && self.curved {
+                        fields.push(("curved", Value::Bool(false)));
+                        fields.push(("arc", Value::Null));
+                    }
+                    ctx(fields)
                 })
                 .collect(),
         )
@@ -3552,6 +3561,56 @@ mod tests {
             e.to_string().contains("door") && e.to_string().contains("arc"),
             "{e}"
         );
+    }
+
+    #[test]
+    fn a_bay_with_a_door_is_flat_when_the_other_panes_are_curved() {
+        // A curved sheet has no openings: the bay a hole cuts is cut flat over its chord, as are
+        // the level members over the hole's sides; the other bays stay arcs.
+        let u = r#"{pattern: [{size: 1.2, flexible: true}], distribution: "best_division"}"#;
+        let v = r#"{pattern: [{size: 3}], distribution: "count"}"#;
+        let mut g = Grid::build_arcs(&val(QUARTER), &val(u), &val(v), None, None, true).unwrap();
+        g.apply_holes(&val(
+            "[{id: \"door\", outline: [[2.6, 0], [3.2, 0], [3.2, 2.1], [2.6, 2.1]]}]",
+        ))
+        .unwrap();
+        g.finish("u_continuous", &BTreeMap::new()).unwrap();
+        assert!(g.unused_holes.is_empty());
+        let value = g.value();
+        let Some(Value::List(cells)) = field(&value, "cells") else {
+            panic!()
+        };
+        let cut: Vec<&Value> = cells
+            .iter()
+            .filter(|c| num(field(c, "open_area").unwrap()).unwrap() > 0.0)
+            .collect();
+        assert_eq!(cut.len(), 3);
+        for c in &cut {
+            assert_eq!(field(c, "curved"), Some(&Value::Bool(false)));
+            assert!(matches!(field(c, "arc"), None | Some(Value::Null)));
+        }
+        let curved = cells
+            .iter()
+            .filter(|c| field(c, "curved") == Some(&Value::Bool(true)))
+            .count();
+        assert_eq!(curved, cells.len() - 3);
+        // A level member over the door's bay is cut by it: its pieces are straight.
+        let Some(Value::List(segs)) = field(&value, "segments") else {
+            panic!()
+        };
+        let mut straight = 0;
+        for sg in segs {
+            let Some(Value::List(runs)) = field(sg, "runs") else {
+                continue;
+            };
+            if runs.len() > 1 {
+                for r in runs {
+                    assert_eq!(field(r, "curved"), Some(&Value::Bool(false)));
+                    straight += 1;
+                }
+            }
+        }
+        assert!(straight > 0, "no level member was cut by the door");
     }
 
     #[test]
