@@ -226,6 +226,25 @@ fn check_case(def: &TypeDefinition, ev: &Evaluation, expected: &Json, out: &mut 
             out.push(format!("warnings {got:?}, want texts {want:?}"));
         }
     }
+    // `renamed`: the names and options the run read through an alias (proposal 0074), as
+    // `{alias, name}` and `{option_alias, option, name}` (a pair from a nested object also has
+    // `object`); the same pairs in any order, none for an empty list.
+    if let Some(Json::Array(want)) = expected.get("renamed") {
+        let mut got: Vec<String> = ev
+            .renamed
+            .iter()
+            .map(|r| serde_json::to_string(&serde_json::to_value(r).unwrap()).unwrap())
+            .collect();
+        let mut want: Vec<String> = want
+            .iter()
+            .map(|w| serde_json::to_string(w).unwrap())
+            .collect();
+        got.sort();
+        want.sort();
+        if got != want {
+            out.push(format!("renamed {got:?}, want {want:?}"));
+        }
+    }
     for (rep, items) in obj(expected.get("geometry")) {
         for item in items.as_array().unwrap() {
             let step = item["geometry"].as_str().unwrap();

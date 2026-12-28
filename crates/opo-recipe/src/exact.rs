@@ -560,6 +560,41 @@ impl Profile {
         }
     }
 
+    /// The profile with every curve cut into `per_curve` chords (see [`Loop::faceted`]), for
+    /// measuring and display only.
+    pub fn faceted(&self, per_curve: usize) -> Profile {
+        match self {
+            Profile::Area { outer, holes } => Profile::Area {
+                outer: outer.faceted(per_curve),
+                holes: holes.iter().map(|h| h.faceted(per_curve)).collect(),
+            },
+            Profile::Union { of } => Profile::Union {
+                of: of.iter().map(|p| p.faceted(per_curve)).collect(),
+            },
+            Profile::Difference { from, minus } => Profile::Difference {
+                from: Box::new(from.faceted(per_curve)),
+                minus: minus.iter().map(|p| p.faceted(per_curve)).collect(),
+            },
+        }
+    }
+
+    /// The area of `of` that lies outside every profile of `covered`, in the plane (m²).
+    /// Curves are measured as 64 chords each, so the figure is good to about 1e-4 of an arc's
+    /// area; for checks and warnings, not for quantities.
+    pub fn uncovered_area(of: &[Profile], covered: &[Profile]) -> f64 {
+        use geo::{Area, BooleanOps};
+        let all = |ps: &[Profile]| {
+            let mut m = MultiPolygon::<f64>(Vec::new());
+            for p in ps {
+                if let Some(q) = p.faceted(64).to_polygons() {
+                    m = m.union(&q);
+                }
+            }
+            m
+        };
+        all(of).difference(&all(covered)).unsigned_area()
+    }
+
     /// The area of the profile in its plane: the outer loop less the holes; a union adds its
     /// profiles (which must not overlap) and a difference takes away profiles that lie inside.
     pub fn area(&self) -> f64 {
@@ -1219,7 +1254,12 @@ impl Body {
         if matches!(**from, Body::Revolution { .. }) {
             return crate::arc_cut::revolution_minus_volume(from, minus);
         }
-        let Some(pieces) = crate::convex::from_body(from) else {
+        // A roof or slab of flat faces (falls_solid) is cut up into convex pieces exactly.
+        let flat = match &**from {
+            Body::FlatSolid { faces } => crate::convex::from_flat_solid(faces),
+            _ => None,
+        };
+        let Some(pieces) = crate::convex::from_body(from).or(flat) else {
             return curved_prism_minus_boxes(from, minus)
                 .or_else(|| crate::surface_cut::volume(from, minus))
                 .ok_or_else(|| {
@@ -2631,6 +2671,80 @@ fn curved_cut_volume(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A closed solid of flat faces: the wedge 4 x 2 m in plan, 1 m thick at x = 0 and 1.2 m at
+    /// x = 4 (a roof that falls 0.05 along x), as a `FlatSolid`.
+    fn falling_slab() -> Body {
+        let p = |x: f64, y: f64, z: f64| [x, y, z];
+        let (h0, h1) = (1.0, 1.2);
+        Body::FlatSolid {
+            faces: vec![
+                PolyFace::new(vec![
+                    p(0.0, 0.0, 0.0),
+                    p(0.0, 2.0, 0.0),
+                    p(4.0, 2.0, 0.0),
+                    p(4.0, 0.0, 0.0),
+                ]),
+                PolyFace::new(vec![
+                    p(0.0, 0.0, h0),
+                    p(4.0, 0.0, h1),
+                    p(4.0, 2.0, h1),
+                    p(0.0, 2.0, h0),
+                ]),
+                PolyFace::new(vec![
+                    p(0.0, 0.0, 0.0),
+                    p(4.0, 0.0, 0.0),
+                    p(4.0, 0.0, h1),
+                    p(0.0, 0.0, h0),
+                ]),
+                PolyFace::new(vec![
+                    p(4.0, 0.0, 0.0),
+                    p(4.0, 2.0, 0.0),
+                    p(4.0, 2.0, h1),
+                    p(4.0, 0.0, h1),
+                ]),
+                PolyFace::new(vec![
+                    p(4.0, 2.0, 0.0),
+                    p(0.0, 2.0, 0.0),
+                    p(0.0, 2.0, h0),
+                    p(4.0, 2.0, h1),
+                ]),
+                PolyFace::new(vec![
+                    p(0.0, 2.0, 0.0),
+                    p(0.0, 0.0, 0.0),
+                    p(0.0, 0.0, h0),
+                    p(0.0, 2.0, h0),
+                ]),
+            ],
+        }
+    }
+
+    #[test]
+    fn a_flat_solid_cut_by_a_box_loses_only_what_the_box_shares_with_it() {
+        // Whole: 8 m2 x 1.1 m (mean height) = 8.8 m3. A box 1 x 1 m in plan from z = 1.1 up to
+        // 3 m, at x from 1 to 2 (the top there is 1.05 to 1.1): it shares the part of the solid
+        // above 1.1 - nothing, since the top is at most 1.1 there: the volume is unchanged.
+        let slab = falling_slab();
+        assert!((slab.volume() - 8.8).abs() < 1e-9);
+        let high = Body::cuboid([1.0, 0.5, 1.1], [2.0, 1.5, 3.0]);
+        let cut = Body::Difference {
+            from: Box::new(slab.clone()),
+            minus: vec![high],
+        };
+        assert!((cut.volume() - 8.8).abs() < 1e-9, "{}", cut.volume());
+        // A box through it, 1 x 1 m in plan at x from 1 to 2: the solid there is 1.05 to 1.1 high
+        // on average 1.075 over the 1 m of x: 1.075 m3 taken.
+        let through = Body::cuboid([1.0, 0.5, -1.0], [2.0, 1.5, 3.0]);
+        let cut = Body::Difference {
+            from: Box::new(slab),
+            minus: vec![through],
+        };
+        assert!(
+            (cut.volume() - (8.8 - 1.075)).abs() < 1e-9,
+            "{}",
+            cut.volume()
+        );
+    }
 
     #[test]
     fn the_surface_of_an_extrusion_is_its_caps_and_sides() {

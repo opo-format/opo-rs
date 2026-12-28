@@ -11,13 +11,16 @@
 //! = 48 is a 48-gon) but every region also keeps its exact form, with true arcs. Drawn inputs may
 //! be curve values of lines, arcs and splines (`region`, `polyline`, `sweep`; proposal 0012).
 
+pub mod aliases;
 mod arc_cut;
 mod board_ring;
 pub mod chord;
 mod clip;
 pub mod convex;
+pub mod corner;
 pub mod curve_join;
 mod curve_ops;
+pub use curve_ops::offset_regions;
 pub mod cuts;
 pub mod derive;
 pub mod exact;
@@ -35,6 +38,7 @@ mod poly;
 mod run;
 mod slot_check;
 pub mod solids;
+pub mod surface;
 mod surface_cut;
 pub mod top_line;
 mod tube_cut;
@@ -42,6 +46,7 @@ pub mod wrap;
 
 use std::fmt;
 
+pub use aliases::Renamed;
 pub use flat::FlatSolids;
 pub use geo::{Area, BooleanOps, LineString, MultiPolygon, Polygon};
 pub use geometry::{Geometry, Plane, Shape, Solid, flatten};

@@ -60,6 +60,10 @@
 //! The same scene, options and seed always give the same file: GlobalIds are derived from
 //! the seed and each entity's place in the scene.
 
+mod instance;
+
+pub use instance::{IfcEntry, PsetTemplates};
+
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
@@ -111,6 +115,10 @@ pub struct Info {
     /// (fields a user adds to an object). They come after the object's own, and replace one of
     /// the same set and name.
     pub properties: Vec<Property>,
+    /// The IFC properties the project gives this instance, each checked against the IFC
+    /// templates (proposal 0070, [`IfcEntry`]). They replace the object's property of the same
+    /// set and name; an entry may also leave one out.
+    pub ifc_properties: Vec<IfcEntry>,
 }
 
 impl Info {
@@ -134,6 +142,12 @@ impl Info {
     /// The same, with its `Tag`.
     pub fn with_tag(mut self, tag: impl Into<String>) -> Info {
         self.tag = Some(tag.into());
+        self
+    }
+
+    /// The same, with one of the project's own IFC properties for this instance (proposal 0070).
+    pub fn with_ifc_property(mut self, entry: IfcEntry) -> Info {
+        self.ifc_properties.push(entry);
         self
     }
 
@@ -352,6 +366,9 @@ pub struct Options {
     pub seed: String,
     /// Time stamp for the file header (ISO 8601), empty for none.
     pub timestamp: String,
+    /// The IFC property templates the `ifc_properties` of instances are checked against
+    /// (proposal 0070). `None`: standard sets are not checked and the file says so.
+    pub templates: Option<std::sync::Arc<PsetTemplates>>,
 }
 
 impl Default for Options {
@@ -367,6 +384,7 @@ impl Default for Options {
             lod: Lod::High,
             seed: "opo".into(),
             timestamp: String::new(),
+            templates: None,
         }
     }
 }
@@ -375,6 +393,13 @@ impl Options {
     /// The defaults (same as [`Options::default`]).
     pub fn new() -> Options {
         Options::default()
+    }
+
+    /// The same, with the IFC property templates that the `ifc_properties` of instances are
+    /// checked against (proposal 0070).
+    pub fn with_templates(mut self, templates: PsetTemplates) -> Options {
+        self.templates = Some(std::sync::Arc::new(templates));
+        self
     }
 
     /// The same, in another IFC schema.
@@ -804,6 +829,7 @@ pub fn write_scene_with_areas(
     }
     let mut w = Writer::new(&options.seed);
     w.ifc4 = options.schema == Schema::Ifc4;
+    w.templates = options.templates.clone();
 
     // Project, units and contexts.
     let origin = w.add("IFCCARTESIANPOINT((0.,0.,0.))");
@@ -824,6 +850,7 @@ pub fn write_scene_with_areas(
     ]
     .map(|u| w.add(format!("IFCSIUNIT(*,{u})")));
     let units = w.add(format!("IFCUNITASSIGNMENT(({}))", units.join(",")));
+    w.units_line = w.lines.len() - 1;
     let gid = w.gid("project");
     let project = w.add(format!(
         "IFCPROJECT({gid},$,{},$,$,$,$,({model}),{units})",
@@ -994,6 +1021,22 @@ pub fn write_scene_with_areas(
                 true,
             )?;
         }
+        // An object in two walls is one element: the second wall gets an opening of its own
+        // that nothing fills (proposal 0072).
+        if let (Some(w2), Some(void2)) = (p.wall2, &so.void2) {
+            let (wall2_id, _) = wall_ids[w2].clone();
+            let opening_pl = w.add(format!("IFCLOCALPLACEMENT({storey_pl},{wcs})"));
+            write_openings(
+                &mut w,
+                &body_ctx,
+                &format!("{path}/wall2"),
+                &wall2_id,
+                &id,
+                void2,
+                &opening_pl,
+                false,
+            )?;
+        }
     }
 
     // The hosts that hold objects: each one's scene, in its own coordinates, with the objects
@@ -1094,6 +1137,19 @@ pub fn write_scene_with_areas(
                     measured.net_footprint_area = None;
                     measured.overrides.push(("NetVolume", f64::NAN));
                 }
+                // The body of the scene element is its layers: a roof or slab with more
+                // parts (a parapet, an upstand) has a gross volume that they add to. What the
+                // openings took from the layers is taken from the gross volume.
+                let layers_whole: f64 = f
+                    .object
+                    .layer_parts(options.lod)?
+                    .iter()
+                    .map(|p| p.body.volume())
+                    .sum();
+                let net = match (net, measured.gross_volume) {
+                    (Some(n), Some(g)) if layers_whole > 0.0 => Some(g - (layers_whole - n)),
+                    (n, _) => n,
+                };
                 if let Some(net) = net
                     && (measured.gross_volume.unwrap_or(net) - net).abs() > 1e-12
                 {
@@ -1115,6 +1171,7 @@ pub fn write_scene_with_areas(
             }
         }
         w.psets(&path, f.object, &f.info, &id, &measured)?;
+        w.ports(&path, f.object, &id, &pl, &place);
         w.material(&path, f.object, &id, &parts)?;
         let mut below = Vec::new();
         for (g, group) in groups.iter().enumerate() {
@@ -1404,6 +1461,13 @@ struct Writer {
     last_kind: String,
     /// Whether the file is IFC 4, which lacks some classes and enumeration values of IFC 4.3.
     ifc4: bool,
+    /// The IFC property templates for the instances' own properties.
+    templates: Option<std::sync::Arc<PsetTemplates>>,
+    /// Notes for the file's header description.
+    notes: Vec<String>,
+    /// Whether an entry needs the derived unit W/(m²K), and the line of the unit assignment.
+    thermal: bool,
+    units_line: usize,
 }
 
 impl Writer {
@@ -1416,6 +1480,10 @@ impl Writer {
             materials: BTreeMap::new(),
             layer_sets: BTreeMap::new(),
             approximation: None,
+            templates: None,
+            notes: Vec::new(),
+            thermal: false,
+            units_line: 0,
             last_items: Vec::new(),
             last_kind: String::new(),
             ifc4: false,
@@ -3135,13 +3203,71 @@ impl Writer {
                 .or_default()
                 .insert(p.name.clone(), p.value.measure());
         }
+        // The project's own properties of this instance (proposal 0070) replace the object's.
+        let resolved = instance::resolve(
+            &info.ifc_properties,
+            self.templates.as_deref(),
+            &def.ifc.class,
+            path,
+        )?;
+        for (set, name) in &resolved.remove {
+            if let Some(props) = sets.get_mut(set) {
+                props.remove(name);
+            }
+        }
+        let mut own: BTreeMap<String, Vec<(String, instance::Written)>> = BTreeMap::new();
+        for (set, name, written) in resolved.set {
+            if let Some(props) = sets.get_mut(&set)
+                && let Some(typed_in) = props.remove(&name)
+                && let instance::Value::Single(v) = &written.value
+                && *v != typed_in
+            {
+                // The instance wins; say so, naming both (proposal 0070).
+                let note = format!(
+                    "{path}: ifc_properties {set}.{name} is {v}, the object's own value {typed_in} is not written"
+                );
+                if !self.notes.contains(&note) {
+                    self.notes.push(note);
+                }
+            }
+            self.thermal |= written.thermal;
+            own.entry(set).or_default().push((name, written));
+        }
+        for n in resolved.warnings {
+            if !self.notes.contains(&n) {
+                self.notes.push(n);
+            }
+        }
+        for set in own.keys() {
+            sets.entry(set.clone()).or_default();
+        }
         for (set, props) in sets {
-            let values: Vec<String> = props
+            let mut values: Vec<String> = props
                 .iter()
                 .map(|(name, v)| {
                     self.add(format!("IFCPROPERTYSINGLEVALUE({},$,{v},$)", text(name)))
                 })
                 .collect();
+            for (name, w) in own.remove(&set).unwrap_or_default() {
+                let description = w.description.as_deref().map_or("$".to_string(), text);
+                let n = text(&name);
+                values.push(self.add(match &w.value {
+                    instance::Value::Single(v) => {
+                        format!("IFCPROPERTYSINGLEVALUE({n},{description},{v},$)")
+                    }
+                    instance::Value::Enumerated(word) => format!(
+                        "IFCPROPERTYENUMERATEDVALUE({n},{description},(IFCLABEL({})),$)",
+                        text(word)
+                    ),
+                    instance::Value::List(items) => format!(
+                        "IFCPROPERTYLISTVALUE({n},{description},({}),$)",
+                        items.join(",")
+                    ),
+                }));
+            }
+            if values.is_empty() {
+                continue;
+            }
             let gid = self.gid(&format!("{path}/pset/{set}"));
             let pset = self.add(format!(
                 "IFCPROPERTYSET({gid},$,{},$,({}))",
@@ -3154,6 +3280,100 @@ impl Writer {
             ));
         }
         self.quantities(path, ev, element, measured)
+    }
+
+    /// The connection points of a distribution element (`opo::ports`, spec §4.9a), each as an
+    /// `IfcDistributionPort` nested in the element (`IfcRelNests`): its name, flow direction,
+    /// port type and system type, placed at the port's position with its local z axis along
+    /// the port's direction (pointing out of the element). `place` maps a point of the
+    /// object's own coordinates to the element placement's coordinates; a direction is mapped
+    /// as the difference of two points. A port whose `when` is not true, or whose position or
+    /// direction is not three numbers, is left out. Sizes are not written yet (proposal 0066).
+    fn ports(
+        &mut self,
+        path: &str,
+        ev: &Evaluated<'_>,
+        element: &str,
+        element_placement: &str,
+        place: &dyn Fn([f64; 3]) -> [f64; 3],
+    ) {
+        let Some(ports) = ev.object().definition().ports.as_ref() else {
+            return;
+        };
+        let vector = |expr: &str| -> Option<[f64; 3]> {
+            let Json::Array(a) = ev.value(expr).ok()? else {
+                return None;
+            };
+            let n: Vec<f64> = a.iter().filter_map(Json::as_f64).collect();
+            (n.len() == 3).then(|| [n[0], n[1], n[2]])
+        };
+        let mut made = Vec::new();
+        for port in ports {
+            if let Some(w) = &port.when
+                && ev.value(w).ok() != Some(Json::Bool(true))
+            {
+                continue;
+            }
+            let (Some(at), Some(dir)) = (vector(&port.position), vector(&port.direction)) else {
+                continue;
+            };
+            let from = place(at);
+            let tip = place([at[0] + dir[0], at[1] + dir[1], at[2] + dir[2]]);
+            let mut axis = [tip[0] - from[0], tip[1] - from[1], tip[2] - from[2]];
+            let length = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
+            if length < 1e-9 {
+                continue;
+            }
+            axis = axis.map(|c| c / length);
+            // A reference direction across the axis: up crossed with the axis, or x when the
+            // axis is vertical.
+            let across = if axis[2].abs() > 0.99 {
+                [1.0, 0.0, 0.0]
+            } else {
+                let c = [-axis[1], axis[0], 0.0];
+                let l = (c[0] * c[0] + c[1] * c[1]).sqrt();
+                [c[0] / l, c[1] / l, 0.0]
+            };
+            let point = self.add(format!(
+                "IFCCARTESIANPOINT(({},{},{}))",
+                real(from[0]),
+                real(from[1]),
+                real(from[2])
+            ));
+            let z = self.add(format!(
+                "IFCDIRECTION(({},{},{}))",
+                real(axis[0]),
+                real(axis[1]),
+                real(axis[2])
+            ));
+            let x = self.add(format!(
+                "IFCDIRECTION(({},{},{}))",
+                real(across[0]),
+                real(across[1]),
+                real(across[2])
+            ));
+            let frame = self.add(format!("IFCAXIS2PLACEMENT3D({point},{z},{x})"));
+            let pl = self.add(format!("IFCLOCALPLACEMENT({element_placement},{frame})"));
+            let upper = |v: &str| {
+                enum_value(ev, &Json::String(v.to_string()))
+                    .unwrap_or_else(|| ".NOTDEFINED.".into())
+            };
+            let gid = self.gid(&format!("{path}/port/{}", port.name));
+            made.push(self.add(format!(
+                "IFCDISTRIBUTIONPORT({gid},$,{},$,$,{pl},$,{},{},{})",
+                text(&port.name),
+                upper(&port.flow_direction),
+                upper(&port.port_type),
+                upper(&port.system_type)
+            )));
+        }
+        if !made.is_empty() {
+            let gid = self.gid(&format!("{path}/ports"));
+            self.add(format!(
+                "IFCRELNESTS({gid},$,$,$,{element},({}))",
+                made.join(",")
+            ));
+        }
     }
 
     /// The lining and panel properties of a door or window (`bsi::ifc::prop::Lining…`,
@@ -3313,22 +3533,38 @@ impl Writer {
         Ok(())
     }
 
-    fn finish(self, options: &Options) -> String {
+    fn finish(mut self, options: &Options) -> String {
+        if self.thermal {
+            // W/(m²K): watt, metre to the power -2 and kelvin to the power -1 (proposal 0070).
+            let watt = self.add("IFCSIUNIT(*,.POWERUNIT.,$,.WATT.)");
+            let metre = self.add("IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.)");
+            let kelvin = self.add("IFCSIUNIT(*,.THERMODYNAMICTEMPERATUREUNIT.,$,.KELVIN.)");
+            let elements: Vec<String> = [(watt, 1), (metre, -2), (kelvin, -1)]
+                .into_iter()
+                .map(|(u, e)| self.add(format!("IFCDERIVEDUNITELEMENT({u},{e})")))
+                .collect();
+            let derived = self.add(format!(
+                "IFCDERIVEDUNIT(({}),.THERMALTRANSMITTANCEUNIT.,$)",
+                elements.join(",")
+            ));
+            let line = &mut self.lines[self.units_line];
+            if let Some(at) = line.rfind("))") {
+                line.insert_str(at, &format!(",{derived}"));
+            }
+        }
         let mut s = String::new();
         s.push_str("ISO-10303-21;\nHEADER;\n");
-        match self.approximation {
-            Some(worst) => {
-                let _ = writeln!(
-                    s,
-                    "FILE_DESCRIPTION(('ViewDefinition [ReferenceView]',{}),'2;1');",
-                    text(&format!(
-                        "opo: screw-shaped parts (helical rails, stringers) are approximated by cubic B-spline faces, at most {:.4} mm from the true helix",
-                        worst * 1000.0
-                    ))
-                );
-            }
-            None => s.push_str("FILE_DESCRIPTION(('ViewDefinition [ReferenceView]'),'2;1');\n"),
+        let mut description = vec!["'ViewDefinition [ReferenceView]'".to_string()];
+        if let Some(worst) = self.approximation {
+            description.push(text(&format!(
+                "opo: screw-shaped parts (helical rails, stringers) are approximated by cubic B-spline faces, at most {:.4} mm from the true helix",
+                worst * 1000.0
+            )));
         }
+        for n in &self.notes {
+            description.push(text(&format!("opo: {n}")));
+        }
+        let _ = writeln!(s, "FILE_DESCRIPTION(({}),'2;1');", description.join(","));
         let _ = writeln!(
             s,
             "FILE_NAME({},{},(''),(''),'opo-ifc {v}','opo-ifc {v}','');",

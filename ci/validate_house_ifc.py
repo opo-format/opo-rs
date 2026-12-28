@@ -103,7 +103,10 @@ def circulation(f):
         lo, hi = box(st, r)
         if lo[2] > 2.9 and hi[2] - lo[2] >= 0.9:
             guards.append((lo, hi))
-    if not any(lo[0] <= f_lo[0] and hi[0] >= f_hi[0] - 0.1 for lo, hi in guards):
+    # It covers the stair's own opening in the slab (proposal 0068), which starts where the
+    # headroom is clear, a little after the flight starts (under 1 m), and ends where it ends.
+    o_lo = [f_lo[0] + 1.0]; o_hi = f_hi
+    if not any(lo[0] <= o_lo[0] and hi[0] >= o_hi[0] - 0.1 for lo, hi in guards):
         out.append("no guard of 0.9 m or more along the open side of the stair well on the first floor")
     return out
 
@@ -161,17 +164,17 @@ def main(path):
             problems.append(f"{w.Name}: not one solid")
     # Rooms are below their storey, with a net floor area (the outline less its holes).
     wanted = {"G01": ("Ground", 30.55), "G02": ("Ground", 17.39), "G03": ("Ground", 12.69),
-              "F01": ("First", 22.09), "F02": ("First", 22.09), "F03": ("First", 12.11)}
+              "F01": ("First", 22.09), "F02": ("First", 22.09), "F03": ("First", 13.19)}
     for sp in f.by_type("IfcSpace"):
         storey, area = wanted[sp.Name]
         got = element.get_psets(sp, qtos_only=True)["Qto_SpaceBaseQuantities"]["NetFloorArea"]
         if element.get_aggregate(sp).Name != storey or abs(got - area) > 0.01:
             problems.append(f"room {sp.Name}: storey {element.get_aggregate(sp).Name}, area {got}")
-    # The first-floor slab is cut back for the stair: it covers the house less the stair's
-    # about 5 m2, and stops at the inner faces of the outside walls (not at their outer faces).
+    # The first-floor slab is cut for the stair by the stair's own opening (proposal 0068, about
+    # 3 m2): its net area is the house less that, and it stops at the inner faces of the outside walls (not at their outer faces).
     slab = [s for s in f.by_type("IfcSlab") if s.Name == "First floor slab"][0]
     q = element.get_psets(slab, qtos_only=True).get("Qto_SlabBaseQuantities", {})
-    if not q or not 59.0 < q["GrossArea"] < 60.0:
+    if not q or not 60.2 < q["NetArea"] < 60.6:
         problems.append(f"first-floor slab is not cut back for the stair: {q}")
     # The stair stands on the ground floor and the curtain wall is a glazed facade.
     for cls in ("IfcStair", "IfcCurtainWall", "IfcRoof"):

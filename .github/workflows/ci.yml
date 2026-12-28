@@ -73,6 +73,12 @@ jobs:
           python3 -m venv .venv
           .venv/bin/pip install ifcopenshell pytest trimesh manifold3d networkx
           .venv/bin/python -I ci/validate_library_ifc.py ifc-run.log ifc-out
+          # Connection points: standing on their own, the pipe, duct and cable fittings must have
+          # ports nested in them, in both IFC versions.
+          for schema in ifc4 ifc4x3; do
+            target/release/opo ifc-objects library/build -o ports-$schema --free --schema $schema pipe-bend pipe-tee duct-bend duct-tee cable-tray-bend cable-tray-tee
+            .venv/bin/python -I ci/check_ports_ifc.py ports-$schema/*.ifc
+          done
           target/release/examples/building_ifc library/build building.ifc
           .venv/bin/python -I ci/validate_building_ifc.py building.ifc
           target/release/examples/house_ifc library/build crates/opo-ifc/examples/house/house.json house.ifc

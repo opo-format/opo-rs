@@ -355,3 +355,193 @@ fn provenance_paths_follow_the_conformance_cases() {
     }
     assert!(problems.is_empty(), "{problems:#?}");
 }
+
+/// Proposal 0074: aliases and retired names, checked in an object's own file. A copy of the
+/// boiler template, `mount_height` renamed to `outlet_height` with the old name as an alias.
+#[test]
+fn aliases_are_checked_and_old_names_work_in_variants() {
+    let spec = spec_dir().join("conformance/fixtures");
+    let (resolver, ifc) = options(&spec);
+    let opts = Options::new(&resolver).with_ifc(&ifc);
+    let src = spec.join("library/templates/IfcBoiler");
+    let rename = |a: &mut serde_json::Map<String, serde_json::Value>| {
+        // Rename the setting in its record and in every formula that reads it.
+        for p in a["opo::parameters"].as_array_mut().unwrap() {
+            if p["name"] == "mount_height" {
+                p["name"] = "outlet_height".into();
+                p["aliases"] = serde_json::json!(["mount_height"]);
+            }
+        }
+        let text = serde_json::to_string(&a["opo::rules"]).unwrap();
+        a["opo::rules"] =
+            serde_json::from_str(&text.replace("mount_height", "outlet_height")).unwrap();
+    };
+
+    // A rename with its alias passes `opo check`, including the evaluation of every case.
+    let d = copy(&src, "alias-ok");
+    edit(&d, rename);
+    let r = check_dir(&d, &opts);
+    assert!(r.errors.is_empty(), "{:?}", r.errors);
+
+    // The old name in a formula is an unknown name, as before.
+    let d = copy(&src, "alias-formula");
+    edit(&d, |a| {
+        rename(a);
+        a["opo::rules"]["checks"][0]["expr"] = "mount_height > 0".into();
+    });
+    let r = check_dir(&d, &opts);
+    assert!(
+        r.errors
+            .iter()
+            .any(|e| e.contains("unknown names [\"mount_height\"]")),
+        "{:?}",
+        r.errors
+    );
+
+    // An alias that is another setting's name, and one listed under two settings.
+    let d = copy(&src, "alias-clash");
+    edit(&d, |a| {
+        rename(a);
+        for p in a["opo::parameters"].as_array_mut().unwrap() {
+            if p["name"] == "outlet_height" {
+                p["aliases"] = serde_json::json!(["mount_height", "width"]);
+            }
+            if p["name"] == "depth" {
+                p["aliases"] = serde_json::json!(["mount_height"]);
+            }
+        }
+    });
+    let r = check_dir(&d, &opts);
+    let said = r.errors.join("\n");
+    assert!(said.contains("alias `width` of `outlet_height`"), "{said}");
+    assert!(
+        said.contains("alias `mount_height` is listed under two settings"),
+        "{said}"
+    );
+
+    // A retired name taken by a setting.
+    let d = copy(&src, "alias-retired");
+    edit(&d, |a| {
+        a["opo::object"]["retired_names"] = serde_json::json!(["width"]);
+    });
+    let r = check_dir(&d, &opts);
+    assert!(
+        r.errors
+            .iter()
+            .any(|e| e.contains("retired name `width` is taken again")),
+        "{:?}",
+        r.errors
+    );
+
+    // A variant saved with the old name is read as the new one: the number runs, and a value
+    // that cannot be a height fails exactly as it would under the current name.
+    let variant_run = |name: &str, value: serde_json::Value| {
+        let d = copy(&src, name);
+        edit(&d, rename);
+        let base: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(d.join("object.ifcx")).unwrap()).unwrap();
+        let type_path = base["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["attributes"].get("opo::object").is_some())
+            .unwrap()["path"]
+            .clone();
+        std::fs::write(
+            d.join("layers/variants.ifcx"),
+            serde_json::json!({
+                "header": {"id": "variants", "ifcxVersion": "ifcx_alpha", "dataVersion": "1.0.0",
+                    "author": "a", "timestamp": "2026-12-27T00:00:00Z"},
+                "imports": [],
+                "schemas": {},
+                "data": [{"path": "variant-old-name", "inherits": {"type": type_path},
+                    "attributes": {"bsi::ifc::prop::TypeName": "Old name",
+                        "opo::values": {"mount": "wall", "mount_height": value}}}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        check_dir(&d, &opts)
+    };
+    let r = variant_run("alias-variant-ok", serde_json::json!(1.5));
+    assert!(
+        r.errors.is_empty() && r.cases == 7,
+        "{} {:?}",
+        r.cases,
+        r.errors
+    );
+    let r = variant_run("alias-variant-bad", serde_json::json!("high"));
+    assert!(
+        r.errors.iter().any(|e| e.contains("Old name")),
+        "the old name was not read: {:?}",
+        r.errors
+    );
+}
+
+/// The suite `conformance/aliases/cases.json` (proposal 0074): what `opo check` says about
+/// aliases, option aliases and retired names. Each valid object has no error; each invalid one
+/// has an error that names every listed name. A spec checkout older than the proposal has no
+/// such suite, and the test says so and passes.
+#[test]
+fn alias_check_suite() {
+    let suite_dir = spec_dir().join("conformance/aliases");
+    let Ok(text) = std::fs::read_to_string(suite_dir.join("cases.json")) else {
+        eprintln!("skipped: no conformance/aliases in {}", suite_dir.display());
+        return;
+    };
+    let suite: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let fixtures = spec_dir().join("conformance/fixtures");
+    let (resolver, ifc) = options(&fixtures);
+    let opts = Options::new(&resolver).with_ifc(&ifc);
+    let mut problems = Vec::new();
+    for v in suite["valid"].as_array().unwrap() {
+        let r = check_dir(&suite_dir.join(v.as_str().unwrap()), &opts);
+        problems.extend(r.errors.iter().map(|e| format!("{v}: {e}")));
+    }
+    let invalid = suite["invalid"].as_array().unwrap();
+    assert!(invalid.len() >= 13, "{} invalid cases", invalid.len());
+    for c in invalid {
+        let r = check_dir(&suite_dir.join(c["object"].as_str().unwrap()), &opts);
+        let names: Vec<&str> = c["names"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n.as_str().unwrap())
+            .collect();
+        // One error whose text contains every listed name.
+        let found = r.errors.iter().any(|e| names.iter().all(|n| e.contains(n)));
+        if !found {
+            problems.push(format!(
+                "{}: no error names {names:?}: {:?}",
+                c["id"], r.errors
+            ));
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+#[test]
+fn a_rating_or_status_never_gets_a_default_value() {
+    // Proposal 0070: these properties come from what a person typed, never from the object.
+    let spec = spec_dir().join("conformance/fixtures");
+    let (resolver, ifc) = options(&spec);
+    let opts = Options::new(&resolver).with_ifc(&ifc);
+    let src = spec.join("examples/properties/property-sources");
+    let dir = copy(&src, "never-filled-in");
+    edit(&dir, |attrs| {
+        let ifc = attrs.get_mut("opo::ifc").unwrap();
+        ifc["properties"]["bsi::ifc::prop::FireRating"] = serde_json::json!("\"EI 60\"");
+        ifc["properties"]["Pset_WallCommon.Reference"] = serde_json::json!("\"\"");
+        ifc["property_sets"]["Pset_WallCommon"] =
+            serde_json::json!(["FireRating", "Reference", "Status"]);
+    });
+    let r = check_dir(&dir, &opts);
+    let never: Vec<&String> = r
+        .errors
+        .iter()
+        .filter(|e| e.contains("never fills it in"))
+        .collect();
+    assert_eq!(never.len(), 1, "{:?}", r.errors);
+    assert!(never[0].contains("FireRating"), "{:?}", never);
+    let _ = std::fs::remove_dir_all(&dir);
+}

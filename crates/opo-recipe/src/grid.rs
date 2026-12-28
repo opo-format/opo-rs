@@ -252,6 +252,9 @@ pub struct Grid {
     supports: Vec<Support>,
     /// Rules of `supports` that are invalid.
     unused_supports: Vec<Value>,
+    /// Supports left out because they would stand in the frame of the next run at a corner
+    /// (proposal 0030 §3, `corner_clearance`).
+    support_clashes: Vec<Value>,
     /// A height becomes this many metres of slope on the surface.
     level_scale: f64,
     /// A hole's v becomes this many metres on the surface: the same as `level_scale` on a
@@ -263,6 +266,8 @@ pub struct Grid {
     holes: Vec<Hole>,
     unused_holes: Vec<Value>,
     open: Vec<Open>,
+    /// Division lines that crowd a frame moved in (proposal 0065): axis, position, space left.
+    clashes: Vec<(String, f64, f64)>,
 }
 
 /// A valid hole (proposal 0029 §1), in the plane of one run.
@@ -849,6 +854,145 @@ fn insert_line(
     lines.insert(pos, (at, cls.to_string()));
 }
 
+/// How far the border lines move in (proposal 0065): at the base, at the top, and at the start
+/// and end of the surface, in metres, and the width of a member (for the clash check).
+#[derive(Debug, Clone, Copy, Default)]
+struct Inset {
+    base: f64,
+    top: f64,
+    start: f64,
+    end: f64,
+    member: f64,
+}
+
+impl Inset {
+    fn read(v: &Value) -> Result<Option<Inset>, Error> {
+        let get = |k: &str| -> Result<f64, Error> {
+            match field(v, k) {
+                None => Ok(0.0),
+                Some(x) => match x.as_number() {
+                    Some(n) if n >= 0.0 && n.is_finite() => Ok(n),
+                    _ => Err(op(format!("inset.{k} must be a number, not negative"))),
+                },
+            }
+        };
+        let i = Inset {
+            base: get("base")?,
+            top: get("top")?,
+            start: get("start")?,
+            end: get("end")?,
+            member: get("member")?,
+        };
+        Ok((i.base + i.top + i.start + i.end > 0.0).then_some(i))
+    }
+}
+
+/// The convex polygon `pts` (counter-clockwise) moved in square to each edge: a vertical edge
+/// by `start` (on the left) or `end`, a level one by `base` (below) or `top` (above), a
+/// sloping one by `top` when the wall lies below it and by `base` when above it. None when
+/// nothing is left.
+fn inset_polygon(pts: &[P2], i: &Inset) -> Option<Vec<P2>> {
+    let n = pts.len();
+    let mut lines = Vec::new();
+    for k in 0..n {
+        let (a, b) = (pts[k], pts[(k + 1) % n]);
+        let d = poly::sub(b, a);
+        let l = poly::len(d);
+        let inward = [-d[1] / l, d[0] / l];
+        let dist = if d[1].abs() < 1e-9 * l {
+            if inward[1] > 0.0 { i.base } else { i.top }
+        } else if d[0].abs() < 1e-9 * l {
+            if inward[0] > 0.0 { i.start } else { i.end }
+        } else if inward[1] > 0.0 {
+            i.base
+        } else {
+            i.top
+        };
+        lines.push(([a[0] + inward[0] * dist, a[1] + inward[1] * dist], d));
+    }
+    let mut out = Vec::new();
+    for k in 0..n {
+        let (p, d) = lines[(k + n - 1) % n];
+        let (q, e) = lines[k];
+        let den = poly::cross(d, e);
+        if den.abs() < 1e-12 {
+            out.push(q);
+            continue;
+        }
+        let t = poly::cross(poly::sub(q, p), e) / den;
+        out.push([p[0] + d[0] * t, p[1] + d[1] * t]);
+    }
+    // Still turning the same way, with every edge pointing the way it did.
+    let area: f64 = (0..n)
+        .map(|k| poly::cross(out[k], out[(k + 1) % n]))
+        .sum::<f64>()
+        / 2.0;
+    let same_way = (0..n).all(|k| {
+        let (e0, e1) = (
+            poly::sub(pts[(k + 1) % n], pts[k]),
+            poly::sub(out[(k + 1) % n], out[k]),
+        );
+        e0[0] * e1[0] + e0[1] * e1[1] > 0.0
+    });
+    (area > 1e-9 && same_way).then_some(out)
+}
+
+/// Move the first and last line of a layout in by `a` and `b` (a bay's ends follow), leaving the
+/// division lines where they are. A division line that falls inside the moved border is left out;
+/// each line within one member width of the frame, or left out, is reported in `clashes` as
+/// `(axis, position, space)` with `from` the position of the border and `sign` its direction.
+fn move_borders(
+    lines: &mut Vec<(f64, String)>,
+    bays: &mut Vec<(f64, f64, String)>,
+    (a, b): (f64, f64),
+    clashes: &mut Vec<(String, f64, f64)>,
+    axis: &str,
+    member: f64,
+) {
+    let end = lines.last().map_or(0.0, |l| l.0);
+    let near = |x: f64| -> Option<f64> {
+        // Distance from the outline of the nearer moved border, less the frame (twice the
+        // inset) and half the member's own width.
+        let ds = (a > 0.0).then_some(x - 2.0 * a - member / 2.0);
+        let de = (b > 0.0).then_some(end - x - 2.0 * b - member / 2.0);
+        match (ds, de) {
+            (Some(p), Some(q)) => Some(p.min(q)),
+            (p, q) => p.or(q),
+        }
+    };
+    let mut k = 1;
+    while k + 1 < lines.len() {
+        let x = lines[k].0;
+        let gone = x <= a + 1e-3 || x >= end - b - 1e-3;
+        if lines[k].1 != "corner" && lines[k].1 != "border" {
+            if let Some(space) = near(x) {
+                if gone || space < member {
+                    clashes.push((axis.to_string(), x, space));
+                }
+            }
+            if gone {
+                lines.remove(k);
+                if let Some(i) = bays.iter().position(|q| (q.1 - x).abs() < 1e-9) {
+                    if i + 1 < bays.len() {
+                        let next = bays.remove(i + 1);
+                        bays[i].1 = next.1;
+                    }
+                }
+                continue;
+            }
+        }
+        k += 1;
+    }
+    if let (Some(f), Some(bay)) = (lines.first_mut(), bays.first_mut()) {
+        f.0 += a;
+        bay.0 += a;
+    }
+    if let (Some(l), Some(bay)) = (lines.last_mut(), bays.last_mut()) {
+        l.0 -= b;
+        bay.1 -= b;
+    }
+}
+
 /// The normal of the mitre plane between two members that meet at a corner and are `w1` and
 /// `w2` wide, in the plane of the surface. `o` runs on from the end of the first member past the
 /// corner, `e` along the second member away from it. The plane runs through the corner of the
@@ -893,7 +1037,7 @@ impl Grid {
     /// contexts), with the default member and cell classes.
     #[allow(dead_code)]
     pub fn build(surface: &Value, u: &Value, v: &Value) -> Result<Grid, Error> {
-        Grid::build_with(surface, u, v, None)
+        Grid::build_with(surface, u, v, None, None)
     }
 
     /// Like [`Grid::build`], with grid lines driven by holes (proposal 0059): `hole_lines` is
@@ -909,8 +1053,9 @@ impl Grid {
         u: &Value,
         v: &Value,
         hole_lines: Option<&Value>,
+        inset: Option<&Value>,
     ) -> Result<Grid, Error> {
-        Grid::build_arcs(surface, u, v, hole_lines, false)
+        Grid::build_arcs(surface, u, v, hole_lines, inset, false)
     }
 
     /// Like [`Grid::build_with`]; with `curved` the cells and the level members on an arc are
@@ -920,15 +1065,46 @@ impl Grid {
         u: &Value,
         v: &Value,
         hole_lines: Option<&Value>,
+        inset: Option<&Value>,
         curved: bool,
     ) -> Result<Grid, Error> {
         let Surface {
             runs,
             height,
-            poly,
+            mut poly,
             level_scale,
             hole_scale,
         } = surface_of(surface)?;
+        // Border lines moved in (proposal 0065): per side, on a polygon the polygon moves in.
+        let mut inset = match inset {
+            Some(v) => Inset::read(v)?,
+            None => None,
+        };
+        let width: f64 = runs.iter().map(|r| r.length).sum();
+        if let Some(i) = inset {
+            if let Some(pts) = &poly {
+                let moved = inset_polygon(pts, &i).ok_or_else(|| {
+                    op("the inset leaves no wall: it is larger than the surface allows")
+                })?;
+                let x0 = moved.iter().map(|q| q[0]).fold(f64::MAX, f64::min);
+                let x1 = moved.iter().map(|q| q[0]).fold(f64::MIN, f64::max);
+                let y0 = moved.iter().map(|q| q[1]).fold(f64::MAX, f64::min);
+                let y1 = moved.iter().map(|q| q[1]).fold(f64::MIN, f64::max);
+                inset = Some(Inset {
+                    start: x0,
+                    end: width - x1,
+                    base: y0,
+                    top: height - y1,
+                    ..i
+                });
+                poly = Some(moved);
+            } else if i.start + i.end >= width - 1e-6 || i.base + i.top >= height - 1e-6 {
+                return Err(op(
+                    "the inset leaves no wall: it is larger than the surface",
+                ));
+            }
+        }
+        let mut clashes: Vec<(String, f64, f64)> = Vec::new();
         let mut ulines: Vec<ULine> = Vec::new();
         let mut columns = Vec::new();
         let last = runs.len() - 1;
@@ -943,6 +1119,13 @@ impl Grid {
                 for at in h.u_lines(r, run.length) {
                     insert_line(&mut lines, &mut bays, at, h.snap, "division");
                 }
+            }
+            if let Some(i) = &inset {
+                let ends = (
+                    if r == 0 { i.start } else { 0.0 },
+                    if r == last { i.end } else { 0.0 },
+                );
+                move_borders(&mut lines, &mut bays, ends, &mut clashes, "u", i.member);
             }
             for (k, (at, cls)) in lines.iter().enumerate() {
                 if k == 0 && r > 0 {
@@ -1033,6 +1216,16 @@ impl Grid {
                 insert_line(&mut vl, &mut vb, at, h.snap, "division");
             }
         }
+        if let Some(i) = &inset {
+            move_borders(
+                &mut vl,
+                &mut vb,
+                (i.base, i.top),
+                &mut clashes,
+                "v",
+                i.member,
+            );
+        }
         let vlines: Vec<VLine> = vl.into_iter().map(|(t, cls)| VLine { cls, t }).collect();
         let rows: Vec<Row> = vb
             .into_iter()
@@ -1052,12 +1245,14 @@ impl Grid {
             poly: None,
             supports: Vec::new(),
             unused_supports: Vec::new(),
+            support_clashes: Vec::new(),
             level_scale,
             hole_scale,
             cell_edits: Vec::new(),
             holes: Vec::new(),
             unused_holes: Vec::new(),
             open: Vec::new(),
+            clashes,
         };
         match poly {
             Some(pts) => g.topology_poly(pts)?,
@@ -1065,6 +1260,31 @@ impl Grid {
         }
         g.set_default_cuts();
         Ok(g)
+    }
+
+    /// Sentences for the lines that crowd a frame moved inside the outline (proposal 0065), for
+    /// the warnings of the evaluation: each names the line by its axis and position.
+    pub fn inset_warnings(&self) -> Vec<String> {
+        self.clashes
+            .iter()
+            .map(|(axis, at, space)| {
+                let line = if axis == "u" {
+                    format!("the line across at {at:.3} m along the wall")
+                } else {
+                    format!("the line at {at:.3} m up the wall")
+                };
+                if *space < 0.0 {
+                    format!(
+                        "grid: {line} falls on the frame moved inside the outline, which overlaps it by {:.3} m; move the line or put the frame back on the outline",
+                        -space
+                    )
+                } else {
+                    format!(
+                        "grid: {line} leaves only {space:.3} m beside the frame moved inside the outline, less than one member width; move the line or put the frame back on the outline"
+                    )
+                }
+            })
+            .collect()
     }
 
     fn node(&self, i: usize, j: usize) -> V3 {
@@ -1212,7 +1432,7 @@ impl Grid {
                         .map(|a| (a, col.s1 - col.s0))
                 })
                 .flatten();
-        let mut v = ctx(vec![
+        let mut fields = vec![
             ("id", s(&sg.id)),
             ("direction", s(sg.direction)),
             ("line_cls", s(&sg.line_cls)),
@@ -1223,22 +1443,6 @@ impl Grid {
             (
                 "length",
                 Value::Number(arc.map_or_else(|| norm(sub(sg.end, sg.start)), |(_, l)| l)),
-            ),
-            ("curved", Value::Bool(arc.is_some())),
-            (
-                "arc",
-                match arc {
-                    Some(((c, r, a0, sw), _)) => ctx(vec![
-                        (
-                            "centre",
-                            Value::List(vec![Value::Number(c[0]), Value::Number(c[1])]),
-                        ),
-                        ("radius", Value::Number(r)),
-                        ("start_angle", Value::Number(a0)),
-                        ("sweep", Value::Number(sw)),
-                    ]),
-                    None => Value::Null,
-                },
             ),
             ("normal", v3(sg.normal)),
             ("trim_start", Value::Number(sg.trim_start)),
@@ -1252,7 +1456,29 @@ impl Grid {
             ("component", sg.component.clone()),
             ("values", sg.values.clone()),
             ("runs", self.runs_value(sg)),
-        ]);
+        ];
+        if self.curved {
+            // Only a grid built with curved panes (proposal 0069) has these fields.
+            fields.extend(vec![
+                ("curved", Value::Bool(arc.is_some())),
+                (
+                    "arc",
+                    match arc {
+                        Some(((c, r, a0, sw), _)) => ctx(vec![
+                            (
+                                "centre",
+                                Value::List(vec![Value::Number(c[0]), Value::Number(c[1])]),
+                            ),
+                            ("radius", Value::Number(r)),
+                            ("start_angle", Value::Number(a0)),
+                            ("sweep", Value::Number(sw)),
+                        ]),
+                        None => Value::Null,
+                    },
+                ),
+            ]);
+        }
+        let mut v = ctx(fields);
         if let (Some(p), Value::Context(m)) = (parent, &mut v) {
             m.insert(p.0.into(), p.1);
         }
@@ -1345,7 +1571,7 @@ impl Grid {
             .clone()
             .unwrap_or((outline.clone(), vec![0.0; outline.len()]));
         let ids = self.cell_segments(c);
-        ctx(vec![
+        let mut fields = vec![
             ("id", s(&c.id)),
             ("column", Value::Number(c.column as f64)),
             ("row", Value::Number(c.row as f64)),
@@ -1372,22 +1598,6 @@ impl Grid {
             ("x_axis", v3(x_axis)),
             ("y_axis", v3(run.up)),
             ("normal", v3(cell_normal)),
-            ("curved", Value::Bool(curved)),
-            (
-                "arc",
-                match (curved, run.arc_between(s0, s1)) {
-                    (true, Some((c, r, a0, sw))) => ctx(vec![
-                        (
-                            "centre",
-                            Value::List(vec![Value::Number(c[0]), Value::Number(c[1])]),
-                        ),
-                        ("radius", Value::Number(r)),
-                        ("start_angle", Value::Number(a0)),
-                        ("sweep", Value::Number(sw)),
-                    ]),
-                    _ => Value::Null,
-                },
-            ),
             ("chord", Value::Number(chord)),
             ("sagitta", Value::Number(sagitta)),
             ("bay_angle", Value::Number(bay_angle)),
@@ -1404,7 +1614,29 @@ impl Grid {
             ("parts", Value::List(c.parts.iter().map(|p| s(p)).collect())),
             ("parent", c.parent.as_deref().map_or(Value::Null, s)),
             ("values", c.values.clone()),
-        ])
+        ];
+        if self.curved {
+            // Only a grid built with curved panes (proposal 0069) has these fields.
+            fields.extend(vec![
+                ("curved", Value::Bool(curved)),
+                (
+                    "arc",
+                    match (curved, run.arc_between(s0, s1)) {
+                        (true, Some((c, r, a0, sw))) => ctx(vec![
+                            (
+                                "centre",
+                                Value::List(vec![Value::Number(c[0]), Value::Number(c[1])]),
+                            ),
+                            ("radius", Value::Number(r)),
+                            ("start_angle", Value::Number(a0)),
+                            ("sweep", Value::Number(sw)),
+                        ]),
+                        _ => Value::Null,
+                    },
+                ),
+            ]);
+        }
+        ctx(fields)
     }
 
     /// Ids of the segments round a cell: bottom, right, top, left.
@@ -1448,13 +1680,16 @@ impl Grid {
         };
         for (r, rule) in rules.iter().enumerate() {
             match self.rule_supports(r, rule) {
-                Some(made) => self.supports.extend(made),
+                Some((made, clashes)) => {
+                    self.supports.extend(made);
+                    self.support_clashes.extend(clashes);
+                }
                 None => self.unused_supports.push(rule.clone()),
             }
         }
     }
 
-    fn rule_supports(&self, r: usize, rule: &Value) -> Option<Vec<Support>> {
+    fn rule_supports(&self, r: usize, rule: &Value) -> Option<(Vec<Support>, Vec<Value>)> {
         let direction: &'static str = match text(rule, "direction")?.as_str() {
             "upright" => "upright",
             "level" => "level",
@@ -1470,6 +1705,11 @@ impl Grid {
         let across = number("offset_across", 0.0)?;
         // A level member stops this far short of each end of its run (not used by upright members).
         let inset = number("inset", 0.0)?;
+        // At a corner a member keeps this far behind the plane of the next run (0 = off).
+        let clear = number("corner_clearance", 0.0)?;
+        if clear < 0.0 {
+            return None;
+        }
         // `ends`: false, true (both), or "start" / "end" (only the line at that end).
         let (ends_start, ends_end) = match field(rule, "ends") {
             None => (false, false),
@@ -1501,14 +1741,70 @@ impl Grid {
         };
         // The members: (run, position along its layout, start, end).
         let mut at_run: Vec<(usize, f64, V3, V3)> = Vec::new();
+        let mut clashes: Vec<Value> = Vec::new();
         let height = self.vlines.last().map_or(0.0, |l| l.t);
+        let clash = |run: usize, at: f64, end: &str| {
+            ctx(vec![
+                ("rule", Value::Number(r as f64)),
+                ("run", Value::Number(run as f64)),
+                ("at", Value::Number(at)),
+                ("end", s(end)),
+            ])
+        };
         match direction {
             "upright" => {
                 for (k, run) in self.runs.iter().enumerate() {
-                    for p in lines_of(run.length, layout)? {
-                        if p < -EPSILON || p > run.length + EPSILON {
+                    let mut ps: Vec<f64> = lines_of(run.length, layout)?
+                        .into_iter()
+                        .filter(|p| *p >= -EPSILON && *p <= run.length + EPSILON)
+                        .collect();
+                    ps.sort_by(f64::total_cmp);
+                    let (lo, hi) = self.corner_limits(k, across, clear);
+                    // Members that would stand in the frame of the next run: the first one
+                    // moves to the limit when that is free, the others are left out.
+                    let mut kept: Vec<f64> = Vec::new();
+                    let mut moved = false;
+                    for (i, &p) in ps.iter().enumerate() {
+                        let near = lo.is_some_and(|l| p < l - EPSILON);
+                        let far = hi.is_some_and(|h| p > h + EPSILON);
+                        if !near && !far {
+                            kept.push(p);
                             continue;
                         }
+                        let first_near =
+                            near && !ps[..i].iter().any(|q| lo.is_some_and(|l| *q < l - EPSILON));
+                        let last_far = far
+                            && !ps[i + 1..]
+                                .iter()
+                                .any(|q| hi.is_some_and(|h| *q > h + EPSILON));
+                        let target = if first_near {
+                            lo
+                        } else if last_far {
+                            hi
+                        } else {
+                            None
+                        };
+                        let free = target.is_some_and(|t| {
+                            t >= lo.unwrap_or(-1.0) - EPSILON
+                                && t <= hi.unwrap_or(run.length + 1.0) + EPSILON
+                                && t >= -EPSILON
+                                && t <= run.length + EPSILON
+                                && !ps.iter().any(|q| {
+                                    (*q - t).abs() < EPSILON
+                                        || (near && *q > p + EPSILON && *q < t)
+                                        || (far && *q < p - EPSILON && *q > t)
+                                })
+                        });
+                        let end = if near { "start" } else { "end" };
+                        match (free, target) {
+                            (true, Some(t)) if !moved || !near => kept.push(t),
+                            _ => clashes.push(clash(k, p, end)),
+                        }
+                        moved |= free && near;
+                    }
+                    kept.sort_by(f64::total_cmp);
+                    kept.dedup_by(|a, b| (*a - *b).abs() < EPSILON);
+                    for p in kept {
                         at_run.push((k, p, run.at(p, 0.0), run.at(p, height)));
                     }
                 }
@@ -1521,11 +1817,18 @@ impl Grid {
                     if run.length <= 2.0 * inset + EPSILON || run.arc.is_some() {
                         continue;
                     }
+                    let (lo, hi) = self.corner_limits(k, across, clear);
+                    let from = inset.max(lo.unwrap_or(0.0));
+                    let to = (run.length - inset).min(hi.unwrap_or(run.length));
                     for &t in &heights {
                         if t < -EPSILON || t > height + EPSILON {
                             continue;
                         }
-                        at_run.push((k, t, run.at(inset, t), run.at(run.length - inset, t)));
+                        if to - from <= EPSILON {
+                            clashes.push(clash(k, t, if lo.is_some() { "start" } else { "end" }));
+                            continue;
+                        }
+                        at_run.push((k, t, run.at(from, t), run.at(to, t)));
                     }
                 }
             }
@@ -1559,7 +1862,46 @@ impl Grid {
                 values: Value::Null,
             });
         }
-        Some(made)
+        Some((made, clashes))
+    }
+
+    /// Where a member of run `k` at `across` behind the run's plane must stop at its two
+    /// corners so that its centre line keeps `clear` behind the plane of the next run
+    /// (`corner_clearance`): the smallest and the largest position along the run, `None` where
+    /// nothing is in the way. A corner of a straight run with another straight run only; a
+    /// join with an arc is not covered. Only the side where the member is behind the other
+    /// run's plane (the inside of the bend) counts, so the outside of a corner never moves.
+    fn corner_limits(&self, k: usize, across: f64, clear: f64) -> (Option<f64>, Option<f64>) {
+        let run = &self.runs[k];
+        if clear <= 0.0 || run.arc.is_some() {
+            return (None, None);
+        }
+        let back = mul(run.normal, -across);
+        let limit = |other: &Run, corner: V3, sign: f64, from_end: bool| -> Option<f64> {
+            if other.arc.is_some() {
+                return None;
+            }
+            // How fast the distance behind the other plane grows moving away from the corner.
+            let slope = dot(mul(other.normal, -1.0), mul(run.dir, sign));
+            if slope <= 1e-9 {
+                return None;
+            }
+            let at_corner = dot(mul(other.normal, -1.0), back);
+            let reach = (clear - at_corner) / slope;
+            let _ = corner;
+            (reach > EPSILON).then_some(if from_end { run.length - reach } else { reach })
+        };
+        let lo = if k > 0 {
+            limit(&self.runs[k - 1], run.origin, 1.0, false)
+        } else {
+            None
+        };
+        let hi = if k + 1 < self.runs.len() {
+            limit(&self.runs[k + 1], run.at(run.length, 0.0), -1.0, true)
+        } else {
+            None
+        };
+        (lo, hi)
     }
 
     /// The parts of a support that are not open (proposal 0030 §3, resolved by the
@@ -2670,7 +3012,14 @@ impl Grid {
         }
         // Edges on no grid line are boundary segments of their own, split where grid lines
         // meet them; corners and meeting points that are not line crossings are nodes.
-        let (w, h) = (run.length, self.vlines.last().map_or(0.0, |l| l.t));
+        let (w, h) = (
+            self.ulines.last().map_or(0.0, |l| l.s),
+            self.vlines.last().map_or(0.0, |l| l.t),
+        );
+        let (x0, y0) = (
+            self.ulines.first().map_or(0.0, |l| l.s),
+            self.vlines.first().map_or(0.0, |l| l.t),
+        );
         let mut extra = Vec::new();
         let crossing = |q: P2| {
             self.ulines.iter().any(|u| near(u.s, q[0]))
@@ -2681,8 +3030,8 @@ impl Grid {
             if !crossing(a) {
                 extra.push((format!("nc{k}"), a));
             }
-            let on_line = (near(a[1], b[1]) && (near(a[1], 0.0) || near(a[1], h)))
-                || (near(a[0], b[0]) && (near(a[0], 0.0) || near(a[0], w)));
+            let on_line = (near(a[1], b[1]) && (near(a[1], y0) || near(a[1], h)))
+                || (near(a[0], b[0]) && (near(a[0], x0) || near(a[0], w)));
             if on_line {
                 continue;
             }
@@ -2775,8 +3124,9 @@ impl Grid {
         if self.runs.len() != 1 {
             return None;
         }
-        let (w, h) = (self.runs[0].length, self.vlines.last()?.t);
-        Some(vec![[0.0, 0.0], [w, 0.0], [w, h], [0.0, h]])
+        let (w, h) = (self.ulines.last()?.s, self.vlines.last()?.t);
+        let (x0, y0) = (self.ulines.first()?.s, self.vlines.first()?.t);
+        Some(vec![[x0, y0], [w, y0], [w, h], [x0, h]])
     }
 
     /// The grid as a FEEL value.
@@ -2911,6 +3261,22 @@ impl Grid {
                 ),
             ),
             ("unused_supports", Value::List(self.unused_supports.clone())),
+            ("support_clashes", Value::List(self.support_clashes.clone())),
+            (
+                "inset_clashes",
+                Value::List(
+                    self.clashes
+                        .iter()
+                        .map(|(axis, at, space)| {
+                            ctx(vec![
+                                ("axis", s(axis)),
+                                ("at", Value::Number(*at)),
+                                ("space", Value::Number(*space)),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
         ])
     }
 }
@@ -2939,6 +3305,90 @@ mod tests {
 
     const WALL: &str = "{baseline: [[0, 0], [3, 0]], base: 0, top: 2}";
     const U3: &str = r#"{pattern: [{size: 3}], distribution: "count"}"#;
+
+    fn built(surface: &str, inset: &str) -> Result<Value, Error> {
+        let u = val(r#"{pattern: [{size: 6}], distribution: "count"}"#);
+        let v = val(r#"{pattern: [{size: 3}], distribution: "count"}"#);
+        let mut g = Grid::build_with(&val(surface), &u, &v, None, Some(&val(inset)))?;
+        g.finish("u_continuous", &BTreeMap::new()).unwrap();
+        Ok(g.value())
+    }
+
+    fn node_points(v: &Value) -> Vec<[f64; 3]> {
+        match field(v, "nodes") {
+            Some(Value::List(l)) => l
+                .iter()
+                .map(|n| {
+                    let p = point(field(n, "point").unwrap()).unwrap();
+                    [p[0], p[1], p[2]]
+                })
+                .collect(),
+            _ => panic!(),
+        }
+    }
+
+    #[test]
+    fn border_lines_move_in_and_the_lines_between_stay() {
+        let v = built(
+            "{baseline: [[0, 0], [6, 0]], base: 0, top: 3}",
+            "{base: 0.025, top: 0.03, start: 0.04, end: 0.05}",
+        )
+        .unwrap();
+        let p = node_points(&v);
+        let min = |k: usize| p.iter().map(|q| q[k]).fold(f64::MAX, f64::min);
+        let max = |k: usize| p.iter().map(|q| q[k]).fold(f64::MIN, f64::max);
+        assert!((min(0) - 0.04).abs() < 1e-9 && (max(0) - 5.95).abs() < 1e-9);
+        assert!((min(2) - 0.025).abs() < 1e-9 && (max(2) - 2.97).abs() < 1e-9);
+        assert!(
+            p.iter().any(|q| (q[0] - 3.0).abs() < 1e-9),
+            "lines between stay"
+        );
+        assert!(field(&v, "inset_clashes").is_some());
+    }
+
+    #[test]
+    fn a_gable_top_moves_in_square_to_its_slope() {
+        let face = "{face: [[0, 0, 0], [6, 0, 0], [6, 0, 3], [3, 0, 4], [0, 0, 3]]}";
+        let v = built(face, "{top: 0.05}").unwrap();
+        let p = node_points(&v);
+        let top = p.iter().map(|q| q[2]).fold(f64::MIN, f64::max);
+        // The ridge goes down by 0.05 / cos(slope): the slope is 1:3, so the peak lies lower by
+        // 0.05 * sqrt(10) / 3 below the original 4 (the bottom stays on the line).
+        assert!(top < 4.0 - 0.05, "the ridge moved down: {top}");
+        let bottom = p.iter().map(|q| q[2]).fold(f64::MAX, f64::min);
+        assert!(bottom.abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_line_crowded_by_the_frame_is_reported_and_one_inside_it_is_left_out() {
+        // A frame of 0.96 m (inset 0.48) leaves 15 mm between it and the member of the line at
+        // 1 m, less than the member's own width.
+        let v = built(
+            "{baseline: [[0, 0], [6, 0]], base: 0, top: 3}",
+            "{start: 0.48, member: 0.05}",
+        )
+        .unwrap();
+        match field(&v, "inset_clashes") {
+            Some(Value::List(l)) => assert_eq!(l.len(), 1, "{l:?}"),
+            _ => panic!(),
+        }
+    }
+
+    #[test]
+    fn an_inset_that_leaves_no_wall_is_refused() {
+        let e = built(
+            "{baseline: [[0, 0], [6, 0]], base: 0, top: 3}",
+            "{base: 1.5, top: 1.5}",
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("no wall"), "{e}");
+        let e = built(
+            "{baseline: [[0, 0], [6, 0]], base: 0, top: 3}",
+            "{base: -0.1}",
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("not negative"), "{e}");
+    }
 
     #[test]
     fn a_mitre_between_members_of_unequal_width_runs_through_the_outer_corner() {
@@ -3009,7 +3459,7 @@ mod tests {
     fn curved_panes_on_an_arc_are_arcs_with_the_exact_area() {
         let u = r#"{pattern: [{size: 1.2, flexible: true}], distribution: "best_division"}"#;
         let v = r#"{pattern: [{size: 3}], distribution: "count"}"#;
-        let mut g = Grid::build_arcs(&val(QUARTER), &val(u), &val(v), None, true).unwrap();
+        let mut g = Grid::build_arcs(&val(QUARTER), &val(u), &val(v), None, None, true).unwrap();
         g.finish("u_continuous", &BTreeMap::new()).unwrap();
         let value = g.value();
         let cells = match field(&value, "cells") {
@@ -3021,7 +3471,10 @@ mod tests {
             assert_eq!(field(c, "curved"), Some(&Value::Bool(true)));
             let arc = field(c, "arc").unwrap();
             assert!((num(field(arc, "radius").unwrap()).unwrap() - 6.0).abs() < 1e-9);
-            assert!((num(field(arc, "sweep").unwrap()).unwrap() - 11.25).abs() < 1e-9, "{arc:?}");
+            assert!(
+                (num(field(arc, "sweep").unwrap()).unwrap() - 11.25).abs() < 1e-9,
+                "{arc:?}"
+            );
             let area = num(field(c, "area").unwrap()).unwrap();
             let height = num(field(c, "height").unwrap()).unwrap();
             assert!((area - bay * height).abs() < 1e-9, "{area}");
@@ -3067,7 +3520,7 @@ mod tests {
                 "{{holes: [{{id: \"d\", outline: [[2.5, 0], [3.5, 0], [3.5, 2.1], [2.5, 2.1]]}}], \
                  offset_u: 0, offset_v: 0, snap: 0.1, keep_inside: {keep}}}"
             ));
-            let mut g = Grid::build_with(&surface, &u, &v, Some(&h)).unwrap();
+            let mut g = Grid::build_with(&surface, &u, &v, Some(&h), None).unwrap();
             g.finish("u_continuous", &BTreeMap::new()).unwrap();
             ids(&g.value(), "cells").len()
         };
@@ -3084,7 +3537,7 @@ mod tests {
             "{holes: [{id: \"d\", outline: [[2.05, 0], [2.95, 0], [2.95, 2.1], [2.05, 2.1]]}], \
              offset_u: 0.025, offset_v: 0.025, snap: 0.1}",
         );
-        let mut g = Grid::build_with(&surface, &u, &v, Some(&h)).unwrap();
+        let mut g = Grid::build_with(&surface, &u, &v, Some(&h), None).unwrap();
         g.finish("u_continuous", &BTreeMap::new()).unwrap();
         let v = g.value();
         let cells = ids(&v, "cells");
@@ -3721,5 +4174,173 @@ mod tests {
         g.finish("u_continuous", &BTreeMap::new()).unwrap();
         let v = g.value();
         assert!((num_of(&list(&v, "holes")[0], "area") - 1.0).abs() < 1e-9);
+    }
+
+    /// A bend of `deg` degrees (left is positive) after a run of 6 m, then a run of `len` m,
+    /// with upright supports 0.3 m behind, on both ends, every 1.5 m, and a clearance of 0.2 m.
+    fn corner_supports(deg: f64, len: f64, rule: &str) -> Value {
+        let (sin, cos) = deg.to_radians().sin_cos();
+        let surface = format!(
+            "{{baseline: [[0, 0], [6, 0], [{}, {}]], base: 0, top: 2}}",
+            6.0 + len * cos,
+            len * sin
+        );
+        let u = val(r#"{pattern: [{size: 6}], distribution: "count"}"#);
+        let v = val(r#"{pattern: [{size: 2}], distribution: "count"}"#);
+        let mut g = Grid::build(&val(&surface), &u, &v).unwrap();
+        g.finish("u_continuous", &BTreeMap::new()).unwrap();
+        g.apply_supports(&val(&format!("[{{{rule}}}]")));
+        g.value()
+    }
+
+    const UP: &str = r#"direction: "upright", layout: {pattern: [{size: 1.5}], distribution: "max_spacing"}, ends: true, offset_across: 0.3, corner_clearance: 0.2"#;
+
+    fn support_at(v: &Value, run: usize) -> Vec<f64> {
+        match field(v, "supports") {
+            Some(Value::List(l)) => l
+                .iter()
+                .filter(|x| field(x, "run").and_then(num) == Some(run as f64))
+                .map(|x| field(x, "at").and_then(num).unwrap())
+                .collect(),
+            _ => panic!(),
+        }
+    }
+
+    #[test]
+    fn an_end_support_at_a_corner_keeps_clear_of_the_next_run_at_any_angle() {
+        // reach = (clearance - across * cos(bend)) / sin(bend) on the inside of the bend.
+        for (deg, reach) in [(60.0, 0.0577350269), (90.0, 0.2), (120.0, 0.4041451884)] {
+            let v = corner_supports(deg, 3.0, UP);
+            let on_first = support_at(&v, 0);
+            assert!(
+                (on_first.last().unwrap() - (6.0 - reach)).abs() < 1e-6,
+                "{deg}: {on_first:?}"
+            );
+            let on_second = support_at(&v, 1);
+            // The second run starts at the same corner: its first support moves the same way
+            // (the same distance at a right angle, by its own plane at other angles).
+            assert!(on_second[0] > 0.0, "{deg}: {on_second:?}");
+            assert!(on_first[..on_first.len() - 1] == [0.0, 1.5, 3.0, 4.5]);
+        }
+    }
+
+    #[test]
+    fn nothing_moves_on_the_outside_of_a_corner_or_without_a_clearance() {
+        let v = corner_supports(-90.0, 3.0, UP);
+        assert_eq!(support_at(&v, 0), vec![0.0, 1.5, 3.0, 4.5, 6.0]);
+        assert_eq!(support_at(&v, 1), vec![0.0, 1.5, 3.0]);
+        let off = UP.replace(", corner_clearance: 0.2", "");
+        let v = corner_supports(90.0, 3.0, &off);
+        assert_eq!(support_at(&v, 0), vec![0.0, 1.5, 3.0, 4.5, 6.0]);
+    }
+
+    #[test]
+    fn a_support_that_cannot_move_is_left_out_and_reported() {
+        // A run of 0.1 m: both its end supports would have to move past each other.
+        let v = corner_supports(90.0, 0.1, UP);
+        let clashes = match field(&v, "support_clashes") {
+            Some(Value::List(l)) => l.clone(),
+            _ => panic!(),
+        };
+        assert!(!clashes.is_empty());
+        assert!(support_at(&v, 1).is_empty(), "{:?}", support_at(&v, 1));
+        assert_eq!(support_at(&v, 0).len(), 5, "the other run is not touched");
+    }
+
+    #[test]
+    fn a_level_support_stops_short_of_the_next_run_at_a_corner() {
+        let rule = r#"direction: "level", layout: {pattern: [{size: 1}], distribution: "max_spacing"}, offset_across: 0.3, corner_clearance: 0.2"#;
+        let v = corner_supports(90.0, 3.0, rule);
+        let Some(Value::List(l)) = field(&v, "supports") else {
+            panic!()
+        };
+        let first = l
+            .iter()
+            .find(|x| field(x, "run").and_then(num) == Some(0.0))
+            .unwrap();
+        let path = field(first, "path").unwrap();
+        let end = point(&match path {
+            Value::List(p) => p[1].clone(),
+            _ => panic!(),
+        })
+        .unwrap();
+        assert!((end[0] - 5.8).abs() < 1e-9, "{end:?}");
+        let second = l
+            .iter()
+            .find(|x| field(x, "run").and_then(num) == Some(1.0))
+            .unwrap();
+        let path = field(second, "path").unwrap();
+        let start = point(&match path {
+            Value::List(p) => p[0].clone(),
+            _ => panic!(),
+        })
+        .unwrap();
+        assert!((start[1] - 0.2).abs() < 1e-9, "{start:?}");
+    }
+
+    /// A box of `w` by `d` metres (depth along `axis`) round the point `c`, as four corners.
+    fn plan_box(c: [f64; 2], axis: [f64; 2], w: f64, d: f64) -> [[f64; 2]; 4] {
+        let side = [-axis[1], axis[0]];
+        let at = |a: f64, b: f64| {
+            [
+                c[0] + axis[0] * a * d / 2.0 + side[0] * b * w / 2.0,
+                c[1] + axis[1] * a * d / 2.0 + side[1] * b * w / 2.0,
+            ]
+        };
+        [at(-1.0, -1.0), at(1.0, -1.0), at(1.0, 1.0), at(-1.0, 1.0)]
+    }
+
+    fn boxes_apart(a: &[[f64; 2]; 4], b: &[[f64; 2]; 4]) -> bool {
+        // Separating axis test on the edge normals of both boxes.
+        [a, b].iter().any(|bx| {
+            (0..2).any(|k| {
+                let e = [bx[k + 1][0] - bx[k][0], bx[k + 1][1] - bx[k][1]];
+                let n = [-e[1], e[0]];
+                let range = |q: &[[f64; 2]; 4]| {
+                    q.iter()
+                        .map(|p| p[0] * n[0] + p[1] * n[1])
+                        .fold((f64::MAX, f64::MIN), |(lo, hi), x| (lo.min(x), hi.max(x)))
+                };
+                let (ra, rb) = (range(a), range(b));
+                ra.1 < rb.0 - 1e-9 || rb.1 < ra.0 - 1e-9
+            })
+        })
+    }
+
+    #[test]
+    fn moved_supports_of_both_runs_at_a_corner_do_not_meet_when_the_clearance_covers_their_size() {
+        // Supports 0.05 wide and 0.15 deep, their front face 0.3 behind their run (the box
+        // stands behind that line); the clearance is that distance plus twice the reach of the
+        // box from its front-face line, as a caller should give it.
+        let (w, d, a) = (0.05f64, 0.15f64, 0.3f64);
+        let c = a + 2.0 * d.hypot(w / 2.0);
+        let rule = format!(
+            r#"direction: "upright", layout: {{pattern: [{{size: 1.5}}], distribution: "max_spacing"}}, ends: true, offset_across: {a}, corner_clearance: {c}"#
+        );
+        for deg in [60.0, 90.0, 120.0] {
+            let v = corner_supports(deg, 3.0, &rule);
+            let Some(Value::List(l)) = field(&v, "supports") else {
+                panic!()
+            };
+            let boxed = |run: f64, last: bool| {
+                let mut it = l
+                    .iter()
+                    .filter(|x| field(x, "run").and_then(num) == Some(run));
+                let x = if last { it.next_back() } else { it.next() }.unwrap();
+                let path = field(x, "path").unwrap();
+                let p0 = match path {
+                    Value::List(p) => point(&p[0]).unwrap(),
+                    _ => panic!(),
+                };
+                let axis = point(field(x, "depth_axis").unwrap()).unwrap();
+                plan_box(
+                    [p0[0] - axis[0] * d / 2.0, p0[1] - axis[1] * d / 2.0],
+                    [axis[0], axis[1]],
+                    w,
+                    d,
+                )
+            };
+            assert!(boxes_apart(&boxed(0.0, true), &boxed(1.0, false)), "{deg}");
+        }
     }
 }

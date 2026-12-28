@@ -72,7 +72,7 @@ def spec_plan(S):
             o["plan"] = "above"
         objs.append(o)
     return {"root": BUILD, "lod": "medium", "scale": 50, "walls": walls, "objects": hosted + objs,
-            "elements": els, "context": {"level_elevation": z, "level_height": 3.6, "cut_height": 1.2}}
+            "elements": els, "context": {"level_elevation": z, "level_height": 3.6, "cut_height": 1.5}}
 
 
 def spec_section():

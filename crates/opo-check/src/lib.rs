@@ -205,6 +205,7 @@ pub fn check_dir(dir: &Path, opts: &Options) -> Report {
     r.to_verify = to_verify(&docs);
     names(&def, &mut r.errors);
     property_sources(&def, &mut r.warnings);
+    never_filled_in(&def, &mut r.errors);
     components(&def, opts, &mut r.errors);
     if let Some(t) = opts.ifc {
         ifc_names(&def, t, &mut r.errors);
@@ -234,6 +235,84 @@ fn property_sources(def: &TypeDefinition, warnings: &mut Vec<String>) {
             if !in_keys && !in_params {
                 warnings.push(format!(
                     "opo::ifc.property_sets: {set}.{name} has no source (no {key} in opo::ifc.properties and no parameter {name})"
+                ));
+            }
+        }
+    }
+}
+
+/// The IFC properties OPO never fills in by itself (proposal 0070): a rating, a status or a
+/// reference is written only from what a person typed, in the project or in a text parameter
+/// that is empty by default.
+pub const NEVER_FILLED_IN: &[&str] = &[
+    "FireRating",
+    "AcousticRating",
+    "ThermalTransmittance",
+    "SecurityRating",
+    "Status",
+    "Reference",
+    "SmokeStop",
+    "FireExit",
+    "CombustionBehaviour",
+    "SurfaceSpreadOfFlame",
+    "Compartmentation",
+    "HandicapAccessible",
+    "WaterproofingRating",
+    "ThermalResistance",
+];
+
+/// Whether a JSON value, or a FEEL literal, says something (empty text and `null` do not).
+fn says_something(v: &Json) -> bool {
+    match v {
+        Json::Null => false,
+        Json::String(s) => {
+            let t = s.trim();
+            !(t.is_empty() || t == "null" || t == "\"\"")
+        }
+        _ => true,
+    }
+}
+
+/// Errors for an object that gives one of [`NEVER_FILLED_IN`] a default value: in
+/// `opo::ifc.properties` (`bsi::ifc::prop::<name>` or `<Set>.<name>`), or in a parameter of that
+/// name that feeds a listed property (proposal 0070).
+fn never_filled_in(def: &TypeDefinition, errs: &mut Vec<String>) {
+    for (key, expr) in def.ifc.properties.iter().flatten() {
+        let name = key.rsplit([':', '.']).next().unwrap_or(key);
+        if !NEVER_FILLED_IN.contains(&name) {
+            continue;
+        }
+        // A formula that is a parameter name takes that parameter's default.
+        let value = match expr {
+            Json::String(s) => def
+                .parameters
+                .iter()
+                .find(|p| p.name == s.trim())
+                .map_or(expr.clone(), |p| p.default.clone()),
+            lit => lit.clone(),
+        };
+        if says_something(&value) {
+            errs.push(format!(
+                "opo::ifc.properties: {key} gives {name} a value; OPO never fills it in (proposal 0070). Leave it out, or take it from a text parameter that is empty by default"
+            ));
+        }
+    }
+    let Some(Json::Object(sets)) = &def.ifc.property_sets else {
+        return;
+    };
+    for (set, names) in sets {
+        for name in names
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Json::as_str)
+            .filter(|n| NEVER_FILLED_IN.contains(n))
+        {
+            if let Some(p) = def.parameters.iter().find(|p| p.name == name)
+                && says_something(&p.default)
+            {
+                errs.push(format!(
+                    "opo::ifc.property_sets: {set}.{name} takes its value from parameter {name}, whose default is not empty; OPO never fills it in (proposal 0070)"
                 ));
             }
         }
@@ -402,6 +481,16 @@ fn structure(
 /// are entered by key, lists by the `name` or `id` of an element, and a list of strings (the
 /// `options` of a choice) by the string itself.
 pub fn provenance_names_value(attrs: &Map<String, Json>, path: &str) -> bool {
+    // Of a material only the density, the thermal conductivity and the colour take a source
+    // (proposal 0071): `materials.<id>.<field>`.
+    if let Some(rest) = path.strip_prefix("materials.") {
+        let field = rest.rsplit('.').next().unwrap_or_default();
+        if rest.matches('.').count() != 1
+            || !["density", "thermal_conductivity", "colour"].contains(&field)
+        {
+            return false;
+        }
+    }
     opo_model::check_provenance_path(path).is_ok() && provenance_target(attrs, path).is_some()
 }
 
@@ -516,6 +605,15 @@ fn names(def: &TypeDefinition, errs: &mut Vec<String>) {
     // The inputs an object accepts through its interface (they may be null).
     known.extend(def.interface.iter().flat_map(|i| i.inputs.iter().cloned()));
     known.extend(CONTEXT_ROOTS.iter().map(|s| s.to_string()));
+    // An object that can be hosted in two walls also sees the second wall and the corner
+    // (proposal 0072).
+    if def
+        .host
+        .as_ref()
+        .is_some_and(|h| h.extra.contains_key("hosts2"))
+    {
+        known.extend(["host2".to_string(), "corner".to_string()]);
+    }
     known.extend(Op::ALL.iter().map(|o| o.name().to_string()));
     let mut n = Names { known, errs };
     let none = HashSet::new();
@@ -594,6 +692,11 @@ fn names(def: &TypeDefinition, errs: &mut Vec<String>) {
             ("position", Some(&p.position)),
             ("direction", Some(&p.direction)),
             ("when", p.when.as_ref()),
+            ("shape", p.shape.as_ref()),
+            ("diameter", p.diameter.as_ref()),
+            ("width", p.width.as_ref()),
+            ("height", p.height.as_ref()),
+            ("up", p.up.as_ref()),
         ] {
             n.need_str(
                 v.map(String::as_str),

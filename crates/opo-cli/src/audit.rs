@@ -14,7 +14,7 @@ use serde_json::{Map, Value, json};
 type Bounds = ([f64; 3], [f64; 3]);
 
 /// Overlaps smaller than this (m³) are rounding.
-const OVERLAP: f64 = 1e-7;
+pub(crate) const OVERLAP: f64 = 1e-7;
 /// A post of a guard may be set this far (m³) into a step, and any two parts may share this
 /// much (5 cm³) where they join.
 const SET_IN: f64 = 2e-5;
@@ -22,7 +22,7 @@ const JOINT: f64 = 5e-6;
 /// Parts closer than this (m) touch.
 const TOUCH: f64 = 1e-6;
 
-fn points(b: &Body, out: &mut Vec<[f64; 3]>) -> bool {
+pub(crate) fn points(b: &Body, out: &mut Vec<[f64; 3]>) -> bool {
     match b {
         Body::Extrusion {
             outer, direction, ..
@@ -345,7 +345,7 @@ static UNMEASURED: AtomicUsize = AtomicUsize::new(0);
 
 /// The volume two solids share, or `None` when it cannot be measured (counted: the audit
 /// reports every pair it could not measure as an error, and how many it measured).
-fn shared(a: &Body, b: &Body) -> Option<f64> {
+pub(crate) fn shared(a: &Body, b: &Body) -> Option<f64> {
     let v = measure(a, b);
     let counter = if v.is_some() { &MEASURED } else { &UNMEASURED };
     counter.fetch_add(1, Ordering::Relaxed);
@@ -416,6 +416,102 @@ pub(crate) fn variants(obj: &opo_engine::Object) -> Vec<(String, Map<String, Val
                 Map::from_iter([(p.name.clone(), json!(flipped))]),
             ));
         }
+    }
+    out
+}
+
+/// Rows (one value index per parameter) that together contain every pair of values of two
+/// different parameters at least once, given how many values each parameter has. Built greedily
+/// from the first pair still uncovered, in a fixed order.
+fn pairwise_rows(sizes: &[usize]) -> Vec<Vec<usize>> {
+    let n = sizes.len();
+    let mut todo: std::collections::BTreeSet<(usize, usize, usize, usize)> = Default::default();
+    for i in 0..n {
+        for j in i + 1..n {
+            for a in 0..sizes[i] {
+                for b in 0..sizes[j] {
+                    todo.insert((i, a, j, b));
+                }
+            }
+        }
+    }
+    let mut rows = Vec::new();
+    while let Some(&(i0, a0, j0, b0)) = todo.iter().next() {
+        let mut row: Vec<Option<usize>> = vec![None; n];
+        row[i0] = Some(a0);
+        row[j0] = Some(b0);
+        for k in 0..n {
+            if row[k].is_some() {
+                continue;
+            }
+            let mut best = (0_usize, 0_usize);
+            for v in 0..sizes[k] {
+                let gain = (0..n)
+                    .filter_map(|m| row[m].map(|x| (m, x)))
+                    .filter(|(m, x)| {
+                        if *m < k {
+                            todo.contains(&(*m, *x, k, v))
+                        } else {
+                            todo.contains(&(k, v, *m, *x))
+                        }
+                    })
+                    .count();
+                if gain > best.0 {
+                    best = (gain, v);
+                }
+            }
+            row[k] = Some(best.1);
+        }
+        let row: Vec<usize> = row.into_iter().map(|x| x.unwrap_or(0)).collect();
+        for i in 0..n {
+            for j in i + 1..n {
+                todo.remove(&(i, row[i], j, row[j]));
+            }
+        }
+        rows.push(row);
+    }
+    rows
+}
+
+/// A set of option combinations that covers every pair of option values of two different
+/// parameters at least once (a pairwise set): a fault that needs two options at the same time
+/// shows in one of them, without building every combination. Each value of a parameter is its
+/// default (left out of the row), one of its options, or the opposite of a switch. Lengths are
+/// not varied. The rows are built greedily and in a fixed order, so a run can be repeated.
+pub(crate) fn pair_variants(obj: &opo_engine::Object) -> Vec<(String, Map<String, Value>)> {
+    // Per parameter: its name and its values (None is the default).
+    let mut domains: Vec<(String, Vec<Option<Value>>)> = Vec::new();
+    for p in obj.parameters() {
+        let mut vals: Vec<Option<Value>> = vec![None];
+        for o in &p.options {
+            if Some(o) != p.default.as_str().map(|d| d.to_string()).as_ref() {
+                vals.push(Some(json!(o)));
+            }
+        }
+        if p.kind == "boolean" || p.kind == "bool" {
+            vals.push(Some(json!(!p.default.as_bool().unwrap_or(false))));
+        }
+        if vals.len() > 1 {
+            domains.push((p.name.clone(), vals));
+        }
+    }
+    let sizes: Vec<usize> = domains.iter().map(|d| d.1.len()).collect();
+    let mut out = Vec::new();
+    for row in pairwise_rows(&sizes) {
+        let row: Vec<Option<usize>> = row.into_iter().map(Some).collect();
+        let mut label = Vec::new();
+        let mut values = Map::new();
+        for (k, v) in row.iter().enumerate() {
+            if let Some(Some(val)) = v.and_then(|x| domains[k].1.get(x)) {
+                label.push(format!(
+                    "{}={}",
+                    domains[k].0,
+                    val.to_string().trim_matches('"')
+                ));
+                values.insert(domains[k].0.clone(), val.clone());
+            }
+        }
+        out.push((format!("pair[{}]", label.join(",")), values));
     }
     out
 }
@@ -607,7 +703,27 @@ fn check_parts(parts: &[Part], base: &Value) -> Vec<(bool, Value)> {
     if groups.len() > 1 {
         let mut all: Vec<Vec<String>> = groups.into_values().collect();
         all.sort_by_key(Vec::len);
-        let f = json!({ "groups": all.len(), "smallest": all[0] });
+        // The closest two parts that lie in different groups: how far the floating part is
+        // from the rest, so it can be told from a part that is meant to stand apart.
+        let mut nearest: Option<(f64, String, String)> = None;
+        for &a in &known {
+            for &b in &known {
+                let (Some(ba), Some(bb)) = (&solids[a].1, &solids[b].1) else {
+                    continue;
+                };
+                if a < b && group[a] != group[b] {
+                    let g = gap(ba, bb);
+                    if nearest.as_ref().is_none_or(|n| g < n.0) {
+                        nearest = Some((g, name(solids[a].0), name(solids[b].0)));
+                    }
+                }
+            }
+        }
+        let mut f = json!({ "groups": all.len(), "smallest": all[0] });
+        if let Some((g, a, b)) = nearest {
+            f["nearest_gap_m"] = json!(g);
+            f["nearest_parts"] = json!([a, b]);
+        }
         out.push((false, add("floating", f)));
     }
     out
@@ -1497,7 +1613,8 @@ fn scenes(lib: &Library, built: &Path, ids: &[&String], report: &mut impl FnMut(
                     continue;
                 }
             };
-            let provides = match wev.provides() {
+            // With the curvature of the wall where the first object stands (proposal 0073).
+            let provides = match wev.provides_hosted(ats.first().copied().unwrap_or(0.0)) {
                 Ok(p) => p,
                 Err(e) => {
                     report((
@@ -1539,6 +1656,14 @@ fn scenes(lib: &Library, built: &Path, ids: &[&String], report: &mut impl FnMut(
                             continue;
                         }
                     };
+                    // The object's own rules refuse this wall (a bay window on a curved
+                    // wall, proposal 0073): it says it cannot stand there, so nothing to audit.
+                    if refused_by_rules(&oev) {
+                        let mut f = base;
+                        f["kind"] = json!("scene-refused");
+                        report((false, f));
+                        continue;
+                    }
                     let placements: Vec<Placement> =
                         ats.iter().map(|at| Placement::new(&oev, 0, *at)).collect();
                     let walls: Vec<&opo_engine::Evaluated> = match &t_wall {
@@ -1824,6 +1949,235 @@ fn port_reached(at: [f64; 3], boxes: &[Bounds]) -> bool {
     })
 }
 
+/// How far the box round the solids may differ between two levels of detail (5 mm).
+const LOD_BOX: f64 = 5e-3;
+
+/// The box round all solid parts, or none when there is no solid or one has no known extent.
+fn solid_box(parts: &[Part]) -> Option<Bounds> {
+    parts
+        .iter()
+        .filter(|p| p.kind() == "solid")
+        .map(|p| bounds(&p.body))
+        .collect::<Option<Vec<_>>>()?
+        .into_iter()
+        .reduce(|(l1, h1), (l2, h2)| {
+            (
+                [l1[0].min(l2[0]), l1[1].min(l2[1]), l1[2].min(l2[2])],
+                [h1[0].max(h2[0]), h1[1].max(h2[1]), h1[2].max(h2[2])],
+            )
+        })
+}
+
+/// One level of detail: its label, the box round its solids, and each solid with its box.
+type LodBoxes<'a> = (&'a str, Option<Bounds>, Vec<(String, Bounds)>);
+
+/// Each solid part with its name and its box.
+fn solid_boxes(parts: &[Part]) -> Vec<(String, Bounds)> {
+    parts
+        .iter()
+        .filter(|p| p.kind() == "solid")
+        .filter_map(|p| Some((name(p).to_string(), bounds(&p.body)?)))
+        .collect()
+}
+
+/// The solid parts a derived elevation or section shows at `lod`, with the categories it hides
+/// and those it leaves to an overlay symbol (proposal 0005): `(shown, hidden, symbol)`, the last
+/// two as category names with the part that is left out.
+type DrawnParts = (Vec<Part>, Vec<(String, Part)>, Vec<(String, Part)>);
+
+/// Split the solids of the 3D model at `lod` by what the level-of-detail table does with their
+/// category in sections and elevations.
+fn elevation_split(def: &opo_model::TypeDefinition, lod: Lod, parts: Vec<Part>) -> DrawnParts {
+    use opo_model::{DrawingView, LodTable, Visibility};
+    let table = LodTable::default();
+    let id = match lod {
+        Lod::Low => "elevation.low",
+        Lod::Medium => "elevation.medium",
+        _ => "elevation.high",
+    };
+    let exceptions = [id, "elevation"]
+        .into_iter()
+        .filter_map(|i| def.representation(i))
+        .find_map(|r| r.derive.as_ref().and_then(|d| d.lod_exceptions.clone()));
+    let (mut shown, mut hidden, mut symbol) = (Vec::new(), Vec::new(), Vec::new());
+    for p in parts.into_iter().filter(|p| p.kind() == "solid") {
+        match table.resolve(
+            p.category,
+            DrawingView::SectionElevation,
+            lod,
+            exceptions.as_ref(),
+        ) {
+            Visibility::Show => shown.push(p),
+            Visibility::Hide => hidden.push((format!("{:?}", p.category), p)),
+            _ => symbol.push((format!("{:?}", p.category), p)),
+        }
+    }
+    (shown, hidden, symbol)
+}
+
+/// Sorted part names with their x-z boxes in millimetres.
+type XzSignature = Vec<(String, [i64; 4])>;
+
+/// The x-z box (x, z min and max) of some solids, rounded to a millimetre.
+fn xz_signature(parts: &[Part]) -> XzSignature {
+    let mm = |v: f64| (v * 1000.0).round() as i64;
+    let mut out: Vec<(String, [i64; 4])> = parts
+        .iter()
+        .filter_map(|p| {
+            let (lo, hi) = bounds(&p.body)?;
+            Some((name(p), [mm(lo[0]), mm(lo[2]), mm(hi[0]), mm(hi[2])]))
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// Whether the object has an elevation drawing for `lod`: an `elevation` of every level, or
+/// one for that level.
+fn has_drawing(def: &opo_model::TypeDefinition, context: opo_model::Context, lod: Lod) -> bool {
+    def.representations
+        .iter()
+        .any(|r| r.context == context && (r.lod == lod || r.lod == Lod::All))
+}
+
+/// What is wrong with the drawings of one object at one level of detail (a report, not a
+/// failure): a plan, elevation or section the object does not have, an empty plan, an
+/// elevation that is empty or smaller than the 3D because a category is hidden or left to a
+/// symbol that the object does not draw. Warnings only.
+fn check_drawings(
+    def: &opo_model::TypeDefinition,
+    ev: &opo_engine::Evaluated,
+    parts: &[Part],
+    lod: Lod,
+    base: &Value,
+) -> Vec<(bool, Value)> {
+    use opo_model::Context;
+    let mut out = Vec::new();
+    let mut add = |kind: &str, f: Value| {
+        let mut g = base.clone();
+        g["kind"] = json!(kind);
+        if let (Some(m), Some(n)) = (g.as_object_mut(), f.as_object()) {
+            m.extend(n.clone());
+        }
+        out.push((false, g));
+    };
+    for (context, label) in [
+        (Context::Plan, "plan"),
+        (Context::Elevation, "elevation"),
+        (Context::Section, "section"),
+    ] {
+        // Said once per object, for the default options.
+        if !has_drawing(def, context, lod) && base["variant"] == "default" {
+            add("drawing-missing", json!({ "drawing": label }));
+        }
+    }
+    if has_drawing(def, Context::Plan, lod) && plan_box(ev, lod).is_none() {
+        add("drawing-empty", json!({ "drawing": "plan" }));
+    }
+    if !has_drawing(def, Context::Elevation, lod) && !has_drawing(def, Context::Section, lod) {
+        return out;
+    }
+    let all = solid_box(parts);
+    let (shown, hidden, symbol) = elevation_split(def, lod, parts.to_vec());
+    let drawn = solid_box(&shown);
+    // Overlay symbols of the elevation: the items that carry a category.
+    let overlay_cats: Vec<String> = def
+        .representations
+        .iter()
+        .filter(|r| r.context == Context::Elevation || r.context == Context::Section)
+        .flat_map(|r| r.overlay.iter().flatten())
+        .filter_map(|i| i.category.map(|c| format!("{c:?}")))
+        .collect();
+    if all.is_some() && drawn.is_none() && !symbol.iter().any(|(c, _)| overlay_cats.contains(c)) {
+        add("drawing-empty", json!({ "drawing": "elevation" }));
+    }
+    let missing: Vec<&str> = symbol
+        .iter()
+        .map(|(c, _)| c.as_str())
+        .filter(|c| !overlay_cats.iter().any(|o| o == c))
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if !missing.is_empty() {
+        add(
+            "elevation-symbol-missing",
+            json!({ "categories": missing, "note": "left to a symbol the object does not draw" }),
+        );
+    }
+    if let (Some((alo, ahi)), Some((dlo, dhi))) = (all, drawn) {
+        let diff = [0, 2]
+            .into_iter()
+            .map(|k| (dlo[k] - alo[k]).abs().max((ahi[k] - dhi[k]).abs()))
+            .fold(0.0, f64::max);
+        if diff > LOD_BOX && !hidden.is_empty() {
+            let mut cats: Vec<String> = hidden.iter().map(|(c, _)| c.clone()).collect();
+            cats.sort();
+            cats.dedup();
+            add(
+                "elevation-smaller-than-3d",
+                json!({ "difference_m": diff, "hidden_categories": cats }),
+            );
+        }
+    }
+    out
+}
+
+/// What an elevation shows of the object, and what the 3D shows, at the high level of detail,
+/// as sorted part boxes in x and z (a change in depth alone does not show in an elevation).
+fn drawing_signature(
+    def: &opo_model::TypeDefinition,
+    ev: &opo_engine::Evaluated,
+) -> Option<(XzSignature, XzSignature)> {
+    let parts = ev.model(Lod::High).ok()?;
+    let (shown, _, _) = elevation_split(def, Lod::High, parts.clone());
+    Some((xz_signature(&parts), xz_signature(&shown)))
+}
+
+/// The levels of detail of one object must stand in the same place and have the same outer
+/// size: each side of the box round the solids may differ by 5 mm between two levels. A level
+/// that differs is a warning naming the two levels, the side and the difference.
+fn check_lod_boxes(boxes: &[LodBoxes<'_>], base: &Value) -> Vec<(bool, Value)> {
+    let mut out = Vec::new();
+    for (i, (la, a, pa)) in boxes.iter().enumerate() {
+        for (lb, b, pb) in &boxes[i + 1..] {
+            let (Some(a), Some(b)) = (a, b) else { continue };
+            let mut worst = (0.0_f64, "");
+            for k in 0..3 {
+                for (x, y) in [(a.0[k], b.0[k]), (a.1[k], b.1[k])] {
+                    let d = (x - y).abs();
+                    if d > worst.0 {
+                        worst = (d, ["x", "y", "z"][k]);
+                    }
+                }
+            }
+            if worst.0 > LOD_BOX {
+                let mut f = base.clone();
+                f["kind"] = json!("lod-box-differs");
+                f["levels"] = json!([la, lb]);
+                f["axis"] = json!(worst.1);
+                f["difference_m"] = json!(worst.0);
+                f["boxes"] = json!([a, b]);
+                // The parts of either level that stand outside the other level's box.
+                let outside = |parts: &[(String, Bounds)], other: &Bounds| -> Vec<String> {
+                    parts
+                        .iter()
+                        .filter(|(_, (lo, hi))| {
+                            (0..3).any(|k| {
+                                lo[k] < other.0[k] - LOD_BOX || hi[k] > other.1[k] + LOD_BOX
+                            })
+                        })
+                        .map(|(n, _)| n.clone())
+                        .collect()
+                };
+                f["second_parts_outside_first"] = json!(outside(pb, a));
+                f["first_parts_outside_second"] = json!(outside(pa, b));
+                out.push((false, f));
+            }
+        }
+    }
+    out
+}
+
 /// How far a connection point may lie from the geometry that should reach it (1 mm).
 const PORT_REACH: f64 = 1e-3;
 
@@ -1946,10 +2300,18 @@ fn parse_known(text: &str) -> Result<Vec<Known>, String> {
 /// `opo audit --floor SPEC.json`: the slabs and objects of a `opo scene --view above` spec as
 /// solids, checked for shared space. Each slab is built with its top at `floor_z`, each object
 /// at its base (placement `at`/`angle` must be zero: the objects stand where they were built).
-/// Prints every pair that shares more than a numerical sliver; returns whether none does.
+/// The openings that objects make in slabs (`opened_by`, `slab_cut`, proposal 0068) are cut
+/// first, as `opo scene` does. With a top-level `headroom` (metres), each object is also lifted
+/// by that height and must still share no space with a slab: the clearance under the slab is
+/// nowhere less than the headroom. Parts named Railing, Handrail or Balustrade are left out of
+/// that second test (a guard may stand beside the opening). Prints every pair that fails;
+/// returns whether none does.
 pub fn floor(spec: &Path) -> Result<bool, String> {
     let text = std::fs::read_to_string(spec).map_err(|e| format!("{}: {e}", spec.display()))?;
-    let j: Value = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", spec.display()))?;
+    let mut j: Value =
+        serde_json::from_str(&text).map_err(|e| format!("{}: {e}", spec.display()))?;
+    crate::slab_cut::resolve(&mut j)?;
+    let headroom = j.get("headroom").and_then(Value::as_f64);
     let root = Path::new(j.get("root").and_then(Value::as_str).unwrap_or("."));
     let floor_z = j
         .get("floor_z")
@@ -2024,6 +2386,38 @@ pub fn floor(spec: &Path) -> Result<bool, String> {
                 }
             }
         }
+        let Some(h) = headroom else { continue };
+        let up = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, h],
+        ];
+        for p in &parts {
+            let n = name(p);
+            if ["Railing", "Handrail", "Balustrade"]
+                .iter()
+                .any(|g| n.starts_with(g))
+            {
+                continue;
+            }
+            let lifted = p.body.transformed(&up);
+            for sp in &slabs {
+                match shared(&sp.body, &lifted) {
+                    Some(v) if v > OVERLAP => {
+                        clean = false;
+                        println!(
+                            "{n}: less than {h} m under a slab ({:.3} cm3 of it is closer)",
+                            v * 1e6
+                        );
+                    }
+                    Some(_) => {}
+                    None => {
+                        clean = false;
+                        println!("{n}: could not be measured against the headroom");
+                    }
+                }
+            }
+        }
     }
     println!(
         "{}",
@@ -2036,6 +2430,23 @@ pub fn floor(spec: &Path) -> Result<bool, String> {
     Ok(clean)
 }
 
+/// What `opo audit` checks besides the overlaps of the parts.
+#[derive(Clone, Copy, Default)]
+pub struct Checks {
+    /// Compare each plan with the 3D model.
+    pub plans: bool,
+    /// Also audit each length at half and twice its value.
+    pub sizes: bool,
+    /// Check that every connection point lies on drawn geometry.
+    pub ports: bool,
+    /// Compare the levels of detail with each other.
+    pub lods: bool,
+    /// Audit a pairwise set of option combinations instead of each option alone.
+    pub pairs: bool,
+    /// Report empty or missing drawings and settings an elevation does not show.
+    pub drawings: bool,
+}
+
 /// Audit the built objects under `root/library/objects` (all, or those named).
 /// With `in_scenes`, instead try the hosted objects in walls of several kinds ([`scenes`]).
 /// With `sizes`, build only each length at half and twice its default instead.
@@ -2044,12 +2455,18 @@ pub fn floor(spec: &Path) -> Result<bool, String> {
 pub fn run(
     root: &Path,
     only: &[String],
-    plans: bool,
-    sizes: bool,
-    ports: bool,
+    checks: Checks,
     in_scenes: bool,
     known: Option<&Path>,
 ) -> Result<bool, String> {
+    let Checks {
+        plans,
+        sizes,
+        ports,
+        lods,
+        pairs,
+        drawings,
+    } = checks;
     let use_known = known.is_some();
     let known = match known {
         Some(p) => {
@@ -2093,8 +2510,11 @@ pub fn run(
             .load(&built.join(id))
             .map_err(|e| format!("{id}: {e}"))?;
         let (mut refused, mut audited_variants) = (0_usize, 0_usize);
+        let mut default_sig = None;
         for (variant, values) in if sizes {
             size_variants(&obj)
+        } else if pairs {
+            pair_variants(&obj)
         } else {
             variants(&obj)
         } {
@@ -2120,6 +2540,7 @@ pub fn run(
                 continue;
             }
             audited_variants += 1;
+            let mut lod_boxes: Vec<LodBoxes<'static>> = Vec::new();
             for (lod, label) in [
                 (Lod::Low, "low"),
                 (Lod::Medium, "medium"),
@@ -2129,6 +2550,7 @@ pub fn run(
                 b["lod"] = json!(label);
                 match ev.model(lod) {
                     Ok(parts) => {
+                        lod_boxes.push((label, solid_box(&parts), solid_boxes(&parts)));
                         if plans {
                             check_plan(&ev, &parts, lod, &b)
                                 .into_iter()
@@ -2136,6 +2558,11 @@ pub fn run(
                         }
                         if ports {
                             check_ports(&ev, &parts, lod, &b)
+                                .into_iter()
+                                .for_each(&mut report);
+                        }
+                        if drawings {
+                            check_drawings(obj.definition(), &ev, &parts, lod, &b)
                                 .into_iter()
                                 .for_each(&mut report);
                         }
@@ -2147,6 +2574,24 @@ pub fn run(
                         b["message"] = json!(e.to_string());
                         report((true, b));
                     }
+                }
+            }
+            if lods {
+                check_lod_boxes(&lod_boxes, &base)
+                    .into_iter()
+                    .for_each(&mut report);
+            }
+            if drawings && let Some(sig) = drawing_signature(obj.definition(), &ev) {
+                match &default_sig {
+                    None => default_sig = Some(sig),
+                    Some(d) if d.0 != sig.0 && d.1 == sig.1 => {
+                        let mut f = base.clone();
+                        f["kind"] = json!("setting-not-in-elevation");
+                        f["note"] =
+                            json!("the 3D changes in width or height, the elevation does not");
+                        report((false, f));
+                    }
+                    _ => {}
                 }
             }
         }
@@ -2295,6 +2740,49 @@ mod tests {
         assert_eq!(hit.len(), 1);
         assert!((hit[0].1["m3"].as_f64().unwrap() - 0.5).abs() < 1e-9);
         assert!(found(apart).is_empty());
+    }
+
+    #[test]
+    fn a_pairwise_set_covers_every_pair_of_values_and_is_smaller_than_all_combinations() {
+        let sizes = [3, 2, 4, 2, 3];
+        let rows = pairwise_rows(&sizes);
+        for i in 0..sizes.len() {
+            for j in i + 1..sizes.len() {
+                for a in 0..sizes[i] {
+                    for b in 0..sizes[j] {
+                        assert!(rows.iter().any(|r| r[i] == a && r[j] == b), "{i}{a} {j}{b}");
+                    }
+                }
+            }
+        }
+        assert!(rows.len() < 3 * 2 * 4 * 2 * 3 / 2, "{} rows", rows.len());
+        assert_eq!(pairwise_rows(&[]), Vec::<Vec<usize>>::new());
+    }
+
+    #[test]
+    fn levels_of_detail_that_differ_in_size_or_place_are_found() {
+        let b = |lo: [f64; 3], hi: [f64; 3]| -> Option<Bounds> { Some((lo, hi)) };
+        let same = [
+            ("low", b([0.0; 3], [1.0, 1.0, 2.0]), vec![]),
+            ("medium", b([0.002; 3], [1.0, 1.0, 2.004]), vec![]),
+            ("high", b([0.0; 3], [1.0, 1.0, 2.0]), vec![]),
+        ];
+        assert!(check_lod_boxes(&same, &json!({})).is_empty());
+        let taller = [
+            ("low", b([0.0; 3], [1.0, 1.0, 2.0]), vec![]),
+            (
+                "medium",
+                b([0.0; 3], [1.0, 1.0, 2.9]),
+                vec![("Mast".to_string(), ([0.0; 3], [1.0, 1.0, 2.9]))],
+            ),
+            ("high", None, vec![]),
+        ];
+        let hit = check_lod_boxes(&taller, &json!({}));
+        assert_eq!(hit.len(), 1);
+        assert_eq!(hit[0].1["axis"], "z");
+        assert!((hit[0].1["difference_m"].as_f64().unwrap() - 0.9).abs() < 1e-9);
+        assert!(!hit[0].0, "only a warning");
+        assert_eq!(hit[0].1["second_parts_outside_first"], json!(["Mast"]));
     }
 
     #[test]
@@ -2586,6 +3074,8 @@ mod tests {
         ];
         let f = check_parts(&apart, &base);
         assert!(f.len() == 1 && !f[0].0 && f[0].1["kind"] == "floating");
+        // The finding says how far apart the closest two groups are.
+        assert!((f[0].1["nearest_gap_m"].as_f64().unwrap() - 1.0).abs() < 1e-9);
         let over = [
             part([0.0; 3], [1.0; 3]),
             part([0.5, 0.0, 0.0], [1.5, 1.0, 1.0]),
@@ -2629,5 +3119,15 @@ mod tests {
         };
         let b = xy_box(profile_points(&cut).into_iter()).unwrap();
         assert!((b[2] - 0.5).abs() < 1e-9, "box {b:?}");
+    }
+
+    /// The x-z signature ignores depth: moving a part in y does not change it, moving it in x does.
+    #[test]
+    fn the_elevation_signature_ignores_depth() {
+        let at = |x: f64, y: f64| {
+            vec![Part::new(Body::cuboid([x, y, 0.0], [x + 1.0, y + 1.0, 1.0])).with_part("P")]
+        };
+        assert_eq!(xz_signature(&at(0.0, 0.0)), xz_signature(&at(0.0, 2.0)));
+        assert_ne!(xz_signature(&at(0.0, 0.0)), xz_signature(&at(0.5, 0.0)));
     }
 }

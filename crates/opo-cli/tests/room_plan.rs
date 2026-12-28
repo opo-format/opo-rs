@@ -1200,8 +1200,261 @@ fn the_lines_of_a_section_are_thinner_than_a_thin_part() {
     std::fs::remove_file(&file).ok();
     assert!(out.status.success());
     let svg = String::from_utf8(out.stdout).unwrap();
-    for w in svg.split("stroke-width=\"").skip(1) {
-        let w: f64 = w.split('"').next().unwrap().parse().unwrap();
-        assert!(w <= 0.003, "a line {w} m wide on a board 0.012 m thick");
+    let widths: Vec<f64> = svg
+        .split("stroke-width=\"")
+        .skip(1)
+        .map(|w| w.split('"').next().unwrap().parse().unwrap())
+        .collect();
+    // The thin face of the board has a line thinner than itself; the lines beyond are capped.
+    assert!(widths.iter().any(|w| *w <= 0.003), "{widths:?}");
+    assert!(
+        widths.iter().all(|w| (*w - 0.009).abs() > 1e-6),
+        "{widths:?}"
+    );
+}
+
+/// Where a cut part, or the gap between two, is thinner than about two heavy lines on paper, the
+/// section uses the thin line: a sliding window in a wall at 1:100 is not a black mass, while
+/// the wall keeps its heavy line.
+#[test]
+fn a_sliding_window_in_a_section_at_1_to_100_keeps_its_gaps() {
+    let Some(build) = library_build() else {
+        return;
+    };
+    if !build.join("library/objects/window-sliding").exists() {
+        return;
     }
+    let spec = json!({"root": build, "lod": "medium",
+        "walls": [{"folder": "library/objects/wall-brick-cavity", "values": {},
+                   "inputs": {"path": [[0, 0], [4, 0]]}}],
+        "objects": [{"folder": "library/objects/window-sliding", "wall": 0, "at": 2.0,
+                     "height": 0.9}]});
+    let file = std::env::temp_dir().join(format!("opo-sliding-{}.json", std::process::id()));
+    std::fs::write(&file, spec.to_string()).unwrap();
+    let widths = |scale: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_opo"))
+            .arg("section")
+            .arg(&file)
+            .args(["--axis", "x", "--at", "2.0", "--scale", scale])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let svg = String::from_utf8(out.stdout).unwrap();
+        let mut w: Vec<f64> = svg
+            .split("stroke-width=\"")
+            .skip(1)
+            .map(|v| v.split('"').next().unwrap().parse().unwrap())
+            .collect();
+        w.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        w
+    };
+    for scale in ["20", "50", "100"] {
+        let w = widths(scale);
+        let s: f64 = scale.parse().unwrap();
+        // The heavy line (0.35 mm on paper) stays on the wall; the thinnest cut line is thinner.
+        assert!(
+            w.iter().any(|x| (x - 0.35 * s / 1000.0).abs() < 1e-3),
+            "{scale}: no heavy line in {w:?}"
+        );
+        assert!(
+            w.iter().any(|x| *x < 0.35 * s / 1000.0 - 1e-3),
+            "{scale}: no thin line in {w:?}"
+        );
+    }
+    std::fs::remove_file(&file).ok();
+}
+
+/// A wall whose body is a difference of a difference (a wall cut by a top face, with its
+/// openings) shows its windows in an elevation: the frame is seen through the hole.
+#[test]
+fn an_elevation_of_a_cavity_wall_shows_its_window() {
+    let Some(build) = library_build() else {
+        return;
+    };
+    let size = |with_window: bool| {
+        let mut objects = Vec::new();
+        if with_window {
+            objects.push(
+                json!({"folder": "library/objects/window-casement", "wall": 0,
+                                "at": 2.0, "height": 0.9, "values": {}}),
+            );
+        }
+        let spec = json!({"root": build,
+            "walls": [{"folder": "library/objects/wall-brick-cavity",
+                       "values": {"top_mode": "unconnected", "unconnected_height": 6.0,
+                                  "top_face_on": true, "top_face_height": 5.8596,
+                                  "top_face_slope_along": 0.0, "top_face_slope_across": -30.0},
+                       "inputs": {"path": [[4, 0], [0, 0]]}}],
+            "objects": objects});
+        let file = std::env::temp_dir().join(format!(
+            "opo-cavity-elev-{}-{with_window}.json",
+            std::process::id()
+        ));
+        std::fs::write(&file, spec.to_string()).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_opo"))
+            .arg("section")
+            .arg(&file)
+            .args(["--side", "south"])
+            .output()
+            .unwrap();
+        std::fs::remove_file(&file).ok();
+        assert!(out.status.success());
+        out.stdout.len()
+    };
+    assert!(
+        size(true) > size(false) + 1500,
+        "{} {}",
+        size(true),
+        size(false)
+    );
+}
+
+/// The parapet of a flat roof, a named part that is not one of its layers, is cut in a section
+/// and hatched by its material (opo-rs#521).
+#[test]
+fn the_parapet_of_a_flat_roof_is_in_the_section() {
+    let Some(build) = library_build() else {
+        return;
+    };
+    if !build.join("library/objects/roof-flat").exists() {
+        return;
+    }
+    let size = |parapet: bool| {
+        let spec = json!({"root": build, "walls": [], "objects": [],
+            "elements": [{"folder": "library/objects/roof-flat",
+                          "values": {"parapet": parapet}, "inputs": {}}]});
+        let file =
+            std::env::temp_dir().join(format!("opo-parapet-{}-{parapet}.json", std::process::id()));
+        std::fs::write(&file, spec.to_string()).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_opo"))
+            .arg("section")
+            .arg(&file)
+            .args(["--axis", "x", "--at", "2"])
+            .output()
+            .unwrap();
+        std::fs::remove_file(&file).ok();
+        assert!(out.status.success());
+        out.stdout.len()
+    };
+    assert!(
+        size(true) > size(false) + 1000,
+        "{} {}",
+        size(true),
+        size(false)
+    );
+}
+
+/// Two slabs of one floor (library#1011): no line along the joint in plan when they have the
+/// same top and layers; a step of 2 cm, a gap, or an opening across the joint keeps it.
+#[test]
+fn slabs_that_make_one_floor_have_no_joint_line_in_plan() {
+    let Some(build) = library_build() else {
+        return;
+    };
+    if !build.join("library/objects/slab-floor-buildup").exists() {
+        return;
+    }
+    let lines = |second: serde_json::Value, offset: f64| {
+        let spec = json!({"root": build, "walls": [], "objects": [],
+            "elements": [
+                {"folder": "library/objects/slab-floor-buildup", "values": {},
+                 "inputs": {"boundary": [[0, 0], [4, 0], [4, 3], [0, 3]]}},
+                {"folder": "library/objects/slab-floor-buildup",
+                 "values": {"elevation_offset": offset}, "inputs": second}]});
+        let file = std::env::temp_dir().join(format!(
+            "opo-slabs-{}-{}.json",
+            std::process::id(),
+            (offset * 1000.0) as i64 + second.to_string().len() as i64
+        ));
+        std::fs::write(&file, spec.to_string()).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_opo"))
+            .arg("scene")
+            .arg(&file)
+            .args(["--view", "ceiling"])
+            .output()
+            .unwrap();
+        std::fs::remove_file(&file).ok();
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stdout)
+            .matches("<polyline")
+            .count()
+    };
+    let touching = json!({"boundary": [[4, 0], [8, 0], [8, 3], [4, 3]]});
+    let apart = json!({"boundary": [[4.5, 0], [8, 0], [8, 3], [4.5, 3]]});
+    assert_eq!(lines(touching.clone(), 0.0), 6, "one floor: no joint line");
+    assert_eq!(lines(touching, 0.02), 8, "a 2 cm step keeps the line");
+    assert_eq!(lines(apart, 0.0), 8, "a gap keeps both edges");
+}
+
+#[test]
+fn an_elevation_leaves_out_what_is_below_the_ground() {
+    let Some(build) = library_build() else {
+        return;
+    };
+    if !build.join("library/objects/roof-flat").exists() {
+        return;
+    }
+    let spec = json!({"root": build, "walls": [], "objects": [],
+        "elements": [{"folder": "library/objects/roof-flat", "values": {}, "inputs": {}}]});
+    let file = std::env::temp_dir().join(format!("opo-ground-{}.json", std::process::id()));
+    std::fs::write(&file, spec.to_string()).unwrap();
+    let size = |ground: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_opo"))
+            .arg("section")
+            .arg(&file)
+            .args(["--side", "south", "--ground", ground])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        out.stdout.len()
+    };
+    let (all, none) = (size("-1000"), size("1000"));
+    std::fs::remove_file(&file).ok();
+    assert!(none < all, "{none} {all}");
+}
+
+/// A curved wall with five round windows has more than 400 convex pieces. Its elevation must
+/// show each hole's rim whole: no long slanted line across it, and each window drawn as a closed
+/// outline (the loose faces of a body that was not joined left gaps and seams).
+#[test]
+fn an_elevation_of_a_curved_wall_with_many_windows_has_no_slanted_seam() {
+    let Some(build) = library_build() else {
+        return;
+    };
+    if !build.join("library/objects/window-casement").exists()
+        || !build.join("library/objects/wall-brick-cavity").exists()
+    {
+        return;
+    }
+    let text = include_str!("data/rotunda-windows.json").replace("@ROOT@", build.to_str().unwrap());
+    let file = std::env::temp_dir().join(format!("opo-rotunda-{}.json", std::process::id()));
+    std::fs::write(&file, text).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_opo"))
+        .arg("section")
+        .arg(&file)
+        .args(["--side", "east", "--ground", "0"])
+        .output()
+        .unwrap();
+    std::fs::remove_file(&file).ok();
+    assert!(out.status.success());
+    let svg = String::from_utf8_lossy(&out.stdout);
+    let nums = |s: &str| -> Vec<f64> {
+        s.split(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-'))
+            .filter_map(|t| t.parse().ok())
+            .collect()
+    };
+    let mut slanted = 0;
+    for d in svg.split(" d=\"").skip(1) {
+        let d = d.split('"').next().unwrap_or("");
+        for seg in d.split('M').skip(1) {
+            let v = nums(seg);
+            if v.len() == 4 {
+                let (dx, dy) = ((v[2] - v[0]).abs(), (v[3] - v[1]).abs());
+                if dx.hypot(dy) > 1.0 && dx > 0.05 && dy > 0.05 {
+                    slanted += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(slanted, 0, "a long slanted line is a seam between pieces");
 }

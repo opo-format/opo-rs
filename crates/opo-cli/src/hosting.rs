@@ -186,8 +186,11 @@ pub fn resolve(j: &mut Value) -> Result<(), String> {
         };
         if let Some(poly) = &face_poly {
             // The head must clear a sloping edge by the width of the wall's own member there.
+            // A frame moved inside the outline (proposal 0065) takes the width of the frame, not
+            // its half: the clear distance counts it from where the frame really is.
             let margin = host_ev
-                .value("max(mw, tw)")
+                .value("max(mw, tw) + inset_top")
+                .or_else(|_| host_ev.value("max(mw, tw)"))
                 .ok()
                 .and_then(|v| v.as_f64())
                 .unwrap_or(0.05);
@@ -443,4 +446,36 @@ fn warn_unknown_names(j: &Value) {
             }
         }
     }
+}
+
+/// The host values for an object in a wall (proposal 0004) and, when it names a second wall
+/// with `wall2` (proposal 0072), for an object at the corner of the two: the values come from
+/// [`opo_engine::corner_hosts`] and the second wall's number is returned.
+pub fn wall_host(
+    walls: &[opo_engine::Evaluated],
+    o: &Value,
+    wall: usize,
+) -> Result<(serde_json::Map<String, Value>, Option<usize>), String> {
+    let first = walls
+        .get(wall)
+        .ok_or_else(|| format!("an object names wall {wall}, which is not in the scene"))?;
+    let Some(wall2) = o.get("wall2").and_then(Value::as_u64).map(|w| w as usize) else {
+        return Ok((first.provides().map_err(|e| e.to_string())?, None));
+    };
+    let second = walls
+        .get(wall2)
+        .ok_or_else(|| format!("an object names wall {wall2}, which is not in the scene"))?;
+    if wall2 == wall {
+        return Err(
+            "a corner object needs two different walls: wall and wall2 are the same".into(),
+        );
+    }
+    let others: Vec<&opo_engine::Evaluated> = walls
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != wall && *i != wall2)
+        .map(|(_, w)| w)
+        .collect();
+    let ch = opo_engine::corner_hosts(first, second, &others).map_err(|e| e.to_string())?;
+    Ok((ch.host, Some(wall2)))
 }

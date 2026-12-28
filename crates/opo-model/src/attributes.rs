@@ -47,6 +47,13 @@ pub struct Object {
     pub tags: Vec<String>,
     /// Sources the object is based on (spec §4.14).
     pub references: Vec<Reference>,
+    /// Names of settings that were dropped because their meaning changed (proposal 0074,
+    /// item 10a). No setting, slot, derived value, named value or alias of the object may take
+    /// one, and a value given under one is ignored with a warning. They belong to the object,
+    /// not to a parameter, because a setting that is removed leaves nothing for the name to
+    /// sit on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retired_names: Option<Vec<String>>,
 }
 
 /// `opo::object.kind`.
@@ -170,6 +177,14 @@ pub struct Parameter {
     /// A class map: one object id per member class, with a `default` entry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub classes: Option<Map<String, Json>>,
+    /// Former names of this setting, most recent first (proposal 0074). A value that arrives
+    /// from outside the object under one of them is read as the value of this setting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aliases: Option<Vec<String>>,
+    /// Of a `choice`: former option values and the current option each one is read as
+    /// (proposal 0074).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub option_aliases: Option<std::collections::BTreeMap<String, String>>,
 }
 
 /// `opo::interface`: what an object that fills a component slot accepts and reports
@@ -859,6 +874,7 @@ impl Op {
                     "holes",
                     "widths",
                     "hole_lines",
+                    "inset",
                     "supports",
                 ],
             ),
@@ -1553,6 +1569,23 @@ pub struct Port {
     /// Condition (FEEL): the port exists only when true.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub when: Option<Expr>,
+    /// Shape of the end (proposal 0066): `"round"`, `"rectangular"` or `"tray"` (FEEL).
+    /// Without it the shape follows the fields given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shape: Option<Expr>,
+    /// Outside diameter of a round end, in metres (FEEL, proposal 0066).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diameter: Option<Expr>,
+    /// Outside width of a rectangular end or a tray, in metres (FEEL, proposal 0066).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<Expr>,
+    /// Outside height of a rectangular end or a tray, along `up`, in metres (FEEL, proposal 0066).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<Expr>,
+    /// The direction the height is measured along (FEEL, proposal 0066); for a tray, from the
+    /// floor of the channel to its open side.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub up: Option<Expr>,
 }
 
 // ---------------------------------------------------------------- opo::ifc

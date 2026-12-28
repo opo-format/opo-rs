@@ -1,5 +1,6 @@
 //! Running an object: environment, derived values, recipe steps, nested objects.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
@@ -7,6 +8,7 @@ use opo_feel::{Env, Scope, Value, eval_str};
 use opo_model::{Op, RepresentationItem, TypeDefinition};
 use serde_json::{Map, Value as Json};
 
+use crate::aliases::{self, Renamed};
 use crate::geometry::{Geometry, Plane, flatten, list_value};
 use crate::{Error, ops};
 
@@ -90,6 +92,12 @@ pub struct Evaluation {
     /// declare (`unknown_arguments`). Filled on the outermost evaluation only, and covers
     /// every nested object it ran.
     pub warnings: Vec<String>,
+    /// Every name and option that was read through an alias (proposal 0074): `{alias, name}`
+    /// and `{option_alias, option, name}`, in the order they were met, without repeats. An
+    /// application may rewrite its saved values with the current names (see
+    /// [`Renamed`]). Filled on the outermost evaluation only, and covers every nested object
+    /// it ran (those pairs name their `object`).
+    pub renamed: Vec<Renamed>,
     /// The option `flat_solids` this evaluation was made with.
     pub flat_solids: crate::flat::FlatSolids,
     /// With `flat_solids` `closed`: the bodies that replace the exact body of an item, by the
@@ -153,15 +161,18 @@ pub fn run(
     resolver: &dyn Resolver,
 ) -> Result<Evaluation, Error> {
     let warnings = RefCell::new(Vec::new());
+    let renamed = RefCell::new(Vec::new());
     let mut ev = Runner {
         resolver,
         context: &input.context,
         depth: 0,
         owner: &def.object.id,
         warnings: &warnings,
+        renamed: &renamed,
     }
     .run(def, &input.values, &input.inputs)?;
     let mut found = warnings.into_inner();
+    ev.renamed = renamed.into_inner();
     // What the caller gave this object itself and it does not declare: ignored, but said, so
     // a misspelt value (`top_shape` for `outline_mode`) does not pass without a word.
     let id = &def.object.id;
@@ -170,7 +181,7 @@ pub fn run(
         "the caller",
         id,
         def,
-        &input.values,
+        &read_names(def, &input.values),
         &input.inputs,
     ));
     found.dedup();
@@ -317,7 +328,21 @@ pub fn unknown_names(
     inputs: &Map<String, Json>,
 ) -> Vec<String> {
     let id = &def.object.id;
-    unknown_arguments(id, "the caller", id, def, values, inputs)
+    // A former name is read, not unknown (proposal 0074): look at the names after reading.
+    unknown_arguments(id, "the caller", id, def, &read_names(def, values), inputs)
+}
+
+/// The values by the current names of `def`'s settings, without the warnings and pairs of
+/// [`aliases::read_values`]; the values themselves when the object has no aliases.
+fn read_names<'v>(
+    def: &TypeDefinition,
+    values: &'v Map<String, Json>,
+) -> Cow<'v, Map<String, Json>> {
+    if aliases::uses_aliases(def) {
+        Cow::Owned(aliases::read_values(def, values).values)
+    } else {
+        Cow::Borrowed(values)
+    }
 }
 
 /// The values and inputs given to a nested object that it does not declare: a value must be
@@ -546,6 +571,17 @@ fn environment(
     let mut ctx = serde_json::json!({
         "host": host, "level": {"elevation": 0.0, "height": 3.0}, "view": {"cut_height": 1.2}, "rules": {}, "flip": flip
     });
+    // An object that can be hosted in two walls (proposal 0072) sees defaults for the second
+    // wall and the corner when it is evaluated alone: a square outside corner, a second wall
+    // like the first.
+    if def
+        .host
+        .as_ref()
+        .is_some_and(|h| h.extra.contains_key("hosts2"))
+    {
+        ctx["host2"] = ctx["host"].clone();
+        ctx["corner"] = serde_json::json!({"angle": 90.0});
+    }
     for (k, v) in context {
         match (ctx.get_mut(k), v) {
             (Some(Json::Object(base)), Json::Object(add)) => {
@@ -577,6 +613,42 @@ struct Runner<'a> {
     owner: &'a str,
     /// Warnings of the whole run, shared with nested runners.
     warnings: &'a RefCell<Vec<String>>,
+    /// Names read through an alias in the whole run, shared with nested runners.
+    renamed: &'a RefCell<Vec<Renamed>>,
+}
+
+impl Runner<'_> {
+    /// Read the values given to `def` from outside by the current names of its settings
+    /// (proposal 0074), noting the pairs and warnings of the whole run. Values of an object
+    /// without aliases are returned as they are.
+    fn read<'v>(
+        &self,
+        def: &TypeDefinition,
+        values: &'v Map<String, Json>,
+    ) -> Cow<'v, Map<String, Json>> {
+        if !aliases::uses_aliases(def) {
+            return Cow::Borrowed(values);
+        }
+        let read = aliases::read_values(def, values);
+        let mut all = self.warnings.borrow_mut();
+        for w in read.warnings {
+            if !all.contains(&w) {
+                all.push(w);
+            }
+        }
+        let mut seen = self.renamed.borrow_mut();
+        for r in read.renamed {
+            let r = if self.depth > 0 {
+                r.in_object(&def.object.id)
+            } else {
+                r
+            };
+            if !seen.contains(&r) {
+                seen.push(r);
+            }
+        }
+        Cow::Owned(read.values)
+    }
 }
 
 /// Names visible to a recipe step: `for_each` variables, then step results, then the
@@ -690,7 +762,8 @@ impl Runner<'_> {
         if self.depth > MAX_DEPTH {
             return Err(Error::Op(format!("objects nested deeper than {MAX_DEPTH}")));
         }
-        let env = environment(def, values, inputs, self.context)?;
+        let values = self.read(def, values);
+        let env = environment(def, &values, inputs, self.context)?;
         let mut geometry = BTreeMap::new();
         for step in &def.recipe {
             let plane = step.plane.map(plane_of).unwrap_or(Plane::Xy);
@@ -821,6 +894,7 @@ impl Runner<'_> {
             env,
             geometry,
             warnings: Vec::new(),
+            renamed: Vec::new(),
             flat_solids: crate::flat::FlatSolids::AsGiven,
             closed: BTreeMap::new(),
         })
@@ -849,6 +923,14 @@ impl Runner<'_> {
             },
             None => None,
         };
+        // Border lines moved in (proposal 0065): `inset` is a context, or null for none.
+        let inset = match arg("inset") {
+            Some(a) => match senv.eval(a, &at("inset"))? {
+                Value::Null => None,
+                v => Some(v),
+            },
+            None => None,
+        };
         // How the panes follow an arc: flat (the default) or curved (proposal 0069).
         let curved = match arg("arc_panels") {
             Some(a) => match senv.eval(a, &at("arc_panels"))? {
@@ -864,8 +946,20 @@ impl Runner<'_> {
             },
             None => false,
         };
-        let mut g = crate::grid::Grid::build_arcs(&surface, &u, &v, hole_lines.as_ref(), curved)
-            .map_err(|e| Error::Op(format!("{}: {e}", at(""))))?;
+        let mut g = crate::grid::Grid::build_arcs(
+            &surface,
+            &u,
+            &v,
+            hole_lines.as_ref(),
+            inset.as_ref(),
+            curved,
+        )
+        .map_err(|e| Error::Op(format!("{}: {e}", at(""))))?;
+        self.warnings.borrow_mut().extend(
+            g.inset_warnings()
+                .into_iter()
+                .map(|w| format!("{}: {w}", at(""))),
+        );
         // Class rules are FEEL expressions over `segment` and `cell`, evaluated per member.
         if let Some(Json::Object(rules)) = arg("classes") {
             let class = |expr: &Json, name: &str, item: Value| -> Result<Option<String>, Error> {
@@ -961,21 +1055,27 @@ impl Runner<'_> {
         if self.depth >= MAX_DEPTH {
             return Err(Error::Op(format!("objects nested deeper than {MAX_DEPTH}")));
         }
+        // A value given under a former name is read as the current one (proposal 0074).
+        let given = to_json_map(values);
+        let deeper = Runner {
+            resolver: self.resolver,
+            context: self.context,
+            depth: self.depth + 1,
+            owner: self.owner,
+            warnings: self.warnings,
+            renamed: self.renamed,
+        };
+        let given = deeper.read(&def, &given);
         self.warnings.borrow_mut().extend(unknown_arguments(
             self.owner,
             &format!("reported({id}, {name})"),
             id,
             &def,
-            &to_json_map(values),
+            &given,
             &to_json_map(inputs),
         ));
         // Reported values are derived values: the nested recipe does not run.
-        let env = environment(
-            &def,
-            &to_json_map(values),
-            &to_json_map(inputs),
-            self.context,
-        )?;
+        let env = environment(&def, &given, &to_json_map(inputs), self.context)?;
         Ok(env.get(name).cloned().unwrap_or(Value::Null))
     }
 
@@ -1012,27 +1112,36 @@ impl Runner<'_> {
                 )));
             }
         }
-        self.warnings.borrow_mut().extend(unknown_arguments(
-            self.owner,
-            site,
-            &id,
-            &def,
-            &to_json_map(values),
-            &to_json_map(inputs),
-        ));
         let sub = Runner {
             resolver: self.resolver,
             context: self.context,
             depth: self.depth + 1,
             owner: &def.object.id,
             warnings: self.warnings,
-        }
-        .run(&def, &to_json_map(values), &to_json_map(inputs))?;
+            renamed: self.renamed,
+        };
+        // A value given under a former name is read as the current one (proposal 0074).
+        let given = to_json_map(values);
+        let read = sub.read(&def, &given);
+        self.warnings.borrow_mut().extend(unknown_arguments(
+            self.owner,
+            site,
+            &id,
+            &def,
+            &read,
+            &to_json_map(inputs),
+        ));
+        let sub = sub.run(&def, &read, &to_json_map(inputs))?;
         let rep = def.representation(representation).ok_or_else(|| {
             Error::Resolve(format!("{id} has no representation {representation}"))
         })?;
         let mut parts = Vec::new();
         for item in rep.items.iter().flatten() {
+            // The nested object's void is the cut it would make in a host, not a body of it
+            // (proposal 0067).
+            if item.role.as_deref() == Some("void") {
+                continue;
+            }
             for mut g in sub.items(&item.geometry)? {
                 g.material = resolve_material(item, &sub.env, &g)?;
                 g.nested = Some(id.clone());
@@ -1192,6 +1301,41 @@ mod tests {
         let d = def(json!([{"id": "inner", "op": "instance", "args": {
             "object": "\"opo-format.org/test/box\"", "values": values, "inputs": inputs}}]));
         run(&d, &Input::default(), &BoxOnly).unwrap()
+    }
+
+    /// A hosted test object: a body, and a void item the size of its opening.
+    struct WithVoid;
+    impl Resolver for WithVoid {
+        fn resolve(&self, id: &str) -> Option<TypeDefinition> {
+            match id {
+                "opo-format.org/test/hosted" => {
+                    let mut d = def(json!([body(), {"id": "hole", "op": "box",
+                        "args": {"min": "[-1, -1, -1]", "max": "[2, 2, 2]"}}]));
+                    for rep in d.representations.iter_mut() {
+                        let items = rep.items.get_or_insert_with(Vec::new);
+                        items.push(RepresentationItem::new("hole").with_role("void"));
+                    }
+                    Some(d)
+                }
+                // An object that nests the hosted one: its own item is the nested result.
+                "opo-format.org/test/outer" => Some(def(json!([{"id": "body", "op": "instance",
+                    "args": {"object": "\"opo-format.org/test/hosted\""}}]))),
+                _ => None,
+            }
+        }
+    }
+
+    #[test]
+    fn a_nested_object_is_placed_without_its_void_at_every_depth() {
+        for object in ["opo-format.org/test/hosted", "opo-format.org/test/outer"] {
+            let d = def(json!([{"id": "inner", "op": "instance",
+                "args": {"object": format!("\"{object}\"")}}]));
+            let ev = run(&d, &Input::default(), &WithVoid).unwrap();
+            let parts = ev.items("inner").unwrap();
+            assert_eq!(parts.len(), 1, "{object}: only the body, no void box");
+            let v = parts[0].solid().unwrap().volume();
+            assert!((v - 1.0).abs() < 1e-12, "{object}: volume {v}");
+        }
     }
 
     #[test]

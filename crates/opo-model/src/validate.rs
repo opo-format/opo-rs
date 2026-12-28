@@ -68,6 +68,165 @@ fn is_representation_id(s: &str) -> bool {
 }
 
 impl TypeDefinition {
+    /// The rules of proposal 0074 for `aliases`, `option_aliases` and `retired_names`: names
+    /// stay unique (an alias is not the name of a setting, slot, input of the interface, derived
+    /// value, named value or `flip`, and is listed under one setting once), a retired name is
+    /// never taken again, and option aliases name former options only.
+    fn validate_aliases(&self, out: &mut Vec<Issue>) {
+        let mut issue = |at: String, message: String| out.push(Issue { at, message });
+        let slots: Vec<&str> = self
+            .slots
+            .iter()
+            .flatten()
+            .map(|s| s.name.as_str())
+            .collect();
+        let inputs: Vec<&str> = self
+            .interface
+            .iter()
+            .flat_map(|i| i.inputs.iter().map(String::as_str))
+            .collect();
+        let derived: Vec<String> = self.derived().iter().map(|d| d.name.clone()).collect();
+        let named = |n: &str| self.values.iter().flatten().any(|(k, _)| k == n);
+        // The settings that list each alias, in order.
+        let mut listed: Vec<(&str, &str)> = Vec::new();
+        let retired: Vec<&str> = self
+            .object
+            .retired_names
+            .iter()
+            .flatten()
+            .map(String::as_str)
+            .collect();
+        for p in &self.parameters {
+            let at = format!("opo::parameters[{}]", p.name);
+            let mut mine: Vec<&str> = Vec::new();
+            for a in p.aliases.iter().flatten() {
+                let name = a.as_str();
+                if !is_snake(name) {
+                    issue(at.clone(), format!("alias `{name}` must be snake_case"));
+                }
+                if mine.contains(&name) {
+                    issue(
+                        at.clone(),
+                        format!("alias `{name}` of `{}` is listed twice", p.name),
+                    );
+                    continue;
+                }
+                mine.push(name);
+                if let Some(q) = self.parameters.iter().find(|q| q.name == name) {
+                    issue(
+                        at.clone(),
+                        format!(
+                            "alias `{name}` of `{}` is the name of the setting `{}`",
+                            p.name, q.name
+                        ),
+                    );
+                }
+                let other = if slots.contains(&name) {
+                    Some("slot")
+                } else if inputs.contains(&name) {
+                    Some("input of the interface")
+                } else if derived.iter().any(|d| d == name) {
+                    Some("derived value")
+                } else if named(name) {
+                    Some("named value")
+                } else if name == "flip" {
+                    Some("value `flip`")
+                } else {
+                    None
+                };
+                if let Some(what) = other {
+                    issue(
+                        at.clone(),
+                        format!(
+                            "alias `{name}` of `{}` is the name of a {what} of the object",
+                            p.name
+                        ),
+                    );
+                }
+                if let Some((_, owner)) = listed.iter().find(|(x, _)| *x == name) {
+                    issue(
+                        at.clone(),
+                        format!(
+                            "alias `{name}` is listed under two settings: `{owner}` and `{}`",
+                            p.name
+                        ),
+                    );
+                }
+                if retired.contains(&name) {
+                    issue(
+                        at.clone(),
+                        format!(
+                            "alias `{name}` of `{}` is a retired name of the object: a retired name is never read again",
+                            p.name
+                        ),
+                    );
+                }
+                listed.push((name, p.name.as_str()));
+            }
+            if let Some(map) = &p.option_aliases {
+                let options = match (&p.kind, &p.options) {
+                    (ParameterType::Choice, Some(Options::List(l))) => Some(l),
+                    _ => None,
+                };
+                match options {
+                    None => issue(
+                        at.clone(),
+                        "option_aliases are for a choice with a list of options".into(),
+                    ),
+                    Some(options) => {
+                        for (old, now) in map {
+                            if options.contains(old) {
+                                issue(
+                                    at.clone(),
+                                    format!(
+                                        "option alias `{old}` of `{}` is a current option",
+                                        p.name
+                                    ),
+                                );
+                            }
+                            if !options.contains(now) {
+                                issue(
+                                    at.clone(),
+                                    format!(
+                                        "option alias `{old}` of `{}` points to `{now}`, which is not an option",
+                                        p.name
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut seen: Vec<&str> = Vec::new();
+        for r in &retired {
+            let at = "opo::object.retired_names".to_string();
+            if !is_snake(r) {
+                issue(at.clone(), format!("retired name `{r}` must be snake_case"));
+            }
+            if seen.contains(r) {
+                issue(at.clone(), format!("retired name `{r}` is listed twice"));
+            }
+            seen.push(r);
+            let taken = if let Some(q) = self.parameters.iter().find(|q| q.name == **r) {
+                Some(format!("the setting `{}`", q.name))
+            } else if slots.contains(r) {
+                Some("a slot".into())
+            } else if inputs.contains(r) {
+                Some("an input of the interface".into())
+            } else if derived.iter().any(|d| d == r) {
+                Some("a derived value".into())
+            } else if named(r) {
+                Some("a named value".into())
+            } else {
+                None
+            };
+            if let Some(what) = taken {
+                issue(at, format!("retired name `{r}` is taken again by {what}"));
+            }
+        }
+    }
+
     /// Check the schema rules that the types alone do not enforce. Returns every issue found;
     /// an empty list means the definition is valid.
     pub fn validate(&self) -> Vec<Issue> {
@@ -413,6 +572,7 @@ impl TypeDefinition {
         if let Err(e) = self.ifc.quantity_sets() {
             issue("opo::ifc.quantities".into(), e.to_string());
         }
+        self.validate_aliases(&mut out);
         out
     }
 }
