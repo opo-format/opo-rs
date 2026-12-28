@@ -332,11 +332,47 @@ fn is_curved(b: &Body) -> bool {
 /// else 3 % of the smaller solid (the pieces of a curved solid follow it to within 3 % of its
 /// volume). A share inside it is reported as a warning, not an error.
 fn error_margin(a: &Body, b: &Body) -> f64 {
-    if is_curved(a) || is_curved(b) {
+    let by_volume = if is_curved(a) || is_curved(b) {
         0.03 * a.volume().abs().min(b.volume().abs())
     } else {
         0.0
+    };
+    by_volume.max(coincident_arc_margin(a, b))
+}
+
+/// Whether a body has curved faces or edges: a revolution, a loft, or a prism whose outline has
+/// an arc (an arched head), or a union or difference of them.
+fn has_arcs(b: &Body) -> bool {
+    match b {
+        Body::Extrusion { outer, holes, .. } => std::iter::once(outer)
+            .chain(holes)
+            .any(|l| l.0.iter().any(|c| c.degree > 1)),
+        Body::Union { of } => of.iter().any(has_arcs),
+        Body::Difference { from, minus } => has_arcs(from) || minus.iter().any(has_arcs),
+        _ => is_curved(b),
     }
+}
+
+/// How much volume two curved parts can seem to share where their curved faces coincide (a
+/// frame and its stop on one arc): each is cut into straight pieces of at most 5 degrees, so
+/// the two surfaces, equal in fact, differ by up to the height of a chord, `r (1 - cos 2.5 deg)`,
+/// over the face they share. That face is at most the surface of the smaller part (its area
+/// when it is a prism; else the faces of its box). Only for two curved parts.
+fn coincident_arc_margin(a: &Body, b: &Body) -> f64 {
+    let (Some(ba), Some(bb)) = (bounds(a), bounds(b)) else {
+        return 0.0;
+    };
+    if !(has_arcs(a) && has_arcs(b)) {
+        return 0.0;
+    }
+    let radius = |x: &Bounds| (0..3).map(|k| x.1[k] - x.0[k]).fold(0.0_f64, f64::max) / 2.0;
+    let box_area = |x: &Bounds| {
+        let d: Vec<f64> = (0..3).map(|k| x.1[k] - x.0[k]).collect();
+        2.0 * (d[0] * d[1] + d[1] * d[2] + d[0] * d[2])
+    };
+    let area = |body: &Body, x: &Bounds| body.surface_area().unwrap_or_else(|| box_area(x));
+    let sag = radius(&ba).min(radius(&bb)) * (1.0 - 2.5_f64.to_radians().cos());
+    sag * area(a, &ba).min(area(b, &bb))
 }
 
 /// How many pairs of solids were measured, and how many could not be.
@@ -3129,5 +3165,52 @@ mod tests {
         };
         assert_eq!(xz_signature(&at(0.0, 0.0)), xz_signature(&at(0.0, 2.0)));
         assert_ne!(xz_signature(&at(0.0, 0.0)), xz_signature(&at(0.5, 0.0)));
+    }
+
+    /// Two rings that touch at exactly one radius share no volume, whether each is a revolution
+    /// or an extrusion of circles; mixed, the measure may show a sliver, which the error margin
+    /// of two curved parts covers (a frame and its stop on one arc).
+    #[test]
+    fn rings_that_touch_at_one_radius_share_nothing_within_the_margin() {
+        use opo_engine::Loop;
+        let revolved = |r0: f64, r1: f64| Body::Revolution {
+            outer: Loop::polygon(&[
+                [r0, 0.0, 0.0],
+                [r1, 0.0, 0.0],
+                [r1, 0.0, 0.1],
+                [r0, 0.0, 0.1],
+            ]),
+            holes: Vec::new(),
+            center: [0.0, 0.0, 0.0],
+            axis: [0.0, 0.0, 1.0],
+            angle: 360.0,
+            rise: 0.0,
+        };
+        let extruded = |r0: f64, r1: f64| Body::Extrusion {
+            outer: Loop::circle([0.0, 0.0], r1, 0.0),
+            holes: vec![Loop::circle([0.0, 0.0], r0, 0.0)],
+            direction: [0.0, 0.0, 0.1],
+        };
+        for (name, a, b) in [
+            ("revolved, extruded", revolved(0.9, 1.0), extruded(1.0, 1.1)),
+            ("extruded, revolved", extruded(0.9, 1.0), revolved(1.0, 1.1)),
+            ("both revolved", revolved(0.9, 1.0), revolved(1.0, 1.1)),
+            ("both extruded", extruded(0.9, 1.0), extruded(1.0, 1.1)),
+        ] {
+            let v = shared(&a, &b).expect("measured");
+            assert!(
+                v <= error_margin(&a, &b),
+                "{name}: share {v} over the margin {}",
+                error_margin(&a, &b)
+            );
+        }
+        // A ring that really sits 5 mm into the other is not hidden by the margin.
+        let (a, b) = (revolved(0.9, 1.0), extruded(0.995, 1.1));
+        let v = shared(&a, &b).expect("measured");
+        assert!(
+            v > error_margin(&a, &b),
+            "share {v}, margin {}",
+            error_margin(&a, &b)
+        );
     }
 }
