@@ -874,12 +874,12 @@ mod tests {
                 vec![hole],
             )])
         };
-        let gap = ring(0.0025);
+        let gap = ring(0.0035);
         let holes = |m: &MultiPolygon<f64>| m.0.iter().map(|p| p.interiors().len()).sum::<usize>();
-        assert_eq!(holes(&union_welded_with([&gap], 1e-3)), 1);
-        assert_eq!(holes(&union_welded_with([&gap], 4e-3)), 0);
+        assert_eq!(holes(&drop_slivers(gap.clone(), 2e-3)), 1);
+        assert_eq!(holes(&drop_slivers(gap.clone(), 5e-3)), 0);
         let room = ring(0.05);
-        assert_eq!(holes(&union_welded_with([&room], 4e-3)), 1);
+        assert_eq!(holes(&drop_slivers(room, 4e-3)), 1);
     }
 
     /// A piece whose corner lies a hair off the edge of another piece it touches (a body cut in
