@@ -8,9 +8,12 @@ For a longer walk through a move, see [upgrading-the-engine.md](https://github.c
 
 ## Unreleased
 
+**Curtain walls on arcs, curved glass (proposal 0069, stage 2).** The `grid` has an argument `arc_panels` (`"flat"`, the default, or `"curved"`): with `curved` the cells and the level members on an arc are arcs and the posts stand square to the tangent. Without it the grid is as before.
+- IFC: a stair object whose model parts are named `Flight 1`, `Flight 2`… is written with one `IfcStairFlight` for each number (parts named `Landing…` stay landings, `…rail…` the handrail). Parts without such a name stay one flight, as before.
 - `opo_ifc::Member` and `Free::with_members` (opo-rs#548): a stair made of several pieces is written as one `IfcStair`. Give the stair object its flights (`Member::Flight`: another evaluated object at a place, turned and raised) and its flat landings (`Member::Landing`: plain solids, no evaluated object needed); the writer makes one `IfcStairFlight` for each flight and one `IfcSlab` (`LANDING`) for each landing, all aggregated (`IfcRelAggregates`) to the one stair, and the rails of the flights join one handrail. Without members nothing changes.
 - `opo scene` plan: a stair that arrives at this floor (`"plan": "above"`) is not drawn where it lies under the floor slab, only where it is seen through the slab's openings; the edges of the openings are hidden where the flight going up covers them.
 
+- New: `opo_engine::fit_arcs`, `fit_nurbs` and `Fit` fit a free curve (a spline, a part of an ellipse) with lines and arcs within a tolerance you give, tangent where they meet, and say the largest deviation found. `Fit::to_path_json()` is a path a wall takes. For library#958 (walls on splines and ellipses): the wall stays an arc path; the application picks the tolerance.
 - Elevations and sections: a body of up to 5000 convex pieces (a curved wall with five or more openings) is joined into one surface before its edges are drawn, where it was 400. Beyond that (the tool warns) its loose faces broke the rims of the holes and left a slanted seam line across them.
 
 - A wall along an arc can have a top face (proposal 0024): one plane in plan, in the frame of the start of the path (the exact tangent there), cuts the wall as it cuts a straight one. The solid, its volume and each layer's volume and section follow the plane. Before, the wall kept its flat top and said so. The exact cut of a curved wall by such a plane is a closed form (an upright section pushed along the slope is read as a plane by the surface cut).

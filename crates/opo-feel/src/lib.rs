@@ -17,6 +17,7 @@
 
 mod builtins;
 pub mod curve;
+pub mod curve_fit;
 mod error;
 mod eval;
 pub mod fillet;
