@@ -41,10 +41,10 @@ fn d2(a: [f64; 3], b: [f64; 3]) -> f64 {
     ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt()
 }
 
-/// The chord of an opening `width` wide placed at distance `at` along `curve` (proposal 0013
-/// §4): the points at `at − u` and `at + u` whose straight distance is `width`. Refused where
-/// the ends would lie off the path, or `width` is more than the arc allows.
-pub fn chord(curve: &Curve, at: f64, width: f64) -> Result<Chord, Error> {
+/// How far along `curve` either side of `at` the ends of an opening `width` wide lie (the `u`
+/// of [`chord`]): the opening spans the path from `at − u` to `at + u`. Refused where the ends
+/// would lie off the path, or `width` is more than the arc allows.
+pub fn half_span(curve: &Curve, at: f64, width: f64) -> Result<f64, Error> {
     if width.is_nan() || width <= 0.0 {
         return Err(Error::Op("an opening needs a width above zero".into()));
     }
@@ -82,6 +82,14 @@ pub fn chord(curve: &Curve, at: f64, width: f64) -> Result<Chord, Error> {
         }
     }
     let u = (lo + hi) / 2.0;
+    Ok(u)
+}
+
+/// The chord of an opening `width` wide placed at distance `at` along `curve` (proposal 0013
+/// §4): the points at `at − u` and `at + u` whose straight distance is `width`. Refused where
+/// the ends would lie off the path, or `width` is more than the arc allows.
+pub fn chord(curve: &Curve, at: f64, width: f64) -> Result<Chord, Error> {
+    let u = half_span(curve, at, width)?;
     let (a, b) = (curve.point_at(at - u), curve.point_at(at + u));
     let len = d2(a, b);
     let dir = [(b[0] - a[0]) / len, (b[1] - a[1]) / len];
