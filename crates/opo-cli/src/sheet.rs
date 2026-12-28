@@ -417,6 +417,24 @@ fn floor_above(spec: &Value) -> Result<String, String> {
             .cloned()
             .unwrap_or_default()
     };
+    // The storey the objects stand in, as for every other view: a ramp or a stair takes its
+    // rise from `level.height`, so it must be the same here as in the scene and the section.
+    let context: Context = match spec.get("context") {
+        Some(c) => serde_json::from_value(c.clone()).map_err(|e| format!("context: {e}"))?,
+        None => Context::default(),
+    };
+    let level_context = |c: &Context| {
+        let mut m = serde_json::Map::new();
+        m.insert(
+            "level".into(),
+            serde_json::json!({ "elevation": c.level_elevation, "height": c.level_height }),
+        );
+        m.insert(
+            "view".into(),
+            serde_json::json!({ "cut_height": c.cut_height }),
+        );
+        m
+    };
     let load = |o: &Value| -> Result<_, String> {
         let folder = o
             .get("folder")
@@ -425,7 +443,8 @@ fn floor_above(spec: &Value) -> Result<String, String> {
         let def = load_type(&root.join(folder))?;
         let input = opo_recipe::Input::new()
             .with_values(obj(o.get("values")))
-            .with_inputs(obj(o.get("inputs")));
+            .with_inputs(obj(o.get("inputs")))
+            .with_context(level_context(&context));
         let ev = opo_recipe::run(&def, &input, &resolver).map_err(|e| e.to_string())?;
         Ok((def, ev))
     };

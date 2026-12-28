@@ -18,7 +18,7 @@ Adding a function, a new type, or a new optional behaviour does not break.
 
 1. A breaking change is allowed in a minor release (0.3 to 0.4). A patch release (0.3.0 to 0.3.1) never breaks.
 2. Prefer a change that does not break: add a new function beside the old one, and keep the old one working.
-3. If a change breaks, the same pull request adds a line under **Breaking for applications** in `CHANGELOG.md`, in the section of the release it will ship in (add the section as "Unreleased" if none is open). The line says what changed and what to do.
+3. If a change breaks, the same pull request adds a file `changelog.d/<topic>.md` that starts `**Breaking for applications.**` (see [changelog.d/README.md](changelog.d/README.md)); the release gathers it into the section of its version, first. The text says what changed and what to do.
 4. A silent change of behaviour is also listed, even if the signature is the same.
 5. The pull request title uses `feat(scope)!:` or `fix(scope)!:`, and the description starts with "Breaking:".
 6. Where it is cheap, keep the old item for one minor release marked `#[deprecated]` with the new name in the note, and list it under **Deprecated**.

@@ -8,7 +8,7 @@ For a longer walk through a move, see [upgrading-the-engine.md](https://github.c
 
 ## Unreleased
 
-- Sections of an object: where the layers are cut, every solid the layers do not already cover is cut too (a parapet, an upstand, a thermal break, a guard, a drip edge), and nothing is cut twice, so a wall keeps its one solid with its layers as hatches. Before, the sections of a flat roof with a parapet left out 0.30 of 1.76 m² and those of a balcony 0.033 m². EXISTING DRAWINGS CHANGE: sections of flat roofs with a parapet and of balconies; walls, slabs and pitched roofs are unchanged.
+- IFC: part names for stairs. A part named `Flight 2 Treads`, `Flight 2: Risers`… belongs to flight 2 (the number is what groups); landing parts with one name are one landing, not one for each part. Objects whose parts are named `Flight 1`, `Flight 2`, `Landing`, as before, export as before.
 - `opo_ifc::Hosted::with_leaf_offset(metres)` (opo-rs#550): the IFC writer moves the parts named `Leaf…` or `Sash…` of a door or window across the wall, apart from the frame, the opening and every other part (positive towards the wall's left face as the path runs). Use it to write leaves in the centre, at the exterior side or flush with the frame's face when the model has them elsewhere. Handles and other hardware are not moved; give them their own offset in the model. Default 0: nothing changes.
 
 ## 0.6.6
