@@ -8,6 +8,7 @@ For a longer walk through a move, see [upgrading-the-engine.md](https://github.c
 
 ## Unreleased
 
+- `opo_ifc::Member` and `Free::with_members` (opo-rs#548): a stair made of several pieces is written as one `IfcStair`. Give the stair object its flights (`Member::Flight`: another evaluated object at a place, turned and raised) and its flat landings (`Member::Landing`: plain solids, no evaluated object needed); the writer makes one `IfcStairFlight` for each flight and one `IfcSlab` (`LANDING`) for each landing, all aggregated (`IfcRelAggregates`) to the one stair, and the rails of the flights join one handrail. Without members nothing changes.
 - `opo scene` plan: a stair that arrives at this floor (`"plan": "above"`) is not drawn where it lies under the floor slab, only where it is seen through the slab's openings; the edges of the openings are hidden where the flight going up covers them.
 
 - Elevations and sections: a body of up to 5000 convex pieces (a curved wall with five or more openings) is joined into one surface before its edges are drawn, where it was 400. Beyond that (the tool warns) its loose faces broke the rims of the holes and left a slanted seam line across them.
