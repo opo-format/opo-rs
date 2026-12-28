@@ -889,6 +889,10 @@ impl<'a> Drawn<'a> {
         // The edges of the openings in the floor the plan stands on, seen from above (the stair
         // opening of a slab): the slab lies below the cut, so only its holes show.
         let mut floor_edges: Vec<SheetLines> = Vec::new();
+        // What the floor the plan stands on covers (the slab minus its openings): a stair arriving
+        // from below is hidden under it, and seen only through the openings.
+        let mut floor_solid = MultiPolygon::<f64>(Vec::new());
+        let mut floor_holes = MultiPolygon::<f64>(Vec::new());
         // The other elements of the scene.
         for (ei, (e, ev)) in scene.elements.iter().zip(elements).enumerate() {
             match kind_of(&e.class) {
@@ -901,6 +905,15 @@ impl<'a> Drawn<'a> {
                             .map(|p| p[2])
                             .fold(f64::NEG_INFINITY, f64::max);
                         if top <= cut + 1e-6 && top >= -0.3 {
+                            let fp = footprint(&e.body, None);
+                            for poly in &fp.0 {
+                                for r in poly.interiors() {
+                                    let pts: Vec<[f64; 2]> =
+                                        r.coords().map(|c| [c.x, c.y]).collect();
+                                    floor_holes = union_exact(&floor_holes, &polygon(&pts));
+                                }
+                            }
+                            floor_solid = union_exact(&floor_solid, &fp);
                             // The walls hide the slab's edge where they stand on it: only
                             // what lies outside them is drawn (a notch for a stair, a hole).
                             let mut walls_shape = MultiPolygon(Vec::new());
@@ -1345,6 +1358,17 @@ impl<'a> Drawn<'a> {
                 } else {
                     covers_of[j].as_ref().map(|c| (c, true))
                 };
+                // The edges of the floor's openings are hidden where the flight going up from
+                // this floor covers them.
+                if !*above && let Some(c) = covers_of[j].as_ref() {
+                    for sl in wall_lines.iter_mut().filter(|l| {
+                        l.group
+                            .as_deref()
+                            .is_some_and(|g| g.starts_with("floor-opening-"))
+                    }) {
+                        sl.polylines = clip_lines(c, std::mem::take(&mut sl.polylines), false);
+                    }
+                }
                 let (sin, cos) = angle.to_radians().sin_cos();
                 let flat = |q: [f64; 3]| {
                     [
@@ -1375,9 +1399,20 @@ impl<'a> Drawn<'a> {
                         ev.plan_texts(lod).map_err(|e| e.to_string())?,
                     )
                 };
+                // Hidden under the floor slab, but only where the slab has an opening the stair is
+                // seen through: a slab with no opening there is left alone.
+                let under_floor: Option<&MultiPolygon<f64>> =
+                    (*above && !floor_holes.0.is_empty() && {
+                        use geo::Intersects;
+                        floor_holes.intersects(&cover_of(&cut_parts, &flat, h))
+                    })
+                    .then_some(&floor_solid);
                 for t in &plan_texts {
                     let q = flat([t.at[0], t.at[1], 0.0]);
                     if only.is_some_and(|(c, inside)| covers(c, [q[0], q[1]]) != inside) {
+                        continue;
+                    }
+                    if under_floor.is_some_and(|f| covers(f, [q[0], q[1]])) {
                         continue;
                     }
                     extend(&mut extent, [q[0], q[1]]);
@@ -1391,6 +1426,9 @@ impl<'a> Drawn<'a> {
                     let mut shape = cut_shape(pieces(&part.body.mapped(&flat)), h);
                     if let Some((c, false)) = only {
                         shape = difference_exact(&shape, c);
+                    }
+                    if let Some(f) = under_floor {
+                        shape = difference_exact(&shape, f);
                     }
                     if !shape.0.is_empty() {
                         layers.push(SheetLayer {
@@ -1419,6 +1457,9 @@ impl<'a> Drawn<'a> {
                             .collect();
                     if let Some((c, inside)) = only {
                         lines = clip_lines(c, lines, inside);
+                    }
+                    if let Some(f) = under_floor {
+                        lines = clip_lines(f, lines, false);
                     }
                     lines.iter().flatten().for_each(|p| extend(&mut extent, *p));
                     if !lines.is_empty() {
@@ -1449,6 +1490,9 @@ impl<'a> Drawn<'a> {
                     }
                     if let Some((c, inside)) = only {
                         lines = clip_lines(c, lines, inside);
+                    }
+                    if let Some(f) = under_floor {
+                        lines = clip_lines(f, lines, false);
                     }
                     lines.iter().flatten().for_each(|p| extend(&mut extent, *p));
                     wall_lines.push(SheetLines {

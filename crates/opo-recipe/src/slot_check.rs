@@ -36,8 +36,16 @@ fn orient(a: P2, b: P2, c: P2) -> f64 {
     (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
 }
 
+/// The side of a line a point is on: -1, 0 (on the line, to within a micrometre over a metre) or 1.
+/// Two holes that share an edge are collinear there; without the tolerance the rounding of
+/// their corners decides whether they "cross".
+fn side(o: f64) -> f64 {
+    if o.abs() < 1e-12 { 0.0 } else { o.signum() }
+}
+
 fn segments_cross(a: P2, b: P2, c: P2, d: P2) -> bool {
-    orient(a, b, c) * orient(a, b, d) < 0.0 && orient(c, d, a) * orient(c, d, b) < 0.0
+    side(orient(a, b, c)) * side(orient(a, b, d)) < 0.0
+        && side(orient(c, d, a)) * side(orient(c, d, b)) < 0.0
 }
 
 /// The distance between two segments (0 if they cross).
@@ -423,6 +431,17 @@ mod tests {
             {"circle": {"centre": [2, 2], "radius": 0.5}},
             {"circle": {"centre": [3, 2], "radius": 0.5}}]);
         assert!(check(&s, &circles, &lookup).is_ok());
+        // A shared edge that is a hair off straight (rounding of corners) still only touches.
+        let hair = json!([
+            sq(1.0, 1.0, 1.0),
+            [
+                [2.0 - 1e-13, 0.5],
+                [3.0, 0.5],
+                [3.0, 2.5],
+                [2.0 + 1e-13, 2.5]
+            ]
+        ]);
+        assert!(check(&s, &hair, &lookup).is_ok());
         // Overlap by a little, and one inside the other.
         let little = json!([sq(1.0, 1.0, 1.0), sq(1.99, 1.0, 1.0)]);
         let e = check(&s, &little, &lookup).unwrap_err();

@@ -1458,3 +1458,40 @@ fn an_elevation_of_a_curved_wall_with_many_windows_has_no_slanted_seam() {
     }
     assert_eq!(slanted, 0, "a long slanted line is a seam between pieces");
 }
+
+/// A stair that arrives at the top floor: the steps that lie under the floor slab (outside its
+/// opening) are not drawn on that floor's plan; those seen through the opening are.
+#[test]
+fn the_steps_of_an_arriving_stair_under_the_slab_are_left_out_of_the_plan() {
+    let Some(build) = library_build() else {
+        return;
+    };
+    for o in [
+        "stair-u-shaped",
+        "transport-lift",
+        "railing-guard",
+        "wall-block",
+    ] {
+        if !build.join("library/objects").join(o).exists() {
+            return;
+        }
+    }
+    let text =
+        include_str!("data/stair-under-slab.json").replace("@ROOT@", build.to_str().unwrap());
+    let file = std::env::temp_dir().join(format!("opo-stair-slab-{}.json", std::process::id()));
+    std::fs::write(&file, text).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_opo"))
+        .arg("scene")
+        .arg(&file)
+        .output()
+        .unwrap();
+    std::fs::remove_file(&file).ok();
+    assert!(out.status.success());
+    let svg = String::from_utf8_lossy(&out.stdout);
+    let has = |n: &str| svg.contains(&format!(">{n}</text>"));
+    assert!(
+        has("5") && has("8"),
+        "the steps seen through the opening stay"
+    );
+    assert!(!has("1") && !has("4"), "steps 1 to 4 lie under the slab");
+}

@@ -9,6 +9,7 @@ For a longer walk through a move, see [upgrading-the-engine.md](https://github.c
 ## Unreleased
 
 **Curtain walls on arcs, curved glass (proposal 0069, stage 2).** The `grid` has an argument `arc_panels` (`"flat"`, the default, or `"curved"`): with `curved` the cells and the level members on an arc are arcs and the posts stand square to the tangent. Without it the grid is as before.
+- `opo scene` plan: a stair that arrives at this floor (`"plan": "above"`) is not drawn where it lies under the floor slab, only where it is seen through the slab's openings; the edges of the openings are hidden where the flight going up covers them.
 
 - Elevations and sections: a body of up to 5000 convex pieces (a curved wall with five or more openings) is joined into one surface before its edges are drawn, where it was 400. Beyond that (the tool warns) its loose faces broke the rims of the holes and left a slanted seam line across them.
 
