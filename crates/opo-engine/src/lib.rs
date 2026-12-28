@@ -2366,6 +2366,44 @@ fn bent_body(
     })
 }
 
+/// The cutter of the top face of a wall along an arc: a prism that covers the polyline of its
+/// path, widened by the wall's thickness (see `face_cutter`).
+fn arc_face_cutter(
+    plan: &opo_recipe::joins::WallPlan,
+    face: &opo_recipe::top_line::Face,
+    base: f64,
+    reach: f64,
+) -> Option<Body> {
+    let wide = plan.thickness + plan.left.abs() + 0.1;
+    let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+    for p in &plan.path {
+        lo = [lo[0].min(p[0] - wide), lo[1].min(p[1] - wide)];
+        hi = [hi[0].max(p[0] + wide), hi[1].max(p[1] + wide)];
+    }
+    let rect = opo_recipe::MultiPolygon(vec![opo_recipe::Polygon::new(
+        opo_recipe::LineString::from(vec![
+            (lo[0], lo[1]),
+            (hi[0], lo[1]),
+            (hi[0], hi[1]),
+            (lo[0], hi[1]),
+        ]),
+        vec![],
+    )]);
+    face_cutter(plan, face, &rect, base, reach)
+}
+
+/// The frame of a wall's top face (proposal 0024): the start of its path and the unit direction
+/// of the path there. A path with arcs has its exact tangent, not that of its polyline.
+fn face_frame(plan: &opo_recipe::joins::WallPlan) -> ([f64; 2], [f64; 2]) {
+    match &plan.curve {
+        Some(c) => {
+            let (p, t) = (c.point_at(0.0), c.tangent_at(0.0));
+            ([p[0], p[1]], [t[0], t[1]])
+        }
+        None => (plan.path[0], opo_recipe::joins::point_at(&plan.path, 0.0).1),
+    }
+}
+
 /// The solid above the top face of a wall (proposal 0024), to be cut from the wall: a prism that
 /// covers the wall's plan shape, its underside the plane, its top higher than the wall can be.
 /// `base` is the wall's base, `reach` the height above it of the highest point the wall can
@@ -2377,8 +2415,7 @@ fn face_cutter(
     base: f64,
     reach: f64,
 ) -> Option<Body> {
-    let p0 = plan.path[0];
-    let u = opo_recipe::joins::point_at(&plan.path, 0.0).1;
+    let (p0, u) = face_frame(plan);
     let n = [-u[1], u[0]];
     let mut b = [
         f64::INFINITY,
@@ -2481,9 +2518,12 @@ fn bottom_line_gaps(
 
 /// The height of the top face above the wall's base at a point of the plan. The face is one
 /// plane, in the frame of the first leg of the path (proposal 0024).
-fn face_at_point(path: &[[f64; 2]], face: &opo_recipe::top_line::Face, at: [f64; 2]) -> f64 {
-    let p0 = path[0];
-    let u = opo_recipe::joins::point_at(path, 0.0).1;
+fn face_at_point(
+    plan: &opo_recipe::joins::WallPlan,
+    face: &opo_recipe::top_line::Face,
+    at: [f64; 2],
+) -> f64 {
+    let (p0, u) = face_frame(plan);
     let (dx, dy) = (at[0] - p0[0], at[1] - p0[1]);
     face.at(dx * u[0] + dy * u[1], -dx * u[1] + dy * u[0])
 }
@@ -2495,8 +2535,7 @@ fn face_gaps(
     face: &opo_recipe::top_line::Face,
     level: f64,
 ) -> opo_recipe::MultiPolygon<f64> {
-    let p0 = plan.path[0];
-    let u = opo_recipe::joins::point_at(&plan.path, 0.0).1;
+    let (p0, u) = face_frame(plan);
     let n = [-u[1], u[0]];
     let big = 1e4;
     let corners = [(-big, -big), (big, -big), (big, big), (-big, big)];
@@ -2795,6 +2834,19 @@ pub fn build_scene_with(input: &SceneInput<'_>) -> Result<Scene, Error> {
             let body = outline
                 .extruded(opo_recipe::Plane::Xy, bottom, top)
                 .ok_or_else(|| Error("a wall could not be extruded".into()))?;
+            // A top face (proposal 0024) cuts the wall along an arc as it cuts any wall: one
+            // plane, in the frame of the start of the path. The cutter covers the polyline of the
+            // path, widened by the wall's thickness.
+            let body = match &faces[wi] {
+                Some(f) => match arc_face_cutter(&plans[wi], f, bottom, top - bottom) {
+                    Some(cutter) => Body::Difference {
+                        from: Box::new(body),
+                        minus: vec![cutter],
+                    },
+                    None => body,
+                },
+                None => body,
+            };
             scene_walls.push(SceneWall {
                 body,
                 layers: Vec::new(),
@@ -3093,7 +3145,7 @@ pub fn build_scene_with(input: &SceneInput<'_>) -> Result<Scene, Error> {
                         let (pt, dir) = opo_recipe::joins::point_at(&plans[p.wall].path, *s);
                         [left, right].map(|n| {
                             let at = [pt[0] - dir[1] * n, pt[1] + dir[0] * n];
-                            base + face_at_point(&plans[p.wall].path, f, at)
+                            base + face_at_point(&plans[p.wall], f, at)
                         })
                     })
                     .fold(f64::INFINITY, f64::min);
@@ -3714,6 +3766,41 @@ pub fn build_scene_with(input: &SceneInput<'_>) -> Result<Scene, Error> {
                 (area, m)
             })
             .collect();
+    }
+    // A wall along an arc under a top face (proposal 0024): each layer is cut by the face as the
+    // wall is, so that sections and the volume of each layer follow it.
+    for (i, sw) in scene_walls.iter_mut().enumerate() {
+        let (Some(face), true, true) = (&faces[i], plans[i].curve.is_some(), sw.cut.is_empty())
+        else {
+            continue;
+        };
+        let (Some(bottom), Some(top)) = (
+            walls[i].value("bottom").ok().and_then(|v| v.as_f64()),
+            walls[i].value("top").ok().and_then(|v| v.as_f64()),
+        ) else {
+            continue;
+        };
+        for (k, (profile, material)) in sw.layers.iter().enumerate() {
+            let Some(layer) = profile.extruded(opo_recipe::Plane::Xy, bottom, top) else {
+                continue;
+            };
+            let Some(cutter) = arc_face_cutter(&plans[i], face, bottom, top - bottom) else {
+                continue;
+            };
+            let body = Body::Difference {
+                from: Box::new(layer),
+                minus: vec![cutter],
+            };
+            let volume = opo_recipe::solids::strict_volume(&body).unwrap_or(0.0);
+            sw.cut.push(CutPart {
+                material: material.clone(),
+                body,
+                volume,
+                footprint: profile.clone(),
+                trimmed: None,
+                layer: k,
+            });
+        }
     }
     // Added and subtracted solids (proposal 0047), worked out on the wall as it is after its
     // joins and openings. A solid that is added joins the core layer before the cuts between
