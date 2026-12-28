@@ -9,3 +9,4 @@ This is the **Rust reference implementation** of the OPO format. The rules of th
 - Every public function has a doc comment; every behaviour has a test.
 - `just check` (format, clippy with warnings as errors, tests, conformance) must pass before a pull request.
 - Conventional Commits; one concern per pull request.
+- **Changelog:** never edit `CHANGELOG.md` by hand. A pull request that changes what an application can see adds one file `changelog.d/<topic>.md` (see `changelog.d/README.md`); the pull request that raises the version runs `just changelog X.Y.Z`. `just changelog-check` is part of `just check`.
