@@ -1495,3 +1495,57 @@ fn the_steps_of_an_arriving_stair_under_the_slab_are_left_out_of_the_plan() {
     );
     assert!(!has("1") && !has("4"), "steps 1 to 4 lie under the slab");
 }
+
+/// The plan of the floor above (`--view above`) draws a stair with the rise of the storey it is
+/// in, as the scene and the section do: a stair in a 4 m storey is longer than in a 2 m one.
+#[test]
+fn the_floor_above_draws_a_stair_at_the_rise_of_its_storey() {
+    let Some(build) = library_build() else {
+        return;
+    };
+    if !build
+        .join("library/objects/stair-straight/object.ifcx")
+        .exists()
+    {
+        return;
+    }
+    let width = |height: f64| -> f64 {
+        let file = std::env::temp_dir().join(format!(
+            "opo-above-rise-{height}-{}.json",
+            std::process::id()
+        ));
+        let spec = json!({
+            "root": build, "floor_z": height,
+            "context": {"level_elevation": 0.0, "level_height": height},
+            "objects": [{"folder": "library/objects/stair-straight", "at": [0.0, 0.0], "angle": 0.0}],
+        });
+        std::fs::write(&file, spec.to_string()).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_opo"))
+            .arg("scene")
+            .arg(&file)
+            .args(["--view", "above"])
+            .output()
+            .unwrap();
+        std::fs::remove_file(&file).ok();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let svg = String::from_utf8(out.stdout).unwrap();
+        let vb = svg
+            .split("viewBox=\"")
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap();
+        vb.split_whitespace().nth(2).unwrap().parse().unwrap()
+    };
+    let low = width(2.0);
+    let high = width(4.0);
+    assert!(
+        high > low * 1.5,
+        "the stair is as long in a 4 m storey ({high} m) as in a 2 m one ({low} m): the plan of the floor above ignores the storey height"
+    );
+}
