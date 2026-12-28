@@ -24,6 +24,7 @@ pub use slab_cut::{ElementCut, SlabCuts, resolve_slab_cuts};
 mod elements;
 mod shaped;
 pub use elements::{CutPart, SceneElement, merge_by_layer, merge_by_material};
+pub use opo_feel::curve_fit::{Fit, fit_arcs, fit_nurbs};
 pub use opo_recipe::FlatSolids;
 pub use opo_recipe::Renamed;
 pub use opo_recipe::aliases::ReadValues;

@@ -22,6 +22,9 @@ Added and fixed only; nothing breaks a build. Go from any 0.6.x to this version 
 - **Stairs, slabs, supports.** The first-floor slab takes the stair's own cut (0068, #545); applications resolve the slab cuts of a scene themselves (#535); scenes cut slabs by automatic, edited or no cut (0068, draft, #517). Supports keep clear of the next run at a corner (0030 section 3, #542).
 - **Curved walls (#552).** A wall along an arc can have a top face (proposal 0024): one plane in plan cuts it as it cuts a straight wall, so a curved wall can be cut by a sloping top. Solid, volume and each layer's volume and section follow the plane. Before, the wall kept its flat top and said so. **Known fault:** the layers of a curved wall with a sloping top and a window get volume 0; the fix follows in 0.6.7. Such walls were refused before, so nothing existing gets worse.
 - **Stairs in IFC (#548, #554).** `opo_ifc::Member` and `Free::with_members`: a stair given as several pieces (flights and flat landings) is written as one `IfcStair`. Without members nothing changes.
+- **Stairs in IFC (#558).** A stair object whose model parts are named `Flight 1`, `Flight 2`… is written with one `IfcStairFlight` for each number.
+- **Curve fitting (#557, additive).** New helpers `opo_engine::fit_arcs`, `fit_nurbs` and `Fit` fit a free curve with lines and arcs within a tolerance you give.
+- **Audit (#556).** The audit allows for chord height where two curved parts share a curved face.
 - **Engine and check.** `host.radius`, `face_front_radius`, `face_back_radius` (proposal 0073, #524). Old names of a setting keep working (proposal 0074, #527). An instance leaves out the nested object's void (0067, draft, #472). Corner objects refuse a missing `hosts2` and an opening past the far end (#536). `opo check` refuses default ratings and statuses and says when an instance replaces a value (0070, #533).
 
 **Fixes.**
