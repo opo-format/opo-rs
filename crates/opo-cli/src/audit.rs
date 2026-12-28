@@ -2332,6 +2332,69 @@ fn check_sections(
     Ok(())
 }
 
+/// Compare what the plan of an object cuts with what its 3D cuts at the plan's cut height, at
+/// medium and high detail (a report: warnings): `plan-lacks-3d-cut` where the 3D cuts 1 cm2 or
+/// more that the plan does not draw as cut, `plan-cut-without-3d` where the plan cuts more.
+/// `derived` says whether the plan is made from the 3D (its cut parts are solids) or drawn (only
+/// its areas of line class `cut` count). Symbols and swings are left out.
+fn check_plan_cuts(
+    built: &Path,
+    id: &str,
+    obj: &opo_engine::Object,
+    report: &mut impl FnMut((bool, Value)),
+) -> Result<(), String> {
+    let root = built
+        .parent()
+        .and_then(Path::parent)
+        .ok_or("no build root")?
+        .to_path_buf();
+    let resolver = opo_check::DirResolver {
+        prefix: "opo-format.org/".into(),
+        root,
+    };
+    let def = opo_check::load_type(&built.join(id))?;
+    for (variant, values) in variants(obj) {
+        let input = opo_recipe::Input::new().with_values(values.clone());
+        let Ok(ev) = opo_recipe::run(&def, &input, &resolver) else {
+            continue;
+        };
+        for lod in ["medium", "high"] {
+            let base = json!({ "id": id, "variant": variant, "lod": lod });
+            let plan = format!("plan.{lod}");
+            if def.representation(&plan).is_none() {
+                continue;
+            }
+            let cut = match opo_render::plan_cut_compare(&def, &ev, &format!("model.{lod}"), &plan)
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    let mut f = base;
+                    f["kind"] = json!("plan-cut-error");
+                    f["message"] = json!(e.to_string());
+                    report((true, f));
+                    continue;
+                }
+            };
+            for (kind, m2) in [
+                ("plan-lacks-3d-cut", cut.missing_m2),
+                ("plan-cut-without-3d", cut.extra_m2),
+            ] {
+                if m2 >= 1e-4 {
+                    let mut f = base.clone();
+                    f["kind"] = json!(kind);
+                    f["derived"] = json!(cut.derived);
+                    f["cut_height"] = json!(cut.height);
+                    f["area_m2"] = json!(m2);
+                    f["model_m2"] = json!(cut.model_m2);
+                    f["drawn_m2"] = json!(cut.drawn_m2);
+                    report((false, f));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Whether the object has an elevation drawing for `lod`: an `elevation` of every level, or
 /// one for that level.
 fn has_drawing(def: &opo_model::TypeDefinition, context: opo_model::Context, lod: Lod) -> bool {
@@ -2749,6 +2812,8 @@ pub struct Checks {
     pub lines: bool,
     /// Compare the cut of each section with the 3D's cut.
     pub sections: bool,
+    /// Compare the cut of each plan with the 3D's cut at the plan height.
+    pub plan_cuts: bool,
 }
 
 /// Audit the built objects under `root/library/objects` (all, or those named).
@@ -2772,6 +2837,7 @@ pub fn run(
         drawings,
         lines,
         sections,
+        plan_cuts,
     } = checks;
     let use_known = known.is_some();
     let known = match known {
@@ -2817,6 +2883,12 @@ pub fn run(
             .map_err(|e| format!("{id}: {e}"))?;
         let (mut refused, mut audited_variants) = (0_usize, 0_usize);
         let mut default_sig = None;
+        if plan_cuts && let Err(e) = check_plan_cuts(&built, id, &obj, &mut report) {
+            report((
+                true,
+                json!({ "kind": "plan-cut-error", "id": id, "message": e }),
+            ));
+        }
         if sections && let Err(e) = check_sections(&built, id, &obj, &mut report) {
             report((
                 true,
