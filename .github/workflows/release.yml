@@ -62,5 +62,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           v="v${{ steps.check.outputs.version }}"
-          gh release create "$v" --target "$GITHUB_SHA" --title "opo-rs $v" \
-            --notes "Published to crates.io as ${v#v}."
+          # The notes are the section of this version in CHANGELOG.md (see changelog.d/README.md).
+          { echo "Published to crates.io as ${v#v}."; echo; python3 -I ci/changelog.py notes "${v#v}" || true; } > notes.md
+          gh release create "$v" --target "$GITHUB_SHA" --title "opo-rs $v" --notes-file notes.md
