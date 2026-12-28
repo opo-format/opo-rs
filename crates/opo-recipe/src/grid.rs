@@ -1066,11 +1066,15 @@ impl Grid {
         hole_lines: Option<&Value>,
         inset: Option<&Value>,
     ) -> Result<Grid, Error> {
-        Grid::build_arcs(surface, u, v, hole_lines, inset, false)
+        Grid::build_arcs(surface, u, v, hole_lines, inset, false, 0.0)
     }
 
     /// Like [`Grid::build_with`]; with `curved` the cells and the level members on an arc are
-    /// arcs and the posts stand square to the tangent (proposal 0069).
+    /// arcs and the posts stand square to the tangent (proposal 0069). `smooth_angle`
+    /// (degrees): a join at which at least one side is an arc is smooth, and takes an ordinary
+    /// post turned to the middle of the angle, when the two panes that meet there differ in
+    /// direction by no more than it. 0 leaves only joins whose tangents agree (within 0.1
+    /// degrees) smooth.
     pub fn build_arcs(
         surface: &Value,
         u: &Value,
@@ -1078,6 +1082,7 @@ impl Grid {
         hole_lines: Option<&Value>,
         inset: Option<&Value>,
         curved: bool,
+        smooth_angle: f64,
     ) -> Result<Grid, Error> {
         let Surface {
             runs,
@@ -1145,12 +1150,32 @@ impl Grid {
                 let end_of_run = k == lines.len() - 1;
                 let smooth = end_of_run && r < last && {
                     // Where the tangent does not change (a line running into an arc, or two
-                    // arcs) there is no corner and no corner post (proposal 0069).
+                    // arcs) there is no corner and no corner post (proposal 0069). A slight
+                    // bend at a join with an arc is smooth too, when the two panes that meet
+                    // there differ in direction by no more than `smooth_angle`.
                     let t1 = run.dir_at(run.length);
                     let t2 = runs[r + 1].dir_at(0.0);
-                    (run.arc.is_some() || runs[r + 1].arc.is_some())
-                        && dot(t1, t2) > 0.0
-                        && norm(cross(t1, t2)) < (0.1f64).to_radians().sin()
+                    let one_arc = run.arc.is_some() || runs[r + 1].arc.is_some();
+                    let tangent =
+                        dot(t1, t2) > 0.0 && norm(cross(t1, t2)) < (0.1f64).to_radians().sin();
+                    let panes = if one_arc && smooth_angle > 0.0 {
+                        let before = bays
+                            .last()
+                            .map_or(run.normal, |b| run.chord_normal(b.0, b.1));
+                        let nx = &runs[r + 1];
+                        let first = if nx.arc.is_some() {
+                            let n0 = read_layout(&opo_feel::layout(nx.length, u))
+                                .map(|(l, _)| l.get(1).map_or(nx.length, |x| x.0))?;
+                            nx.chord_normal(0.0, n0)
+                        } else {
+                            nx.normal
+                        };
+                        dot(before, first).clamp(-1.0, 1.0).acos().to_degrees()
+                            <= smooth_angle + 1e-9
+                    } else {
+                        false
+                    };
+                    one_arc && (tangent || panes)
                 };
                 let cls = if (k == 0 && r == 0) || (end_of_run && r == last) {
                     "border".to_string()
@@ -3507,11 +3532,87 @@ mod tests {
         );
     }
 
+    /// A line of 3 m and a left-turning arc of radius 6 m over 45 degrees whose tangent at the
+    /// start differs from the line by `delta` degrees.
+    fn line_then_arc(delta: f64) -> String {
+        let d = delta.to_radians();
+        let c = [3.0 - 6.0 * d.sin(), 6.0 * d.cos()];
+        let at = |deg: f64| {
+            let a = (delta - 90.0 + deg).to_radians();
+            format!("[{}, {}]", c[0] + 6.0 * a.cos(), c[1] + 6.0 * a.sin())
+        };
+        format!(
+            "{{baseline: {{start: [0, 0], segments: [{{line: {{to: [3, 0]}}}}, {{arc: {{through: {}, to: {}}}}}]}}, base: 0, top: 3}}",
+            at(22.5),
+            at(45.0)
+        )
+    }
+
+    /// The class of the line where the straight run meets the arc (`smooth_angle` in degrees).
+    fn join_class(delta: f64, smooth_angle: f64) -> String {
+        let u = val(r#"{pattern: [{size: 1.2, flexible: true}], distribution: "best_division"}"#);
+        let v = val(r#"{pattern: [{size: 3}], distribution: "count"}"#);
+        let g = Grid::build_arcs(
+            &val(&line_then_arc(delta)),
+            &u,
+            &v,
+            None,
+            None,
+            false,
+            smooth_angle,
+        )
+        .unwrap();
+        let mut g = g;
+        g.finish("u_continuous", &BTreeMap::new()).unwrap();
+        let value = g.value();
+        let segs = match field(&value, "segments") {
+            Some(Value::List(l)) => l.clone(),
+            _ => panic!(),
+        };
+        let post = segs
+            .iter()
+            .find(|x| text(x, "id").as_deref() == Some("v3.0"))
+            .unwrap();
+        text(post, "cls").unwrap()
+    }
+
+    #[test]
+    fn a_slight_bend_at_a_join_with_an_arc_takes_an_ordinary_post_within_the_limit() {
+        // The last pane of the line points along x; the first pane of the arc is turned by
+        // delta plus half of its bay (4 bays over 45 degrees of 6 m: 5.9 degrees).
+        assert_eq!(
+            join_class(0.0, 0.0),
+            "mullion",
+            "tangent: smooth by default"
+        );
+        assert_eq!(
+            join_class(3.0, 0.0),
+            "corner",
+            "off tangent, no limit given"
+        );
+        assert_eq!(
+            join_class(3.0, 15.0),
+            "mullion",
+            "8.9 degrees between the panes"
+        );
+        assert_eq!(
+            join_class(8.0, 15.0),
+            "mullion",
+            "13.9 degrees, just under the limit"
+        );
+        assert_eq!(
+            join_class(10.0, 15.0),
+            "corner",
+            "15.9 degrees, just over the limit"
+        );
+    }
+
     #[test]
     fn curved_panes_on_an_arc_are_arcs_with_the_exact_area() {
         let u = r#"{pattern: [{size: 1.2, flexible: true}], distribution: "best_division"}"#;
         let v = r#"{pattern: [{size: 3}], distribution: "count"}"#;
-        let mut g = Grid::build_arcs(&val(QUARTER), &val(u), &val(v), None, None, true).unwrap();
+        let mut g =
+            Grid::build_arcs(&val(QUARTER), &val(u), &val(v), None, None, true, 0.0).unwrap();
         g.finish("u_continuous", &BTreeMap::new()).unwrap();
         let value = g.value();
         let cells = match field(&value, "cells") {
@@ -4496,7 +4597,8 @@ mod tests {
     fn the_cells_of_a_grid_of_its_own_on_an_arc_are_curved_panes_too() {
         let u = r#"{pattern: [{size: 1.2, flexible: true}], distribution: "best_division"}"#;
         let v = r#"{pattern: [{size: 3}], distribution: "count"}"#;
-        let mut g = Grid::build_arcs(&val(QUARTER), &val(u), &val(v), None, None, true).unwrap();
+        let mut g =
+            Grid::build_arcs(&val(QUARTER), &val(u), &val(v), None, None, true, 0.0).unwrap();
         g.apply_overrides(&val(
             r#"[{cell: "c1.0", grid: {u: {pattern: [{size: 0.5}], distribution: "max_spacing"}, v: {pattern: [{size: 3}], distribution: "count"}}}]"#,
         ));

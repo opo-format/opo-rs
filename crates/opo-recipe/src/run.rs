@@ -931,6 +931,15 @@ impl Runner<'_> {
             },
             None => None,
         };
+        // The largest angle between the two panes that meet at a join with an arc that still takes
+        // an ordinary post instead of a corner post, in degrees (proposal 0069); 0 by default.
+        let smooth_angle = match arg("smooth_angle") {
+            Some(a) => match senv.eval(a, &at("smooth_angle"))? {
+                Value::Number(n) => n,
+                _ => 0.0,
+            },
+            None => 0.0,
+        };
         // How the panes follow an arc: flat (the default) or curved (proposal 0069).
         let curved = match arg("arc_panels") {
             Some(a) => match senv.eval(a, &at("arc_panels"))? {
@@ -953,6 +962,7 @@ impl Runner<'_> {
             hole_lines.as_ref(),
             inset.as_ref(),
             curved,
+            smooth_angle,
         )
         .map_err(|e| Error::Op(format!("{}: {e}", at(""))))?;
         self.warnings.borrow_mut().extend(
