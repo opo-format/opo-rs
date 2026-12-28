@@ -1385,3 +1385,30 @@ fn slabs_that_make_one_floor_have_no_joint_line_in_plan() {
     assert_eq!(lines(touching, 0.02), 8, "a 2 cm step keeps the line");
     assert_eq!(lines(apart, 0.0), 8, "a gap keeps both edges");
 }
+
+#[test]
+fn an_elevation_leaves_out_what_is_below_the_ground() {
+    let Some(build) = library_build() else {
+        return;
+    };
+    if !build.join("library/objects/roof-flat").exists() {
+        return;
+    }
+    let spec = json!({"root": build, "walls": [], "objects": [],
+        "elements": [{"folder": "library/objects/roof-flat", "values": {}, "inputs": {}}]});
+    let file = std::env::temp_dir().join(format!("opo-ground-{}.json", std::process::id()));
+    std::fs::write(&file, spec.to_string()).unwrap();
+    let size = |ground: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_opo"))
+            .arg("section")
+            .arg(&file)
+            .args(["--side", "south", "--ground", ground])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        out.stdout.len()
+    };
+    let (all, none) = (size("-1000"), size("1000"));
+    std::fs::remove_file(&file).ok();
+    assert!(none < all, "{none} {all}");
+}
