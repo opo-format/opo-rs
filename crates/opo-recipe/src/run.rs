@@ -931,9 +931,30 @@ impl Runner<'_> {
             },
             None => None,
         };
-        let mut g =
-            crate::grid::Grid::build_with(&surface, &u, &v, hole_lines.as_ref(), inset.as_ref())
-                .map_err(|e| Error::Op(format!("{}: {e}", at(""))))?;
+        // How the panes follow an arc: flat (the default) or curved (proposal 0069).
+        let curved = match arg("arc_panels") {
+            Some(a) => match senv.eval(a, &at("arc_panels"))? {
+                Value::String(m) if m == "curved" => true,
+                Value::String(m) if m == "flat" => false,
+                Value::Null => false,
+                other => {
+                    return Err(Error::Op(format!(
+                        "{}: arc_panels is \"flat\" or \"curved\", not {other:?}",
+                        at("")
+                    )));
+                }
+            },
+            None => false,
+        };
+        let mut g = crate::grid::Grid::build_arcs(
+            &surface,
+            &u,
+            &v,
+            hole_lines.as_ref(),
+            inset.as_ref(),
+            curved,
+        )
+        .map_err(|e| Error::Op(format!("{}: {e}", at(""))))?;
         self.warnings.borrow_mut().extend(
             g.inset_warnings()
                 .into_iter()

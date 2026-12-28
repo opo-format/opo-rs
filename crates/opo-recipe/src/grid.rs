@@ -101,6 +101,26 @@ impl Run {
         }
     }
 
+    /// The front normal at `s` (from the tangent on an arc).
+    fn normal_at(&self, s: f64) -> V3 {
+        if self.arc.is_none() {
+            return self.normal;
+        }
+        unit(cross(self.dir_at(s), self.up))
+    }
+
+    /// The arc between `s0` and `s1`: centre, radius, the plan angle of the start and the signed
+    /// sweep, in degrees.
+    fn arc_between(&self, s0: f64, s1: f64) -> Option<([f64; 2], f64, f64, f64)> {
+        let a = self.arc.as_ref()?;
+        Some((
+            [a.cx, a.cy],
+            a.radius,
+            (a.a0 + a.sign * s0 / a.radius).to_degrees(),
+            a.sign * (s1 - s0) / a.radius * 180.0 / std::f64::consts::PI,
+        ))
+    }
+
     /// The front normal of the chord from `s0` to `s1` (the run's normal on a straight run).
     fn chord_normal(&self, s0: f64, s1: f64) -> V3 {
         if self.arc.is_none() {
@@ -224,6 +244,8 @@ pub struct Cell {
 /// A grid before it becomes a FEEL value.
 #[derive(Debug, Clone)]
 pub struct Grid {
+    /// Panes on an arc are curved (proposal 0069 §3), not flat.
+    curved: bool,
     runs: Vec<Run>,
     ulines: Vec<ULine>,
     vlines: Vec<VLine>,
@@ -1044,6 +1066,19 @@ impl Grid {
         hole_lines: Option<&Value>,
         inset: Option<&Value>,
     ) -> Result<Grid, Error> {
+        Grid::build_arcs(surface, u, v, hole_lines, inset, false)
+    }
+
+    /// Like [`Grid::build_with`]; with `curved` the cells and the level members on an arc are
+    /// arcs and the posts stand square to the tangent (proposal 0069).
+    pub fn build_arcs(
+        surface: &Value,
+        u: &Value,
+        v: &Value,
+        hole_lines: Option<&Value>,
+        inset: Option<&Value>,
+        curved: bool,
+    ) -> Result<Grid, Error> {
         let Surface {
             runs,
             height,
@@ -1129,11 +1164,16 @@ impl Grid {
                 let normal = if end_of_run && r < last {
                     // The bisector of the last chord of this run and the first of the next
                     // (the normals themselves on a straight run).
-                    let before = bays
-                        .last()
-                        .map_or(run.normal, |b| run.chord_normal(b.0, b.1));
+                    let before = if curved {
+                        run.normal_at(run.length)
+                    } else {
+                        bays.last()
+                            .map_or(run.normal, |b| run.chord_normal(b.0, b.1))
+                    };
                     let nx = &runs[r + 1];
-                    let first = if nx.arc.is_some() {
+                    let first = if curved {
+                        nx.normal_at(0.0)
+                    } else if nx.arc.is_some() {
                         let (n0, _) = read_layout(&opo_feel::layout(nx.length, u))
                             .map(|(l, _)| (l.get(1).map_or(nx.length, |x| x.0), ()))?;
                         nx.chord_normal(0.0, n0)
@@ -1141,6 +1181,8 @@ impl Grid {
                         nx.normal
                     };
                     unit(add(before, first))
+                } else if curved && run.arc.is_some() {
+                    run.normal_at(*at)
                 } else if let Some(b) = bays
                     .iter()
                     .find(|b| (b.1 - at).abs() < 1e-9)
@@ -1201,6 +1243,7 @@ impl Grid {
             .map(|(t0, t1, cls)| Row { t0, t1, cls })
             .collect();
         let mut g = Grid {
+            curved,
             runs,
             ulines,
             vlines,
@@ -1285,8 +1328,14 @@ impl Grid {
                     cls: cls.into(),
                     start: [0.0; 3],
                     end: [0.0; 3],
-                    normal: self.runs[self.columns[c].run]
-                        .chord_normal(self.columns[c].s0, self.columns[c].s1),
+                    normal: {
+                        let (col, run) = (&self.columns[c], &self.runs[self.columns[c].run]);
+                        if self.curved {
+                            run.normal_at((col.s0 + col.s1) / 2.0)
+                        } else {
+                            run.chord_normal(col.s0, col.s1)
+                        }
+                    },
                     trim_start: 0.0,
                     trim_end: 0.0,
                     start_cut_normal: [0.0; 3],
@@ -1384,7 +1433,17 @@ impl Grid {
     pub fn segment_value(&self, sg: &Segment) -> Value {
         // Only an inner segment of a sub-grid has a `parent` (proposal 0031).
         let parent = sg.parent.as_deref().map(|p| ("parent", s(p)));
-        let mut v = ctx(vec![
+        // A level member over one bay of an arc, when the panes are curved (proposal 0069).
+        let arc =
+            (self.curved && sg.direction == "u" && sg.parent.is_none() && self.poly.is_none())
+                .then(|| {
+                    let col = self.columns.get(sg.bay)?;
+                    self.runs[col.run]
+                        .arc_between(col.s0, col.s1)
+                        .map(|a| (a, col.s1 - col.s0))
+                })
+                .flatten();
+        let mut fields = vec![
             ("id", s(&sg.id)),
             ("direction", s(sg.direction)),
             ("line_cls", s(&sg.line_cls)),
@@ -1392,7 +1451,10 @@ impl Grid {
             ("start", v3(sg.start)),
             ("end", v3(sg.end)),
             ("path", Value::List(vec![v3(sg.start), v3(sg.end)])),
-            ("length", Value::Number(norm(sub(sg.end, sg.start)))),
+            (
+                "length",
+                Value::Number(arc.map_or_else(|| norm(sub(sg.end, sg.start)), |(_, l)| l)),
+            ),
             ("normal", v3(sg.normal)),
             ("trim_start", Value::Number(sg.trim_start)),
             ("trim_end", Value::Number(sg.trim_end)),
@@ -1405,7 +1467,29 @@ impl Grid {
             ("component", sg.component.clone()),
             ("values", sg.values.clone()),
             ("runs", self.runs_value(sg)),
-        ]);
+        ];
+        if self.curved {
+            // Only a grid built with curved panes (proposal 0069) has these fields.
+            fields.extend(vec![
+                ("curved", Value::Bool(arc.is_some())),
+                (
+                    "arc",
+                    match arc {
+                        Some(((c, r, a0, sw), _)) => ctx(vec![
+                            (
+                                "centre",
+                                Value::List(vec![Value::Number(c[0]), Value::Number(c[1])]),
+                            ),
+                            ("radius", Value::Number(r)),
+                            ("start_angle", Value::Number(a0)),
+                            ("sweep", Value::Number(sw)),
+                        ]),
+                        None => Value::Null,
+                    },
+                ),
+            ]);
+        }
+        let mut v = ctx(fields);
         if let (Some(p), Value::Context(m)) = (parent, &mut v) {
             m.insert(p.0.into(), p.1);
         }
@@ -1465,7 +1549,11 @@ impl Grid {
         } else {
             0.0
         };
-        let (width, x_axis, cell_normal) = if on_arc {
+        let curved = on_arc && self.curved;
+        let (width, x_axis, cell_normal) = if curved {
+            let mid = (s0 + s1) / 2.0;
+            (s1 - s0, run.dir_at(mid), run.normal_at(mid))
+        } else if on_arc {
             (
                 chord,
                 unit(sub(outline[1], outline[0])),
@@ -1494,7 +1582,7 @@ impl Grid {
             .clone()
             .unwrap_or((outline.clone(), vec![0.0; outline.len()]));
         let ids = self.cell_segments(c);
-        ctx(vec![
+        let mut fields = vec![
             ("id", s(&c.id)),
             ("column", Value::Number(c.column as f64)),
             ("row", Value::Number(c.row as f64)),
@@ -1537,7 +1625,29 @@ impl Grid {
             ("parts", Value::List(c.parts.iter().map(|p| s(p)).collect())),
             ("parent", c.parent.as_deref().map_or(Value::Null, s)),
             ("values", c.values.clone()),
-        ])
+        ];
+        if self.curved {
+            // Only a grid built with curved panes (proposal 0069) has these fields.
+            fields.extend(vec![
+                ("curved", Value::Bool(curved)),
+                (
+                    "arc",
+                    match (curved, run.arc_between(s0, s1)) {
+                        (true, Some((c, r, a0, sw))) => ctx(vec![
+                            (
+                                "centre",
+                                Value::List(vec![Value::Number(c[0]), Value::Number(c[1])]),
+                            ),
+                            ("radius", Value::Number(r)),
+                            ("start_angle", Value::Number(a0)),
+                            ("sweep", Value::Number(sw)),
+                        ]),
+                        _ => Value::Null,
+                    },
+                ),
+            ]);
+        }
+        ctx(fields)
     }
 
     /// Ids of the segments round a cell: bottom, right, top, left.
@@ -3389,6 +3499,45 @@ mod tests {
     }
 
     #[test]
+    fn curved_panes_on_an_arc_are_arcs_with_the_exact_area() {
+        let u = r#"{pattern: [{size: 1.2, flexible: true}], distribution: "best_division"}"#;
+        let v = r#"{pattern: [{size: 3}], distribution: "count"}"#;
+        let mut g = Grid::build_arcs(&val(QUARTER), &val(u), &val(v), None, None, true).unwrap();
+        g.finish("u_continuous", &BTreeMap::new()).unwrap();
+        let value = g.value();
+        let cells = match field(&value, "cells") {
+            Some(Value::List(l)) => l.clone(),
+            _ => panic!(),
+        };
+        let bay = 6.0 * std::f64::consts::FRAC_PI_2 / 8.0;
+        for c in &cells {
+            assert_eq!(field(c, "curved"), Some(&Value::Bool(true)));
+            let arc = field(c, "arc").unwrap();
+            assert!((num(field(arc, "radius").unwrap()).unwrap() - 6.0).abs() < 1e-9);
+            assert!(
+                (num(field(arc, "sweep").unwrap()).unwrap() - 11.25).abs() < 1e-9,
+                "{arc:?}"
+            );
+            let area = num(field(c, "area").unwrap()).unwrap();
+            let height = num(field(c, "height").unwrap()).unwrap();
+            assert!((area - bay * height).abs() < 1e-9, "{area}");
+        }
+        // A level member over a bay is the arc of that bay.
+        let segs = match field(&value, "segments") {
+            Some(Value::List(l)) => l.clone(),
+            _ => panic!(),
+        };
+        let h = segs
+            .iter()
+            .find(|x| text(x, "id").as_deref() == Some("h1.2"))
+            .unwrap();
+        assert_eq!(field(h, "curved"), Some(&Value::Bool(true)));
+        assert!((num(field(h, "length").unwrap()).unwrap() - bay).abs() < 1e-9);
+        let a0 = num(field(field(h, "arc").unwrap(), "start_angle").unwrap()).unwrap();
+        assert!((a0 - 22.5).abs() < 1e-9, "{a0}");
+    }
+
+    #[test]
     fn a_hole_on_an_arc_run_that_crosses_a_post_is_an_error_that_names_it() {
         let u = r#"{pattern: [{size: 1.2, flexible: true}], distribution: "best_division"}"#;
         let v = r#"{pattern: [{size: 3}], distribution: "count"}"#;
@@ -4281,6 +4430,34 @@ mod tests {
                 )
             };
             assert!(boxes_apart(&boxed(0.0, true), &boxed(1.0, false)), "{deg}");
+        }
+    }
+
+    #[test]
+    fn the_cells_of_a_grid_of_its_own_on_an_arc_are_curved_panes_too() {
+        let u = r#"{pattern: [{size: 1.2, flexible: true}], distribution: "best_division"}"#;
+        let v = r#"{pattern: [{size: 3}], distribution: "count"}"#;
+        let mut g = Grid::build_arcs(&val(QUARTER), &val(u), &val(v), None, None, true).unwrap();
+        g.apply_overrides(&val(
+            r#"[{cell: "c1.0", grid: {u: {pattern: [{size: 0.5}], distribution: "max_spacing"}, v: {pattern: [{size: 3}], distribution: "count"}}}]"#,
+        ));
+        g.finish("u_continuous", &BTreeMap::new()).unwrap();
+        let value = g.value();
+        assert_eq!(
+            field(&value, "unused_overrides"),
+            Some(&Value::List(vec![]))
+        );
+        let Some(Value::List(cells)) = field(&value, "cells") else {
+            panic!()
+        };
+        let inner: Vec<_> = cells
+            .iter()
+            .filter(|c| field(c, "parent") != Some(&Value::Null))
+            .collect();
+        assert!(inner.len() > 1);
+        for c in inner {
+            assert_eq!(field(c, "curved"), Some(&Value::Bool(true)));
+            assert!(field(c, "arc").is_some_and(|a| *a != Value::Null));
         }
     }
 }
