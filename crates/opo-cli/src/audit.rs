@@ -2068,6 +2068,190 @@ fn xz_signature(parts: &[Part]) -> XzSignature {
     out
 }
 
+/// A set of segments in the plane, searched by cell, to ask how far a point is from the nearest.
+struct SegmentIndex {
+    cell: f64,
+    cells: std::collections::HashMap<(i64, i64), Vec<[[f64; 2]; 2]>>,
+}
+
+impl SegmentIndex {
+    fn new(segments: &[[[f64; 2]; 2]], cell: f64) -> Self {
+        let mut cells: std::collections::HashMap<(i64, i64), Vec<[[f64; 2]; 2]>> =
+            std::collections::HashMap::new();
+        for s in segments {
+            let len = ((s[1][0] - s[0][0]).powi(2) + (s[1][1] - s[0][1]).powi(2)).sqrt();
+            let n = ((len / (cell / 2.0)).ceil() as usize).max(1);
+            let mut seen = std::collections::HashSet::new();
+            for k in 0..=n {
+                let t = k as f64 / n as f64;
+                let p = [
+                    s[0][0] + (s[1][0] - s[0][0]) * t,
+                    s[0][1] + (s[1][1] - s[0][1]) * t,
+                ];
+                let c = ((p[0] / cell).floor() as i64, (p[1] / cell).floor() as i64);
+                if seen.insert(c) {
+                    cells.entry(c).or_default().push(*s);
+                }
+            }
+        }
+        SegmentIndex { cell, cells }
+    }
+
+    /// Whether some segment passes within `tol` of `p` (`tol` at most one cell).
+    fn near(&self, p: [f64; 2], tol: f64) -> bool {
+        let c = (
+            (p[0] / self.cell).floor() as i64,
+            (p[1] / self.cell).floor() as i64,
+        );
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for s in self.cells.get(&(c.0 + dx, c.1 + dy)).into_iter().flatten() {
+                    let d = [s[1][0] - s[0][0], s[1][1] - s[0][1]];
+                    let l2 = d[0] * d[0] + d[1] * d[1];
+                    let t = if l2 < 1e-18 {
+                        0.0
+                    } else {
+                        (((p[0] - s[0][0]) * d[0] + (p[1] - s[0][1]) * d[1]) / l2).clamp(0.0, 1.0)
+                    };
+                    let q = [s[0][0] + d[0] * t, s[0][1] + d[1] * t];
+                    if (p[0] - q[0]).hypot(p[1] - q[1]) <= tol {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+}
+
+/// The length of `lines` that has no line of `others` within `tol`, and the box of that length.
+fn uncovered(lines: &[[[f64; 2]; 2]], others: &SegmentIndex, tol: f64) -> (f64, Option<[f64; 4]>) {
+    let (mut total, mut b) = (0.0, None::<[f64; 4]>);
+    for s in lines {
+        let len = ((s[1][0] - s[0][0]).powi(2) + (s[1][1] - s[0][1]).powi(2)).sqrt();
+        let n = ((len / 0.01).ceil() as usize).max(1);
+        for k in 0..n {
+            let t = (k as f64 + 0.5) / n as f64;
+            let p = [
+                s[0][0] + (s[1][0] - s[0][0]) * t,
+                s[0][1] + (s[1][1] - s[0][1]) * t,
+            ];
+            if !others.near(p, tol) {
+                total += len / n as f64;
+                b = Some(match b {
+                    None => [p[0], p[1], p[0], p[1]],
+                    Some(q) => [
+                        q[0].min(p[0]),
+                        q[1].min(p[1]),
+                        q[2].max(p[0]),
+                        q[3].max(p[1]),
+                    ],
+                });
+            }
+        }
+    }
+    (total, b)
+}
+
+/// Compare the lines an object's elevation draws with the edges its 3D shows from the front
+/// (hidden ones removed), at each level of detail (a report: warnings). Findings: `drawing-empty`
+/// (nothing drawn and no symbol, though the 3D has edges), `elevation-lacks-3d-lines` (3D edges
+/// with no drawn line within 5 mm, 0.1 m or more in all) and `elevation-line-without-3d` (drawn
+/// lines, symbols apart, with no 3D edge within 10 mm, 0.1 m or more). An object that has no
+/// elevation of its own is counted as `elevation-from-3d`, once.
+fn check_lines(
+    built: &Path,
+    id: &str,
+    obj: &opo_engine::Object,
+    report: &mut impl FnMut((bool, Value)),
+) -> Result<(), String> {
+    let root = built
+        .parent()
+        .and_then(Path::parent)
+        .ok_or("no build root")?
+        .to_path_buf();
+    let resolver = opo_check::DirResolver {
+        prefix: "opo-format.org/".into(),
+        root,
+    };
+    let def = opo_check::load_type(&built.join(id))?;
+    for (variant, values) in variants(obj) {
+        for lod in ["low", "medium", "high"] {
+            let base = json!({ "id": id, "variant": variant, "lod": lod });
+            let elevation = [format!("elevation.{lod}"), "elevation".to_string()]
+                .into_iter()
+                .find(|e| def.representation(e).is_some());
+            let Some(elevation) = elevation else {
+                if variant == "default" && lod == "low" {
+                    let mut f = base.clone();
+                    f["kind"] = json!("elevation-from-3d");
+                    report((false, f));
+                }
+                continue;
+            };
+            let input = opo_recipe::Input::new().with_values(values.clone());
+            let Ok(ev) = opo_recipe::run(&def, &input, &resolver) else {
+                continue;
+            };
+            let lines =
+                match opo_render::elevation_lines(&def, &ev, &format!("model.{lod}"), &elevation) {
+                    Ok(l) => l,
+                    Err(e) => {
+                        let mut f = base;
+                        f["kind"] = json!("elevation-lines-error");
+                        f["message"] = json!(e.to_string());
+                        report((true, f));
+                        continue;
+                    }
+                };
+            if lines.model.is_empty() {
+                continue;
+            }
+            if lines.drawn.is_empty() && lines.symbols.is_empty() {
+                let mut f = base;
+                f["kind"] = json!("drawing-empty");
+                f["drawing"] = json!("elevation");
+                f["model_edges"] = json!(lines.model.len());
+                report((false, f));
+                continue;
+            }
+            let drawn = SegmentIndex::new(&lines.drawn, 0.02);
+            let model = SegmentIndex::new(&lines.model, 0.02);
+            let (missing, mbox) = uncovered(&lines.model, &drawn, 0.015);
+            if missing >= 0.1 {
+                let mut f = base.clone();
+                f["kind"] = json!("elevation-lacks-3d-lines");
+                f["length_m"] = json!(missing);
+                f["model_length_m"] = json!(
+                    lines
+                        .model
+                        .iter()
+                        .map(|s| (s[1][0] - s[0][0]).hypot(s[1][1] - s[0][1]))
+                        .sum::<f64>()
+                );
+                f["box_xz"] = json!(mbox);
+                report((false, f));
+            }
+            let (extra, ebox) = uncovered(&lines.drawn, &model, 0.015);
+            if extra >= 0.1 {
+                let mut f = base;
+                f["kind"] = json!("elevation-line-without-3d");
+                f["length_m"] = json!(extra);
+                f["drawn_length_m"] = json!(
+                    lines
+                        .drawn
+                        .iter()
+                        .map(|s| (s[1][0] - s[0][0]).hypot(s[1][1] - s[0][1]))
+                        .sum::<f64>()
+                );
+                f["box_xz"] = json!(ebox);
+                report((false, f));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Whether the object has an elevation drawing for `lod`: an `elevation` of every level, or
 /// one for that level.
 fn has_drawing(def: &opo_model::TypeDefinition, context: opo_model::Context, lod: Lod) -> bool {
@@ -2481,6 +2665,8 @@ pub struct Checks {
     pub pairs: bool,
     /// Report empty or missing drawings and settings an elevation does not show.
     pub drawings: bool,
+    /// Compare the lines of each elevation with the edges of the 3D.
+    pub lines: bool,
 }
 
 /// Audit the built objects under `root/library/objects` (all, or those named).
@@ -2502,6 +2688,7 @@ pub fn run(
         lods,
         pairs,
         drawings,
+        lines,
     } = checks;
     let use_known = known.is_some();
     let known = match known {
@@ -2547,6 +2734,12 @@ pub fn run(
             .map_err(|e| format!("{id}: {e}"))?;
         let (mut refused, mut audited_variants) = (0_usize, 0_usize);
         let mut default_sig = None;
+        if lines && let Err(e) = check_lines(&built, id, &obj, &mut report) {
+            report((
+                true,
+                json!({ "kind": "elevation-lines-error", "id": id, "message": e }),
+            ));
+        }
         for (variant, values) in if sizes {
             size_variants(&obj)
         } else if pairs {
@@ -3212,5 +3405,20 @@ mod tests {
             "share {v}, margin {}",
             error_margin(&a, &b)
         );
+    }
+
+    /// A line is covered where another passes within the distance, and uncovered where none
+    /// does: 1 m of a 2 m line has a line 5 mm from it, the rest has none.
+    #[test]
+    fn uncovered_length_is_what_no_line_is_near() {
+        let long = [[[0.0, 0.0], [2.0, 0.0]]];
+        let near = SegmentIndex::new(&[[[0.0, 0.005], [1.0, 0.005]]], 0.02);
+        let (missing, b) = uncovered(&long, &near, 0.015);
+        assert!((missing - 1.0).abs() < 0.02, "missing {missing}");
+        assert!(b.is_some_and(|b| b[0] > 0.9), "box {b:?}");
+        let far = SegmentIndex::new(&[[[0.0, 0.05], [2.0, 0.05]]], 0.02);
+        assert!((uncovered(&long, &far, 0.015).0 - 2.0).abs() < 0.02);
+        let same = SegmentIndex::new(&long, 0.02);
+        assert!(uncovered(&long, &same, 0.015).0 < 1e-9);
     }
 }
