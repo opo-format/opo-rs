@@ -1374,6 +1374,8 @@ pub fn section_svg(
     // (cast concrete, masonry) that touch are one body: one outline and one hatch, as in a scene
     // (proposal 0011). Other materials (boards) and layers keep the line between them
     // (decision 0032).
+    let layer_items_present = !layer_items.is_empty();
+    let layer_step_on = layer_step();
     let parts = !((!layer_items.is_empty() || layer_step()) && !poche);
     let items: Vec<RepresentationItem> = if !layer_items.is_empty() && !poche {
         layer_items
@@ -1389,17 +1391,41 @@ pub fn section_svg(
             .cloned()
             .collect()
     };
+    // Where the cut is made of the layers, the other solids of the model are cut too, but only
+    // where the layers do not already cover them (a parapet, an upstand, a thermal break): the
+    // one solid whose layers are hatched is not cut twice.
+    let layered = (layer_items_present || layer_step_on) && !poche;
+    let extra_items: Vec<RepresentationItem> = if layered {
+        rep.items
+            .iter()
+            .flatten()
+            .filter(|i| {
+                i.role.as_deref() != Some("void") && i.role.as_deref() != Some("layer_solid")
+            })
+            .cloned()
+            .collect()
+    } else {
+        Vec::new()
+    };
     let mut solids: Vec<(opo_recipe::Solid, Option<String>)> = Vec::new();
-    for item in &items {
-        for g in ev.items(&item.geometry).map_err(rec)? {
-            let Some(s) = g.solid() else { continue };
-            let key = match resolve_material(item, &ev.env, &g).map_err(rec)? {
-                Some(Value::String(k)) if !k.is_empty() => Some(k),
-                _ => None,
-            };
-            solids.push((s.clone(), key));
+    let read = |list: &[RepresentationItem],
+                solids: &mut Vec<(opo_recipe::Solid, Option<String>)>|
+     -> Result<(), Error> {
+        for item in list {
+            for g in ev.items(&item.geometry).map_err(rec)? {
+                let Some(s) = g.solid() else { continue };
+                let key = match resolve_material(item, &ev.env, &g).map_err(rec)? {
+                    Some(Value::String(k)) if !k.is_empty() => Some(k),
+                    _ => None,
+                };
+                solids.push((s.clone(), key));
+            }
         }
-    }
+        Ok(())
+    };
+    read(&items, &mut solids)?;
+    let main_count = solids.len();
+    read(&extra_items, &mut solids)?;
     // Turn each solid so that the cut is horizontal and the view is x to the right, z up.
     let (turn, h): (fn(&opo_recipe::Solid) -> opo_recipe::Solid, f64) = match axis {
         'x' => (opo_recipe::host::for_x_section, -at),
@@ -1420,7 +1446,33 @@ pub fn section_svg(
     };
     let turned: Vec<_> = solids.iter().map(|(s, k)| (turn(s), k)).collect();
     let (mut defs, mut body, mut bounds) = (String::new(), String::new(), Bounds::new());
-    let refs: Vec<&opo_recipe::Solid> = turned.iter().map(|(s, _)| s).collect();
+    // The solids after the layers' own that the layers do not cover: what they leave of the cut.
+    let main_cover = opo_recipe::cuts::union_welded(
+        turned[..main_count]
+            .iter()
+            .map(|(s, _)| opo_recipe::derive::section(s, h))
+            .collect::<Vec<_>>()
+            .iter(),
+    );
+    let mut left: Vec<Option<opo_recipe::MultiPolygon<f64>>> = vec![None; turned.len()];
+    for (at, (s, _)) in turned.iter().enumerate().skip(main_count) {
+        let own = opo_recipe::derive::section(s, h);
+        let shape = opo_recipe::joins::difference_exact(&own, &main_cover);
+        let area = |m: &opo_recipe::MultiPolygon<f64>| -> f64 {
+            m.0.iter().map(opo_recipe::Area::unsigned_area).sum()
+        };
+        // What the layers leave is a part of the cut when it is more than the slivers that the
+        // edges of the layers leave (a thousandth of the solid's own cut, or a square millimetre).
+        if area(&shape) > 1e-6 && area(&shape) > 0.005 * area(&own) {
+            left[at] = Some(shape);
+        }
+    }
+    let refs: Vec<&opo_recipe::Solid> = turned
+        .iter()
+        .enumerate()
+        .filter(|(at, _)| *at < main_count || left[*at].is_some())
+        .map(|(_, (s, _))| s)
+        .collect();
     let pp = pen(Some(LineClass::Projected), None);
     let mut path = String::new();
     for [a, b] in opo_recipe::derive::visible_edges_below(&refs, h) {
@@ -1434,12 +1486,18 @@ pub fn section_svg(
     let p = pen(Some(LineClass::Cut), None);
     let mut clip = 9000usize;
     let mut cuts: Vec<(Option<&String>, opo_recipe::MultiPolygon<f64>)> = Vec::new();
-    for (s, key) in &turned {
+    for (at, (s, key)) in turned.iter().enumerate() {
+        let key = key.as_ref();
+        if at >= main_count {
+            if let Some(shape) = left[at].take() {
+                cuts.push((key, shape));
+            }
+            continue;
+        }
         let shape = opo_recipe::derive::section(s, h);
         if shape.0.is_empty() {
             continue;
         }
-        let key = key.as_ref();
         let mass = material_look(def, key.map(String::as_str)).1;
         match cuts.iter_mut().find(|(k, _)| parts && mass && *k == key) {
             Some((_, whole)) => *whole = opo_recipe::cuts::union_welded([&*whole, &shape]),
